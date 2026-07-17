@@ -1,0 +1,174 @@
+from __future__ import annotations
+
+import json
+
+import torch
+
+from baukasten_core import Network
+from baukasten_core.builders import build_sparse_top2_moe_ffn_node
+from baukasten_core.node_types import (
+    CompositeNode,
+    InputNode,
+    OutputNode,
+    SparseTopKEncoderPopulationLayerNode,
+)
+from baukasten_core.persistence import load_network, save_checkpoint, save_network
+from baukasten_core.persistence.checkpoints import (
+    _read_current_state_id as checkpoint_current,
+    checkpoint_part_dir,
+    checkpoint_state_part_dir,
+)
+from baukasten_core.persistence.nodes import build_node_spec, node_part_dir, nodes_dir
+
+from helpers import assert_networks_behave_identically, pad_mask
+
+
+def _moe_network() -> Network:
+    moe = build_sparse_top2_moe_ffn_node(name="moe", d_model=8, d_ff=16, num_experts=2)
+    network = Network(
+        name="moe_net",
+        nodes={"x": InputNode(name="x", schema=[5, 8]), "moe": moe, "out": OutputNode(name="out")},
+    )
+    network.link("x", "moe")
+    network.link("moe", "out")
+    return network
+
+
+def _population_network() -> Network:
+    pop = SparseTopKEncoderPopulationLayerNode(
+        name="pop", d_model=8, num_heads=2, d_ff=16, num_experts=2, top_k=2
+    )
+    network = Network(
+        name="pop_net",
+        nodes={
+            "x": InputNode(name="x", schema=[5, 8]),
+            "pad_mask": InputNode(name="pad_mask", schema=[5]),
+            "population": pop,
+            "out": OutputNode(name="out"),
+        },
+    )
+    network.link("x", "population", input_index=0)
+    network.link("pad_mask", "population", input_index=1)
+    network.link("population", "out")
+    return network
+
+
+def _composite_network() -> Network:
+    inner = Network(
+        name="inner",
+        nodes={"i": InputNode(name="i", schema=[3]), "o": OutputNode(name="o")},
+    )
+    inner.link("i", "o")
+    composite = CompositeNode(
+        name="composite", network=inner, input_node_names=["i"], output_node_names=["o"]
+    )
+    network = Network(
+        name="outer",
+        nodes={"x": InputNode(name="x", schema=[3]), "composite": composite, "out": OutputNode(name="out")},
+    )
+    network.link("x", "composite")
+    network.link("composite", "out")
+    return network
+
+
+def test_network_with_moe_round_trips(tmp_path) -> None:
+    network = _moe_network()
+    inputs = {"x": torch.randn(2, 5, 8)}
+    save_network(network, parts_dir=tmp_path)
+    loaded = load_network(network.object_id, parts_dir=tmp_path)
+    assert_networks_behave_identically(network, loaded, inputs, output_key="out")
+
+
+def test_network_with_population_round_trips(tmp_path) -> None:
+    network = _population_network()
+    inputs = {"x": torch.randn(2, 5, 8), "pad_mask": pad_mask(2, 5)}
+    save_network(network, parts_dir=tmp_path)
+    loaded = load_network(network.object_id, parts_dir=tmp_path)
+    # Population routing output (element 0) must match after reload.
+    network.eval()
+    loaded.eval()
+    assert torch.allclose(network(**inputs)["out"], loaded(**inputs)["out"], atol=1e-6)
+
+
+def test_network_with_composite_round_trips(tmp_path) -> None:
+    network = _composite_network()
+    inputs = {"x": torch.randn(2, 3)}
+    save_network(network, parts_dir=tmp_path)
+    loaded = load_network(network.object_id, parts_dir=tmp_path)
+    assert_networks_behave_identically(network, loaded, inputs, output_key="out")
+
+
+def test_moe_parent_weights_exclude_child_tensors() -> None:
+    moe = build_sparse_top2_moe_ffn_node(name="moe", d_model=8, d_ff=16, num_experts=2)
+    spec = build_node_spec(moe)
+    # Parent stores no own weights; all params belong to gating/expert children.
+    child_param_total = sum(
+        int(p.numel()) for child in moe.child_nodes() for p in (child.model.parameters() if child.model else [])
+    )
+    assert spec["weights"]["num_params"] == 0
+    assert child_param_total > 0
+
+
+def test_child_node_shared_across_networks_after_load(tmp_path) -> None:
+    gating = None
+    net_a = _moe_network()
+    shared_expert = net_a.nodes["moe"].expert_nodes[0]
+    # Build a second network reusing the same expert node object.
+    moe_b = build_sparse_top2_moe_ffn_node(name="moe_b", d_model=8, d_ff=16, num_experts=2)
+    moe_b.expert_nodes[0] = shared_expert
+    net_b = Network(
+        name="moe_net_b",
+        nodes={"x": InputNode(name="x", schema=[5, 8]), "moe_b": moe_b, "out": OutputNode(name="out")},
+    )
+    net_b.link("x", "moe_b")
+    net_b.link("moe_b", "out")
+
+    checkpoint_id = save_checkpoint(
+        name="shared", networks={"a": net_a, "b": net_b}, parts_dir=tmp_path
+    )
+    from baukasten_core.persistence import load_checkpoint
+
+    loaded = load_checkpoint(checkpoint_id, parts_dir=tmp_path)
+    expert_a = loaded["a"].nodes["moe"].expert_nodes[0]
+    expert_b = loaded["b"].nodes["moe_b"].expert_nodes[0]
+    assert expert_a is expert_b
+
+
+def test_node_state_history_pruned_to_keep_default(tmp_path) -> None:
+    network = _moe_network()
+    moe = network.nodes["moe"]
+    # Save several distinct states by mutating gating weights each time.
+    for _ in range(5):
+        with torch.no_grad():
+            next(moe.gating_node.model.parameters()).add_(1.0)
+        save_network(network, parts_dir=tmp_path)
+    states_dir = node_part_dir(tmp_path, moe.gating_node.object_id) / "states"
+    kept = [d for d in states_dir.iterdir() if d.is_dir()]
+    # keep_n_previous_states default = 2 -> current + 2 backups = 3.
+    assert len(kept) == 3
+
+
+def test_pruning_keeps_current_state(tmp_path) -> None:
+    network = _moe_network()
+    moe = network.nodes["moe"]
+    current_state_id = None
+    for _ in range(5):
+        with torch.no_grad():
+            next(moe.gating_node.model.parameters()).add_(1.0)
+        save_network(network, parts_dir=tmp_path)
+        current_state_id = moe.gating_node.last_saved_state_id
+    object_dir = node_part_dir(tmp_path, moe.gating_node.object_id)
+    pointer = json.loads((object_dir / "current.json").read_text())
+    assert pointer["state_id"] == current_state_id
+    assert (object_dir / "states" / current_state_id).exists()
+
+
+def test_checkpoint_records_phase_and_written_at(tmp_path) -> None:
+    network = _moe_network()
+    checkpoint_id = save_checkpoint(
+        name="ck", networks={"m": network}, parts_dir=tmp_path, phase="in_progress"
+    )
+    state_id = checkpoint_current(checkpoint_part_dir(tmp_path, checkpoint_id), object_id=checkpoint_id)
+    spec = json.loads((checkpoint_state_part_dir(tmp_path, checkpoint_id, state_id) / "checkpoint.json").read_text())
+    assert spec["phase"] == "in_progress"
+    assert isinstance(spec["written_at"], str) and spec["written_at"]

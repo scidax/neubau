@@ -1,0 +1,127 @@
+from __future__ import annotations
+
+import torch
+
+from baukasten_core import Network
+from baukasten_core.builders import build_causal_encoder_nodes, build_vision_input_nodes
+from baukasten_core.node_types import (
+    Conv2dNode,
+    DropoutNode,
+    FlattenNode,
+    FullyConnectedNode,
+    InputNode,
+    LogSoftmaxNode,
+    MaxPool2dNode,
+    Node,
+    OutputNode,
+    ReLUNode,
+)
+
+
+def test_cnn_node_stack_image_classification_forward() -> None:
+    nodes = {
+        "image": InputNode(name="image", schema=[1, 8, 8]),
+        "conv": Conv2dNode(name="conv", in_channels=1, out_channels=2, kernel_size=3),
+        "relu": ReLUNode(name="relu"),
+        "pool": MaxPool2dNode(name="pool", kernel_size=2),
+        "flat": FlattenNode(name="flat"),
+        "head": FullyConnectedNode(name="head", in_features=18, out_features=4),
+        "output": OutputNode(name="output"),
+    }
+    network = Network(name="cnn", nodes=nodes)
+    for source, target in [("image", "conv"), ("conv", "relu"), ("relu", "pool"), ("pool", "flat"), ("flat", "head"), ("head", "output")]:
+        network.link(source, target)
+    assert network(image=torch.randn(2, 1, 8, 8))["output"].shape == (2, 4)
+
+
+def test_dropout_node_respects_train_eval_mode() -> None:
+    nodes = {
+        "x": InputNode(name="x", schema=[4]),
+        "drop": DropoutNode(name="drop", p=1.0),
+        "output": OutputNode(name="output"),
+    }
+    network = Network(name="dropout", nodes=nodes)
+    network.link("x", "drop")
+    network.link("drop", "output")
+    x = torch.ones(3, 4)
+    network.train()
+    assert torch.equal(network(x=x)["output"], torch.zeros_like(x))
+    network.eval()
+    assert torch.equal(network(x=x)["output"], x)
+
+
+def test_log_softmax_head_outputs_log_probabilities() -> None:
+    nodes = {
+        "x": InputNode(name="x", schema=[4]),
+        "head": FullyConnectedNode(name="head", in_features=4, out_features=3),
+        "log_probs": LogSoftmaxNode(name="log_probs", dim=1),
+        "output": OutputNode(name="output"),
+    }
+    network = Network(name="log_softmax", nodes=nodes)
+    network.link("x", "head")
+    network.link("head", "log_probs")
+    network.link("log_probs", "output")
+    output = network(x=torch.randn(5, 4))["output"]
+    assert torch.allclose(output.exp().sum(dim=1), torch.ones(5))
+
+
+def test_patch_embedding_vision_network_forward() -> None:
+    nodes = {
+        "image": InputNode(name="image", schema=[3, 8, 8]),
+        **build_vision_input_nodes(
+            in_channels=3,
+            image_size=(8, 8),
+            patch_size=4,
+            d_model=8,
+        ),
+        "output": OutputNode(name="output"),
+    }
+    network = Network(name="patches", nodes=nodes)
+    network.link("image", "vision_patch_embed")
+    network.link("vision_patch_embed", "vision_pos_enc")
+    network.link("vision_pos_enc", "output")
+    assert network(image=torch.randn(2, 3, 8, 8))["output"].shape == (2, 4, 8)
+
+
+def test_transformer_encoder_network_forward_with_masks() -> None:
+    body = build_causal_encoder_nodes(d_model=8, num_heads=2, d_ff=16, num_encoder_layers=1, prefix="")
+    nodes = {
+        "x": InputNode(name="x", schema=[5, 8]),
+        "pad_mask": InputNode(name="pad_mask", schema=[5]),
+        "causal_mask": InputNode(name="causal_mask", schema=[5]),
+        **body,
+        "output": OutputNode(name="output"),
+    }
+    network = Network(name="encoder", nodes=nodes)
+    network.link("x", "encoder_0", input_index=0)
+    network.link("pad_mask", "encoder_0", input_index=1)
+    network.link("causal_mask", "encoder_0", input_index=2)
+    network.link("encoder_0", "encoder_ln")
+    network.link("encoder_ln", "output")
+    out = network(
+        x=torch.randn(2, 5, 8),
+        pad_mask=torch.zeros(2, 5, dtype=torch.bool),
+        causal_mask=torch.triu(torch.ones(5, 5, dtype=torch.bool), diagonal=1),
+    )["output"]
+    assert out.shape == (2, 5, 8)
+
+
+def test_callable_node_forward_and_persistence(tmp_path) -> None:
+    from baukasten_core.callables import register_callable
+    from baukasten_core.persistence import load_network, save_network
+
+    def double(x: torch.Tensor) -> tuple[torch.Tensor, ...]:
+        return (x * 2,)
+
+    register_callable("tests.double.v1", double)
+    nodes = {
+        "x": InputNode(name="x", schema=[2]),
+        "double": Node(name="double", func=double),
+        "output": OutputNode(name="output"),
+    }
+    network = Network(name="callable", nodes=nodes)
+    network.link("x", "double")
+    network.link("double", "output")
+    save_network(network, parts_dir=tmp_path)
+    loaded = load_network(network.object_id, parts_dir=tmp_path)
+    assert torch.equal(loaded(x=torch.ones(1, 2))["output"], torch.full((1, 2), 2.0))

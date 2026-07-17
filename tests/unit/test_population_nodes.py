@@ -1,0 +1,75 @@
+from __future__ import annotations
+
+import pytest
+import torch
+
+from baukasten_core.node_types import (
+    SparseTopKCausalEncoderPopulationLayerNode,
+    SparseTopKEncoderPopulationLayerNode,
+)
+
+from helpers import causal_mask, pad_mask
+
+
+def _population(top_k: int = 2, num_experts: int = 3) -> SparseTopKEncoderPopulationLayerNode:
+    return SparseTopKEncoderPopulationLayerNode(
+        name="pop",
+        d_model=8,
+        num_heads=2,
+        d_ff=16,
+        num_experts=num_experts,
+        top_k=top_k,
+    )
+
+
+def test_population_layer_returns_five_tuple_with_expected_shapes() -> None:
+    node = _population(num_experts=3)
+    batch, seq = 2, 5
+    result = node(torch.randn(batch, seq, 8), pad_mask(batch, seq))
+    assert len(result) == 5
+    output, importance, selected, z_loss, entropy = result
+    assert output.shape == (batch, seq, 8)
+    assert importance.shape == (3,)
+    assert selected.shape == (3,)
+    assert z_loss.shape == ()
+    assert entropy.shape == ()
+
+
+def test_population_layer_selected_counts_respect_top_k() -> None:
+    batch, seq = 4, 5
+    node = _population(top_k=2, num_experts=3)
+    _, _, selected, _, _ = node(torch.randn(batch, seq, 8), pad_mask(batch, seq))
+    # Each sequence routes to exactly top_k experts.
+    assert float(selected.sum()) == float(batch * 2)
+
+
+def test_population_configure_from_schemas_output_schema() -> None:
+    node = _population(num_experts=3)
+    output_schemas = node.configure_from_schemas([[5, 8], [5]])
+    assert output_schemas == [[5, 8], [3], [3], [], []]
+
+
+def test_causal_population_requires_causal_mask() -> None:
+    node = SparseTopKCausalEncoderPopulationLayerNode(
+        name="cpop",
+        d_model=8,
+        num_heads=2,
+        d_ff=16,
+        num_experts=3,
+        top_k=2,
+    )
+    batch, seq = 2, 5
+    result = node(torch.randn(batch, seq, 8), pad_mask(batch, seq), causal_mask(seq))
+    assert len(result) == 5
+    assert result[0].shape == (batch, seq, 8)
+
+
+def test_population_rejects_invalid_config() -> None:
+    with pytest.raises(ValueError):
+        SparseTopKEncoderPopulationLayerNode(
+            name="bad", d_model=8, num_heads=2, d_ff=16, num_experts=1
+        )
+    with pytest.raises(ValueError):
+        SparseTopKEncoderPopulationLayerNode(
+            name="bad", d_model=8, num_heads=2, d_ff=16, num_experts=3, top_k=5
+        )

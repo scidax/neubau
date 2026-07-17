@@ -1,0 +1,247 @@
+from __future__ import annotations
+
+import torch
+
+from baukasten_core import Network
+from baukasten_core.builders import (
+    build_causal_encoder_nodes,
+    build_multitask_seq2seq_transformer_networks,
+    build_seq2seq_transformer_network,
+    build_shared_encoder_nodes,
+    build_sparse_top2_moe_ffn_node,
+    MultitaskTrainingTask,
+)
+from baukasten_core.factories import (
+    ModelFactorySpec,
+    build_default_image_classifier,
+    build_default_multi_token_lm,
+    build_default_rl_policy,
+)
+from baukasten_core.node_types import (
+    CrossAttentionNode,
+    EmbeddingNode,
+    FullyConnectedNode,
+    InputNode,
+    LayerNormNode,
+    MultiHeadAttentionNode,
+    OutputNode,
+    PositionalEncodingNode,
+    PreprocessingNode,
+    ReLUNode,
+    SelfAttentionNode,
+)
+from baukasten_core.utils import make_causal_mask
+
+from helpers import causal_mask, pad_mask
+
+
+def test_dense_regularization_stack_forward() -> None:
+    nodes = {
+        "x": InputNode(name="x", schema=[6]),
+        "fc1": FullyConnectedNode(name="fc1", in_features=6, out_features=8),
+        "relu": ReLUNode(name="relu"),
+        "fc2": FullyConnectedNode(name="fc2", in_features=8, out_features=3),
+        "output": OutputNode(name="output"),
+    }
+    network = Network(name="dense_reg", nodes=nodes)
+    for source, target in [("x", "fc1"), ("fc1", "relu"), ("relu", "fc2"), ("fc2", "output")]:
+        network.link(source, target)
+    assert network(x=torch.randn(4, 6))["output"].shape == (4, 3)
+
+
+def test_transformer_encoder_stack_with_masks_forward() -> None:
+    body = build_shared_encoder_nodes(d_model=8, num_heads=2, d_ff=16, num_encoder_layers=2, prefix="")
+    nodes = {
+        "x": InputNode(name="x", schema=[5, 8]),
+        "pad_mask": InputNode(name="pad_mask", schema=[5]),
+        **body,
+        "output": OutputNode(name="output"),
+    }
+    network = Network(name="encoder_stack", nodes=nodes)
+    previous = "x"
+    for node in body.values():
+        if node.type == "encoder_layer":
+            network.link(previous, node.name, input_index=0)
+            network.link("pad_mask", node.name, input_index=1)
+        else:
+            network.link(previous, node.name)
+        previous = node.name
+    network.link(previous, "output")
+    out = network(x=torch.randn(2, 5, 8), pad_mask=pad_mask(2, 5))["output"]
+    assert out.shape == (2, 5, 8)
+
+
+def test_multi_head_attention_variants_forward() -> None:
+    batch, seq, d_model = 2, 4, 8
+    query = torch.randn(batch, seq, d_model)
+    mask = pad_mask(batch, seq)
+    causal = causal_mask(seq)
+
+    mha = MultiHeadAttentionNode(name="mha", d_model=d_model, num_heads=2)
+    assert mha(query, query, query, mask, causal)[0].shape == (batch, seq, d_model)
+
+    self_attn = SelfAttentionNode(name="self", d_model=d_model, num_heads=2)
+    assert self_attn(query, mask)[0].shape == (batch, seq, d_model)
+
+    cross = CrossAttentionNode(name="cross", d_model=d_model, num_heads=2)
+    memory = torch.randn(batch, seq + 1, d_model)
+    assert cross(query, memory, pad_mask(batch, seq + 1))[0].shape == (batch, seq, d_model)
+
+
+def test_moe_layer_node_forward() -> None:
+    moe = build_sparse_top2_moe_ffn_node(name="moe", d_model=8, d_ff=16, num_experts=3)
+    out = moe(torch.randn(2, 5, 8))
+    assert out[0].shape == (2, 5, 8)
+
+
+def test_preprocessing_node_multi_step_forward() -> None:
+    node = PreprocessingNode(
+        name="prep",
+        steps=[lambda x: x * 2.0, lambda x: x + 1.0],
+    )
+    result = node(torch.ones(2, 3))[0]
+    assert torch.equal(result, torch.full((2, 3), 3.0))
+
+
+def test_composite_node_wraps_subnetwork_forward() -> None:
+    from baukasten_core.node_types import CompositeNode
+
+    inner_nodes = {
+        "inner_in": InputNode(name="inner_in", schema=[3]),
+        "inner_fc": FullyConnectedNode(name="inner_fc", in_features=3, out_features=3),
+        "inner_out": OutputNode(name="inner_out"),
+    }
+    inner = Network(name="inner", nodes=inner_nodes)
+    inner.link("inner_in", "inner_fc")
+    inner.link("inner_fc", "inner_out")
+    composite = CompositeNode(
+        name="composite",
+        network=inner,
+        input_node_names=["inner_in"],
+        output_node_names=["inner_out"],
+    )
+    nodes = {
+        "x": InputNode(name="x", schema=[3]),
+        "composite": composite,
+        "output": OutputNode(name="output"),
+    }
+    network = Network(name="outer", nodes=nodes)
+    network.link("x", "composite")
+    network.link("composite", "output")
+    assert network(x=torch.randn(2, 3))["output"].shape == (2, 3)
+
+
+def test_manual_tied_embedding_lm_forward() -> None:
+    from baukasten_core.node_types import TiedTokenProjectionNode
+
+    embed = EmbeddingNode(name="embed", vocab_size=20, d_model=8)
+    nodes = {
+        "input_ids": InputNode(name="input_ids", schema=[5]),
+        "embed": embed,
+        "pos": PositionalEncodingNode(name="pos", d_model=8, max_len=5),
+        "norm": LayerNormNode(name="norm", normalized_shape=8),
+        "lm_head": TiedTokenProjectionNode(name="lm_head", embedding_node=embed, d_model=8),
+        "logits": OutputNode(name="logits"),
+    }
+    network = Network(name="tied_lm", nodes=nodes)
+    network.link("input_ids", "embed")
+    network.link("embed", "pos")
+    network.link("pos", "norm")
+    network.link("norm", "lm_head")
+    network.link("lm_head", "logits")
+    out = network(input_ids=torch.randint(0, 20, (2, 5)))["logits"]
+    assert out.shape == (2, 5, 20)
+
+
+def test_seq2seq_builder_network_forward() -> None:
+    network = build_seq2seq_transformer_network(
+        name="s2s",
+        src_vocab_size=20,
+        tgt_vocab_size=20,
+        d_model=16,
+        num_heads=4,
+        d_ff=32,
+        num_encoder_layers=1,
+        num_decoder_layers=1,
+        max_len=6,
+    )
+    batch, seq = 2, 6
+    out = network(
+        src_ids=torch.randint(0, 20, (batch, seq)),
+        tgt_in_ids=torch.randint(0, 20, (batch, seq)),
+        src_pad_mask=pad_mask(batch, seq),
+        tgt_pad_mask=pad_mask(batch, seq),
+        causal_mask=causal_mask(seq),
+    )["logits"]
+    assert out.shape == (batch, seq, 20)
+
+
+def test_multitask_seq2seq_shares_body_nodes() -> None:
+    networks = build_multitask_seq2seq_transformer_networks(
+        tasks=[
+            MultitaskTrainingTask("a", 10, 10),
+            MultitaskTrainingTask("b", 12, 12),
+        ],
+        d_model=16,
+        num_heads=4,
+        d_ff=32,
+        num_encoder_layers=1,
+        num_decoder_layers=1,
+        max_len=6,
+    )
+    assert set(networks) == {"a", "b"}
+    # Shared encoder/decoder body nodes are the same objects across tasks.
+    assert networks["a"].nodes["enc_0"] is networks["b"].nodes["enc_0"]
+    assert networks["a"].nodes["dec_0"] is networks["b"].nodes["dec_0"]
+    # Task-local embeddings differ.
+    assert networks["a"].nodes["src_emb_a"] is not networks["b"].nodes["src_emb_b"]
+
+
+def test_default_multi_token_lm_factory_forward() -> None:
+    spec = ModelFactorySpec()
+    network = build_default_multi_token_lm(spec)
+    out = network(
+        input_ids=torch.randint(0, spec.vocab_size, (2, spec.max_seq_len)),
+        pad_mask=pad_mask(2, spec.max_seq_len),
+        causal_mask=make_causal_mask(spec.max_seq_len),
+    )
+    assert out["multi_token_logits_0"].shape == (2, spec.max_seq_len, spec.vocab_size)
+    assert f"multi_token_logits_{spec.mtp_num_predictions - 1}" in out
+
+
+def test_default_image_and_rl_factories_forward() -> None:
+    spec = ModelFactorySpec()
+    image_cls = build_default_image_classifier(spec)
+    patch_count = (spec.image_size[0] // spec.patch_size) * (spec.image_size[1] // spec.patch_size)
+    image_out = image_cls(
+        image=torch.randn(2, spec.in_channels, *spec.image_size),
+        pad_mask=pad_mask(2, patch_count),
+    )["output"]
+    assert image_out.shape == (2, spec.num_classes)
+
+    policy = build_default_rl_policy(spec)
+    log_probs = policy(states=torch.randn(2, spec.rl_obs_dim))["log_probs"]
+    assert log_probs.shape == (2, spec.rl_num_actions)
+    assert torch.allclose(log_probs.exp().sum(dim=1), torch.ones(2))
+
+
+def test_network_lock_collapses_subgraph_in_place() -> None:
+    nodes = {
+        "x": InputNode(name="x", schema=[4]),
+        "fc1": FullyConnectedNode(name="fc1", in_features=4, out_features=8),
+        "relu": ReLUNode(name="relu"),
+        "fc2": FullyConnectedNode(name="fc2", in_features=8, out_features=2),
+        "out": OutputNode(name="out"),
+    }
+    network = Network(name="lockable", nodes=nodes)
+    for source, target in [("x", "fc1"), ("fc1", "relu"), ("relu", "fc2"), ("fc2", "out")]:
+        network.link(source, target)
+    x = torch.randn(3, 4)
+    network.eval()
+    expected = network(x=x)["out"]
+
+    composite = network.lock("block", ["fc1", "relu", "fc2"])
+    assert composite.type == "composite_node"
+    assert set(network.nodes) == {"x", "block", "out"}
+    network.eval()
+    assert torch.allclose(network(x=x)["out"], expected, atol=1e-6)

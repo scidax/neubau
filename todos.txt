@@ -1,0 +1,4 @@
+- Find new name for baukasten_core
+- Manually check new functionality part by part
+- Create README & architecture docs
+- Move project to new github account

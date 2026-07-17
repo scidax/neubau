@@ -1,0 +1,359 @@
+from __future__ import annotations
+
+from typing import Any, Literal, cast
+import torch
+from torch import Tensor
+
+from baukasten_core.node_types.base_node import Node, Schema, Schemas, ensure_int_list
+
+
+ActivationName = Literal["relu", "gelu"]
+
+
+def _activation(name: str) -> torch.nn.Module:
+    """Return a supported activation module."""
+
+    if name == "relu":
+        return torch.nn.ReLU()
+    if name == "gelu":
+        return torch.nn.GELU()
+    raise ValueError(f"activation must be 'relu' or 'gelu', got {name!r}")
+
+
+def _activation_name(name: Any) -> ActivationName:
+    """Validate and return a supported activation name."""
+
+    value = str(name)
+    if value not in {"relu", "gelu"}:
+        raise ValueError(f"activation must be 'relu' or 'gelu', got {value!r}")
+    return cast(ActivationName, value)
+
+
+class FeedForwardBlock(Node):
+    """Transformer feed-forward block preserving sequence length."""
+
+    def __init__(
+        self,
+        name: str,
+        *,
+        d_model: int,
+        d_ff: int,
+        dropout_p: float = 0.0,
+        activation: ActivationName = "relu",
+    ) -> None:
+        """Create a feed-forward block."""
+
+        super().__init__(name=name)
+        self.type = "feed_forward_block"
+        self.d_model = int(d_model)
+        self.d_ff = int(d_ff)
+        self.dropout_p = float(dropout_p)
+        self.activation = str(activation)
+        self.model = torch.nn.Sequential(
+            torch.nn.Linear(self.d_model, self.d_ff),
+            _activation(self.activation),
+            torch.nn.Dropout(self.dropout_p),
+            torch.nn.Linear(self.d_ff, self.d_model),
+        )
+        self.trainable = True
+
+    def to_persisted_config(self) -> dict[str, Any]:
+        """Return persisted FFN configuration."""
+
+        return {
+            "d_model": self.d_model,
+            "d_ff": self.d_ff,
+            "dropout_p": self.dropout_p,
+            "activation": self.activation,
+        }
+
+    @classmethod
+    def from_persisted_config(cls, *, name: str, payload: dict[str, Any]) -> FeedForwardBlock:
+        """Create an FFN block from persisted configuration."""
+
+        return cls(
+            name=name,
+            d_model=int(payload["d_model"]),
+            d_ff=int(payload["d_ff"]),
+            dropout_p=float(payload.get("dropout_p", 0.0)),
+            activation=_activation_name(payload.get("activation", "relu")),
+        )
+
+    def configure_from_schema(self, input_schema: Schema) -> Schema:
+        """Validate and preserve `(seq_len, d_model)` schema."""
+
+        schema = ensure_int_list(input_schema)
+        if len(schema) != 2 or schema[1] != self.d_model:
+            raise ValueError(f"FeedForwardBlock {self.name!r} expected [T, {self.d_model}], got {schema}")
+        return super().configure_from_schema(schema)
+
+    def __call__(self, x: Tensor) -> tuple[Tensor, ...]:
+        """Apply the FFN block."""
+
+        if self.model is None:
+            raise ValueError(f"FeedForwardBlock {self.name!r} has no model")
+        return (self.model(x),)
+
+
+class EncoderLayer(Node):
+    """Transformer encoder layer with residual attention and FFN blocks."""
+
+    def __init__(
+        self,
+        name: str,
+        *,
+        d_model: int,
+        num_heads: int,
+        d_ff: int,
+        attention_dropout_p: float = 0.0,
+        ffn_dropout_p: float = 0.0,
+        activation: ActivationName = "relu",
+        ffn_node: Node | None = None,
+    ) -> None:
+        """Create an encoder layer."""
+
+        super().__init__(name=name)
+        self.type = "encoder_layer"
+        # Encoder layers receive a varying number of auxiliary mask inputs
+        # (pad mask, causal mask) across networks; tolerate schema reuse.
+        self.schema_reuse = "tolerant"
+        self.d_model = int(d_model)
+        self.num_heads = int(num_heads)
+        self.d_ff = int(d_ff)
+        self.attention_dropout_p = float(attention_dropout_p)
+        self.ffn_dropout_p = float(ffn_dropout_p)
+        self.activation = str(activation)
+        self.ffn_node = ffn_node
+        self.self_attn = torch.nn.MultiheadAttention(
+            self.d_model,
+            self.num_heads,
+            dropout=self.attention_dropout_p,
+            batch_first=True,
+        )
+        self.norm1 = torch.nn.LayerNorm(self.d_model)
+        self.norm2 = torch.nn.LayerNorm(self.d_model)
+        self.dropout = torch.nn.Dropout(self.ffn_dropout_p)
+        self.ffn = torch.nn.Sequential(
+            torch.nn.Linear(self.d_model, self.d_ff),
+            _activation(self.activation),
+            torch.nn.Dropout(self.ffn_dropout_p),
+            torch.nn.Linear(self.d_ff, self.d_model),
+        )
+        self.model = torch.nn.ModuleDict(
+            {
+                "self_attn": self.self_attn,
+                "norm1": self.norm1,
+                "norm2": self.norm2,
+                "dropout": self.dropout,
+                "ffn": self.ffn,
+            }
+        )
+        self.trainable = True
+
+    def to_persisted_config(self) -> dict[str, Any]:
+        """Return persisted encoder layer configuration."""
+
+        return {
+            "d_model": self.d_model,
+            "num_heads": self.num_heads,
+            "d_ff": self.d_ff,
+            "attention_dropout_p": self.attention_dropout_p,
+            "ffn_dropout_p": self.ffn_dropout_p,
+            "activation": self.activation,
+        }
+
+    @classmethod
+    def from_persisted_config(cls, *, name: str, payload: dict[str, Any]) -> EncoderLayer:
+        """Create an encoder layer from persisted configuration."""
+
+        return cls(
+            name=name,
+            d_model=int(payload["d_model"]),
+            num_heads=int(payload["num_heads"]),
+            d_ff=int(payload["d_ff"]),
+            attention_dropout_p=float(payload.get("attention_dropout_p", 0.0)),
+            ffn_dropout_p=float(payload.get("ffn_dropout_p", 0.0)),
+            activation=_activation_name(payload.get("activation", "relu")),
+        )
+
+    def configure_from_schemas(self, input_schemas: Schemas) -> Schemas:
+        """Configure from hidden states plus optional padding mask."""
+
+        return [self.configure_from_schema(input_schemas[0])]
+
+    def configure_from_schema(self, input_schema: Schema) -> Schema:
+        """Validate and preserve hidden-state schema."""
+
+        schema = ensure_int_list(input_schema)
+        if len(schema) != 2 or schema[1] != self.d_model:
+            raise ValueError(f"EncoderLayer {self.name!r} expected [T, {self.d_model}], got {schema}")
+        return super().configure_from_schema(schema)
+
+    def __call__(self, x: Tensor, pad_mask: Tensor | None = None) -> tuple[Tensor, ...]:
+        """Apply encoder self-attention and FFN."""
+
+        attn_out, _ = self.self_attn(x, x, x, key_padding_mask=pad_mask, need_weights=False)
+        x = self.norm1(x + self.dropout(attn_out))
+        if self.ffn_node is None:
+            ffn_out = self.ffn(x)
+        else:
+            ffn_value = self.ffn_node(x)
+            ffn_out = ffn_value[0] if isinstance(ffn_value, tuple) else ffn_value
+        return (self.norm2(x + self.dropout(ffn_out)),)
+
+
+class CausalEncoderLayer(EncoderLayer):
+    """Transformer encoder layer with causal self-attention masking."""
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        """Create a causal encoder layer."""
+
+        super().__init__(*args, **kwargs)
+        self.type = "causal_encoder_layer"
+
+    def __call__(
+        self,
+        x: Tensor,
+        pad_mask: Tensor | None = None,
+        causal_mask: Tensor | None = None,
+    ) -> tuple[Tensor, ...]:
+        """Apply causal self-attention and FFN."""
+
+        attn_out, _ = self.self_attn(
+            x,
+            x,
+            x,
+            key_padding_mask=pad_mask,
+            attn_mask=causal_mask,
+            need_weights=False,
+        )
+        x = self.norm1(x + self.dropout(attn_out))
+        if self.ffn_node is None:
+            ffn_out = self.ffn(x)
+        else:
+            ffn_value = self.ffn_node(x)
+            ffn_out = ffn_value[0] if isinstance(ffn_value, tuple) else ffn_value
+        return (self.norm2(x + self.dropout(ffn_out)),)
+
+
+class DecoderLayer(Node):
+    """Transformer decoder layer with self-attention, cross-attention, and FFN."""
+
+    def __init__(
+        self,
+        name: str,
+        *,
+        d_model: int,
+        num_heads: int,
+        d_ff: int,
+        attention_dropout_p: float = 0.0,
+        ffn_dropout_p: float = 0.0,
+        activation: ActivationName = "relu",
+    ) -> None:
+        """Create a decoder layer."""
+
+        super().__init__(name=name)
+        self.type = "decoder_layer"
+        # Decoder layers receive target, masks, and memory inputs; tolerate reuse.
+        self.schema_reuse = "tolerant"
+        self.d_model = int(d_model)
+        self.num_heads = int(num_heads)
+        self.d_ff = int(d_ff)
+        self.attention_dropout_p = float(attention_dropout_p)
+        self.ffn_dropout_p = float(ffn_dropout_p)
+        self.activation = str(activation)
+        self.self_attn = torch.nn.MultiheadAttention(self.d_model, self.num_heads, batch_first=True)
+        self.cross_attn = torch.nn.MultiheadAttention(self.d_model, self.num_heads, batch_first=True)
+        self.norm1 = torch.nn.LayerNorm(self.d_model)
+        self.norm2 = torch.nn.LayerNorm(self.d_model)
+        self.norm3 = torch.nn.LayerNorm(self.d_model)
+        self.dropout = torch.nn.Dropout(self.ffn_dropout_p)
+        self.ffn = torch.nn.Sequential(
+            torch.nn.Linear(self.d_model, self.d_ff),
+            _activation(self.activation),
+            torch.nn.Dropout(self.ffn_dropout_p),
+            torch.nn.Linear(self.d_ff, self.d_model),
+        )
+        self.model = torch.nn.ModuleDict(
+            {
+                "self_attn": self.self_attn,
+                "cross_attn": self.cross_attn,
+                "norm1": self.norm1,
+                "norm2": self.norm2,
+                "norm3": self.norm3,
+                "dropout": self.dropout,
+                "ffn": self.ffn,
+            }
+        )
+        self.trainable = True
+
+    def to_persisted_config(self) -> dict[str, Any]:
+        """Return persisted decoder layer configuration."""
+
+        return {
+            "d_model": self.d_model,
+            "num_heads": self.num_heads,
+            "d_ff": self.d_ff,
+            "attention_dropout_p": self.attention_dropout_p,
+            "ffn_dropout_p": self.ffn_dropout_p,
+            "activation": self.activation,
+        }
+
+    @classmethod
+    def from_persisted_config(cls, *, name: str, payload: dict[str, Any]) -> DecoderLayer:
+        """Create a decoder layer from persisted configuration."""
+
+        return cls(
+            name=name,
+            d_model=int(payload["d_model"]),
+            num_heads=int(payload["num_heads"]),
+            d_ff=int(payload["d_ff"]),
+            attention_dropout_p=float(payload.get("attention_dropout_p", 0.0)),
+            ffn_dropout_p=float(payload.get("ffn_dropout_p", 0.0)),
+            activation=_activation_name(payload.get("activation", "relu")),
+        )
+
+    def configure_from_schemas(self, input_schemas: Schemas) -> Schemas:
+        """Configure from target, masks, and memory schemas."""
+
+        return [self.configure_from_schema(input_schemas[0])]
+
+    def configure_from_schema(self, input_schema: Schema) -> Schema:
+        """Validate and preserve hidden-state schema."""
+
+        schema = ensure_int_list(input_schema)
+        if len(schema) != 2 or schema[1] != self.d_model:
+            raise ValueError(f"DecoderLayer {self.name!r} expected [T, {self.d_model}], got {schema}")
+        return super().configure_from_schema(schema)
+
+    def __call__(
+        self,
+        x: Tensor,
+        tgt_pad_mask: Tensor | None,
+        memory: Tensor,
+        memory_pad_mask: Tensor | None,
+        causal_mask: Tensor | None,
+    ) -> tuple[Tensor, ...]:
+        """Apply decoder attention and FFN."""
+
+        attn_out, _ = self.self_attn(
+            x,
+            x,
+            x,
+            key_padding_mask=tgt_pad_mask,
+            attn_mask=causal_mask,
+            need_weights=False,
+        )
+        x = self.norm1(x + self.dropout(attn_out))
+        cross_out, _ = self.cross_attn(
+            x,
+            memory,
+            memory,
+            key_padding_mask=memory_pad_mask,
+            need_weights=False,
+        )
+        x = self.norm2(x + self.dropout(cross_out))
+        return (self.norm3(x + self.dropout(self.ffn(x))),)
+
+
+__all__ = ["CausalEncoderLayer", "DecoderLayer", "EncoderLayer", "FeedForwardBlock"]

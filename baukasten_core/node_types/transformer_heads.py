@@ -1,0 +1,102 @@
+from __future__ import annotations
+
+from typing import Any, Literal, cast
+import torch
+from torch import Tensor
+
+from baukasten_core.node_types.base_node import Node, Schema, ensure_int_list
+from baukasten_core.node_types.embeddings import EmbeddingNode
+
+
+AdapterType = Literal["linear", "residual_linear"]
+
+
+class MultiTokenPredictionHeadNode(Node):
+    """Adapt hidden states before tied vocabulary projection."""
+
+    def __init__(
+        self,
+        name: str,
+        *,
+        embedding_node: EmbeddingNode | None = None,
+        d_model: int,
+        adapter_hidden_dim: int,
+        adapter_type: AdapterType = "residual_linear",
+    ) -> None:
+        """Create a multi-token prediction head."""
+
+        super().__init__(name=name)
+        self.type = "multi_token_prediction_head"
+        self.embedding_node = embedding_node
+        self.d_model = int(d_model)
+        self.adapter_hidden_dim = int(adapter_hidden_dim)
+        self.adapter_type = str(adapter_type)
+        if self.adapter_type not in {"linear", "residual_linear"}:
+            raise ValueError(
+                f"adapter_type must be 'linear' or 'residual_linear', got {adapter_type!r}"
+            )
+        self.embedding_node_ref: dict[str, str] | None = None
+        self.model = torch.nn.Sequential(
+            torch.nn.Linear(self.d_model, self.adapter_hidden_dim),
+            torch.nn.GELU(),
+            torch.nn.Linear(self.adapter_hidden_dim, self.d_model),
+        )
+        self.trainable = True
+
+    def set_embedding_node_ref(self, embedding_node_ref: dict[str, str]) -> None:
+        """Attach the persisted embedding node reference."""
+
+        self.embedding_node_ref = dict(embedding_node_ref)
+
+    def to_persisted_config(self) -> dict[str, Any]:
+        """Return persisted MTP head configuration."""
+
+        if self.embedding_node is None:
+            raise ValueError(f"MultiTokenPredictionHeadNode {self.name!r} has no embedding_node")
+        embedding_ref = self.embedding_node_ref or {
+            "name": self.embedding_node.name,
+            "object_id": self.embedding_node.object_id,
+            "state_id": self.embedding_node.last_saved_state_id or self.embedding_node.state_id,
+        }
+        return {
+            "d_model": self.d_model,
+            "adapter_hidden_dim": self.adapter_hidden_dim,
+            "adapter_type": self.adapter_type,
+            "embedding_node_ref": dict(embedding_ref),
+        }
+
+    def configure_from_schema(self, input_schema: Schema) -> Schema:
+        """Infer logits schema from hidden-state schema."""
+
+        if self.embedding_node is None:
+            raise ValueError(f"MultiTokenPredictionHeadNode {self.name!r} has no embedding_node")
+        schema = ensure_int_list(input_schema)
+        if len(schema) != 2 or schema[1] != self.d_model:
+            raise ValueError(
+                f"MultiTokenPredictionHeadNode {self.name!r} expected [T, {self.d_model}], "
+                f"got {schema}"
+            )
+        output_schema = [schema[0], self.embedding_node.vocab_size]
+        self.input_schema = schema
+        self.input_schemas = [list(schema)]
+        self.output_schema = output_schema
+        self.output_schemas = [list(output_schema)]
+        self.initialized_in_network = True
+        return list(output_schema)
+
+    def __call__(self, x: Tensor) -> tuple[Tensor, ...]:
+        """Adapt hidden states and project to vocabulary logits."""
+
+        if self.embedding_node is None or self.embedding_node.model is None:
+            raise ValueError(f"MultiTokenPredictionHeadNode {self.name!r} has no embedding model")
+        if self.model is None:
+            raise ValueError(f"MultiTokenPredictionHeadNode {self.name!r} has no adapter")
+        adapted = self.model(x)
+        if self.adapter_type == "residual_linear":
+            adapted = adapted + x
+        embedding = cast(torch.nn.Embedding, self.embedding_node.model)
+        logits = torch.nn.functional.linear(adapted, embedding.weight)
+        return (logits,)
+
+
+__all__ = ["MultiTokenPredictionHeadNode"]

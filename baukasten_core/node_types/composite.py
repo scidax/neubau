@@ -1,0 +1,160 @@
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, Any
+import torch
+
+from baukasten_core.node_types.base_node import Node, Schemas
+
+if TYPE_CHECKING:
+    from baukasten_core.network import Network
+
+
+class CompositeNode(Node):
+    """Wrap an internal core network as a reusable node."""
+
+    def __init__(
+        self,
+        name: str,
+        *,
+        network: Network,
+        input_node_names: list[str],
+        output_node_names: list[str],
+    ) -> None:
+        """Create a composite node from an internal network."""
+
+        super().__init__(name=name)
+        self.type = "composite_node"
+        self.network = network
+        self.input_node_names = list(input_node_names)
+        self.output_node_names = list(output_node_names)
+        self.model = torch.nn.ModuleDict(
+            {
+                str(key).replace(".", "_"): node.model
+                for key, node in self.network.nodes.items()
+                if node.model is not None
+            }
+        )
+        self.trainable = any(parameter.requires_grad for parameter in self.model.parameters())
+
+    def to_persisted_config(self) -> dict[str, Any]:
+        """Return persisted composite configuration."""
+
+        return {
+            "input_node_names": list(self.input_node_names),
+            "output_node_names": list(self.output_node_names),
+            "internal_network_object_id": self.network.object_id,
+            "internal_network_state_id": self.network.state_id,
+        }
+
+    @classmethod
+    def from_persisted_config(cls, *, name: str, payload: dict[str, Any]) -> CompositeNode:
+        """Reject direct loading without the internal network object."""
+
+        _ = name, payload
+        raise ValueError("CompositeNode requires loading its internal network first")
+
+    @classmethod
+    def from_persisted_storage(
+        cls,
+        *,
+        name: str,
+        payload: dict[str, Any],
+        parts_dir: Any,
+        node_cache: dict[str, Any] | None = None,
+        child_nodes: list[Node] | None = None,
+    ) -> CompositeNode:
+        """Rebuild a composite node by loading its referenced internal network."""
+
+        from baukasten_core.persistence.networks import load_network
+
+        _ = child_nodes
+        internal_object_id = payload.get("internal_network_object_id")
+        internal_state_id = payload.get("internal_network_state_id")
+        if not isinstance(internal_object_id, str) or not isinstance(internal_state_id, str):
+            raise ValueError("CompositeNode persisted payload missing internal network refs")
+        input_node_names = payload.get("input_node_names")
+        output_node_names = payload.get("output_node_names")
+        if not isinstance(input_node_names, list) or not isinstance(output_node_names, list):
+            raise ValueError("CompositeNode persisted payload missing boundary node names")
+        internal_network = load_network(
+            internal_object_id,
+            parts_dir=parts_dir,
+            state_id=internal_state_id,
+            node_cache=node_cache,
+        )
+        return cls(
+            name=name,
+            network=internal_network,
+            input_node_names=[str(node_name) for node_name in input_node_names],
+            output_node_names=[str(node_name) for node_name in output_node_names],
+        )
+
+    @property
+    def device(self) -> torch.device | None:
+        """Return the internal network device."""
+
+        return self.network.device
+
+    def to(self, device: torch.device | str) -> CompositeNode:
+        """Move the internal network to `device`."""
+
+        self.network.to(device)
+        return self
+
+    def child_nodes(self) -> list[Node]:
+        """Return internal nodes in execution order when available."""
+
+        if self.network.execution_order is None:
+            return list(self.network.nodes.values())
+        return [self.network.nodes[node_key] for node_key in self.network.execution_order]
+
+    def include_own_parameters_with_children(self) -> bool:
+        """Avoid double-counting the wrapper ModuleDict."""
+
+        return False
+
+    def configure_from_schemas(self, input_schemas: Schemas) -> Schemas:
+        """Validate boundary schemas and return internal output schemas."""
+
+        if len(input_schemas) != len(self.input_node_names):
+            raise ValueError(
+                f"CompositeNode {self.name!r} expected {len(self.input_node_names)} inputs, "
+                f"got {len(input_schemas)}"
+            )
+        for schema, node_name in zip(input_schemas, self.input_node_names, strict=True):
+            node = self.network.nodes[node_name]
+            if getattr(node, "type", None) != "input_node":
+                raise ValueError(f"Internal node {node_name!r} is not an input node")
+            expected_schema = list(getattr(node, "schema", []))
+            if expected_schema != list(schema):
+                raise ValueError(
+                    f"CompositeNode {self.name!r} schema mismatch for {node_name!r}: "
+                    f"expected {expected_schema}, got {list(schema)}"
+                )
+        output_schemas: Schemas = []
+        for node_name in self.output_node_names:
+            node = self.network.nodes[node_name]
+            if getattr(node, "type", None) != "output_node":
+                raise ValueError(f"Internal node {node_name!r} is not an output node")
+            if node.input_schema is None:
+                raise ValueError(f"Internal output {node_name!r} is not configured")
+            output_schemas.append(list(node.input_schema))
+        self.input_schemas = [list(schema) for schema in input_schemas]
+        self.output_schemas = [list(schema) for schema in output_schemas]
+        self.input_schema = self.input_schemas[0] if self.input_schemas else None
+        self.output_schema = self.output_schemas[0] if self.output_schemas else None
+        self.initialized_in_network = True
+        return [list(schema) for schema in output_schemas]
+
+    def __call__(self, *inputs: torch.Tensor) -> tuple[torch.Tensor, ...]:
+        """Execute the internal network with positional inputs mapped by name."""
+
+        kwargs = {
+            input_name: value
+            for input_name, value in zip(self.input_node_names, inputs, strict=True)
+        }
+        outputs = self.network(**kwargs)
+        return tuple(outputs[output_name] for output_name in self.output_node_names)
+
+
+__all__ = ["CompositeNode"]

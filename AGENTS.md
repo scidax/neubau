@@ -1,0 +1,76 @@
+# AGENTS.md
+
+## Quick Start
+
+- Python: `>=3.14,<3.15`
+- Package manager: Poetry
+- Install dependencies: `poetry install`
+- Run commands through Poetry: `poetry run <command>`
+- Testing with `poetry run pytest`
+- Linting with `poetry` and `mypy`
+
+## Agent Style Guide
+
+These defaults apply repo-wide unless a task explicitly says otherwise.
+
+### Architecture Best Practices
+- Read the architecture.md and README.md to gain information about the project
+- Prefer small, focused patches that preserve the current architecture and tests
+- Avoid implementing wrappers that don't add much value and just call the wrapped function directly
+- Folders and their python files are logical units. Place new functionality in the location that best fits its purpose. Only if the new functionality does not fit any existing location create a new file/folder.
+- Avoid implementing new functions or classes that can be expressed by or integrated into existing functionality
+- Make use of existing functionality as much as possible
+- When implementing new functionality, make sure it's compatible with existing code. If necessary, adapt existing code to stay consistent with across the repository
+- The project is pre-alpha. Prefer changing public signatures when doing so improves the design. Backwards compatibility is not important at this stage
+- Update call sites, examples, and tests in the same patch when a signature changes
+- Avoid unrelated renames or refactors
+- Prefer adding parameters with defaults when that is enough
+- Ask before adding or changing external dependencies
+- Ask before introducing major new design patterns such as plugin systems, new base-class hierarchies, or broad protocol rewrites
+- Ask before large refactors that touch unrelated subsystems
+- Prefer incremental improvements over speculative rewrites
+
+### Code Style
+- Add type hints for all new function and method signatures, including return types
+- Handle imports consistently across the repository
+- Prefer Python 3.14-native type syntax such as `list[str]`, `dict[str, Tensor]`, and `Path | None`
+- Avoid over-annotating trivial local variables when the value is obvious
+- Prefer explicit descriptive names over terse names
+- Avoid unclear names like `tmp`, `data`, `obj`, and `thing` unless scope is extremely small and meaning is obvious
+- Use this ordering: 1. Standard library imports, 2. Third-party imports, 3. Local `baukasten_core.*` imports
+- Use 4-space indentation
+- Keep line lengths reasonably short and wrap long expressions with parentheses
+- Use blank lines to separate logical sections
+- Raise `ValueError` for invalid user-provided values, graph structure problems, schema mismatches, missing nodes, invalid ports, invalid training config, and device mismatches
+- Include actual and expected values in error messages where practical
+- Prefer early validation
+- Avoid broad exception handling unless you can add actionable context or convert external failures into deterministic test skips
+
+### Documentation
+- Add a docstring to every class, function, and method in library code
+- Do not add module/file docstrings unless explicitly requested or the file already uses them for script-level documentation
+- Do not add docstrings to pytest test functions
+- Keep docstrings concise, usually 1-4 lines for shorter functions. Larger, more complex function can warrant longer docstrings
+- Include tensor shapes, dict schemas, coordinate conventions, or data formats when they are important for correct use
+- Do not mechanically list every argument and return value when the signature and types already make them obvious
+- Make use of short comments that guide the reader through non-obvious logic
+- For new functions or methods longer than about 10 lines, use phase comments when helpful, such as `# Validate inputs`, `# Normalize inputs`, `# Core computation`, `# Assemble outputs`, and `# Update state`
+
+### Testing Guidance
+
+- Add or update tests when behavior changes
+- Test larger features & functionality with integration tests that duplicate user workflows in order to be close to real-world usage of the framework
+- Use synthetic data for fast tests. Synthetic data should follow real data examples however
+- Mark tests with runtime >10sec with `@pytest.mark.slow`
+- Use `torch.equal(...)` for exact tensor checks and `torch.allclose(...)` for approximate checks
+- Use `tmp_path` for persistence, checkpoint, and generated-data tests
+
+### Generated And Local Files
+
+- Do not change `docs/todos.txt`
+- Preserve unrelated user changes in dirty worktrees
+
+### Known Project Priorities
+
+- Keep the graph core reliable and PyTorch-native
+- Maintain node, network & checkpoint persisting correctness as training features evolve
