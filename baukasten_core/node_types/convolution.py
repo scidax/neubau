@@ -5,15 +5,8 @@ from typing import Any
 import torch
 from torch import Tensor
 
-from baukasten_core.node_types.base_node import Node, Schema, ensure_int_list
-
-
-def _pair(value: int | tuple[int, int] | list[int]) -> tuple[int, int]:
-    """Normalize a scalar or length-2 value to a pair."""
-
-    if isinstance(value, (tuple, list)):
-        return int(value[0]), int(value[1])
-    return int(value), int(value)
+from baukasten_core.node_types.base_node import Node, Schema
+from baukasten_core.utils import ensure_int_list, get_value_pair
 
 
 class Conv2dNode(Node):
@@ -36,10 +29,10 @@ class Conv2dNode(Node):
         self.type = "conv2d_node"
         self.in_channels = int(in_channels)
         self.out_channels = int(out_channels)
-        self.kernel_size = _pair(kernel_size)
-        self.stride = _pair(stride)
-        self.padding = _pair(padding)
-        self.dilation = _pair(dilation)
+        self.kernel_size = get_value_pair(kernel_size)
+        self.stride = get_value_pair(stride)
+        self.padding = get_value_pair(padding)
+        self.dilation = get_value_pair(dilation)
         self.model = torch.nn.Conv2d(
             self.in_channels,
             self.out_channels,
@@ -76,10 +69,10 @@ class Conv2dNode(Node):
             name=name,
             in_channels=int(payload["in_channels"]),
             out_channels=int(payload["out_channels"]),
-            kernel_size=_pair(payload["kernel_size"]),
-            stride=_pair(payload["stride"]),
-            padding=_pair(payload["padding"]),
-            dilation=_pair(payload["dilation"]),
+            kernel_size=get_value_pair(payload["kernel_size"]),
+            stride=get_value_pair(payload["stride"]),
+            padding=get_value_pair(payload["padding"]),
+            dilation=get_value_pair(payload["dilation"]),
             bias=bool(payload.get("bias", True)),
         )
 

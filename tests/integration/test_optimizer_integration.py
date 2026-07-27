@@ -39,6 +39,7 @@ def test_per_node_parameter_groups_with_distinct_lrs() -> None:
     # Each parameter belongs to exactly one group.
     seen = [id(p) for group in optimizer.param_groups for p in group["params"]]
     assert len(seen) == len(set(seen))
+    # TODO: Add small training step to validate it works in practice
 
 
 def test_shared_parameter_appears_once_in_sources() -> None:

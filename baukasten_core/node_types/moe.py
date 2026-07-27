@@ -4,20 +4,8 @@ from typing import Any, Literal, cast
 import torch
 from torch import Tensor
 
-from baukasten_core.node_types.base_node import Node, Schema, ensure_int_list
-from baukasten_core.node_types.transformer_blocks import _activation
-
-
-ActivationName = Literal["relu", "gelu"]
-
-
-def _activation_name(name: Any) -> ActivationName:
-    """Validate and return a supported activation name."""
-
-    value = str(name)
-    if value not in {"relu", "gelu"}:
-        raise ValueError(f"activation must be 'relu' or 'gelu', got {value!r}")
-    return cast(ActivationName, value)
+from baukasten_core.node_types.base_node import Node, Schema
+from baukasten_core.utils import ensure_int_list, get_activation_module, validate_activation_name
 
 
 class FFNExpertNode(Node):
@@ -30,7 +18,7 @@ class FFNExpertNode(Node):
         d_model: int,
         d_ff: int,
         dropout_p: float = 0.0,
-        activation: ActivationName = "gelu",
+        activation: Literal["relu", "gelu"] = "gelu",
     ) -> None:
         """Create a feed-forward expert."""
 
@@ -42,7 +30,7 @@ class FFNExpertNode(Node):
         self.activation = str(activation)
         self.model = torch.nn.Sequential(
             torch.nn.Linear(self.d_model, self.d_ff),
-            _activation(self.activation),
+            get_activation_module(self.activation),
             torch.nn.Dropout(self.dropout_p),
             torch.nn.Linear(self.d_ff, self.d_model),
         )
@@ -67,7 +55,7 @@ class FFNExpertNode(Node):
             d_model=int(payload["d_model"]),
             d_ff=int(payload["d_ff"]),
             dropout_p=float(payload.get("dropout_p", 0.0)),
-            activation=_activation_name(payload.get("activation", "gelu")),
+            activation=validate_activation_name(payload.get("activation", "gelu")),
         )
 
     def configure_from_schema(self, input_schema: Schema) -> Schema:

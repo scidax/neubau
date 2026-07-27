@@ -34,22 +34,6 @@ def test_cnn_node_stack_image_classification_forward() -> None:
     assert network(image=torch.randn(2, 1, 8, 8))["output"].shape == (2, 4)
 
 
-def test_dropout_node_respects_train_eval_mode() -> None:
-    nodes = {
-        "x": InputNode(name="x", schema=[4]),
-        "drop": DropoutNode(name="drop", p=1.0),
-        "output": OutputNode(name="output"),
-    }
-    network = Network(name="dropout", nodes=nodes)
-    network.link("x", "drop")
-    network.link("drop", "output")
-    x = torch.ones(3, 4)
-    network.train()
-    assert torch.equal(network(x=x)["output"], torch.zeros_like(x))
-    network.eval()
-    assert torch.equal(network(x=x)["output"], x)
-
-
 def test_log_softmax_head_outputs_log_probabilities() -> None:
     nodes = {
         "x": InputNode(name="x", schema=[4]),

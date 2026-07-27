@@ -8,13 +8,13 @@ from torch import Tensor
 from baukasten_core.node_types.base_node import (
     Node,
     Schemas,
-    ensure_int_list,
     validate_batch_sequence_hidden,
     validate_batch_sequence_mask,
     validate_causal_mask,
 )
 from baukasten_core.node_types.moe import SoftmaxGatingNode
 from baukasten_core.node_types.transformer_blocks import CausalEncoderLayer, EncoderLayer
+from baukasten_core.utils import ensure_int_list
 
 
 Activation = Literal["relu", "gelu"]
@@ -95,7 +95,7 @@ class SparseTopKEncoderPopulationLayerNode(EncoderLayer):
                     d_ff=self.d_ff,
                     attention_dropout_p=self.dropout_p,
                     ffn_dropout_p=self.dropout_p,
-                    activation=cast(Activation, self.activation),
+                    activation=self.activation,
                 )
                 for expert_index in range(self.num_experts)
             ]

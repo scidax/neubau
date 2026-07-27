@@ -5,25 +5,11 @@ import torch
 from baukasten_core import Network
 from baukasten_core.node_types import FullyConnectedNode, InputNode, OutputNode, ReLUNode
 
-
-def _dense_network() -> Network:
-    nodes = {
-        "features": InputNode(name="features", schema=[4]),
-        "hidden": FullyConnectedNode(name="hidden", in_features=4, out_features=8),
-        "relu": ReLUNode(name="relu"),
-        "head": FullyConnectedNode(name="head", in_features=8, out_features=2),
-        "output": OutputNode(name="output"),
-    }
-    network = Network(name="dense", nodes=nodes)
-    network.link("features", "hidden")
-    network.link("hidden", "relu")
-    network.link("relu", "head")
-    network.link("head", "output")
-    return network
+from helpers import dense_network
 
 
 def test_minimal_dense_graph_forward() -> None:
-    network = _dense_network()
+    network = dense_network()
     outputs = network(features=torch.randn(3, 4))
     assert set(outputs) == {"output"}
     assert outputs["output"].shape == (3, 2)
@@ -56,7 +42,7 @@ def test_shared_nodes_across_two_networks() -> None:
 
 def test_external_pytorch_optimizer_can_train_network() -> None:
     torch.manual_seed(0)
-    network = _dense_network()
+    network = dense_network()
     optimizer = torch.optim.SGD(network.parameters(), lr=0.1)
     features = torch.randn(8, 4)
     target = torch.randn(8, 2)

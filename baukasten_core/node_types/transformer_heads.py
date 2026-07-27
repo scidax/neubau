@@ -4,8 +4,9 @@ from typing import Any, Literal, cast
 import torch
 from torch import Tensor
 
-from baukasten_core.node_types.base_node import Node, Schema, ensure_int_list
+from baukasten_core.node_types.base_node import Node, Schema
 from baukasten_core.node_types.embeddings import EmbeddingNode
+from baukasten_core.utils import ensure_int_list
 
 
 AdapterType = Literal["linear", "residual_linear"]
