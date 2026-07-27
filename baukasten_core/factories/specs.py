@@ -26,6 +26,67 @@ class ModelFactorySpec:
     mtp_adapter_hidden_dim: int = 8
 
 
+@dataclass(frozen=True, slots=True)
+class MoeFactorySpec:
+    """Configuration for the sparse Top-2 MoE network architecture.
+
+    Wraps a :class:`ModelFactorySpec` for the shared transformer/vision/rl knobs and
+    adds MoE-specific settings. Each pathway is split into ``input``/``core``/``output``
+    encoder sections; ``core`` sections wrap one globally shared MoE FFN pool. Section
+    depths default to :attr:`num_input_layers` / :attr:`num_shared_encoder_layers` /
+    :attr:`num_output_layers`, with optional per-processing-name overrides.
+    """
+
+    base: ModelFactorySpec = field(default_factory=ModelFactorySpec)
+    num_experts: int = 4
+    capacity_factor: float = 1.25
+    ffn_dropout_p: float = 0.0
+    attention_dropout_p: float = 0.0
+    activation: str = "gelu"
+    router_dtype: str | None = "fp32"
+    use_noisy_gating: bool = False
+    input_jitter_eps: float | None = None
+    num_input_layers: int = 1
+    num_shared_encoder_layers: int = 1
+    num_output_layers: int = 1
+    input_layers: dict[str, int] = field(default_factory=dict)
+    output_layers: dict[str, int] = field(default_factory=dict)
+
+    def input_layers_for(self, processing_name: str) -> int:
+        """Return the input-section layer count for a processing name."""
+
+        return int(self.input_layers.get(processing_name, self.num_input_layers))
+
+    def output_layers_for(self, processing_name: str) -> int:
+        """Return the output-section layer count for a processing name."""
+
+        return int(self.output_layers.get(processing_name, self.num_output_layers))
+
+
+@dataclass(frozen=True, slots=True)
+class PopulationFactorySpec:
+    """Configuration for the sparse Top-K population network architecture.
+
+    Wraps a :class:`ModelFactorySpec` for the shared transformer/vision/rl knobs and
+    adds population-specific settings. Each pathway is one fixed-template body whose
+    layers route over a shared pool of full encoder-layer experts.
+    """
+
+    base: ModelFactorySpec = field(default_factory=ModelFactorySpec)
+    num_experts: int = 4
+    top_k: int = 2
+    ffn_dropout_p: float = 0.0
+    attention_dropout_p: float = 0.0
+    activation: str = "gelu"
+    router_dtype: str | None = "fp32"
+    use_noisy_gating: bool = False
+
+    def effective_top_k(self) -> int:
+        """Return the sequence-level top-k expert count, clamped to the pool size."""
+
+        return min(int(self.top_k), int(self.num_experts))
+
+
 @dataclass(slots=True)
 class FactoryState:
     """Mutable shared state for node-sharing factories."""

@@ -439,8 +439,64 @@ def ensure_required_seq2seq_body_nodes(
     return completed_body
 
 
+def build_causal_body(
+    *,
+    d_model: int,
+    num_heads: int,
+    d_ff: int,
+    num_encoder_layers: int,
+    attention_dropout_p: float = 0.1,
+    ffn_dropout_p: float = 0.1,
+    activation: str = "gelu",
+    prefix: str = "text_",
+) -> list[Node]:
+    """Build an ordered list of causal-encoder body nodes with trailing norm."""
+
+    return list(
+        build_causal_encoder_nodes(
+            d_model=d_model,
+            num_heads=num_heads,
+            d_ff=d_ff,
+            num_encoder_layers=num_encoder_layers,
+            attention_dropout_p=attention_dropout_p,
+            ffn_dropout_p=ffn_dropout_p,
+            activation=activation,
+            prefix=prefix,
+        ).values()
+    )
+
+
+def build_encoder_body(
+    *,
+    d_model: int,
+    num_heads: int,
+    d_ff: int,
+    num_encoder_layers: int,
+    attention_dropout_p: float = 0.1,
+    ffn_dropout_p: float = 0.1,
+    activation: str = "gelu",
+    prefix: str = "image_",
+) -> list[Node]:
+    """Build an ordered list of non-causal encoder body nodes with trailing norm."""
+
+    return list(
+        build_shared_encoder_nodes(
+            d_model=d_model,
+            num_heads=num_heads,
+            d_ff=d_ff,
+            num_encoder_layers=num_encoder_layers,
+            attention_dropout_p=attention_dropout_p,
+            ffn_dropout_p=ffn_dropout_p,
+            activation=activation,
+            prefix=prefix,
+        ).values()
+    )
+
+
 __all__ = [
+    "build_causal_body",
     "build_causal_encoder_nodes",
+    "build_encoder_body",
     "build_shared_encoder_nodes",
     "build_sparse_top2_moe_ffn_node",
     "build_sparse_top2_moe_ffn_nodes",

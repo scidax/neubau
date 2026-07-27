@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from baukasten_core.node_types import Node, PatchEmbeddingNode, PositionalEncodingNode
+from baukasten_core.node_types import InputNode, Node, PatchEmbeddingNode, PositionalEncodingNode
 
 
 def build_vision_input_nodes(
@@ -29,3 +29,34 @@ def build_vision_input_nodes(
             dropout_p=dropout_p,
         ),
     }
+
+
+def build_vision_input_group(
+    *,
+    in_channels: int,
+    image_size: tuple[int, int],
+    patch_size: int,
+    d_model: int,
+    dropout_p: float = 0.0,
+) -> dict[str, Node]:
+    """Build the raw image/pad-mask `InputNode`s plus patch/positional nodes."""
+
+    image_height, image_width = image_size
+    patch_count = (image_height // int(patch_size)) * (image_width // int(patch_size))
+    nodes: dict[str, Node] = {
+        "image": InputNode(
+            name="image",
+            schema=[int(in_channels), int(image_height), int(image_width)],
+        ),
+        "pad_mask": InputNode(name="pad_mask", schema=[patch_count]),
+    }
+    nodes.update(
+        build_vision_input_nodes(
+            in_channels=in_channels,
+            image_size=image_size,
+            patch_size=patch_size,
+            d_model=d_model,
+            dropout_p=dropout_p,
+        )
+    )
+    return nodes

@@ -69,7 +69,6 @@ def build_image_text_contrastive_network(
     text_body_nodes: list[Node],
     vision_input_nodes: dict[str, Node],
     vision_body_nodes: list[Node],
-    child_nodes: list[Node] | None = None,
     output_head_nodes: dict[str, Node],
 ) -> Network:
     """Assemble a dual-encoder image-text contrastive network from node groups.
@@ -81,7 +80,7 @@ def build_image_text_contrastive_network(
     # Validate inputs
     _require_keys(
         text_input_nodes,
-        ("input_ids", "text_pad_mask", "text_causal_mask", "text_embed", "text_pos_enc"),
+        ("input_ids", "text_pad_mask", "text_causal_mask", "text_embed", "text_pos"),
         label="text_input_nodes",
     )
     _require_keys(
@@ -101,7 +100,6 @@ def build_image_text_contrastive_network(
         ),
         label="output_head_nodes",
     )
-    child_nodes = child_nodes or []
 
     # Assemble nodes
     nodes: dict[str, Node] = {}
@@ -109,7 +107,6 @@ def build_image_text_contrastive_network(
     nodes.update(vision_input_nodes)
     nodes.update({node.name: node for node in text_body_nodes})
     nodes.update({node.name: node for node in vision_body_nodes})
-    nodes.update({node.name: node for node in child_nodes})
     nodes.update(output_head_nodes)
 
     # Wire the graph
@@ -128,10 +125,10 @@ def build_image_text_contrastive_network(
     network.link(source="image_proj", target="image_embedding")
 
     network.link(source="input_ids", target="text_embed")
-    network.link(source="text_embed", target="text_pos_enc")
+    network.link(source="text_embed", target="text_pos")
     text_terminal = _link_causal_encoder_body(
         network,
-        previous_name="text_pos_enc",
+        previous_name="text_pos",
         body_nodes=text_body_nodes,
         pad_mask_name="text_pad_mask",
         causal_mask_name="text_causal_mask",

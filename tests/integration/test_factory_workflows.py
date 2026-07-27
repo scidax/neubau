@@ -7,8 +7,10 @@ from baukasten_core.factories import (
     ModelFactorySpec,
     build_default_image_classifier,
     build_default_lm,
+    build_default_networks,
     build_default_rl_policy,
 )
+from baukasten_core.persistence.networks import load_network, save_network
 from baukasten_core.utils import make_causal_mask
 
 
@@ -40,3 +42,91 @@ def test_default_factories_share_nodes_through_factory_state() -> None:
     lm = build_default_lm(spec, state)
     second = build_default_lm(spec, state)
     assert lm.nodes["text_embed"] is second.nodes["text_embed"]
+
+
+def test_build_default_networks_builds_and_forwards_full_collection() -> None:
+    spec = ModelFactorySpec()
+    networks = build_default_networks(spec)
+    assert set(networks) == {
+        "lm",
+        "image_cls",
+        "image_recon",
+        "rl_policy",
+        "image_text_contrastive",
+        "multi_token_lm",
+    }
+
+    batch = 2
+    seq_len = spec.max_seq_len
+    text_seq_len = seq_len - 1
+    patch_count = (spec.image_size[0] // spec.patch_size) * (spec.image_size[1] // spec.patch_size)
+
+    assert networks["lm"](
+        input_ids=torch.randint(0, spec.vocab_size, (batch, seq_len)),
+        pad_mask=torch.zeros(batch, seq_len, dtype=torch.bool),
+        causal_mask=make_causal_mask(seq_len),
+    )["logits"].shape == (batch, seq_len, spec.vocab_size)
+
+    assert networks["image_cls"](
+        image=torch.randn(batch, spec.in_channels, *spec.image_size),
+        pad_mask=torch.zeros(batch, patch_count, dtype=torch.bool),
+    )["output"].shape == (batch, spec.num_classes)
+
+    recon = networks["image_recon"](
+        image=torch.randn(batch, spec.in_channels, *spec.image_size),
+        pad_mask=torch.zeros(batch, patch_count, dtype=torch.bool),
+    )
+    assert recon["reconstruction"].shape == (batch, spec.in_channels, *spec.image_size)
+    assert recon["image_embedding"].shape == (batch, spec.d_model)
+
+    assert networks["rl_policy"](
+        states=torch.randn(batch, spec.rl_obs_dim),
+    )["log_probs"].shape == (batch, spec.rl_num_actions)
+
+    itc = networks["image_text_contrastive"](
+        input_ids=torch.randint(0, spec.vocab_size, (batch, text_seq_len)),
+        text_pad_mask=torch.zeros(batch, text_seq_len, dtype=torch.bool),
+        text_causal_mask=make_causal_mask(text_seq_len),
+        image=torch.randn(batch, spec.in_channels, *spec.image_size),
+        image_pad_mask=torch.zeros(batch, patch_count, dtype=torch.bool),
+    )
+    assert itc["image_embedding"].shape == (batch, spec.d_model)
+    assert itc["text_embedding"].shape == (batch, spec.d_model)
+
+    mtp = networks["multi_token_lm"](
+        input_ids=torch.randint(0, spec.vocab_size, (batch, seq_len)),
+        pad_mask=torch.zeros(batch, seq_len, dtype=torch.bool),
+        causal_mask=make_causal_mask(seq_len),
+    )
+    assert mtp["multi_token_logits_0"].shape == (batch, seq_len, spec.vocab_size)
+
+
+def test_build_default_networks_shares_text_body() -> None:
+    state = FactoryState()
+    spec = ModelFactorySpec()
+    networks = build_default_networks(spec, state)
+    lm = networks["lm"]
+    mtp = networks["multi_token_lm"]
+    itc = networks["image_text_contrastive"]
+    assert lm.nodes["text_embed"] is mtp.nodes["text_embed"]
+    shared_body = state.shared_nodes["causal_body"]
+    for node in shared_body:
+        assert lm.nodes[node.name] is mtp.nodes[node.name]
+        assert lm.nodes[node.name] is itc.nodes[node.name]
+
+
+def test_default_network_persistence_round_trip(tmp_path) -> None:
+    spec = ModelFactorySpec()
+    networks = build_default_networks(spec)
+    patch_count = (spec.image_size[0] // spec.patch_size) * (spec.image_size[1] // spec.patch_size)
+    network = networks["image_recon"]
+    network.eval()
+    inputs = {
+        "image": torch.randn(2, spec.in_channels, *spec.image_size),
+        "pad_mask": torch.zeros(2, patch_count, dtype=torch.bool),
+    }
+    expected = network(**inputs)["reconstruction"]
+    save_network(network, parts_dir=tmp_path)
+    loaded = load_network(network.object_id, parts_dir=tmp_path)
+    loaded.eval()
+    assert torch.allclose(loaded(**inputs)["reconstruction"], expected)

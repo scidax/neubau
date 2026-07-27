@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from baukasten_core.node_types import EmbeddingNode, Node, PositionalEncodingNode
+from baukasten_core.node_types import EmbeddingNode, InputNode, Node, PositionalEncodingNode
 
 
 def build_text_input_nodes(
@@ -28,3 +28,39 @@ def build_text_input_nodes(
             dropout_p=dropout_p,
         ),
     }
+
+
+def build_text_input_group(
+    *,
+    vocab_size: int,
+    d_model: int,
+    max_seq_len: int,
+    seq_len: int | None = None,
+    dropout_p: float = 0.0,
+    padding_idx: int = 0,
+    prefix: str = "text_",
+) -> dict[str, Node]:
+    """Build raw token `InputNode`s plus embedding/positional-encoding nodes.
+
+    Returns ``input_ids``, ``pad_mask``, ``causal_mask`` inputs sized to ``seq_len``
+    (defaulting to ``max_seq_len``) together with the ``{prefix}embed`` and
+    ``{prefix}pos`` nodes produced by :func:`build_text_input_nodes`.
+    """
+
+    effective_len = int(seq_len if seq_len is not None else max_seq_len)
+    nodes: dict[str, Node] = {
+        "input_ids": InputNode(name="input_ids", schema=[effective_len]),
+        "pad_mask": InputNode(name="pad_mask", schema=[effective_len]),
+        "causal_mask": InputNode(name="causal_mask", schema=[effective_len]),
+    }
+    nodes.update(
+        build_text_input_nodes(
+            vocab_size=vocab_size,
+            d_model=d_model,
+            max_seq_len=max_seq_len,
+            dropout_p=dropout_p,
+            padding_idx=padding_idx,
+            prefix=prefix,
+        )
+    )
+    return nodes
