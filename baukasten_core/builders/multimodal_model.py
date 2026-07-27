@@ -69,7 +69,6 @@ def build_image_text_contrastive_network(
     text_body_nodes: list[Node],
     vision_input_nodes: dict[str, Node],
     vision_body_nodes: list[Node],
-    child_nodes: list[Node] | None = None,
     output_head_nodes: dict[str, Node],
 ) -> Network:
     """Assemble a dual-encoder image-text contrastive network from node groups.
@@ -101,7 +100,6 @@ def build_image_text_contrastive_network(
         ),
         label="output_head_nodes",
     )
-    child_nodes = child_nodes or []
 
     # Assemble nodes
     nodes: dict[str, Node] = {}
@@ -109,7 +107,6 @@ def build_image_text_contrastive_network(
     nodes.update(vision_input_nodes)
     nodes.update({node.name: node for node in text_body_nodes})
     nodes.update({node.name: node for node in vision_body_nodes})
-    nodes.update({node.name: node for node in child_nodes})
     nodes.update(output_head_nodes)
 
     # Wire the graph

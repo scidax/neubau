@@ -168,7 +168,6 @@ def build_population_lm(
         network_name="lm",
         input_nodes=shared_text,
         body_nodes=body_nodes,
-        child_nodes=child_nodes,
         output_head_nodes=output_head_nodes,
     )
 
@@ -180,7 +179,7 @@ def build_population_image_classifier(
 
     factory_state = _state(state)
     vision_nodes = build_population_vision_inputs(spec)
-    body_nodes, child_nodes = get_or_build_population_body(
+    body_nodes, _ = get_or_build_population_body(
         spec, factory_state, encoder_kind="encoder", processing_name="image_cls"
     )
     output_head_nodes: dict[str, Node] = {
@@ -196,7 +195,6 @@ def build_population_image_classifier(
         network_name="image_cls",
         input_nodes=vision_nodes,
         body_nodes=body_nodes,
-        child_nodes=child_nodes,
         output_head_nodes=output_head_nodes,
     )
 
@@ -208,7 +206,7 @@ def build_population_image_reconstruction(
 
     factory_state = _state(state)
     vision_nodes = build_population_vision_inputs(spec)
-    body_nodes, child_nodes = get_or_build_population_body(
+    body_nodes, _ = get_or_build_population_body(
         spec, factory_state, encoder_kind="encoder", processing_name="image_recon"
     )
     patch_dim = spec.base.in_channels * spec.base.patch_size * spec.base.patch_size
@@ -237,7 +235,6 @@ def build_population_image_reconstruction(
         network_name="image_recon",
         input_nodes=vision_nodes,
         body_nodes=body_nodes,
-        child_nodes=child_nodes,
         output_head_nodes=output_head_nodes,
     )
 
@@ -298,10 +295,10 @@ def build_population_image_text_contrastive(
         name="image_pad_mask", schema=[_patch_count(spec.base)]
     )
 
-    text_body, text_children = get_or_build_population_body(
+    text_body, _ = get_or_build_population_body(
         spec, factory_state, encoder_kind="causal", processing_name="text"
     )
-    vision_body, vision_children = get_or_build_population_body(
+    vision_body, _ = get_or_build_population_body(
         spec, factory_state, encoder_kind="encoder", processing_name="itc_vision"
     )
     output_head_nodes: dict[str, Node] = {
@@ -322,7 +319,6 @@ def build_population_image_text_contrastive(
         text_body_nodes=text_body,
         vision_input_nodes=vision_nodes,
         vision_body_nodes=vision_body,
-        child_nodes=list(text_children) + list(vision_children),
         output_head_nodes=output_head_nodes,
     )
 
@@ -367,7 +363,6 @@ def build_population_multi_token_lm(
         network_name="multi_token_lm",
         input_nodes=shared_text,
         body_nodes=body_nodes,
-        child_nodes=child_nodes,
         output_head_nodes=output_head_nodes,
     )
 

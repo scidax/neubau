@@ -271,7 +271,6 @@ def build_moe_lm(spec: MoeFactorySpec, state: FactoryState | None = None) -> Net
         network_name="lm",
         input_nodes=shared_text,
         body_nodes=body_nodes,
-        child_nodes=child_nodes,
         output_head_nodes=output_head_nodes,
     )
 
@@ -281,7 +280,7 @@ def build_moe_image_classifier(spec: MoeFactorySpec, state: FactoryState | None 
 
     factory_state = _state(state)
     vision_nodes = build_moe_vision_inputs(spec)
-    body_nodes, child_nodes = build_moe_blocks(
+    body_nodes, _ = build_moe_blocks(
         spec,
         factory_state,
         encoder_kind="encoder",
@@ -302,7 +301,6 @@ def build_moe_image_classifier(spec: MoeFactorySpec, state: FactoryState | None 
         network_name="image_cls",
         input_nodes=vision_nodes,
         body_nodes=body_nodes,
-        child_nodes=child_nodes,
         output_head_nodes=output_head_nodes,
     )
 
@@ -314,7 +312,7 @@ def build_moe_image_reconstruction(
 
     factory_state = _state(state)
     vision_nodes = build_moe_vision_inputs(spec)
-    body_nodes, child_nodes = build_moe_blocks(
+    body_nodes, _ = build_moe_blocks(
         spec,
         factory_state,
         encoder_kind="encoder",
@@ -348,7 +346,6 @@ def build_moe_image_reconstruction(
         network_name="image_recon",
         input_nodes=vision_nodes,
         body_nodes=body_nodes,
-        child_nodes=child_nodes,
         output_head_nodes=output_head_nodes,
     )
 
@@ -368,7 +365,7 @@ def build_moe_rl_policy(spec: MoeFactorySpec, state: FactoryState | None = None)
         ),
         "rl_unsqueeze": UnsqueezeSeqDimNode(name="rl_unsqueeze", d_model=d_model),
     }
-    body_nodes, child_nodes = build_moe_blocks(
+    body_nodes, _ = build_moe_blocks(
         spec,
         factory_state,
         encoder_kind="encoder",
@@ -390,7 +387,6 @@ def build_moe_rl_policy(spec: MoeFactorySpec, state: FactoryState | None = None)
         network_name="rl_policy",
         input_nodes=input_nodes,
         body_nodes=body_nodes,
-        child_nodes=child_nodes,
         output_head_nodes=output_head_nodes,
         pad_mask_name="rl_pad_mask",
     )
@@ -420,7 +416,7 @@ def build_moe_image_text_contrastive(
         name="image_pad_mask", schema=[_patch_count(spec.base)]
     )
 
-    text_body, text_children = build_moe_blocks(
+    text_body, _ = build_moe_blocks(
         spec,
         factory_state,
         encoder_kind="causal",
@@ -428,7 +424,7 @@ def build_moe_image_text_contrastive(
         core_processing_name="text",
         output_processing_name="itc_text",
     )
-    vision_body, vision_children = build_moe_blocks(
+    vision_body, _ = build_moe_blocks(
         spec,
         factory_state,
         encoder_kind="encoder",
@@ -454,7 +450,6 @@ def build_moe_image_text_contrastive(
         text_body_nodes=text_body,
         vision_input_nodes=vision_nodes,
         vision_body_nodes=vision_body,
-        child_nodes=list(text_children) + list(vision_children),
         output_head_nodes=output_head_nodes,
     )
 
@@ -502,7 +497,6 @@ def build_moe_multi_token_lm(spec: MoeFactorySpec, state: FactoryState | None = 
         network_name="multi_token_lm",
         input_nodes=shared_text,
         body_nodes=body_nodes,
-        child_nodes=child_nodes,
         output_head_nodes=output_head_nodes,
     )
 

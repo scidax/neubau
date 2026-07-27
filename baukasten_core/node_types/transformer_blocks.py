@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import Any, Literal, cast
+from typing import Any, Literal
 import torch
 from torch import Tensor
 
@@ -118,16 +118,63 @@ class EncoderLayer(Node):
             torch.nn.Dropout(self.ffn_dropout_p),
             torch.nn.Linear(self.d_ff, self.d_model),
         )
-        self.model = torch.nn.ModuleDict(
-            {
-                "self_attn": self.self_attn,
-                "norm1": self.norm1,
-                "norm2": self.norm2,
-                "dropout": self.dropout,
-                "ffn": self.ffn,
-            }
-        )
+        self._build_model()
         self.trainable = True
+
+    def _build_model(self) -> None:
+        """Assemble the aggregate module registered for parameters/checkpoints.
+
+        When an ``ffn_node`` is attached its parameters replace the internal dense
+        ``ffn`` (which is unused at runtime), so the dense weights are neither
+        trained nor persisted. The child ``ffn_node`` is persisted separately via
+        the child-node storage machinery, so it is excluded here.
+        """
+
+        modules: dict[str, torch.nn.Module] = {
+            "self_attn": self.self_attn,
+            "norm1": self.norm1,
+            "norm2": self.norm2,
+            "dropout": self.dropout,
+        }
+        if self.ffn_node is None:
+            modules["ffn"] = self.ffn
+        self.model = torch.nn.ModuleDict(modules)
+
+    def child_nodes(self) -> list[Node]:
+        """Return the attached MoE FFN node as a persisted child, if any."""
+
+        return [self.ffn_node] if self.ffn_node is not None else []
+
+    def include_own_parameters_with_children(self) -> bool:
+        """The encoder owns attention/norm parameters beyond its FFN child."""
+
+        return True
+
+    @classmethod
+    def from_persisted_storage(
+        cls,
+        *,
+        name: str,
+        payload: dict[str, Any],
+        parts_dir: Any,
+        node_cache: dict[str, Node] | None = None,
+        child_nodes: list[Node] | None = None,
+    ) -> EncoderLayer:
+        """Rebuild an encoder layer and re-attach its persisted FFN child."""
+
+        _ = parts_dir, node_cache
+        children = list(child_nodes or [])
+        ffn_node = children[0] if children else None
+        return cls(
+            name=name,
+            d_model=int(payload["d_model"]),
+            num_heads=int(payload["num_heads"]),
+            d_ff=int(payload["d_ff"]),
+            attention_dropout_p=float(payload.get("attention_dropout_p", 0.0)),
+            ffn_dropout_p=float(payload.get("ffn_dropout_p", 0.0)),
+            activation=validate_activation_name(payload.get("activation", "relu")),
+            ffn_node=ffn_node,
+        )
 
     def to_persisted_config(self) -> dict[str, Any]:
         """Return persisted encoder layer configuration."""

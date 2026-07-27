@@ -1,7 +1,10 @@
 from baukasten_core.factories.default import (
     build_default_image_classifier,
+    build_default_image_reconstruction,
+    build_default_image_text_contrastive,
     build_default_lm,
     build_default_multi_token_lm,
+    build_default_networks,
     build_default_rl_policy,
 )
 from baukasten_core.factories.moe import (
@@ -35,8 +38,11 @@ __all__ = [
     "MoeFactorySpec",
     "PopulationFactorySpec",
     "build_default_image_classifier",
+    "build_default_image_reconstruction",
+    "build_default_image_text_contrastive",
     "build_default_lm",
     "build_default_multi_token_lm",
+    "build_default_networks",
     "build_default_rl_policy",
     "build_moe_image_classifier",
     "build_moe_image_reconstruction",

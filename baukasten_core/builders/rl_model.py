@@ -10,7 +10,6 @@ def build_rl_policy_network(
     input_nodes: dict[str, Node],
     body_nodes: list[Node],
     output_head_nodes: dict[str, Node],
-    child_nodes: list[Node] | None = None,
     pad_mask_name: str | None = None,
 ) -> Network:
     """Assemble a policy network with an optional encoder body.
@@ -20,11 +19,9 @@ def build_rl_policy_network(
     layers they receive ``pad_mask_name`` on their mask input port.
     """
 
-    child_nodes = child_nodes or []
     nodes = {
         **input_nodes,
         **{node.name: node for node in body_nodes},
-        **{node.name: node for node in child_nodes},
         **output_head_nodes,
     }
     network = Network(name=network_name, nodes=nodes)

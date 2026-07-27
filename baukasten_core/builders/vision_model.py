@@ -36,15 +36,12 @@ def build_image_classification_network(
     input_nodes: dict[str, Node],
     body_nodes: list[Node],
     output_head_nodes: dict[str, Node],
-    child_nodes: list[Node] | None = None,
 ) -> Network:
     """Assemble a ViT-style image classification network."""
 
-    child_nodes = child_nodes or []
     nodes = {
         **input_nodes,
         **{node.name: node for node in body_nodes},
-        **{node.name: node for node in child_nodes},
         **output_head_nodes,
     }
     network = Network(name=network_name, nodes=nodes)
@@ -63,7 +60,6 @@ def build_image_reconstruction_network(
     input_nodes: dict[str, Node],
     body_nodes: list[Node],
     output_head_nodes: dict[str, Node],
-    child_nodes: list[Node] | None = None,
 ) -> Network:
     """Assemble a ViT-style image reconstruction autoencoder with a pooled embedding.
 
@@ -73,11 +69,9 @@ def build_image_reconstruction_network(
     ``image_embedding`` nodes.
     """
 
-    child_nodes = child_nodes or []
     nodes = {
         **input_nodes,
         **{node.name: node for node in body_nodes},
-        **{node.name: node for node in child_nodes},
         **output_head_nodes,
     }
     network = Network(name=network_name, nodes=nodes)

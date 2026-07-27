@@ -31,15 +31,12 @@ def build_lm_network(
     input_nodes: dict[str, Node],
     body_nodes: list[Node],
     output_head_nodes: dict[str, Node],
-    child_nodes: list[Node] | None = None,
 ) -> Network:
     """Assemble a causal LM graph from node groups."""
 
-    child_nodes = child_nodes or []
     nodes = {
         **input_nodes,
         **{node.name: node for node in body_nodes},
-        **{node.name: node for node in child_nodes},
         **output_head_nodes,
     }
     network = Network(name=network_name, nodes=nodes)
@@ -57,15 +54,12 @@ def build_multi_token_lm_network(
     input_nodes: dict[str, Node],
     body_nodes: list[Node],
     output_head_nodes: dict[str, Node],
-    child_nodes: list[Node] | None = None,
 ) -> Network:
     """Assemble an LM graph with multiple output heads."""
 
-    child_nodes = child_nodes or []
     nodes = {
         **input_nodes,
         **{node.name: node for node in body_nodes},
-        **{node.name: node for node in child_nodes},
         **output_head_nodes,
     }
     network = Network(name=network_name, nodes=nodes)
