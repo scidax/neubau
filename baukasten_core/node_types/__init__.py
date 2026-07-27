@@ -31,7 +31,11 @@ from baukasten_core.node_types.population import (
     SparseTopKCausalEncoderPopulationLayerNode,
     SparseTopKEncoderPopulationLayerNode,
 )
-from baukasten_core.node_types.preprocessing import PreprocessingNode
+from baukasten_core.node_types.preprocessing import (
+    PreprocessingNode,
+    SqueezeSeqDimNode,
+    UnsqueezeSeqDimNode,
+)
 from baukasten_core.node_types.regularization import Dropout2dNode, DropoutNode
 from baukasten_core.node_types.transformer_blocks import (
     CausalEncoderLayer,
@@ -40,7 +44,7 @@ from baukasten_core.node_types.transformer_blocks import (
     FeedForwardBlock,
 )
 from baukasten_core.node_types.transformer_heads import MultiTokenPredictionHeadNode
-from baukasten_core.node_types.vision import LayerNormNode, PatchEmbeddingNode
+from baukasten_core.node_types.vision import LayerNormNode, PatchEmbeddingNode, ReshapePatchesToImageNode
 
 __all__ = [
     "BaseNode",
@@ -77,6 +81,8 @@ __all__ = [
     "SparseTop2MoELayerNode",
     "SparseTopKCausalEncoderPopulationLayerNode",
     "SparseTopKEncoderPopulationLayerNode",
+    "SqueezeSeqDimNode",
     "TiedTokenProjectionNode",
+    "UnsqueezeSeqDimNode",
     "format_device_mismatch",
 ]

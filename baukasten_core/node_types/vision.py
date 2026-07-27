@@ -108,6 +108,9 @@ class LayerNormNode(Node):
 
         super().__init__(name=name)
         self.type = "layer_norm"
+        # Layer norm depends only on the last dim, so it may be shared across
+        # networks with differing sequence lengths.
+        self.schema_reuse = "tolerant"
         self.normalized_shape = int(normalized_shape)
         self.eps = float(eps)
         self.model = torch.nn.LayerNorm(self.normalized_shape, eps=self.eps)
@@ -150,4 +153,102 @@ class LayerNormNode(Node):
         return (self.model(x),)
 
 
-__all__ = ["LayerNormNode", "PatchEmbeddingNode"]
+class ReshapePatchesToImageNode(Node):
+    """Reshape per-patch predictions back into a CHW image."""
+
+    def __init__(
+        self,
+        name: str,
+        *,
+        in_channels: int,
+        image_size: tuple[int, int] | list[int],
+        patch_size: int,
+    ) -> None:
+        """Create a patch-to-image reshape node."""
+
+        super().__init__(name=name)
+        self.type = "reshape_patches_to_image"
+        self.in_channels = int(in_channels)
+        self.patch_size = int(patch_size)
+        if len(image_size) != 2:
+            raise ValueError(f"image_size must contain height and width, got {image_size!r}")
+        self.image_size = (int(image_size[0]), int(image_size[1]))
+        image_height, image_width = self.image_size
+        if image_height % self.patch_size != 0 or image_width % self.patch_size != 0:
+            raise ValueError(
+                f"image_size {self.image_size} must be divisible by patch_size {self.patch_size}"
+            )
+        self.patches_high = image_height // self.patch_size
+        self.patches_wide = image_width // self.patch_size
+        self.num_patches = self.patches_high * self.patches_wide
+        self.patch_dim = self.in_channels * self.patch_size * self.patch_size
+
+    def to_persisted_config(self) -> dict[str, Any]:
+        """Return persisted reshape configuration."""
+
+        return {
+            "in_channels": self.in_channels,
+            "patch_size": self.patch_size,
+            "image_size": list(self.image_size),
+        }
+
+    @classmethod
+    def from_persisted_config(cls, *, name: str, payload: dict[str, Any]) -> ReshapePatchesToImageNode:
+        """Create a reshape node from persisted configuration."""
+
+        for key in ("in_channels", "patch_size", "image_size"):
+            if key not in payload:
+                raise ValueError(f"ReshapePatchesToImageNode payload missing {key!r}: {payload}")
+        return cls(
+            name=name,
+            in_channels=int(payload["in_channels"]),
+            patch_size=int(payload["patch_size"]),
+            image_size=payload["image_size"],
+        )
+
+    def configure_from_schema(self, input_schema: Schema) -> Schema:
+        """Infer CHW image schema from `(num_patches, patch_dim)`."""
+
+        schema = ensure_int_list(input_schema)
+        if len(schema) != 2 or schema[0] != self.num_patches or schema[1] != self.patch_dim:
+            raise ValueError(
+                f"ReshapePatchesToImageNode {self.name!r} expected "
+                f"[{self.num_patches}, {self.patch_dim}], got {schema}"
+            )
+        output_schema = [self.in_channels, self.image_size[0], self.image_size[1]]
+        self.input_schema = schema
+        self.input_schemas = [list(schema)]
+        self.output_schema = list(output_schema)
+        self.output_schemas = [list(output_schema)]
+        self.initialized_in_network = True
+        return list(output_schema)
+
+    def __call__(self, x: Tensor) -> tuple[Tensor, ...]:
+        """Fold patch predictions into a `(batch, C, H, W)` image."""
+
+        if x.ndim != 3:
+            raise ValueError(
+                f"ReshapePatchesToImageNode {self.name!r} expected "
+                f"(batch, num_patches, patch_dim), got {tuple(x.shape)}"
+            )
+        batch_size = x.shape[0]
+        # (B, Ph, Pw, C, ph, pw)
+        patches = x.reshape(
+            batch_size,
+            self.patches_high,
+            self.patches_wide,
+            self.in_channels,
+            self.patch_size,
+            self.patch_size,
+        )
+        # -> (B, C, Ph, ph, Pw, pw) -> (B, C, H, W)
+        image = patches.permute(0, 3, 1, 4, 2, 5).reshape(
+            batch_size,
+            self.in_channels,
+            self.image_size[0],
+            self.image_size[1],
+        )
+        return (image,)
+
+
+__all__ = ["LayerNormNode", "PatchEmbeddingNode", "ReshapePatchesToImageNode"]

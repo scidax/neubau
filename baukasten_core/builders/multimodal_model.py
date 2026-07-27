@@ -81,7 +81,7 @@ def build_image_text_contrastive_network(
     # Validate inputs
     _require_keys(
         text_input_nodes,
-        ("input_ids", "text_pad_mask", "text_causal_mask", "text_embed", "text_pos_enc"),
+        ("input_ids", "text_pad_mask", "text_causal_mask", "text_embed", "text_pos"),
         label="text_input_nodes",
     )
     _require_keys(
@@ -128,10 +128,10 @@ def build_image_text_contrastive_network(
     network.link(source="image_proj", target="image_embedding")
 
     network.link(source="input_ids", target="text_embed")
-    network.link(source="text_embed", target="text_pos_enc")
+    network.link(source="text_embed", target="text_pos")
     text_terminal = _link_causal_encoder_body(
         network,
-        previous_name="text_pos_enc",
+        previous_name="text_pos",
         body_nodes=text_body_nodes,
         pad_mask_name="text_pad_mask",
         causal_mask_name="text_causal_mask",
