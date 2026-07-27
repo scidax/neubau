@@ -1,17 +1,23 @@
 - Find new name for baukasten_core
 - DONE - Check whether tests run
 - Manually check new functionality part by part, do this by running tests in debug and check functionality
-    - Base node
-    - Network
-    - Node type implementations (mainly whether they have been copied correctly, should not be much refactoring here)
+    - node_types:
+        - DONE - Base node
+        - DONE - Network
+        - Node type implementations (mainly whether they have been copied correctly, should not be much refactoring here)
+            - We are missing RL squeeze/unsqueeze nodes
+        - DONE - Move helper functions to utils (if appropriate)
     - Persistence:
         - Node level
         - Network level
         - Checkpoint level
-    - utils
+    - DONE - utils
     - visualization
     - Builders
+        - We are missing builders for the MoE and the population network models
     - Factories
+        - Make factories a bit more dynamic, so that we can 'insert' different builders to create different types of networks
+        - Make intermediate factories public functions with proper naming
 - Add examples folder with 1-2 example use cases. We can take inspiration from mnist_cnn_training.py & similar. But we should have a bit clearer structure:
     - Use or create a factory that makes use of builders to create a small network for MNIST (or similar)
     - Add some tooling, that we can as a optional section to pyproject.toml, to load MNIST (or similar) and run training

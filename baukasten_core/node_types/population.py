@@ -95,7 +95,7 @@ class SparseTopKEncoderPopulationLayerNode(EncoderLayer):
                     d_ff=self.d_ff,
                     attention_dropout_p=self.dropout_p,
                     ffn_dropout_p=self.dropout_p,
-                    activation=cast(Activation, self.activation),
+                    activation=self.activation,
                 )
                 for expert_index in range(self.num_experts)
             ]

@@ -75,13 +75,26 @@ def test_shared_node_training_updates_once_and_both_losses_drop() -> None:
     assert net_a.nodes["shared"] is net_b.nodes["shared"]
 
 
-def test_training_after_persistence_reload(tmp_path) -> None:
+def test_training_before_and_after_persistence_reload(tmp_path) -> None:
     torch.manual_seed(0)
     network = dense_network()
-    save_network(network, parts_dir=tmp_path)
-    loaded = load_network(network.object_id, parts_dir=tmp_path)
     features = torch.randn(16, 4)
     target = torch.randn(16, 2)
+    initial, final = train_until_loss_drops(
+        network, inputs={"features": features}, target=target, output_key="output"
+    )
+    assert final < initial
+    # Get test output to compare with output after loading
+    set_modules_training_mode(network.nodes.values(), train=False)
+    test_output_org = network(features=features)["output"]
+    
+    save_network(network, parts_dir=tmp_path)
+    loaded = load_network(network.object_id, parts_dir=tmp_path)
+    set_modules_training_mode(loaded.nodes.values(), train=False)
+    test_output_loaded = loaded(features=features)["output"]
+    assert torch.equal(test_output_org, test_output_loaded)
+
+    # Check training still works
     initial, final = train_until_loss_drops(
         loaded, inputs={"features": features}, target=target, output_key="output"
     )
