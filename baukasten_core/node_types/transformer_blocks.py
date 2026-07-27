@@ -4,29 +4,8 @@ from typing import Any, Literal, cast
 import torch
 from torch import Tensor
 
-from baukasten_core.node_types.base_node import Node, Schema, Schemas, ensure_int_list
-
-
-ActivationName = Literal["relu", "gelu"]
-
-
-def _activation(name: str) -> torch.nn.Module:
-    """Return a supported activation module."""
-
-    if name == "relu":
-        return torch.nn.ReLU()
-    if name == "gelu":
-        return torch.nn.GELU()
-    raise ValueError(f"activation must be 'relu' or 'gelu', got {name!r}")
-
-
-def _activation_name(name: Any) -> ActivationName:
-    """Validate and return a supported activation name."""
-
-    value = str(name)
-    if value not in {"relu", "gelu"}:
-        raise ValueError(f"activation must be 'relu' or 'gelu', got {value!r}")
-    return cast(ActivationName, value)
+from baukasten_core.node_types.base_node import Node, Schema, Schemas
+from baukasten_core.utils import ensure_int_list, get_activation_module, validate_activation_name
 
 
 class FeedForwardBlock(Node):
@@ -39,7 +18,7 @@ class FeedForwardBlock(Node):
         d_model: int,
         d_ff: int,
         dropout_p: float = 0.0,
-        activation: ActivationName = "relu",
+        activation: Literal["relu", "gelu"] = "relu",
     ) -> None:
         """Create a feed-forward block."""
 
@@ -51,7 +30,7 @@ class FeedForwardBlock(Node):
         self.activation = str(activation)
         self.model = torch.nn.Sequential(
             torch.nn.Linear(self.d_model, self.d_ff),
-            _activation(self.activation),
+            get_activation_module(self.activation),
             torch.nn.Dropout(self.dropout_p),
             torch.nn.Linear(self.d_ff, self.d_model),
         )
@@ -76,7 +55,7 @@ class FeedForwardBlock(Node):
             d_model=int(payload["d_model"]),
             d_ff=int(payload["d_ff"]),
             dropout_p=float(payload.get("dropout_p", 0.0)),
-            activation=_activation_name(payload.get("activation", "relu")),
+            activation=validate_activation_name(payload.get("activation", "relu")),
         )
 
     def configure_from_schema(self, input_schema: Schema) -> Schema:
@@ -107,7 +86,7 @@ class EncoderLayer(Node):
         d_ff: int,
         attention_dropout_p: float = 0.0,
         ffn_dropout_p: float = 0.0,
-        activation: ActivationName = "relu",
+        activation: Literal["relu", "gelu"] = "relu",
         ffn_node: Node | None = None,
     ) -> None:
         """Create an encoder layer."""
@@ -135,7 +114,7 @@ class EncoderLayer(Node):
         self.dropout = torch.nn.Dropout(self.ffn_dropout_p)
         self.ffn = torch.nn.Sequential(
             torch.nn.Linear(self.d_model, self.d_ff),
-            _activation(self.activation),
+            get_activation_module(self.activation),
             torch.nn.Dropout(self.ffn_dropout_p),
             torch.nn.Linear(self.d_ff, self.d_model),
         )
@@ -173,7 +152,7 @@ class EncoderLayer(Node):
             d_ff=int(payload["d_ff"]),
             attention_dropout_p=float(payload.get("attention_dropout_p", 0.0)),
             ffn_dropout_p=float(payload.get("ffn_dropout_p", 0.0)),
-            activation=_activation_name(payload.get("activation", "relu")),
+            activation=validate_activation_name(payload.get("activation", "relu")),
         )
 
     def configure_from_schemas(self, input_schemas: Schemas) -> Schemas:
@@ -248,7 +227,7 @@ class DecoderLayer(Node):
         d_ff: int,
         attention_dropout_p: float = 0.0,
         ffn_dropout_p: float = 0.0,
-        activation: ActivationName = "relu",
+        activation: Literal["relu", "gelu"] = "relu",
     ) -> None:
         """Create a decoder layer."""
 
@@ -270,7 +249,7 @@ class DecoderLayer(Node):
         self.dropout = torch.nn.Dropout(self.ffn_dropout_p)
         self.ffn = torch.nn.Sequential(
             torch.nn.Linear(self.d_model, self.d_ff),
-            _activation(self.activation),
+            get_activation_module(self.activation),
             torch.nn.Dropout(self.ffn_dropout_p),
             torch.nn.Linear(self.d_ff, self.d_model),
         )
@@ -310,7 +289,7 @@ class DecoderLayer(Node):
             d_ff=int(payload["d_ff"]),
             attention_dropout_p=float(payload.get("attention_dropout_p", 0.0)),
             ffn_dropout_p=float(payload.get("ffn_dropout_p", 0.0)),
-            activation=_activation_name(payload.get("activation", "relu")),
+            activation=validate_activation_name(payload.get("activation", "relu")),
         )
 
     def configure_from_schemas(self, input_schemas: Schemas) -> Schemas:

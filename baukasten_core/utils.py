@@ -4,10 +4,38 @@ import copy
 import uuid
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Literal
 
 import torch
 from torch import Tensor
+
+
+def get_value_pair(value: int | tuple[int, int] | list[int]) -> tuple[int, int]:
+    """Normalize a scalar or length-2 value to a pair."""
+
+    if isinstance(value, (tuple, list)):
+        return int(value[0]), int(value[1])
+    return int(value), int(value)
+
+
+def get_activation_module(name: str) -> torch.nn.Module:
+    """Return a supported activation module."""
+
+    if name == "relu":
+        return torch.nn.ReLU()
+    if name == "gelu":
+        return torch.nn.GELU()
+    raise ValueError(f"activation must be 'relu' or 'gelu', got {name!r}")
+
+
+def validate_activation_name(name: Any) -> Literal["relu", "gelu"]:
+    """Validate and return a supported activation name."""
+
+    value = str(name)
+    if value not in {"relu", "gelu"}:
+        raise ValueError(f"activation must be 'relu' or 'gelu', got {value!r}")
+    return value
+
 
 def ensure_int_list(values: Sequence[int]) -> list[int]:
     """Convert a sequence of ints into a concrete list."""

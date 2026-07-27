@@ -10,20 +10,10 @@ import uuid
 
 import torch
 
+from baukasten_core.utils import ensure_int_list
+
 Schema = list[int]
 Schemas = list[Schema]
-
-
-def ensure_int_list(values: list[int] | tuple[int, ...]) -> list[int]:
-    """Return `values` as a list of ints."""
-
-    return [int(value) for value in values]
-
-
-def infer_schema(data_sample: torch.Tensor) -> list[int]:
-    """Infer per-sample schema from a batch-shaped tensor."""
-
-    return list(data_sample.shape[1:])
 
 
 def validate_batch_sequence_hidden(
@@ -306,9 +296,7 @@ __all__ = [
     "Node",
     "Schema",
     "Schemas",
-    "ensure_int_list",
     "format_device_mismatch",
-    "infer_schema",
     "validate_batch_sequence_hidden",
     "validate_batch_sequence_mask",
     "validate_causal_mask",

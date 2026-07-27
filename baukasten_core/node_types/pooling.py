@@ -4,8 +4,8 @@ from typing import Any
 import torch
 from torch import Tensor
 
-from baukasten_core.node_types.base_node import Node, Schema, ensure_int_list
-from baukasten_core.node_types.convolution import _pair
+from baukasten_core.node_types.base_node import Node, Schema
+from baukasten_core.utils import ensure_int_list, get_value_pair
 
 
 class MaxPool2dNode(Node):
@@ -24,10 +24,10 @@ class MaxPool2dNode(Node):
 
         super().__init__(name=name)
         self.type = "maxpool2d_node"
-        self.kernel_size = _pair(kernel_size)
-        self.stride = _pair(stride) if stride is not None else self.kernel_size
-        self.padding = _pair(padding)
-        self.dilation = _pair(dilation)
+        self.kernel_size = get_value_pair(kernel_size)
+        self.stride = get_value_pair(stride) if stride is not None else self.kernel_size
+        self.padding = get_value_pair(padding)
+        self.dilation = get_value_pair(dilation)
         self.ceil_mode = bool(ceil_mode)
         self.model = torch.nn.MaxPool2d(
             self.kernel_size,
@@ -57,10 +57,10 @@ class MaxPool2dNode(Node):
                 raise ValueError(f"MaxPool2dNode payload missing {key!r}: {payload}")
         return cls(
             name=name,
-            kernel_size=_pair(payload["kernel_size"]),
-            stride=_pair(payload["stride"]),
-            padding=_pair(payload["padding"]),
-            dilation=_pair(payload["dilation"]),
+            kernel_size=get_value_pair(payload["kernel_size"]),
+            stride=get_value_pair(payload["stride"]),
+            padding=get_value_pair(payload["padding"]),
+            dilation=get_value_pair(payload["dilation"]),
             ceil_mode=bool(payload["ceil_mode"]),
         )
 

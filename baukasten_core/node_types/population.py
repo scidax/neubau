@@ -8,13 +8,13 @@ from torch import Tensor
 from baukasten_core.node_types.base_node import (
     Node,
     Schemas,
-    ensure_int_list,
     validate_batch_sequence_hidden,
     validate_batch_sequence_mask,
     validate_causal_mask,
 )
 from baukasten_core.node_types.moe import SoftmaxGatingNode
 from baukasten_core.node_types.transformer_blocks import CausalEncoderLayer, EncoderLayer
+from baukasten_core.utils import ensure_int_list
 
 
 Activation = Literal["relu", "gelu"]
