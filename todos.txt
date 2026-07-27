@@ -1,11 +1,11 @@
 - Find new name for baukasten_core
 - DONE - Check whether tests run
 - Manually check new functionality part by part, do this by running tests in debug and check functionality
-    - node_types:
+    - DONE - node_types:
         - DONE - Base node
         - DONE - Network
-        - Node type implementations (mainly whether they have been copied correctly, should not be much refactoring here)
-            - We are missing RL squeeze/unsqueeze nodes
+        - DONE - Node type implementations (mainly whether they have been copied correctly, should not be much refactoring here)
+            - DONE - We are missing RL squeeze/unsqueeze nodes
         - DONE - Move helper functions to utils (if appropriate)
     - Persistence:
         - Node level
@@ -14,10 +14,10 @@
         - DONE - Fix issue with MoE roundtrip concerning FFN in child nodes
     - DONE - utils
     - visualization
-    - Builders
+    - DONE - Builders
         - DONE - We are missing builders for the MoE and the population network models
         - DONE - Split factory_parts.py over other builder files: build_text_input_group to language_inputs.py, build_vision_input_group to vision_inputs.py, build_causal_body and build_encoder_body to transformer_parts.py
-    - Factories
+    - DONE - Factories
         - DONE - moe.py and population.py have build_moe_networks & build_population_networks to execute the whole build. Add the same functionality to default.py
         - DONE - Add missing functionality for the default model from the default_model.py reference file
     - Tests:
@@ -31,5 +31,7 @@
     - Visualize networks with viz tooling in baukasten_core
     - No helper functions for external tooling. Keep it simple
 - Create README
+    - What should the content look like?
 - Create architecture docs
+    - What should the content look like?
 - Move project to new github account
