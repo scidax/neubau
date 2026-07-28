@@ -1,11 +1,11 @@
 - Find new name for baukasten_core
 - DONE - Check whether tests run
 - Manually check new functionality part by part, do this by running tests in debug and check functionality
-    - node_types:
+    - DONE - node_types:
         - DONE - Base node
         - DONE - Network
-        - Node type implementations (mainly whether they have been copied correctly, should not be much refactoring here)
-            - We are missing RL squeeze/unsqueeze nodes
+        - DONE - Node type implementations (mainly whether they have been copied correctly, should not be much refactoring here)
+            - DONE - We are missing RL squeeze/unsqueeze nodes
         - DONE - Move helper functions to utils (if appropriate)
     - Persistence:
         - Node level
@@ -13,23 +13,58 @@
         - Checkpoint level
         - DONE - Fix issue with MoE roundtrip concerning FFN in child nodes
     - DONE - utils
-    - visualization
-    - Builders
+    - DONE - visualization
+        - DONE - Need pretty print for summarize_network
+    - DONE - Builders
         - DONE - We are missing builders for the MoE and the population network models
         - DONE - Split factory_parts.py over other builder files: build_text_input_group to language_inputs.py, build_vision_input_group to vision_inputs.py, build_causal_body and build_encoder_body to transformer_parts.py
-    - Factories
+    - DONE - Factories
         - DONE - moe.py and population.py have build_moe_networks & build_population_networks to execute the whole build. Add the same functionality to default.py
         - DONE - Add missing functionality for the default model from the default_model.py reference file
-    - Tests:
-        - When testing construction workflows for different node & network types, also test persistence & loading + comparing outputs before and after save & reload to confirm functionality. Idea is that persistence for different node & network types might work differently, so we should test this additionally.
-- Add examples folder with 1-2 example use cases. We can take inspiration from mnist_cnn_training.py & similar. But we should have a bit clearer structure:
-    - Use or create a factory that makes use of builders to create a small network for MNIST (or similar)
-    - Add some tooling, that we can as a optional section to pyproject.toml, to load MNIST (or similar) and run training
-    - Load data (external tooling)
-    - Run training (external tooling or pytorch)
-    - Check outputs & calculate test accuracy
+    - DONE - Tests:
+        - CANCELLED - When testing construction workflows for different node & network types, also test persistence & loading + comparing outputs before and after save & reload to confirm functionality. Idea is that persistence for different node & network types might work differently, so we should test this additionally. -> Is this actually needed? Check before implementing.
+    - Check child_nodes issue: Are child nodes supposed to be registered as nodes of the network or not? Is it implemented correctly at the moment?
+- DONE - Add examples folder with 1-2 example use cases. We can take inspiration from mnist_cnn_training.py & similar. But we should have a bit clearer structure:
+    - Use moe.py build_moe_image_classifier factory to create a small network for MNIST
+    - Add some tooling, that we can as a optional section to pyproject.toml, to load MNIST. How can we add this as optional?
+    - Load MNIST data
+    - Run training with pytorch, should be a very basic setup, we don't want to complicate things. Run for a few epochs, not too long, but not too short either. Print training losses & accuracy.
+    - Use test set to calculate test accuracy
     - Visualize networks with viz tooling in baukasten_core
     - No helper functions for external tooling. Keep it simple
+    - Persist network & visualize saved nodes
+    - Reload network and print test results again
 - Create README
+    - What should the content look like?
+        - Intro: What is baukasten_core's purpose? What is the key functionality?
+        - Describe the main inspiration and design principles
+        - Installation
+        - First steps, incl. MNIST example
+        - Describe builders & factories
+        - Describe persistence
+        - Describe custom node types
+    - Target audience?
+        - Users of the framework
 - Create architecture docs
+    - What should the content look like?
+        - Nodes:
+            - Base node as fundational building block, all other nodes extend the base node and follow its way of working
+            - Nodes as self-contained blocks, that can contain NNs of any size, or generally other computational elements, e.g. a node can be solely function based as well
+            - Nodes can be composed hierarchically, allowing for complex architectures to be built from simpler components
+            - Explain concept of child nodes
+        - Networks:
+            - Networks as directed graphs of nodes, flexible and extendable
+            - Explain node sharing between networks
+            - Explain how networks extend torch.nn.Module and are usable in any training framework that supports custom torch modules -> Compatible with most SOTA training frameworks
+        - Persistence:
+            - Explain node centric persistence principle: Weights are persisted on the level of their respective nodes
+            - Networks are persisted by saving their configuration, but weights remain owned by nodes
+            - Checkpoints are collections of networks, useful for persisting large models, consisting of multiple networking possibly with shared nodes
+        - Builders & factories:
+            - Builders serve as standardized tooling to create network architecture based on some function parameters
+            - Factories build nodes and network architectures (using the builders) based on specifications passed by the user
+            - Factories are useful for creating complex network architectures in a consistent and reusable manner
+
+    - Target audience?
+        - Developers of the repo, incl. agents
 - Move project to new github account

@@ -4,6 +4,7 @@ import pytest
 import torch
 
 from baukasten_core import Network
+from baukasten_core.factories import MoeFactorySpec, build_moe_image_classifier
 from baukasten_core.node_types import FullyConnectedNode, InputNode, OutputNode
 from baukasten_core.utils import collect_parameter_sources, collect_unique_nodes
 
@@ -92,6 +93,24 @@ def test_network_to_device_propagates_to_node_modules() -> None:
     network.to(torch.device("cpu"))
     for parameter in network.parameters():
         assert parameter.device.type == "cpu"
+
+
+def test_network_registers_nested_moe_parameters() -> None:
+    network = build_moe_image_classifier(MoeFactorySpec())
+    network_parameter_ids = {id(parameter) for parameter in network.parameters()}
+    moe_nodes = [
+        node.ffn_node
+        for node in network.nodes.values()
+        if getattr(node, "ffn_node", None) is not None
+    ]
+
+    assert moe_nodes
+    for moe_node in moe_nodes:
+        for child_node in moe_node.child_nodes():
+            assert child_node.model is not None
+            assert {
+                id(parameter) for parameter in child_node.model.parameters()
+            } <= network_parameter_ids
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
