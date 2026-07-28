@@ -1,6 +1,6 @@
 - Find new name for baukasten_core
 - Check child_nodes issue: Are child nodes supposed to be registered as nodes of the network or not? Is it implemented correctly at the moment?
-- Move review tests into more appropriate test locations
+- DONE - Move review tests into more appropriate test locations
 - Review the repository, address any issues that come up:
     - Is pruning called for each node/network? This would have massive overhead, we should only prune once per save operation.
 

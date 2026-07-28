@@ -59,6 +59,8 @@ def test_node_persistence_round_trip(tmp_path) -> None:
     node = network.nodes["hidden"]
     save_node(node, parts_dir=tmp_path)
     loaded = load_node(node.object_id, parts_dir=tmp_path)
+    assert loaded.model is not None
+    assert node.model is not None
     assert loaded.name == node.name
     assert torch.equal(
         next(loaded.model.parameters()).detach(),
@@ -75,6 +77,7 @@ def test_unbatched_flag_survives_persistence(tmp_path) -> None:
     network.link("x", "out")
     save_network(network, parts_dir=tmp_path)
     reloaded = load_network(network.object_id, parts_dir=tmp_path)
+    assert isinstance(reloaded.nodes["x"], InputNode)
     assert reloaded.nodes["x"].unbatched is True
 
 
@@ -205,6 +208,7 @@ def test_state_id_is_deterministic_and_weight_sensitive() -> None:
     first_id = node.state_id
     assert node.state_id == first_id  # deterministic
     with torch.no_grad():
+        assert node.model is not None
         next(node.model.parameters()).add_(1.0)
     assert node.state_id != first_id  # weight change alters identity
 
@@ -254,17 +258,24 @@ def test_tied_embedding_identity_survives_train_save_reload(tmp_path) -> None:
     # Establish initial saved states before "training" perturbs the embedding.
     save_network(network, parts_dir=tmp_path)
     with torch.no_grad():
-        network.nodes["embed"].model.weight.add_(1.0)
+        embed = network.nodes["embed"]
+        assert isinstance(embed, EmbeddingNode)
+        assert isinstance(embed.model, torch.nn.Embedding)
+        embed.model.weight.add_(1.0)
     save_network(network, parts_dir=tmp_path)
 
     loaded = load_network(network.object_id, parts_dir=tmp_path)
     embed = loaded.nodes["embed"]
     head = loaded.nodes["lm_head"]
+    assert isinstance(embed, EmbeddingNode)
+    assert isinstance(head, TiedTokenProjectionNode)
     # The tied head must reference the network's canonical embedding instance.
     assert head.embedding_node is embed
     # Mutating the embedding weight is reflected in the tied projection.
     with torch.no_grad():
+        assert isinstance(embed.model, torch.nn.Embedding)
         embed.model.weight.add_(2.0)
+    assert isinstance(head.embedding_node.model, torch.nn.Embedding)
     assert torch.equal(head.embedding_node.model.weight, embed.model.weight)
     out = loaded(input_ids=torch.randint(0, 20, (2, 5)))["logits"]
     assert out.shape == (2, 5, 20)
@@ -300,6 +311,7 @@ def test_tied_head_shares_embedding_in_network(tmp_path) -> None:
     loaded = load_network(network.object_id, parts_dir=tmp_path)
     embed = loaded.nodes["text_embed"]
     head = loaded.nodes["lm_head"]
+    assert isinstance(head, TiedTokenProjectionNode)
     assert head.embedding_node is embed
 
 
@@ -316,11 +328,15 @@ def test_disconnected_node_persists(tmp_path) -> None:
     network.link("x", "fc")
     network.link("fc", "out")
     with torch.no_grad():
-        next(network.nodes["orphan"].model.parameters()).fill_(1.5)
+        orphan = network.nodes["orphan"]
+        assert orphan.model is not None
+        next(orphan.model.parameters()).fill_(1.5)
 
     save_network(network, parts_dir=tmp_path)
     loaded = load_network(network.object_id, parts_dir=tmp_path)
     assert "orphan" in loaded.nodes
+    assert loaded.nodes["orphan"].model is not None
+    assert network.nodes["orphan"].model is not None
     assert torch.allclose(
         next(loaded.nodes["orphan"].model.parameters()),
         next(network.nodes["orphan"].model.parameters()),
@@ -338,6 +354,7 @@ def test_old_checkpoint_states_pinned_against_pruning(tmp_path) -> None:
     # Train further and save several new checkpoints, exceeding retention windows.
     for _ in range(4):
         with torch.no_grad():
+            assert node.model is not None
             next(node.model.parameters()).add_(0.5)
         save_checkpoint(
             name="b", networks={"main": network}, parts_dir=tmp_path, keep_n_previous_states=0

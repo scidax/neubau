@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from typing import cast
+
 import pytest
 import torch
 
@@ -120,6 +122,8 @@ def test_mtp_head_shifts_tokens_by_offset() -> None:
         adapter_hidden_dim=8, adapter_type="linear", offset=2,
     )
     # Share adapter weights so only the offset shift differs.
+    assert head_off1.model is not None
+    assert head_off2.model is not None
     head_off2.model.load_state_dict(head_off1.model.state_dict())
     hidden = torch.randn(1, 5, 8)
     logits1 = head_off1(hidden)[0]
@@ -295,7 +299,10 @@ def test_encoder_layer_clone_keeps_module_aliasing() -> None:
     from baukasten_core.node_types import EncoderLayer
 
     layer = EncoderLayer(name="enc", d_model=8, num_heads=2, d_ff=16)
-    clone = layer.clone()
+    clone = cast(EncoderLayer, layer.clone())
+    assert clone.model is not None
+    assert layer.model is not None
+    assert isinstance(clone.model, torch.nn.ModuleDict)
 
     # Aggregate model submodules must be the same objects as the layer attrs.
     assert clone.self_attn is clone.model["self_attn"]
@@ -307,8 +314,8 @@ def test_encoder_layer_clone_keeps_module_aliasing() -> None:
     with torch.no_grad():
         for parameter in clone.model.parameters():
             parameter.add_(1.0)
-    original_norm1 = layer.model["norm1"].weight.detach().clone()
-    assert not torch.equal(clone.model["norm1"].weight.detach(), original_norm1)
+    original_norm1 = layer.norm1.weight.detach().clone()
+    assert not torch.equal(clone.norm1.weight.detach(), original_norm1)
     assert torch.equal(layer.norm1.weight.detach(), original_norm1)
 
     # Forward uses the same (cloned) parameters the optimizer/persistence sees.
@@ -324,7 +331,7 @@ def test_encoder_layer_clone_shares_ffn_child() -> None:
 
     ffn_node = build_sparse_top2_moe_ffn_node(name="moe", d_model=8, d_ff=16, num_experts=2)
     layer = EncoderLayer(name="enc", d_model=8, num_heads=2, d_ff=16, ffn_node=ffn_node)
-    clone = layer.clone()
+    clone = cast(EncoderLayer, layer.clone())
     assert clone.ffn_node is ffn_node
 
 
@@ -375,6 +382,7 @@ def test_lock_preserves_tie_between_locked_embedding_and_head() -> None:
     cloned_embedding = composite.network.nodes["embedding"]
     cloned_head = composite.network.nodes["head"]
 
+    assert isinstance(cloned_head, TiedTokenProjectionNode)
     assert cloned_head.embedding_node is cloned_embedding
     assert cloned_embedding is not embedding
     assert torch.allclose(network(tokens=tokens)["out"], expected)

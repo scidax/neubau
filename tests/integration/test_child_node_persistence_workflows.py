@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from typing import cast
 
 import torch
 
@@ -10,6 +11,7 @@ from baukasten_core.node_types import (
     CompositeNode,
     InputNode,
     OutputNode,
+    SparseTop2MoELayerNode,
     SparseTopKEncoderPopulationLayerNode,
 )
 from baukasten_core.persistence import (
@@ -117,7 +119,8 @@ def test_moe_parent_weights_exclude_child_tensors() -> None:
 
 def test_child_node_shared_across_networks_after_load(tmp_path) -> None:
     net_a = _moe_network()
-    shared_expert = net_a.nodes["moe"].expert_nodes[0]
+    moe_a = cast(SparseTop2MoELayerNode, net_a.nodes["moe"])
+    shared_expert = moe_a.expert_nodes[0]
     # Build a second network reusing the same expert node object.
     moe_b = build_sparse_top2_moe_ffn_node(name="moe_b", d_model=8, d_ff=16, num_experts=2)
     moe_b.expert_nodes[0] = shared_expert
@@ -134,8 +137,8 @@ def test_child_node_shared_across_networks_after_load(tmp_path) -> None:
     from baukasten_core.persistence import load_checkpoint
 
     loaded = load_checkpoint(checkpoint_id, parts_dir=tmp_path)
-    expert_a = loaded.networks["a"].nodes["moe"].expert_nodes[0]
-    expert_b = loaded.networks["b"].nodes["moe_b"].expert_nodes[0]
+    expert_a = cast(SparseTop2MoELayerNode, loaded.networks["a"].nodes["moe"]).expert_nodes[0]
+    expert_b = cast(SparseTop2MoELayerNode, loaded.networks["b"].nodes["moe_b"]).expert_nodes[0]
     assert expert_a is expert_b
 
 
@@ -145,6 +148,7 @@ def test_moe_expert_swap_rebuilds_model_weights(tmp_path) -> None:
     shared_expert = moe_a.expert_nodes[0]
     # Give the shared expert a recognizable weight signature.
     with torch.no_grad():
+        assert shared_expert.model is not None
         next(shared_expert.model.parameters()).fill_(3.14)
     moe_b.expert_nodes[0] = shared_expert
     moe_b.rebuild_model()
@@ -155,18 +159,22 @@ def test_moe_expert_swap_rebuilds_model_weights(tmp_path) -> None:
 
     save_node(moe_b, parts_dir=tmp_path)
     loaded = load_node(moe_b.object_id, parts_dir=tmp_path)
+    loaded_moe = cast(SparseTop2MoELayerNode, loaded)
+    assert loaded_moe.expert_nodes[0].model is not None
+    assert shared_expert.model is not None
     assert torch.allclose(
-        next(loaded.expert_nodes[0].model.parameters()),
+        next(loaded_moe.expert_nodes[0].model.parameters()),
         next(shared_expert.model.parameters()),
     )
 
 
 def test_node_state_history_pruned_to_keep_default(tmp_path) -> None:
     network = _moe_network()
-    moe = network.nodes["moe"]
+    moe = cast(SparseTop2MoELayerNode, network.nodes["moe"])
     # Save several distinct states by mutating gating weights each time.
     for _ in range(5):
         with torch.no_grad():
+            assert moe.gating_node.model is not None
             next(moe.gating_node.model.parameters()).add_(1.0)
         save_network(network, parts_dir=tmp_path)
     states_dir = node_part_dir(tmp_path, moe.gating_node.object_id) / "states"
@@ -177,16 +185,18 @@ def test_node_state_history_pruned_to_keep_default(tmp_path) -> None:
 
 def test_pruning_keeps_current_state(tmp_path) -> None:
     network = _moe_network()
-    moe = network.nodes["moe"]
+    moe = cast(SparseTop2MoELayerNode, network.nodes["moe"])
     current_state_id = None
     for _ in range(5):
         with torch.no_grad():
+            assert moe.gating_node.model is not None
             next(moe.gating_node.model.parameters()).add_(1.0)
         save_network(network, parts_dir=tmp_path)
         current_state_id = moe.gating_node.last_saved_state_id
     object_dir = node_part_dir(tmp_path, moe.gating_node.object_id)
     pointer = json.loads((object_dir / "current.json").read_text())
     assert pointer["state_id"] == current_state_id
+    assert current_state_id is not None
     assert (object_dir / "states" / current_state_id).exists()
 
 

@@ -87,6 +87,7 @@ def test_collect_unique_parameters_dedups_shared() -> None:
     params = collect_unique_parameters([net_a, net_b])
     ids = [id(p) for p in params]
     assert len(ids) == len(set(ids))
+    assert shared.model is not None
     assert len(params) == len(list(shared.model.parameters()))
 
 

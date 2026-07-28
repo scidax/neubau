@@ -50,6 +50,7 @@ def test_shared_node_training_updates_once_and_both_losses_drop() -> None:
 
     params = collect_unique_parameters([net_a, net_b])
     # Shared node params appear exactly once across the union.
+    assert shared.model is not None
     shared_param_ids = {id(p) for p in shared.model.parameters()}
     assert all(any(id(p) == sid for p in params) for sid in shared_param_ids)
     optimizer = torch.optim.Adam(params, lr=0.1)

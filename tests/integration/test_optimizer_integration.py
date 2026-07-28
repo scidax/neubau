@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import pytest
 import torch
+from baukasten_core.node_types import EncoderLayer
 
 from baukasten_core import Network
 from baukasten_core.factories import MoeFactorySpec, build_moe_image_classifier
@@ -101,7 +102,7 @@ def test_network_registers_nested_moe_parameters() -> None:
     moe_nodes = [
         node.ffn_node
         for node in network.nodes.values()
-        if getattr(node, "ffn_node", None) is not None
+        if isinstance(node, EncoderLayer) and node.ffn_node is not None
     ]
 
     assert moe_nodes

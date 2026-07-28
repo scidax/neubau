@@ -64,7 +64,7 @@ class SparseTopKEncoderPopulationLayerNode(EncoderLayer):
         self.num_experts = int(num_experts)
         self.top_k = int(top_k)
         self.dropout_p = float(dropout_p)
-        self.activation = str(activation)
+        self.activation: Activation = activation
         self.router_dtype = router_dtype
         self.use_noisy_gating = bool(use_noisy_gating)
 
@@ -103,6 +103,8 @@ class SparseTopKEncoderPopulationLayerNode(EncoderLayer):
             expert_node.schema_reuse = "tolerant"
         self._validate_population_children()
         self.rebuild_model()
+        if self.model is None:
+            raise ValueError(f"Population layer {self.name!r} has no aggregate model")
         self.trainable = any(p.requires_grad for p in self.model.parameters())
 
     def _validate_population_children(self) -> None:
@@ -120,10 +122,10 @@ class SparseTopKEncoderPopulationLayerNode(EncoderLayer):
         if len(self.expert_nodes) != self.num_experts:
             raise ValueError(
                 f"expected {self.num_experts} expert nodes, got {len(self.expert_nodes)}"
-            )
+        )
         for expert_index, expert_node in enumerate(self.expert_nodes):
-            expert_d_model = getattr(expert_node, "d_model", None)
-            if int(expert_d_model) != self.d_model:
+            expert_d_model = expert_node.d_model
+            if expert_d_model != self.d_model:
                 raise ValueError(
                     f"expert {expert_index} d_model {expert_d_model} does not match {self.d_model}"
                 )
@@ -264,12 +266,16 @@ class SparseTopKEncoderPopulationLayerNode(EncoderLayer):
         _ = causal_mask
         return expert_node(x, pad_mask)[0]
 
-    def __call__(self, x: Tensor, src_pad_mask: Tensor) -> tuple[Tensor, ...]:
+    def __call__(
+        self, x: Tensor, src_pad_mask: Tensor | None = None
+    ) -> tuple[Tensor, ...]:
         """Route sequence items to full encoder experts and mix their outputs."""
 
         batch_size, _seq_len, _hidden = validate_batch_sequence_hidden(
             x, name="x", d_model=self.d_model
         )
+        if src_pad_mask is None:
+            raise ValueError("src_pad_mask is required for population routing")
         validate_batch_sequence_mask(
             src_pad_mask,
             name="src_pad_mask",
@@ -368,6 +374,8 @@ class SparseTopKCausalEncoderPopulationLayerNode(
                 expert_node.schema_reuse = "tolerant"
             self._validate_population_children()
             self.rebuild_model()
+            if self.model is None:
+                raise ValueError(f"Population layer {self.name!r} has no aggregate model")
             self.trainable = any(p.requires_grad for p in self.model.parameters())
 
     @classmethod
@@ -463,13 +471,20 @@ class SparseTopKCausalEncoderPopulationLayerNode(
         return cast(CausalEncoderLayer, expert_node)(x, pad_mask, causal_mask)[0]
 
     def __call__(
-        self, x: Tensor, src_pad_mask: Tensor, causal_mask: Tensor
+        self,
+        x: Tensor,
+        src_pad_mask: Tensor | None = None,
+        causal_mask: Tensor | None = None,
     ) -> tuple[Tensor, ...]:
         """Route sequence items to full causal experts and mix their outputs."""
 
         batch_size, seq_len, _hidden = validate_batch_sequence_hidden(
             x, name="x", d_model=self.d_model
         )
+        if src_pad_mask is None:
+            raise ValueError("src_pad_mask is required for population routing")
+        if causal_mask is None:
+            raise ValueError("causal_mask is required for causal population routing")
         validate_batch_sequence_mask(
             src_pad_mask,
             name="src_pad_mask",
