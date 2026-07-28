@@ -1,13 +1,13 @@
 - Find new name for baukasten_core
 - DONE - Check whether tests run
-- Manually check new functionality part by part, do this by running tests in debug and check functionality
+- DONE - Manually check new functionality part by part, do this by running tests in debug and check functionality
     - DONE - node_types:
         - DONE - Base node
         - DONE - Network
         - DONE - Node type implementations (mainly whether they have been copied correctly, should not be much refactoring here)
             - DONE - We are missing RL squeeze/unsqueeze nodes
         - DONE - Move helper functions to utils (if appropriate)
-    - Persistence:
+    - DONE - Persistence:
         - Node level
         - Network level
         - Checkpoint level
@@ -23,7 +23,7 @@
         - DONE - Add missing functionality for the default model from the default_model.py reference file
     - DONE - Tests:
         - CANCELLED - When testing construction workflows for different node & network types, also test persistence & loading + comparing outputs before and after save & reload to confirm functionality. Idea is that persistence for different node & network types might work differently, so we should test this additionally. -> Is this actually needed? Check before implementing.
-    - Check child_nodes issue: Are child nodes supposed to be registered as nodes of the network or not? Is it implemented correctly at the moment?
+- Check child_nodes issue: Are child nodes supposed to be registered as nodes of the network or not? Is it implemented correctly at the moment?
 - DONE - Add examples folder with 1-2 example use cases. We can take inspiration from mnist_cnn_training.py & similar. But we should have a bit clearer structure:
     - Use moe.py build_moe_image_classifier factory to create a small network for MNIST
     - Add some tooling, that we can as a optional section to pyproject.toml, to load MNIST. How can we add this as optional?
@@ -34,7 +34,7 @@
     - No helper functions for external tooling. Keep it simple
     - Persist network & visualize saved nodes
     - Reload network and print test results again
-- Create README
+- DONE - Create README
     - What should the content look like?
         - Intro: What is baukasten_core's purpose? What is the key functionality?
         - Describe the main inspiration and design principles
@@ -45,7 +45,7 @@
         - Describe custom node types
     - Target audience?
         - Users of the framework
-- Create architecture docs
+- DONE - Create architecture docs
     - What should the content look like?
         - Nodes:
             - Base node as fundational building block, all other nodes extend the base node and follow its way of working
