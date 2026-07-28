@@ -4,7 +4,6 @@ import torch
 
 from baukasten_core import Network
 from baukasten_core.builders import (
-    build_causal_encoder_nodes,
     build_multitask_seq2seq_transformer_networks,
     build_seq2seq_transformer_network,
     build_shared_encoder_nodes,

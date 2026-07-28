@@ -18,7 +18,7 @@ from baukasten_core.persistence.checkpoints import (
     checkpoint_part_dir,
     checkpoint_state_part_dir,
 )
-from baukasten_core.persistence.nodes import build_node_spec, node_part_dir, nodes_dir
+from baukasten_core.persistence.nodes import build_node_spec, node_part_dir
 
 from helpers import assert_networks_behave_identically, pad_mask
 
@@ -110,7 +110,6 @@ def test_moe_parent_weights_exclude_child_tensors() -> None:
 
 
 def test_child_node_shared_across_networks_after_load(tmp_path) -> None:
-    gating = None
     net_a = _moe_network()
     shared_expert = net_a.nodes["moe"].expert_nodes[0]
     # Build a second network reusing the same expert node object.

@@ -3,7 +3,7 @@ from __future__ import annotations
 import torch
 
 from baukasten_core import Network
-from baukasten_core.node_types import FullyConnectedNode, InputNode, OutputNode, ReLUNode
+from baukasten_core.node_types import FullyConnectedNode, InputNode, OutputNode
 
 from helpers import dense_network
 

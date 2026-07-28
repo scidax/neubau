@@ -6,7 +6,6 @@ from baukasten_core import Network
 from baukasten_core.builders import build_causal_encoder_nodes, build_vision_input_nodes
 from baukasten_core.node_types import (
     Conv2dNode,
-    DropoutNode,
     FlattenNode,
     FullyConnectedNode,
     InputNode,

@@ -74,6 +74,7 @@ __all__ = [
     "PositionalEncodingNode",
     "PreprocessingNode",
     "ReLUNode",
+    "ReshapePatchesToImageNode",
     "Schema",
     "Schemas",
     "SelfAttentionNode",
