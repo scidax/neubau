@@ -3,35 +3,10 @@
 - DONE - Move review tests into more appropriate test locations
 - Review the repository, address any issues that come up:
     - Is pruning called for each node/network? This would have massive overhead, we should only prune once per save operation.
-
-    **Critical Findings**
-    - DONE - `baukasten_core/network.py:285-288`, `node_types/base_node.py:244-257`, `node_types/transformer_blocks.py:218-228`: `Network.lock()` clones only `model`; shallow-copied attributes such as `self_attn`, norms, and `ffn` still reference original modules. Forward uses original parameters while optimizer/persistence sees clones. `lock()` breaks training correctness.
-    - DONE - `persistence/nodes.py:264-304`, `persistence/networks.py:83-103`, `persistence/checkpoints.py:95-107`: independent pruning deletes node/network states still referenced by current networks or checkpoints. Retained checkpoints eventually become unloadable. Retention needs reachability-aware garbage collection.
-    - DONE - `node_types/embeddings.py:181-185`, `node_types/transformer_heads.py:57-61`, `persistence/nodes.py:404-437`: loaded tied heads retain old embedding state references. Load, train, save, reload can produce separate embedding objects and stale projection weights, violating identity-based sharing.
-
-    **High Findings**
-    - `network.py:224-233`, `network.py:392-467`: `link()` commits edge before validation. Cycle, port, or schema failure leaves rejected edge in graph. Schema errors are additionally swallowed through `strict=False`; no public compile/finalize validation exists.
-    - DONE - `node_types/moe.py:161-177`, `persistence/nodes.py:73-98`, `tests/integration/test_child_node_persistence_workflows.py:112-134`: replacing public `expert_nodes` entries does not rebuild aggregate `model`. Persistence can classify stale expert tensors as parent-owned and overwrite shared child weights during loading.
-    - DONE - `node_types/preprocessing.py:12-32`, `node_types/base_node.py:159-173`: `PreprocessingNode` saves successfully but persists no steps. Reloaded node silently becomes identity operation.
-    - DONE - `node_types/embeddings.py:153-212`, `node_types/transformer_heads.py:15-100`, `persistence/nodes.py:333-350`: tied embeddings are dependencies but neither graph nodes nor children. Standalone head save can reference nonexistent embedding state; optimizer/device movement can omit embedding entirely.
-    - DONE - `network.py:159-187`, `network.py:392-417`, `persistence/networks.py:83-103`: disconnected nodes are registered as parameters but excluded from execution and persistence. Round-trip silently removes them.
-    - DONE - `factories/default.py:40-68`, `factories/moe.py:58-65`, `factories/population.py:62-69`: `FactoryState` cache keys omit specification dimensions. Reusing state with different `d_model`, vocabulary, or layer counts returns stale/incompatible nodes.
-    - DONE - `node_types/moe.py:232-296`: `capacity_factor` is unused, every expert executes for every token, and input jitter runs during evaluation. `router_dtype` is persisted but ignored at `moe.py:136-144` and `population.py:202-210`. Public “Sparse Top-2” contract remains functionally ambiguous.
-    - DONE - `persistence/nodes.py:53-70`: state hashing converts tensors through NumPy. Valid PyTorch states such as `bfloat16`, sparse, quantized, and some float8 tensors cannot be saved.
-    - DONE - `utils.py:256-281`: object-ID duplication only recurses into composite networks, not ordinary child nodes or tied dependencies. Duplicated hierarchical networks can still overwrite original persisted children.
-    - DONE - `utils.py:120-164`: shared child reached through two parents produces duplicate `ParameterSource` entries because dedup key includes parent identity. Per-node optimizer groups can contain duplicate parameters.
-
-    **Medium Findings**
-    - DONE - `node_types/io.py:61-72`: expected dimension `1` acts as undocumented wildcard. Exact length-one dimensions cannot be expressed; docs describe schemas as concrete.
-    - DONE - `builders/language_inputs.py:50-55`: causal mask schema is `[T]`, while runtime requires unbatched `(T,T)`. It passes only because `InputNode` treats first mask dimension as batch.
-    - DONE - `node_types/transformer_blocks.py:205-216`, `:342-353`: encoder/decoder schema configuration ignores mask and memory schemas, moving failures from graph construction into PyTorch runtime.
-    - DONE - `node_types/transformer_blocks.py:275-292`: `DecoderLayer.attention_dropout_p` is persisted but never passed to either attention module.
-    - DONE - `factories/specs.py:23-24`, `factories/default.py:122`, `factories/moe.py:477`, `factories/population.py:343`: default MTP uses prediction count; MoE/population use offsets. Same base spec produces different output counts, while offsets do not implement actual token shifting.
-    - DONE - `network.py:481-488`, `network.py:541-545`: duplicate input names alias one kwarg; duplicate output names silently overwrite results.
-    - DONE - `network.py:490-495`, `network.py:383-390`: every forward rebuilds module registration. Module-tree mutation conflicts with compilation, DDP, hooks, and claimed PyTorch-native tooling compatibility.
-    - `persistence/backend.py:30-33`: `weights_only=False` permits pickle execution when loading untrusted persisted state. README promotes component sharing but states no trust boundary.
-    - `persistence/nodes.py:129-138`, `persistence/networks.py:38-47`, `persistence/checkpoints.py:38-47`: unsanitized object IDs permit path traversal outside `parts_dir`.
-    - DONE - `persistence/networks.py:116-132`, `:188-228`: network metadata is written but discarded on load. Checkpoint phase/name/metadata are likewise discarded by `load_checkpoint()`.
+    - Skipped points:
+        - `persistence/backend.py:30-33`: `weights_only=False` permits pickle execution when loading untrusted persisted state. README promotes component sharing but states no trust boundary.
+        - `persistence/nodes.py:129-138`, `persistence/networks.py:38-47`, `persistence/checkpoints.py:38-47`: unsanitized object IDs permit path traversal outside `parts_dir`.
+        - `network.py:224-233`, `network.py:392-467`: `link()` commits edge before validation. Cycle, port, or schema failure leaves rejected edge in graph. Schema errors are additionally swallowed through `strict=False`; no public compile/finalize validation exists.
 
     **Child Nodes**
     `child_nodes` should not be inserted into `Network.nodes`. `Network.nodes` represents executable graph vertices; child nodes represent ownership hierarchy. Registering children as graph vertices would conflate execution, ports, visualization, and persistence.
@@ -53,7 +28,7 @@
     - Missing regression coverage: failed-link rollback, load-train-resave tied weights, checkpoint retention, child replacement weights, standalone tied heads, hierarchical ID duplication, non-default MoE controls, bfloat16 persistence, duplicate boundary names, metadata round-trip, and `lock()` training.
 
 
-- Fix remaining linting issues.
+- DONE - Fix remaining linting issues.
     - DONE - ruff
-    - mypy
+    - DONE - mypy
 - Move project to new github account
