@@ -14,7 +14,7 @@
 These defaults apply repo-wide unless a task explicitly says otherwise.
 
 ### Architecture Best Practices
-- Read the architecture.md and README.md to gain information about the project
+- Read the architecture_docs.md and README.md to gain information about the project
 - Prefer small, focused patches that preserve the current architecture and tests
 - Avoid implementing wrappers that don't add much value and just call the wrapped function directly
 - Folders and their python files are logical units. Place new functionality in the location that best fits its purpose. Only if the new functionality does not fit any existing location create a new file/folder.
