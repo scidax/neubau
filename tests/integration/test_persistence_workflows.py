@@ -1,14 +1,21 @@
 from __future__ import annotations
 
+import pytest
 import torch
 
 from baukasten_core import Network
 from baukasten_core.builders import build_seq2seq_transformer_network
+from baukasten_core.callables import register_callable
+from baukasten_core.factories import build_default_lm
+from baukasten_core.factories.specs import ModelFactorySpec
 from baukasten_core.node_types import (
+    EmbeddingNode,
     FullyConnectedNode,
     InputNode,
     OutputNode,
+    PreprocessingNode,
     ReLUNode,
+    TiedTokenProjectionNode,
 )
 from baukasten_core.persistence import (
     load_checkpoint,
@@ -18,9 +25,19 @@ from baukasten_core.persistence import (
     save_network,
     save_node,
 )
+from baukasten_core.persistence.nodes import _state_dict_digest
 from baukasten_core.utils import duplicate_network_object_ids
 
 from helpers import assert_networks_behave_identically, causal_mask, pad_mask
+
+
+def _double_tensor(x: torch.Tensor) -> torch.Tensor:
+    """Test preprocessing step doubling its input."""
+
+    return x * 2.0
+
+
+register_callable("test.double_tensor", _double_tensor)
 
 
 def _network() -> Network:
@@ -47,6 +64,18 @@ def test_node_persistence_round_trip(tmp_path) -> None:
         next(loaded.model.parameters()).detach(),
         next(node.model.parameters()).detach(),
     )
+
+
+def test_unbatched_flag_survives_persistence(tmp_path) -> None:
+    nodes = {
+        "x": InputNode(name="x", schema=[4, 4], unbatched=True),
+        "out": OutputNode(name="out"),
+    }
+    network = Network(name="unbatched", nodes=nodes)
+    network.link("x", "out")
+    save_network(network, parts_dir=tmp_path)
+    reloaded = load_network(network.object_id, parts_dir=tmp_path)
+    assert reloaded.nodes["x"].unbatched is True
 
 
 def test_reloaded_node_forward_matches_original(tmp_path) -> None:
@@ -100,6 +129,36 @@ def test_checkpoint_round_trip_preserves_network_sharing(tmp_path) -> None:
     assert loaded.networks["main"](features=torch.randn(2, 3))["output"].shape == (2, 4)
 
 
+def test_network_metadata_round_trips(tmp_path) -> None:
+    nodes = {"x": InputNode(name="x", schema=[2]), "out": OutputNode(name="out")}
+    network = Network(name="meta", nodes=nodes)
+    network.link("x", "out")
+    save_network(network, parts_dir=tmp_path, metadata={"epoch": 7})
+    reloaded = load_network(network.object_id, parts_dir=tmp_path)
+    assert reloaded.metadata == {"epoch": 7}
+
+
+def test_checkpoint_load_returns_name_phase_metadata(tmp_path) -> None:
+    from baukasten_core.persistence import LoadedCheckpoint
+
+    nodes = {"x": InputNode(name="x", schema=[2]), "out": OutputNode(name="out")}
+    network = Network(name="ckpt", nodes=nodes)
+    network.link("x", "out")
+    checkpoint_id = save_checkpoint(
+        name="bundle",
+        networks={"main": network},
+        parts_dir=tmp_path,
+        phase="in_progress",
+        metadata={"step": 42},
+    )
+    loaded = load_checkpoint(checkpoint_id, parts_dir=tmp_path)
+    assert isinstance(loaded, LoadedCheckpoint)
+    assert loaded.name == "bundle"
+    assert loaded.phase == "in_progress"
+    assert loaded.metadata == {"step": 42}
+    assert set(loaded.networks) == {"main"}
+
+
 def test_checkpoint_preserves_cross_network_shared_node(tmp_path) -> None:
     shared = FullyConnectedNode(name="shared", in_features=3, out_features=3)
     common = {
@@ -150,6 +209,20 @@ def test_state_id_is_deterministic_and_weight_sensitive() -> None:
     assert node.state_id != first_id  # weight change alters identity
 
 
+def test_state_digest_supports_bfloat16_and_sparse() -> None:
+    bf16 = {"w": torch.randn(3, 4).to(torch.bfloat16)}
+    sparse = {"w": torch.randn(3, 4).to_sparse()}
+    assert _state_dict_digest(bf16) is not None
+    assert _state_dict_digest(sparse) is not None
+    # Deterministic and identity-sensitive.
+    assert _state_dict_digest(bf16) == _state_dict_digest(
+        {"w": bf16["w"].clone()}
+    )
+    assert _state_dict_digest({"w": torch.zeros(2)}) != _state_dict_digest(
+        {"w": torch.ones(2)}
+    )
+
+
 def _tied_lm_network() -> Network:
     from baukasten_core.node_types import (
         EmbeddingNode,
@@ -195,6 +268,63 @@ def test_tied_embedding_identity_survives_train_save_reload(tmp_path) -> None:
     assert torch.equal(head.embedding_node.model.weight, embed.model.weight)
     out = loaded(input_ids=torch.randint(0, 20, (2, 5)))["logits"]
     assert out.shape == (2, 5, 20)
+
+
+def test_preprocessing_node_round_trips_steps(tmp_path) -> None:
+    node = PreprocessingNode(name="prep", steps=[_double_tensor])
+    save_node(node, parts_dir=tmp_path)
+    loaded = load_node(node.object_id, parts_dir=tmp_path)
+    x = torch.ones(3)
+    assert torch.equal(loaded(x)[0], x * 2.0)
+
+
+def test_preprocessing_node_rejects_unregistered_step(tmp_path) -> None:
+    node = PreprocessingNode(name="prep", steps=[lambda t: t + 1])
+    with pytest.raises(ValueError, match="unregistered callable"):
+        save_node(node, parts_dir=tmp_path)
+
+
+def test_tied_head_standalone_round_trips_embedding(tmp_path) -> None:
+    embedding = EmbeddingNode(name="embed", vocab_size=16, d_model=8)
+    head = TiedTokenProjectionNode(name="head", embedding_node=embedding, d_model=8)
+    save_node(head, parts_dir=tmp_path)
+    loaded = load_node(head.object_id, parts_dir=tmp_path)
+    assert isinstance(loaded.embedding_node, EmbeddingNode)
+    x = torch.randn(2, 4, 8)
+    assert torch.allclose(loaded(x)[0], head(x)[0], atol=1e-6)
+
+
+def test_tied_head_shares_embedding_in_network(tmp_path) -> None:
+    network = build_default_lm(ModelFactorySpec())
+    save_network(network, parts_dir=tmp_path)
+    loaded = load_network(network.object_id, parts_dir=tmp_path)
+    embed = loaded.nodes["text_embed"]
+    head = loaded.nodes["lm_head"]
+    assert head.embedding_node is embed
+
+
+def test_disconnected_node_persists(tmp_path) -> None:
+    network = Network(
+        name="with_orphan",
+        nodes={
+            "x": InputNode(name="x", schema=[4]),
+            "fc": FullyConnectedNode(name="fc", in_features=4, out_features=2),
+            "out": OutputNode(name="out"),
+            "orphan": FullyConnectedNode(name="orphan", in_features=4, out_features=4),
+        },
+    )
+    network.link("x", "fc")
+    network.link("fc", "out")
+    with torch.no_grad():
+        next(network.nodes["orphan"].model.parameters()).fill_(1.5)
+
+    save_network(network, parts_dir=tmp_path)
+    loaded = load_network(network.object_id, parts_dir=tmp_path)
+    assert "orphan" in loaded.nodes
+    assert torch.allclose(
+        next(loaded.nodes["orphan"].model.parameters()),
+        next(network.nodes["orphan"].model.parameters()),
+    )
 
 
 def test_old_checkpoint_states_pinned_against_pruning(tmp_path) -> None:

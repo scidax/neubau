@@ -10,12 +10,15 @@ from baukasten_core.factories import (
     ModelFactorySpec,
     build_default_image_classifier,
     build_default_lm,
+    build_default_multi_token_lm,
     build_default_networks,
     build_default_rl_policy,
 )
 from baukasten_core.factories.specs import spec_fingerprint
 from baukasten_core.persistence.networks import load_network, save_network
 from baukasten_core.utils import make_causal_mask
+
+from helpers import pad_mask
 
 
 @dataclass(frozen=True)
@@ -50,12 +53,39 @@ def test_default_factories_build_tiny_networks() -> None:
     assert policy(states=torch.randn(2, spec.rl_obs_dim))["log_probs"].shape == (2, spec.rl_num_actions)
 
 
+def test_mtp_offset_count_matches_head_offsets() -> None:
+    spec = ModelFactorySpec(mtp_head_offsets=(1, 2, 3))
+    network = build_default_multi_token_lm(spec)
+    out = network(
+        input_ids=torch.randint(0, spec.vocab_size, (2, spec.max_seq_len)),
+        pad_mask=pad_mask(2, spec.max_seq_len),
+        causal_mask=make_causal_mask(spec.max_seq_len),
+    )
+    assert "multi_token_logits_2" in out
+    assert "multi_token_logits_3" not in out
+
+
 def test_default_factories_share_nodes_through_factory_state() -> None:
     state = FactoryState()
     spec = ModelFactorySpec()
     lm = build_default_lm(spec, state)
     second = build_default_lm(spec, state)
     assert lm.nodes["text_embed"] is second.nodes["text_embed"]
+
+
+def test_factory_state_rejects_spec_mismatch() -> None:
+    state = FactoryState()
+    build_default_lm(ModelFactorySpec(d_model=8), state)
+    with pytest.raises(ValueError, match="different spec"):
+        build_default_lm(ModelFactorySpec(d_model=16), state)
+
+
+def test_factory_state_allows_matching_spec() -> None:
+    state = FactoryState()
+    spec = ModelFactorySpec(d_model=8)
+    first = build_default_lm(spec, state)
+    second = build_default_lm(spec, state)
+    assert first.nodes["text_embed"] is second.nodes["text_embed"]
 
 
 def test_factory_state_cache_keys_use_deterministic_spec_fingerprint() -> None:

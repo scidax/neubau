@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import pytest
 import torch
 
 from baukasten_core import Network
@@ -18,6 +19,7 @@ from baukasten_core.factories import (
 )
 from baukasten_core.node_types import (
     CrossAttentionNode,
+    DecoderLayer,
     EmbeddingNode,
     FullyConnectedNode,
     InputNode,
@@ -85,6 +87,49 @@ def test_multi_head_attention_variants_forward() -> None:
     cross = CrossAttentionNode(name="cross", d_model=d_model, num_heads=2)
     memory = torch.randn(batch, seq + 1, d_model)
     assert cross(query, memory, pad_mask(batch, seq + 1))[0].shape == (batch, seq, d_model)
+
+
+def test_decoder_rejects_wrong_memory_schema() -> None:
+    decoder = DecoderLayer(name="dec", d_model=8, num_heads=2, d_ff=16)
+    good = [[4, 8], [4], [4, 8], [4], [4, 4]]
+    assert decoder.configure_from_schemas(good) == [[4, 8]]
+    bad_memory = [[4, 8], [4], [4, 16], [4], [4, 4]]
+    with pytest.raises(ValueError, match="expected memory schema"):
+        decoder.configure_from_schemas(bad_memory)
+
+
+def test_decoder_attention_dropout_passed_to_mha() -> None:
+    decoder = DecoderLayer(
+        name="dec", d_model=8, num_heads=2, d_ff=16, attention_dropout_p=0.3
+    )
+    assert decoder.self_attn.dropout == pytest.approx(0.3)
+    assert decoder.cross_attn.dropout == pytest.approx(0.3)
+
+
+def test_mtp_head_shifts_tokens_by_offset() -> None:
+    from baukasten_core.node_types.transformer_heads import MultiTokenPredictionHeadNode
+
+    embedding = EmbeddingNode(name="emb", vocab_size=6, d_model=8, padding_idx=0)
+    # Use a linear adapter so the head is a deterministic function of shifted input.
+    head_off1 = MultiTokenPredictionHeadNode(
+        name="h1", embedding_node=embedding, d_model=8,
+        adapter_hidden_dim=8, adapter_type="linear", offset=1,
+    )
+    head_off2 = MultiTokenPredictionHeadNode(
+        name="h2", embedding_node=embedding, d_model=8,
+        adapter_hidden_dim=8, adapter_type="linear", offset=2,
+    )
+    # Share adapter weights so only the offset shift differs.
+    head_off2.model.load_state_dict(head_off1.model.state_dict())
+    hidden = torch.randn(1, 5, 8)
+    logits1 = head_off1(hidden)[0]
+    logits2 = head_off2(hidden)[0]
+    assert logits2.shape == (1, 5, 6)
+    # offset=2 rolls hidden left by 1: position t of head2 == position t+1 of head1.
+    assert torch.allclose(logits2[:, :4], logits1[:, 1:5], atol=1e-5)
+    # Trailing position reads zeroed hidden state (no valid target position).
+    zero_logits = head_off2(torch.zeros(1, 1, 8))[0][:, 0]
+    assert torch.allclose(logits2[:, 4], zero_logits, atol=1e-5)
 
 
 def test_moe_layer_node_forward() -> None:

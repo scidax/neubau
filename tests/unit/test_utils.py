@@ -4,7 +4,9 @@ import pytest
 import torch
 
 from baukasten_core import Network
+from baukasten_core.builders import build_sparse_top2_moe_ffn_node
 from baukasten_core.node_types import (
+    FFNExpertNode,
     FullyConnectedNode,
     InputNode,
     Node,
@@ -103,6 +105,72 @@ def test_duplicate_network_object_ids_reuses_cache_for_shared_nodes() -> None:
     duplicate_network_object_ids(network)
     for key, node in network.nodes.items():
         assert node.object_id != old_ids[key]
+
+
+def test_duplicate_recurses_into_child_nodes() -> None:
+    moe = build_sparse_top2_moe_ffn_node(name="moe", d_model=8, d_ff=16, num_experts=2)
+    network = Network(
+        name="net",
+        nodes={
+            "x": InputNode(name="x", schema=[5, 8]),
+            "moe": moe,
+            "out": OutputNode(name="out"),
+        },
+    )
+    network.link("x", "moe")
+    network.link("moe", "out")
+
+    original_child_ids = {expert.object_id for expert in moe.expert_nodes}
+    original_child_ids.add(moe.gating_node.object_id)
+
+    duplicate_network_object_ids(network)
+
+    new_child_ids = {expert.object_id for expert in moe.expert_nodes}
+    new_child_ids.add(moe.gating_node.object_id)
+    # Every child received a fresh object id and cleared its saved-state marker.
+    assert original_child_ids.isdisjoint(new_child_ids)
+    for expert in moe.expert_nodes:
+        assert expert.last_saved_state_id is None
+
+
+def test_duplicate_preserves_shared_child_identity() -> None:
+    shared_expert = FFNExpertNode(name="shared", d_model=8, d_ff=16)
+    moe_a = build_sparse_top2_moe_ffn_node(name="moe_a", d_model=8, d_ff=16, num_experts=2)
+    moe_b = build_sparse_top2_moe_ffn_node(name="moe_b", d_model=8, d_ff=16, num_experts=2)
+    moe_a.expert_nodes[0] = shared_expert
+    moe_b.expert_nodes[0] = shared_expert
+    moe_a.rebuild_model()
+    moe_b.rebuild_model()
+
+    network = Network(
+        name="net",
+        nodes={
+            "x": InputNode(name="x", schema=[5, 8]),
+            "moe_a": moe_a,
+            "moe_b": moe_b,
+            "out": OutputNode(name="out"),
+        },
+    )
+    duplicate_network_object_ids(network)
+    assert moe_a.expert_nodes[0] is moe_b.expert_nodes[0]
+    assert moe_a.expert_nodes[0].object_id == moe_b.expert_nodes[0].object_id
+
+
+def test_shared_child_single_parameter_source() -> None:
+    shared_expert = FFNExpertNode(name="shared", d_model=8, d_ff=16)
+    moe_a = build_sparse_top2_moe_ffn_node(name="moe_a", d_model=8, d_ff=16, num_experts=2)
+    moe_b = build_sparse_top2_moe_ffn_node(name="moe_b", d_model=8, d_ff=16, num_experts=2)
+    moe_a.expert_nodes[0] = shared_expert
+    moe_b.expert_nodes[0] = shared_expert
+    moe_a.rebuild_model()
+    moe_b.rebuild_model()
+
+    sources = collect_parameter_sources([moe_a, moe_b])
+    shared_sources = [s for s in sources if s.node is shared_expert]
+    assert len(shared_sources) == 1
+    # No duplicate Parameter across the assembled per-node optimizer groups.
+    all_param_ids = [id(p) for s in sources for p in s.params]
+    assert len(all_param_ids) == len(set(all_param_ids))
 
 
 def test_walk_child_nodes_is_cycle_safe_and_deduplicates_identity() -> None:

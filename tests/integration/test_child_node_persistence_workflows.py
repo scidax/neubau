@@ -12,7 +12,13 @@ from baukasten_core.node_types import (
     OutputNode,
     SparseTopKEncoderPopulationLayerNode,
 )
-from baukasten_core.persistence import load_network, save_checkpoint, save_network
+from baukasten_core.persistence import (
+    load_network,
+    load_node,
+    save_checkpoint,
+    save_network,
+    save_node,
+)
 from baukasten_core.persistence.backend import read_current_state_id
 from baukasten_core.persistence.checkpoints import (
     checkpoint_part_dir,
@@ -131,6 +137,28 @@ def test_child_node_shared_across_networks_after_load(tmp_path) -> None:
     expert_a = loaded.networks["a"].nodes["moe"].expert_nodes[0]
     expert_b = loaded.networks["b"].nodes["moe_b"].expert_nodes[0]
     assert expert_a is expert_b
+
+
+def test_moe_expert_swap_rebuilds_model_weights(tmp_path) -> None:
+    moe_a = build_sparse_top2_moe_ffn_node(name="moe_a", d_model=8, d_ff=16, num_experts=2)
+    moe_b = build_sparse_top2_moe_ffn_node(name="moe_b", d_model=8, d_ff=16, num_experts=2)
+    shared_expert = moe_a.expert_nodes[0]
+    # Give the shared expert a recognizable weight signature.
+    with torch.no_grad():
+        next(shared_expert.model.parameters()).fill_(3.14)
+    moe_b.expert_nodes[0] = shared_expert
+    moe_b.rebuild_model()
+
+    # Parent stores no own weights; the swapped expert is a child, not parent-owned.
+    spec = build_node_spec(moe_b)
+    assert spec["weights"]["num_params"] == 0
+
+    save_node(moe_b, parts_dir=tmp_path)
+    loaded = load_node(moe_b.object_id, parts_dir=tmp_path)
+    assert torch.allclose(
+        next(loaded.expert_nodes[0].model.parameters()),
+        next(shared_expert.model.parameters()),
+    )
 
 
 def test_node_state_history_pruned_to_keep_default(tmp_path) -> None:

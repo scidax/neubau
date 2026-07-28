@@ -3,9 +3,10 @@ from __future__ import annotations
 import torch
 
 from baukasten_core import Network
+from baukasten_core.builders import build_causal_encoder_nodes
 from baukasten_core.node_types import FullyConnectedNode, InputNode, OutputNode
 
-from helpers import dense_network
+from helpers import causal_mask, dense_network, pad_mask
 
 
 def test_minimal_dense_graph_forward() -> None:
@@ -54,3 +55,33 @@ def test_external_pytorch_optimizer_can_train_network() -> None:
 
     after = list(network.parameters())
     assert any(not torch.equal(left, right) for left, right in zip(before, after, strict=True))
+
+
+def test_forward_keeps_module_registration_stable() -> None:
+    body = build_causal_encoder_nodes(
+        d_model=8, num_heads=2, d_ff=16, num_encoder_layers=1, prefix=""
+    )
+    nodes = {
+        "x": InputNode(name="x", schema=[5, 8]),
+        "pad_mask": InputNode(name="pad_mask", schema=[5]),
+        "causal_mask": InputNode(name="causal_mask", schema=[5, 5], unbatched=True),
+        **body,
+        "output": OutputNode(name="output"),
+    }
+    network = Network(name="stable", nodes=nodes)
+    network.link("x", "encoder_0", input_index=0)
+    network.link("pad_mask", "encoder_0", input_index=1)
+    network.link("causal_mask", "encoder_0", input_index=2)
+    network.link("encoder_0", "encoder_ln")
+    network.link("encoder_ln", "output")
+
+    kwargs = dict(
+        x=torch.randn(2, 5, 8),
+        pad_mask=pad_mask(2, 5),
+        causal_mask=causal_mask(5),
+    )
+    network(**kwargs)
+    modules_before = network._node_modules
+    network(**kwargs)
+    assert network._node_modules is modules_before
+    assert network._structure_dirty is False

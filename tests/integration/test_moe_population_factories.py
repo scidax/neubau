@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import torch
 
+from baukasten_core.builders import build_sparse_top2_moe_ffn_node
 from baukasten_core.factories import (
     FactoryState,
     MoeFactorySpec,
@@ -17,7 +18,7 @@ from baukasten_core.node_types import (
 from baukasten_core.factories.moe import build_moe_text_inputs
 from baukasten_core.factories.population import build_population_text_inputs
 from baukasten_core.persistence.networks import load_network, save_network
-from baukasten_core.utils import make_causal_mask
+from baukasten_core.utils import make_causal_mask, resolve_router_dtype
 
 
 def _round_trip_cases(spec_base, networks: dict) -> list[tuple[str, dict, str]]:
@@ -185,6 +186,88 @@ def test_moe_networks_share_body_and_own_experts() -> None:
         if getattr(node, "ffn_node", None)
     }
     assert {id(node) for node in shared_core} <= (lm_ffn_ids & cls_ffn_ids)
+
+
+def test_sparse_top2_moe_dispatches_sparsely() -> None:
+    moe = build_sparse_top2_moe_ffn_node(name="moe", d_model=8, d_ff=16, num_experts=4)
+    moe.configure_from_schema([5, 8])
+
+    call_counts: dict[int, int] = {}
+    for index, expert in enumerate(moe.expert_nodes):
+        original = expert.model.forward
+
+        def make_spy(idx: int, fn):
+            def spy(x):
+                call_counts[idx] = x.shape[0]
+                return fn(x)
+
+            return spy
+
+        expert.model.forward = make_spy(index, original)
+
+    x = torch.randn(5, 8)
+    out = moe(x)[0]
+    assert out.shape == (5, 8)
+    # k=2 per token, 5 tokens -> 10 dispatch slots across 4 experts. No expert
+    # can receive all 5 tokens under sparse routing (dense would give every
+    # expert all 5).
+    assert all(count < 5 for count in call_counts.values())
+    assert sum(call_counts.values()) <= 10
+
+
+def test_sparse_top2_moe_jitter_only_in_training() -> None:
+    moe = build_sparse_top2_moe_ffn_node(
+        name="moe", d_model=8, d_ff=16, num_experts=2, input_jitter_eps=0.5
+    )
+    moe.configure_from_schema([3, 8])
+    moe.model.eval()
+    x = torch.randn(3, 8)
+    torch.manual_seed(0)
+    out_a = moe(x)[0]
+    torch.manual_seed(1)
+    out_b = moe(x)[0]
+    # Eval mode -> deterministic, jitter disabled despite different seeds.
+    assert torch.allclose(out_a, out_b)
+
+
+def test_sparse_top2_moe_capacity_drops_tokens() -> None:
+    moe = build_sparse_top2_moe_ffn_node(
+        name="moe", d_model=4, d_ff=8, num_experts=2, capacity_factor=0.5
+    )
+    moe.configure_from_schema([8, 4])
+    # Force all tokens toward expert 0 via router bias.
+    with torch.no_grad():
+        moe.gating_node.model.weight.zero_()
+        moe.gating_node.model.bias.copy_(torch.tensor([10.0, 0.0]))
+
+    seen: dict[int, int] = {}
+    original = moe.expert_nodes[0].model.forward
+
+    def spy(x):
+        seen[0] = x.shape[0]
+        return original(x)
+
+    moe.expert_nodes[0].model.forward = spy
+    moe(torch.randn(8, 4))
+    # capacity = floor(0.5 * 8 * 2 / 2) + 1 = 5 < 8 selected tokens.
+    assert seen[0] <= 5
+
+
+def test_resolve_router_dtype() -> None:
+    assert resolve_router_dtype("fp32") == torch.float32
+    assert resolve_router_dtype("fp64") == torch.float64
+    assert resolve_router_dtype(None) is None
+
+
+def test_gating_node_router_dtype_affects_precision() -> None:
+    moe = build_sparse_top2_moe_ffn_node(
+        name="moe", d_model=8, d_ff=16, num_experts=2, router_dtype="fp64"
+    )
+    moe.configure_from_schema([3, 8])
+    probs = moe.gating_node(torch.randn(3, 8))[0]
+    # Probabilities cast back to input dtype but computed in fp64 internally.
+    assert probs.dtype == torch.float32
+    assert torch.allclose(probs.sum(dim=-1), torch.ones(3), atol=1e-6)
 
 
 def test_population_networks_share_expert_pool() -> None:
