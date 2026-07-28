@@ -262,13 +262,19 @@ def _state_sort_key(state_dir: Path, *, manifest_name: str) -> tuple[str, str]:
 
 
 def prune_object_state_history(
-    root: Path, *, manifest_name: str, keep_n_previous_states: int
+    root: Path,
+    *,
+    manifest_name: str,
+    keep_n_previous_states: int,
+    protected_state_ids: dict[str, set[str]] | None = None,
 ) -> None:
     """Prune each object's state history to the current state plus N backups.
 
     Applies uniformly to node, network, and checkpoint state directories, which
     share the `<root>/<object_id>/states/<state_id>/` + `current.json` layout.
-    The current state is always retained.
+    The current state is always retained. States listed in `protected_state_ids`
+    (keyed by object id) are retained regardless of recency so that states pinned
+    by retained checkpoints are never removed.
     """
 
     if int(keep_n_previous_states) < 0:
@@ -276,13 +282,15 @@ def prune_object_state_history(
     if not root.exists():
         return
 
+    protected = protected_state_ids or {}
     max_states = int(keep_n_previous_states) + 1
     for object_dir in root.iterdir():
         states_dir = object_dir / "states"
         if not object_dir.is_dir() or not states_dir.exists():
             continue
+        object_protected = protected.get(object_dir.name, set())
         state_dirs = [state_dir for state_dir in states_dir.iterdir() if state_dir.is_dir()]
-        if len(state_dirs) <= max_states:
+        if len(state_dirs) <= max_states and not object_protected:
             continue
 
         current_state_id: str | None = None
@@ -297,7 +305,7 @@ def prune_object_state_history(
         ordered = sorted(state_dirs, key=lambda item: _state_sort_key(item, manifest_name=manifest_name))
         keep = set(ordered[-max_states:])
         for state_dir in ordered:
-            if state_dir.name == current_state_id:
+            if state_dir.name == current_state_id or state_dir.name in object_protected:
                 keep.add(state_dir)
         for state_dir in ordered:
             if state_dir not in keep:
@@ -369,8 +377,17 @@ def save_node(
         DEFAULT_BACKEND.write_state_dict(path=state_dir / "weights.pt", state_dict=weight_state)
     _write_current_pointer(node_part_dir(parts_dir, object_id), object_id=object_id, state_id=state_id)
     node.last_saved_state_id = state_id
+    from baukasten_core.persistence.gc import reachable_state_refs
+
+    _, protected_nodes = reachable_state_refs(parts_dir)
+    protected_by_object: dict[str, set[str]] = {}
+    for object_id_ref, state_id_ref in protected_nodes:
+        protected_by_object.setdefault(object_id_ref, set()).add(state_id_ref)
     prune_object_state_history(
-        nodes_dir(parts_dir), manifest_name="node.json", keep_n_previous_states=keep_n_previous_states
+        nodes_dir(parts_dir),
+        manifest_name="node.json",
+        keep_n_previous_states=keep_n_previous_states,
+        protected_state_ids=protected_by_object,
     )
     return state_id
 

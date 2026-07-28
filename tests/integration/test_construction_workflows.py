@@ -244,3 +244,61 @@ def test_network_lock_collapses_subgraph_in_place() -> None:
     assert set(network.nodes) == {"x", "block", "out"}
     network.eval()
     assert torch.allclose(network(x=x)["out"], expected, atol=1e-6)
+
+
+def test_encoder_layer_clone_keeps_module_aliasing() -> None:
+    from baukasten_core.node_types import EncoderLayer
+
+    layer = EncoderLayer(name="enc", d_model=8, num_heads=2, d_ff=16)
+    clone = layer.clone()
+
+    # Aggregate model submodules must be the same objects as the layer attrs.
+    assert clone.self_attn is clone.model["self_attn"]
+    assert clone.norm1 is clone.model["norm1"]
+    assert clone.ffn is clone.model["ffn"]
+
+    # Clone parameters are independent copies of the original.
+    assert clone.object_id != layer.object_id
+    with torch.no_grad():
+        for parameter in clone.model.parameters():
+            parameter.add_(1.0)
+    original_norm1 = layer.model["norm1"].weight.detach().clone()
+    assert not torch.equal(clone.model["norm1"].weight.detach(), original_norm1)
+    assert torch.equal(layer.norm1.weight.detach(), original_norm1)
+
+    # Forward uses the same (cloned) parameters the optimizer/persistence sees.
+    clone.model.eval()
+    x = torch.randn(2, 5, 8)
+    out = clone(x)[0]
+    assert out.shape == (2, 5, 8)
+
+
+def test_encoder_layer_clone_shares_ffn_child() -> None:
+    from baukasten_core.builders import build_sparse_top2_moe_ffn_node
+    from baukasten_core.node_types import EncoderLayer
+
+    ffn_node = build_sparse_top2_moe_ffn_node(name="moe", d_model=8, d_ff=16, num_experts=2)
+    layer = EncoderLayer(name="enc", d_model=8, num_heads=2, d_ff=16, ffn_node=ffn_node)
+    clone = layer.clone()
+    assert clone.ffn_node is ffn_node
+
+
+def test_locked_encoder_layer_forward_matches_after_update() -> None:
+    from baukasten_core.node_types import EncoderLayer
+
+    nodes = {
+        "x": InputNode(name="x", schema=[5, 8]),
+        "enc": EncoderLayer(name="enc", d_model=8, num_heads=2, d_ff=16),
+        "out": OutputNode(name="out"),
+    }
+    network = Network(name="enc_lock", nodes=nodes)
+    network.link("x", "enc")
+    network.link("enc", "out")
+    x = torch.randn(3, 5, 8)
+    network.eval()
+    expected = network(x=x)["out"]
+
+    composite = network.lock("block", ["enc"])
+    assert composite.type == "composite_node"
+    network.eval()
+    assert torch.allclose(network(x=x)["out"], expected, atol=1e-5)

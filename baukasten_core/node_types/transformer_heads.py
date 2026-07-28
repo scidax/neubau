@@ -44,6 +44,20 @@ class MultiTokenPredictionHeadNode(Node):
         )
         self.trainable = True
 
+    def clone_shared_attrs(self) -> list[str]:
+        """Keep the tied embedding node shared (by reference) when cloning."""
+
+        return ["embedding_node"]
+
+    def rebind_shared_nodes(self, nodes_by_object_id: dict[str, Node]) -> None:
+        """Adopt the network's canonical embedding instance if present."""
+
+        if self.embedding_node is None:
+            return
+        canonical = nodes_by_object_id.get(self.embedding_node.object_id)
+        if canonical is not None:
+            self.embedding_node = cast(EmbeddingNode, canonical)
+
     def set_embedding_node_ref(self, embedding_node_ref: dict[str, str]) -> None:
         """Attach the persisted embedding node reference."""
 

@@ -140,6 +140,11 @@ class EncoderLayer(Node):
             modules["ffn"] = self.ffn
         self.model = torch.nn.ModuleDict(modules)
 
+    def clone_shared_attrs(self) -> list[str]:
+        """Keep the attached FFN child shared (by reference) when cloning."""
+
+        return ["ffn_node"]
+
     def child_nodes(self) -> list[Node]:
         """Return the attached MoE FFN node as a persisted child, if any."""
 

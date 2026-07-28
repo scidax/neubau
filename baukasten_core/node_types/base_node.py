@@ -241,19 +241,58 @@ class Node:
                 )
         return [self.configure_from_schema(first)]
 
-    def clone(self) -> Node:
-        """Return a shallow copy with fresh persistence and graph state."""
+    def rebind_shared_nodes(self, nodes_by_object_id: dict[str, Node]) -> None:
+        """Rebind shared node dependencies to canonical instances after load.
 
-        cloned = copy.copy(self)
+        Subclasses holding references to shared nodes (e.g. a tied embedding)
+        override this to adopt the network's already-loaded instance, preserving
+        object identity and weight sharing. Default is a no-op.
+        """
+
+        return None
+
+    def clone_shared_attrs(self) -> list[str]:
+        """Return attribute names holding shared nodes excluded from deep copy.
+
+        Attributes named here (e.g. an attached FFN child or tied embedding) are
+        rebound by reference on the clone so weight sharing and node identity are
+        preserved rather than duplicated.
+        """
+
+        return []
+
+    def clone(self) -> Node:
+        """Return a deep copy with fresh persistence and graph state.
+
+        The whole node graph is deep-copied so internal module aliasing (for
+        example an aggregate ``ModuleDict`` that also exposes its submodules as
+        attributes) stays consistent between the clone's ``model`` and its
+        attributes. Shared nodes listed by ``clone_shared_attrs`` are rebound by
+        reference instead of duplicated.
+        """
+
+        # Detach shared nodes so deepcopy does not duplicate them.
+        shared_names = self.clone_shared_attrs()
+        detached: dict[str, Any] = {}
+        for attr_name in shared_names:
+            if hasattr(self, attr_name):
+                detached[attr_name] = getattr(self, attr_name)
+                setattr(self, attr_name, None)
+        try:
+            cloned = copy.deepcopy(self)
+        finally:
+            # Restore originals on self and rebind by reference on the clone.
+            for attr_name, value in detached.items():
+                setattr(self, attr_name, value)
+                setattr(cloned, attr_name, value)
+
+        # Reset identity and graph state on the clone.
         cloned.object_id = uuid.uuid4().hex
         cloned.last_saved_state_id = None
         cloned.used_in_networks = set()
         cloned.configured_schema = None
         cloned.input_schemas = None
         cloned.output_schemas = None
-        cloned.metadata = copy.deepcopy(self.metadata)
-        if self.model is not None:
-            cloned.model = copy.deepcopy(self.model)
         return cloned
 
     def architecture(self) -> dict[str, Any]:

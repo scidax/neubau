@@ -131,6 +131,11 @@ def save_checkpoint(
         manifest_name="checkpoint.json",
         keep_n_previous_states=keep_n_previous_states,
     )
+    # Reachability-aware sweep: drop network/node states no retained checkpoint
+    # references so pruning stays consistent across stores.
+    from baukasten_core.persistence.gc import collect_unreachable_states
+
+    collect_unreachable_states(parts_dir)
     return object_id
 
 

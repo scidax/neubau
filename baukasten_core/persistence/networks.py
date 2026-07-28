@@ -168,10 +168,17 @@ def save_network(
         DEFAULT_BACKEND.write_manifest(path=state_dir / "network.json", payload=spec)
     _write_current_pointer(network_part_dir(parts_dir, object_id), object_id=object_id, state_id=state_id)
     network.last_saved_state_id = state_id
+    from baukasten_core.persistence.gc import reachable_state_refs
+
+    protected_networks, _ = reachable_state_refs(parts_dir)
+    protected_by_object: dict[str, set[str]] = {}
+    for object_id_ref, state_id_ref in protected_networks:
+        protected_by_object.setdefault(object_id_ref, set()).add(state_id_ref)
     prune_object_state_history(
         networks_dir(parts_dir),
         manifest_name="network.json",
         keep_n_previous_states=keep_n_previous_states,
+        protected_state_ids=protected_by_object,
     )
     return state_id
 
@@ -207,6 +214,11 @@ def load_network(
 
     network = Network(name=str(spec["name"]), nodes=nodes)
     network.object_id = str(spec["object_id"])
+    # Reconcile shared-node identity: rebind dependencies (e.g. tied embeddings)
+    # to the network's canonical instances so save/train/reload keeps sharing.
+    nodes_by_object_id = {node.object_id: node for node in nodes.values()}
+    for node in nodes.values():
+        node.rebind_shared_nodes(nodes_by_object_id)
     network.connections = {}
     edges = spec.get("edges")
     if not isinstance(edges, list):

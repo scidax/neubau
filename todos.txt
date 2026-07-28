@@ -1,122 +1,54 @@
 - Find new name for baukasten_core
 - Check child_nodes issue: Are child nodes supposed to be registered as nodes of the network or not? Is it implemented correctly at the moment?
 - Review the repository, address any issues that come up:
-    Each letter group should be one focused PR. C and D can proceed in parallel after B.
 
-    A. Graph Integrity
+    **Critical Findings**
+    - `baukasten_core/network.py:285-288`, `node_types/base_node.py:244-257`, `node_types/transformer_blocks.py:218-228`: `Network.lock()` clones only `model`; shallow-copied attributes such as `self_attn`, norms, and `ffn` still reference original modules. Forward uses original parameters while optimizer/persistence sees clones. `lock()` breaks training correctness.
+    - `persistence/nodes.py:264-304`, `persistence/networks.py:83-103`, `persistence/checkpoints.py:95-107`: independent pruning deletes node/network states still referenced by current networks or checkpoints. Retained checkpoints eventually become unloadable. Retention needs reachability-aware garbage collection.
+    - `node_types/embeddings.py:181-185`, `node_types/transformer_heads.py:57-61`, `persistence/nodes.py:404-437`: loaded tied heads retain old embedding state references. Load, train, save, reload can produce separate embedding objects and stale projection weights, violating identity-based sharing.
 
-    A1. Add explicit graph compile/finalize state. Graph edits invalidate compiled state; forward and persistence require successful compilation.
+    **High Findings**
+    - `network.py:224-233`, `network.py:392-467`: `link()` commits edge before validation. Cycle, port, or schema failure leaves rejected edge in graph. Schema errors are additionally swallowed through `strict=False`; no public compile/finalize validation exists.
+    - `node_types/moe.py:161-177`, `persistence/nodes.py:73-98`, `tests/integration/test_child_node_persistence_workflows.py:112-134`: replacing public `expert_nodes` entries does not rebuild aggregate `model`. Persistence can classify stale expert tensors as parent-owned and overwrite shared child weights during loading.
+    - `node_types/preprocessing.py:12-32`, `node_types/base_node.py:159-173`: `PreprocessingNode` saves successfully but persists no steps. Reloaded node silently becomes identity operation.
+    - `node_types/embeddings.py:153-212`, `node_types/transformer_heads.py:15-100`, `persistence/nodes.py:333-350`: tied embeddings are dependencies but neither graph nodes nor children. Standalone head save can reference nonexistent embedding state; optimizer/device movement can omit embedding entirely.
+    - `network.py:159-187`, `network.py:392-417`, `persistence/networks.py:83-103`: disconnected nodes are registered as parameters but excluded from execution and persistence. Round-trip silently removes them.
+    - `factories/default.py:40-68`, `factories/moe.py:58-65`, `factories/population.py:62-69`: `FactoryState` cache keys omit specification dimensions. Reusing state with different `d_model`, vocabulary, or layer counts returns stale/incompatible nodes.
+    - `node_types/moe.py:232-296`: `capacity_factor` is unused, every expert executes for every token, and input jitter runs during evaluation. `router_dtype` is persisted but ignored at `moe.py:136-144` and `population.py:202-210`. Public “Sparse Top-2” contract remains functionally ambiguous.
+    - `persistence/nodes.py:53-70`: state hashing converts tensors through NumPy. Valid PyTorch states such as `bfloat16`, sparse, quantized, and some float8 tensors cannot be saved.
+    - `utils.py:256-281`: object-ID duplication only recurses into composite networks, not ordinary child nodes or tied dependencies. Duplicated hierarchical networks can still overwrite original persisted children.
+    - `utils.py:120-164`: shared child reached through two parents produces duplicate `ParameterSource` entries because dedup key includes parent identity. Per-node optimizer groups can contain duplicate parameters.
 
-    A2. Make link(), unlink(), and lock() transactional. Validate candidate graph before committing mutations.
-    
-    A3. During compilation validate cycles, ports, boundary-node direction, unique input/output names, reachability, schemas, and output-port arity.
+    **Medium Findings**
+    - `node_types/io.py:61-72`: expected dimension `1` acts as undocumented wildcard. Exact length-one dimensions cannot be expressed; docs describe schemas as concrete.
+    - `builders/language_inputs.py:50-55`: causal mask schema is `[T]`, while runtime requires unbatched `(T,T)`. It passes only because `InputNode` treats first mask dimension as batch.
+    - `node_types/transformer_blocks.py:205-216`, `:342-353`: encoder/decoder schema configuration ignores mask and memory schemas, moving failures from graph construction into PyTorch runtime.
+    - `node_types/transformer_blocks.py:275-292`: `DecoderLayer.attention_dropout_p` is persisted but never passed to either attention module.
+    - `factories/specs.py:23-24`, `factories/default.py:122`, `factories/moe.py:477`, `factories/population.py:343`: default MTP uses prediction count; MoE/population use offsets. Same base spec produces different output counts, while offsets do not implement actual token shifting.
+    - `network.py:481-488`, `network.py:541-545`: duplicate input names alias one kwarg; duplicate output names silently overwrite results.
+    - `network.py:490-495`, `network.py:383-390`: every forward rebuilds module registration. Module-tree mutation conflicts with compilation, DDP, hooks, and claimed PyTorch-native tooling compatibility.
+    - `persistence/backend.py:30-33`: `weights_only=False` permits pickle execution when loading untrusted persisted state. README promotes component sharing but states no trust boundary.
+    - `persistence/nodes.py:129-138`, `persistence/networks.py:38-47`, `persistence/checkpoints.py:38-47`: unsanitized object IDs permit path traversal outside `parts_dir`.
+    - `persistence/networks.py:116-132`, `:188-228`: network metadata is written but discarded on load. Checkpoint phase/name/metadata are likewise discarded by `load_checkpoint()`.
 
-    A4. Define disconnected-node behavior. Recommended: allow during construction, reject during compile instead of optimizing nodes that never execute.
+    **Child Nodes**
+    `child_nodes` should not be inserted into `Network.nodes`. `Network.nodes` represents executable graph vertices; child nodes represent ownership hierarchy. Registering children as graph vertices would conflate execution, ports, visualization, and persistence.
+    Current recursive module registration in `network.py:159-187` is directionally correct. Missing piece: one cycle-safe ownership/dependency traversal used consistently by module registration, devices, parameter collection, freezing, cloning, object-ID duplication, visualization, and persistence. Non-owned references such as tied embeddings need separate dependency contract rather than pretending they are children.
 
-    A5. Stop rebuilding module registration during forward. Add rollback, invalid-schema, disconnected-node, duplicate-name, and boundary-edge tests.
+    **Architecture Adherence**
+    Implementation partially follows documented structure, but key invariants fail:
+    - Explicit DAG: undermined by non-transactional links and suppressed schema errors.
+    - PyTorch-native: undermined by `lock()`, forward-time module mutation, incomplete device traversal, and hidden tied parameters.
+    - Persistence by ownership: undermined by stale references, unsafe pruning, mutable child aggregates, and lossy nodes.
+    - Identity-based sharing: undermined by stale tied refs and incomplete ID duplication.
+    - Explicit factory specifications: undermined by ignored controls and specification-free caches.
 
-
-    B. Child Ownership And Dependencies
-
-    B1. Preserve separation:
-    - Network.nodes = executable graph vertices
-    - child_nodes() = owned hierarchy
-    - dependencies() = referenced but non-owned nodes, such as tied embeddings
-
-    B2. Implement one cycle-safe, identity-deduplicated traversal for owned children and dependencies.
-
-    B3. Use shared traversal for module registration, device validation, train/eval, freezing, parameter collection, snapshots, visualization, and object-ID duplication.
-
-    B4. Reject distinct objects sharing one object_id. Deduplicate ParameterSource entries by parameter identity rather than parent-child path.
-
-    B5. Add tests for shared children, child-only coordinators, ownership cycles, mixed devices, duplicate IDs, and per-node optimizer groups.
-
-
-    C. Composite And Lock Correctness
-
-    C1. Change lock() to move existing nodes into internal network instead of shallow-cloning them. Preserve parameter identity and existing optimizers.
-
-    C2. Separate cloning into explicit deep-clone functionality. Rebind execution attributes and assign fresh IDs recursively when cloning is requested.
-
-    C3. Make complete lock operation transactional, including boundary derivation and outer-graph rewiring.
-
-    C4. Test parameter identity, gradients, optimizer updates, train/eval propagation, persistence, and nested child nodes after lock().
-
-
-    D. Node Persistence Correctness
-
-    D1. Persist PreprocessingNode steps through registered callable IDs. Reject save when any step is not registered instead of silently dropping behavior.
-
-    D2. Persist dependency closure for tied embeddings. Always derive references from live dependency state; remove stale loaded-reference precedence.
-
-    D3. Compute node state IDs from complete live config, interfaces, dependencies, metadata, and tensor state. Replace NumPy hashing with dtype/layout-safe tensor hashing.
-
-    D4. Verify loaded manifest object_id/state_id and reconstructed content. Use safe tensor-only loading.
-
-    D5. Add standalone-head, load-train-save-reload, preprocessing, bfloat16, sparse/quantized-state, and corruption tests.
-
-
-    E. Persistence Lifecycle And Storage
-
-    E1. Centralize path construction, object-ID validation, canonical JSON, current pointers, and atomic writes in persistence backend.
-
-    E2. Replace independent pruning with reachability-aware garbage collection. Preserve every state referenced by retained networks and checkpoints.
-
-    E3. Validate retention values and checkpoint slots before writing anything.
-
-    E4. Introduce loaded checkpoint/network metadata objects so metadata, phase, name, state ID, and timestamps round-trip. Include phase in checkpoint state hash.
-
-    E5. Add retention-across-shared-networks, historical-checkpoint, path traversal, interrupted-write, slot-collision, metadata, and phase-history tests.
-
-
-    F. Schema And Runtime Contracts
-
-    F1. Replace undocumented dimension-1 wildcard. Recommended: use explicit None wildcard so integer 1 remains exact.
-
-    F2. Define batched versus unbatched InputNode inputs. Mark causal masks unbatched with schema [T, T] instead of relying on accidental batch stripping.
-
-    F3. Validate all encoder/decoder hidden-state, padding-mask, causal-mask, and memory schemas during compilation.
-
-    F4. Enforce runtime tuple/output-port arity and audit manual shape formulas, including MaxPool2d ceil mode.
-
-    F5. Update schema documentation and add exact-one, dynamic-size, malformed-mask, unbatched-mask, multi-output, and pooling tests.
-
-
-    G. Model Option Fidelity
-
-    G1. Apply DecoderLayer.attention_dropout_p to both attention modules. Persist DropoutNode/Dropout2dNode inplace state.
-
-    G2. Define SparseTop2MoELayerNode contract. Recommended: implement actual sparse expert dispatch and capacity_factor; otherwise rename it and remove unsupported capacity controls.
-
-    G3. Apply router_dtype consistently and restrict input jitter to training mode.
-
-    G4. Unify multi-token prediction configuration. Recommended: keep mtp_head_offsets, remove mtp_num_predictions, derive output count from offsets, and document target alignment as external training policy.
-
-    G5. Add non-default configuration, deterministic evaluation, sparse dispatch, capacity, router dtype, decoder dropout, and MTP parity tests.
-
-
-    H. Factory State And Builder Correctness
-
-    H1. Add early validation for every factory specification: dimensions, divisibility, counts, patch geometry, offsets, and routing limits.
-
-    H2. Make FactoryState cache keys include component signatures. Reuse only schema-compatible nodes while permitting one state to hold several configurations.
-
-    H3. Replace unmasked mean pooling where padding masks exist with mask-aware pooling and wire masks into classification/contrastive heads.
-
-    H4. Test state reuse across compatible and incompatible specs, shared identity, masked pooling, and all factory-family output parity.
-
-
-    I. Maintainability And Documentation
-
-    I1. Consolidate repeated persistence helpers during Plan E, not as separate abstractions afterward.
-
-    I2. Consolidate duplicated default/MoE/population factory assembly only after behavior is aligned by Plans G and H.
-
-    I3. Remove duplicated optimizer, checkpoint, and generic factory tests. Replace them with focused regressions from Plans A-H.
-
-    I4. Update README.md and architecture_docs.md with compilation lifecycle, ownership versus dependency rules, schema wildcard syntax, sparse-routing semantics, persistence trust boundary, and retention guarantees.
-
-    I5. Run full pytest, mypy, and lint suite after each plan; finish with one complete integration run covering build, train, save, load, retrain, resave, and checkpoint restoration.
+    **Duplication And Test Debt**
+    - Persistence hashing/current-pointer/path code is triplicated across `persistence/nodes.py`, `networks.py`, and `checkpoints.py`.
+    - Default/MoE/population factories repeat architecture assembly; MTP behavior has already diverged.
+    - Optimizer training tests duplicate `tests/integration/test_graph_workflows.py:43-56` and `test_optimizer_integration.py:14-26`.
+    - `test_checkpoint_round_trip_preserves_network_sharing` at `test_persistence_workflows.py:96-100` contains one network and tests no sharing.
+    - Missing regression coverage: failed-link rollback, load-train-resave tied weights, checkpoint retention, child replacement weights, standalone tied heads, hierarchical ID duplication, non-default MoE controls, bfloat16 persistence, duplicate boundary names, metadata round-trip, and `lock()` training.
 
 
 - Fix remaining linting issues.

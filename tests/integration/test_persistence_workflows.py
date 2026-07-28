@@ -148,3 +148,71 @@ def test_state_id_is_deterministic_and_weight_sensitive() -> None:
     with torch.no_grad():
         next(node.model.parameters()).add_(1.0)
     assert node.state_id != first_id  # weight change alters identity
+
+
+def _tied_lm_network() -> Network:
+    from baukasten_core.node_types import (
+        EmbeddingNode,
+        LayerNormNode,
+        PositionalEncodingNode,
+        TiedTokenProjectionNode,
+    )
+
+    embed = EmbeddingNode(name="embed", vocab_size=20, d_model=8)
+    nodes = {
+        "input_ids": InputNode(name="input_ids", schema=[5]),
+        "embed": embed,
+        "pos": PositionalEncodingNode(name="pos", d_model=8, max_len=5),
+        "norm": LayerNormNode(name="norm", normalized_shape=8),
+        "lm_head": TiedTokenProjectionNode(name="lm_head", embedding_node=embed, d_model=8),
+        "logits": OutputNode(name="logits"),
+    }
+    network = Network(name="tied_lm", nodes=nodes)
+    network.link("input_ids", "embed")
+    network.link("embed", "pos")
+    network.link("pos", "norm")
+    network.link("norm", "lm_head")
+    network.link("lm_head", "logits")
+    return network
+
+
+def test_tied_embedding_identity_survives_train_save_reload(tmp_path) -> None:
+    network = _tied_lm_network()
+    # Establish initial saved states before "training" perturbs the embedding.
+    save_network(network, parts_dir=tmp_path)
+    with torch.no_grad():
+        network.nodes["embed"].model.weight.add_(1.0)
+    save_network(network, parts_dir=tmp_path)
+
+    loaded = load_network(network.object_id, parts_dir=tmp_path)
+    embed = loaded.nodes["embed"]
+    head = loaded.nodes["lm_head"]
+    # The tied head must reference the network's canonical embedding instance.
+    assert head.embedding_node is embed
+    # Mutating the embedding weight is reflected in the tied projection.
+    with torch.no_grad():
+        embed.model.weight.add_(2.0)
+    assert torch.equal(head.embedding_node.model.weight, embed.model.weight)
+    out = loaded(input_ids=torch.randint(0, 20, (2, 5)))["logits"]
+    assert out.shape == (2, 5, 20)
+
+
+def test_old_checkpoint_states_pinned_against_pruning(tmp_path) -> None:
+    network = _network()
+    node = network.nodes["hidden"]
+    # First checkpoint pins the current node/network states.
+    checkpoint_a = save_checkpoint(
+        name="a", networks={"main": network}, parts_dir=tmp_path, keep_n_previous_states=0
+    )
+
+    # Train further and save several new checkpoints, exceeding retention windows.
+    for _ in range(4):
+        with torch.no_grad():
+            next(node.model.parameters()).add_(0.5)
+        save_checkpoint(
+            name="b", networks={"main": network}, parts_dir=tmp_path, keep_n_previous_states=0
+        )
+
+    # Checkpoint A's referenced states must still be loadable.
+    loaded = load_checkpoint(checkpoint_a, parts_dir=tmp_path)
+    assert loaded["main"](features=torch.randn(2, 3))["output"].shape == (2, 4)
