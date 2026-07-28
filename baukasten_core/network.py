@@ -161,13 +161,29 @@ class Network(torch.nn.Module):
 
         modules = torch.nn.ModuleDict()
         seen_model_ids: set[int] = set()
-        for node_key, node in self.nodes.items():
+        seen_node_ids: set[int] = set()
+
+        def register_node(node_key: str, node: BaseNode) -> None:
+            if id(node) in seen_node_ids:
+                return
+            seen_node_ids.add(id(node))
+
+            child_nodes = list(node.child_nodes())
+            include_own = node.include_own_parameters_with_children()
             model = getattr(node, "model", None)
-            if model is None or id(model) in seen_model_ids:
-                continue
-            seen_model_ids.add(id(model))
-            safe_key = str(node_key).replace(".", "_")
-            modules[safe_key] = model
+            if model is not None and (include_own or not child_nodes):
+                if id(model) not in seen_model_ids:
+                    seen_model_ids.add(id(model))
+                    safe_key = str(node_key).replace(".", "_")
+                    if safe_key in modules:
+                        safe_key = f"{safe_key}_{len(modules)}"
+                    modules[safe_key] = model
+
+            for child_index, child_node in enumerate(child_nodes):
+                register_node(f"{node_key}__child_{child_index}", child_node)
+
+        for node_key, node in self.nodes.items():
+            register_node(str(node_key), node)
         self._node_modules = modules
 
     def to(self, *args: Any, **kwargs: Any) -> "Network":
