@@ -4,28 +4,24 @@ from datetime import UTC, datetime
 import hashlib
 import importlib
 import io
-import json
 from pathlib import Path
-import shutil
 from typing import Any
 
 import torch
 
 from baukasten_core.callables import callable_id_for, resolve_callable
 from baukasten_core.constants import NODE_PART_FORMAT, NODE_WEIGHTS_BACKEND_FORMAT
-from baukasten_core.persistence.backend import DEFAULT_BACKEND
-
-
-def _canonical_json_bytes(payload: Any) -> bytes:
-    """Serialize JSON in a canonical hash-stable form."""
-
-    return json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
-
-
-def _sha256_hex(data: bytes) -> str:
-    """Return SHA-256 hex digest."""
-
-    return hashlib.sha256(data).hexdigest()
+from baukasten_core.persistence.backend import (
+    DEFAULT_BACKEND,
+    content_state_id,
+    object_dir,
+    prune_object_state_history,
+    read_current_state_id,
+    state_dir,
+    store_dir,
+    write_current_pointer,
+)
+from baukasten_core.utils import walk_child_nodes
 
 
 def _class_path(cls: type[Any]) -> str:
@@ -93,7 +89,10 @@ def _child_owned_storage_ptrs(node: Any) -> set[int]:
     """Return storage pointers of tensors owned by child-node models."""
 
     owned: set[int] = set()
-    for child_node in node.child_nodes() if hasattr(node, "child_nodes") else []:
+    for visit in walk_child_nodes([node]):
+        child_node = visit.node
+        if child_node is node:
+            continue
         child_model = getattr(child_node, "model", None)
         if child_model is None:
             continue
@@ -146,37 +145,19 @@ def _interfaces(node: Any) -> dict[str, Any]:
 def nodes_dir(parts_dir: Path) -> Path:
     """Return node storage root."""
 
-    return parts_dir / ".nodes"
+    return store_dir(parts_dir, "nodes")
 
 
 def node_part_dir(parts_dir: Path, object_id: str) -> Path:
     """Return node object directory."""
 
-    return nodes_dir(parts_dir) / object_id
+    return object_dir(nodes_dir(parts_dir), object_id)
 
 
 def node_state_part_dir(parts_dir: Path, object_id: str, state_id: str) -> Path:
     """Return node state directory."""
 
-    return node_part_dir(parts_dir, object_id) / "states" / state_id
-
-
-def _write_current_pointer(object_dir: Path, *, object_id: str, state_id: str) -> None:
-    object_dir.mkdir(parents=True, exist_ok=True)
-    (object_dir / "current.json").write_text(
-        json.dumps({"object_id": object_id, "state_id": state_id}, indent=2, sort_keys=True) + "\n",
-        encoding="utf-8",
-    )
-
-
-def _read_current_state_id(object_dir: Path, *, object_id: str) -> str:
-    payload = json.loads((object_dir / "current.json").read_text(encoding="utf-8"))
-    if payload.get("object_id") != object_id:
-        raise ValueError(f"Current pointer object_id mismatch for {object_id!r}")
-    state_id = payload.get("state_id")
-    if not isinstance(state_id, str):
-        raise ValueError(f"Current pointer for {object_id!r} is missing state_id")
-    return state_id
+    return state_dir(node_part_dir(parts_dir, object_id), state_id)
 
 
 def _is_composite_node(node: Any) -> bool:
@@ -201,7 +182,12 @@ def _child_node_refs(node: Any) -> list[dict[str, str]]:
     """Return persisted child-node references in child-node order."""
 
     refs: list[dict[str, str]] = []
-    for child_node in node.child_nodes():
+    direct_children = (
+        visit.node
+        for visit in walk_child_nodes([node])
+        if len(visit.child_path) == 1
+    )
+    for child_node in direct_children:
         state_id = child_node.last_saved_state_id or compute_node_state_id(child_node)
         refs.append(
             {
@@ -241,7 +227,7 @@ def build_node_spec(node: Any, *, metadata: dict[str, Any] | None = None) -> dic
         "metadata": dict(metadata or getattr(node, "metadata", {}) or {}),
         "weights_digest": weights_digest,
     }
-    state_id = _sha256_hex(_canonical_json_bytes(state_payload))
+    state_id = content_state_id(state_payload)
     parameter_count = sum(int(value.numel()) for value in weight_state.values())
     return {
         "format": NODE_PART_FORMAT,
@@ -269,70 +255,6 @@ def compute_node_state_id(node: Any) -> str:
     """Compute the deterministic node state id."""
 
     return str(build_node_spec(node)["state_id"])
-
-
-def _state_sort_key(state_dir: Path, *, manifest_name: str) -> tuple[str, str]:
-    """Return a newest-last sort key (written_at, then state id) for a state dir."""
-
-    written_at = ""
-    manifest_path = state_dir / manifest_name
-    if manifest_path.exists():
-        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-        raw_written_at = manifest.get("written_at")
-        if isinstance(raw_written_at, str):
-            written_at = raw_written_at
-    return written_at, state_dir.name
-
-
-def prune_object_state_history(
-    root: Path,
-    *,
-    manifest_name: str,
-    keep_n_previous_states: int,
-    protected_state_ids: dict[str, set[str]] | None = None,
-) -> None:
-    """Prune each object's state history to the current state plus N backups.
-
-    Applies uniformly to node, network, and checkpoint state directories, which
-    share the `<root>/<object_id>/states/<state_id>/` + `current.json` layout.
-    The current state is always retained. States listed in `protected_state_ids`
-    (keyed by object id) are retained regardless of recency so that states pinned
-    by retained checkpoints are never removed.
-    """
-
-    if int(keep_n_previous_states) < 0:
-        raise ValueError(f"keep_n_previous_states must be >= 0, got {keep_n_previous_states}")
-    if not root.exists():
-        return
-
-    protected = protected_state_ids or {}
-    max_states = int(keep_n_previous_states) + 1
-    for object_dir in root.iterdir():
-        states_dir = object_dir / "states"
-        if not object_dir.is_dir() or not states_dir.exists():
-            continue
-        object_protected = protected.get(object_dir.name, set())
-        state_dirs = [state_dir for state_dir in states_dir.iterdir() if state_dir.is_dir()]
-        if len(state_dirs) <= max_states and not object_protected:
-            continue
-
-        current_state_id: str | None = None
-        current_path = object_dir / "current.json"
-        if current_path.exists():
-            current_payload = json.loads(current_path.read_text(encoding="utf-8"))
-            raw_current = current_payload.get("state_id")
-            if isinstance(raw_current, str):
-                current_state_id = raw_current
-
-        # Newest last; keep the newest `max_states`, always keep current.
-        ordered = sorted(state_dirs, key=lambda item: _state_sort_key(item, manifest_name=manifest_name))
-        keep = set(ordered[-max_states:])
-        for state_dir in ordered:
-            if state_dir.name == current_state_id or state_dir.name in object_protected:
-                keep.add(state_dir)
-        for state_dir in ordered:
-            if state_dir not in keep:
-                shutil.rmtree(state_dir, ignore_errors=True)
 
 
 def _saved_state_complete(parts_dir: Path, *, object_id: str, state_id: str, expects_weights: bool) -> bool:
@@ -390,7 +312,11 @@ def save_node(
     if not overwrite and _saved_state_complete(
         parts_dir, object_id=object_id, state_id=state_id, expects_weights=expects_weights
     ):
-        _write_current_pointer(node_part_dir(parts_dir, object_id), object_id=object_id, state_id=state_id)
+        write_current_pointer(
+            node_part_dir(parts_dir, object_id),
+            object_id=object_id,
+            state_id=state_id,
+        )
         node.last_saved_state_id = state_id
         return state_id
 
@@ -398,7 +324,11 @@ def save_node(
     DEFAULT_BACKEND.write_manifest(path=state_dir / "node.json", payload=spec)
     if weight_state:
         DEFAULT_BACKEND.write_state_dict(path=state_dir / "weights.pt", state_dict=weight_state)
-    _write_current_pointer(node_part_dir(parts_dir, object_id), object_id=object_id, state_id=state_id)
+    write_current_pointer(
+        node_part_dir(parts_dir, object_id),
+        object_id=object_id,
+        state_id=state_id,
+    )
     node.last_saved_state_id = state_id
     from baukasten_core.persistence.gc import reachable_state_refs
 
@@ -424,7 +354,9 @@ def load_node(
 ) -> Any:
     """Load one node by object id."""
 
-    resolved_state_id = state_id or _read_current_state_id(node_part_dir(parts_dir, object_id), object_id=object_id)
+    resolved_state_id = state_id or read_current_state_id(
+        node_part_dir(parts_dir, object_id), object_id=object_id
+    )
     cache_key = f"{object_id}:{resolved_state_id}"
     if node_cache is not None and cache_key in node_cache:
         return node_cache[cache_key]

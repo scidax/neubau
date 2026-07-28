@@ -13,8 +13,8 @@ from baukasten_core.node_types import (
     SparseTopKEncoderPopulationLayerNode,
 )
 from baukasten_core.persistence import load_network, save_checkpoint, save_network
+from baukasten_core.persistence.backend import read_current_state_id
 from baukasten_core.persistence.checkpoints import (
-    _read_current_state_id as checkpoint_current,
     checkpoint_part_dir,
     checkpoint_state_part_dir,
 )
@@ -167,7 +167,9 @@ def test_checkpoint_records_phase_and_written_at(tmp_path) -> None:
     checkpoint_id = save_checkpoint(
         name="ck", networks={"m": network}, parts_dir=tmp_path, phase="in_progress"
     )
-    state_id = checkpoint_current(checkpoint_part_dir(tmp_path, checkpoint_id), object_id=checkpoint_id)
+    state_id = read_current_state_id(
+        checkpoint_part_dir(tmp_path, checkpoint_id), object_id=checkpoint_id
+    )
     spec = json.loads((checkpoint_state_part_dir(tmp_path, checkpoint_id, state_id) / "checkpoint.json").read_text())
     assert spec["phase"] == "in_progress"
     assert isinstance(spec["written_at"], str) and spec["written_at"]

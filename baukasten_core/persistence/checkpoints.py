@@ -2,17 +2,23 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-import hashlib
-import json
 from pathlib import Path
 from typing import Any, Iterable, Literal
 import uuid
 
 from baukasten_core.constants import CHECKPOINT_PART_FORMAT
 from baukasten_core.network import Network
-from baukasten_core.persistence.backend import DEFAULT_BACKEND
+from baukasten_core.persistence.backend import (
+    DEFAULT_BACKEND,
+    content_state_id,
+    object_dir,
+    prune_object_state_history,
+    read_current_state_id,
+    state_dir,
+    store_dir,
+    write_current_pointer,
+)
 from baukasten_core.persistence.networks import load_network, save_network
-from baukasten_core.persistence.nodes import prune_object_state_history
 
 
 CheckpointPhase = Literal["final", "in_progress"]
@@ -28,52 +34,22 @@ class LoadedCheckpoint:
     metadata: dict[str, Any] = field(default_factory=dict)
 
 
-def _canonical_json_bytes(payload: Any) -> bytes:
-    """Serialize JSON in a canonical hash-stable form."""
-
-    return json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
-
-
-def _sha256_hex(data: bytes) -> str:
-    """Return SHA-256 hex digest."""
-
-    return hashlib.sha256(data).hexdigest()
-
-
 def checkpoints_dir(parts_dir: Path) -> Path:
     """Return checkpoint storage root."""
 
-    return parts_dir / ".checkpoints"
+    return store_dir(parts_dir, "checkpoints")
 
 
 def checkpoint_part_dir(parts_dir: Path, object_id: str) -> Path:
     """Return checkpoint object directory."""
 
-    return checkpoints_dir(parts_dir) / object_id
+    return object_dir(checkpoints_dir(parts_dir), object_id)
 
 
 def checkpoint_state_part_dir(parts_dir: Path, object_id: str, state_id: str) -> Path:
     """Return checkpoint state directory."""
 
-    return checkpoint_part_dir(parts_dir, object_id) / "states" / state_id
-
-
-def _write_current_pointer(object_dir: Path, *, object_id: str, state_id: str) -> None:
-    object_dir.mkdir(parents=True, exist_ok=True)
-    (object_dir / "current.json").write_text(
-        json.dumps({"object_id": object_id, "state_id": state_id}, indent=2, sort_keys=True) + "\n",
-        encoding="utf-8",
-    )
-
-
-def _read_current_state_id(object_dir: Path, *, object_id: str) -> str:
-    payload = json.loads((object_dir / "current.json").read_text(encoding="utf-8"))
-    if payload.get("object_id") != object_id:
-        raise ValueError(f"Current pointer object_id mismatch for {object_id!r}")
-    state_id = payload.get("state_id")
-    if not isinstance(state_id, str):
-        raise ValueError(f"Current pointer for {object_id!r} is missing state_id")
-    return state_id
+    return state_dir(checkpoint_part_dir(parts_dir, object_id), state_id)
 
 
 def save_checkpoint(
@@ -123,7 +99,7 @@ def save_checkpoint(
         "networks": network_refs,
         "metadata": dict(metadata or {}),
     }
-    state_id = _sha256_hex(_canonical_json_bytes(state_payload))
+    state_id = content_state_id(state_payload)
     spec = {
         "format": CHECKPOINT_PART_FORMAT,
         "object_id": object_id,
@@ -136,7 +112,11 @@ def save_checkpoint(
     }
     state_dir = checkpoint_state_part_dir(parts_dir, object_id, state_id)
     DEFAULT_BACKEND.write_manifest(path=state_dir / "checkpoint.json", payload=spec)
-    _write_current_pointer(checkpoint_part_dir(parts_dir, object_id), object_id=object_id, state_id=state_id)
+    write_current_pointer(
+        checkpoint_part_dir(parts_dir, object_id),
+        object_id=object_id,
+        state_id=state_id,
+    )
     prune_object_state_history(
         checkpoints_dir(parts_dir),
         manifest_name="checkpoint.json",
@@ -158,7 +138,9 @@ def load_checkpoint(
 ) -> LoadedCheckpoint:
     """Load a checkpoint, restoring its networks plus name/phase/metadata."""
 
-    resolved_state_id = state_id or _read_current_state_id(checkpoint_part_dir(parts_dir, object_id), object_id=object_id)
+    resolved_state_id = state_id or read_current_state_id(
+        checkpoint_part_dir(parts_dir, object_id), object_id=object_id
+    )
     state_dir = checkpoint_state_part_dir(parts_dir, object_id, resolved_state_id)
     spec = DEFAULT_BACKEND.read_manifest(path=state_dir / "checkpoint.json")
     if spec.get("format") != CHECKPOINT_PART_FORMAT:

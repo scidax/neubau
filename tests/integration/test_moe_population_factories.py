@@ -14,6 +14,8 @@ from baukasten_core.node_types import (
     SoftmaxGatingNode,
     SparseTop2MoELayerNode,
 )
+from baukasten_core.factories.moe import build_moe_text_inputs
+from baukasten_core.factories.population import build_population_text_inputs
 from baukasten_core.persistence.networks import load_network, save_network
 from baukasten_core.utils import make_causal_mask
 
@@ -40,6 +42,18 @@ def _round_trip_cases(spec_base, networks: dict) -> list[tuple[str, dict, str]]:
         ("image_cls", image_inputs, "output"),
         ("image_recon", image_inputs, "reconstruction"),
     ]
+
+
+def test_exported_text_input_helpers_bind_fresh_factory_state() -> None:
+    moe_spec = MoeFactorySpec()
+    moe_state = FactoryState()
+    build_moe_text_inputs(moe_spec, moe_state)
+    assert moe_state.bound_spec == moe_spec
+
+    population_spec = PopulationFactorySpec()
+    population_state = FactoryState()
+    build_population_text_inputs(population_spec, population_state)
+    assert population_state.bound_spec == population_spec
 
 
 def _forward_all(networks: dict, spec_base) -> None:
@@ -141,7 +155,7 @@ def test_moe_networks_share_body_and_own_experts() -> None:
     lm = networks["lm"]
     mtp = networks["multi_token_lm"]
     assert lm.nodes["text_embed"] is mtp.nodes["text_embed"]
-    shared_body = state.shared_nodes["lm_body"]
+    shared_body = state.shared_nodes[state.cache_key("lm_body")]
     for node in shared_body:
         assert node.name in lm.nodes
         assert lm.nodes[node.name] is mtp.nodes[node.name]
@@ -162,7 +176,7 @@ def test_moe_networks_share_body_and_own_experts() -> None:
         assert len(expert_children) == spec.num_experts
 
     # The globally shared core MoE FFN pool is one instance reused across networks.
-    shared_core = state.shared_nodes["shared_core_moe_ffn"]
+    shared_core = state.shared_nodes[state.cache_key("shared_core_moe_ffn")]
     assert shared_core
     lm_ffn_ids = {id(node.ffn_node) for node in lm.nodes.values() if getattr(node, "ffn_node", None)}
     cls_ffn_ids = {
@@ -187,7 +201,9 @@ def test_population_networks_share_expert_pool() -> None:
         node for node in lm.nodes.values() if node.type == "sparse_topk_causal_encoder_population_layer"
     ]
     assert population_layers
-    shared_children = state.shared_nodes["population_children:causal:text"]
+    shared_children = state.shared_nodes[
+        state.cache_key("population_children", "causal", "text")
+    ]
     assert shared_children
     shared_child_ids = {id(node) for node in shared_children}
     graph_child_ids = {id(child) for layer in population_layers for child in layer.child_nodes()}
@@ -216,7 +232,7 @@ def test_moe_shared_ffn_persisted_once_and_restored_shared(tmp_path) -> None:
     networks = build_moe_networks(spec, state)
 
     # The shared core MoE FFN pool has a single object id, saved once on disk.
-    shared_core = state.shared_nodes["shared_core_moe_ffn"]
+    shared_core = state.shared_nodes[state.cache_key("shared_core_moe_ffn")]
     save_network(networks["lm"], parts_dir=tmp_path)
     save_network(networks["image_cls"], parts_dir=tmp_path)
     nodes_dir = tmp_path / ".nodes"

@@ -302,3 +302,34 @@ def test_locked_encoder_layer_forward_matches_after_update() -> None:
     assert composite.type == "composite_node"
     network.eval()
     assert torch.allclose(network(x=x)["out"], expected, atol=1e-5)
+
+
+def test_lock_preserves_tie_between_locked_embedding_and_head() -> None:
+    from baukasten_core.node_types import EmbeddingNode, TiedTokenProjectionNode
+
+    embedding = EmbeddingNode(name="embedding", vocab_size=16, d_model=4)
+    head = TiedTokenProjectionNode(
+        name="head", embedding_node=embedding, d_model=4
+    )
+    network = Network(
+        name="tied_lock",
+        nodes={
+            "tokens": InputNode(name="tokens", schema=[3]),
+            "embedding": embedding,
+            "head": head,
+            "out": OutputNode(name="out"),
+        },
+    )
+    network.link("tokens", "embedding")
+    network.link("embedding", "head")
+    network.link("head", "out")
+    tokens = torch.randint(0, 16, (2, 3))
+    expected = network(tokens=tokens)["out"]
+
+    composite = network.lock("tied", ["embedding", "head"])
+    cloned_embedding = composite.network.nodes["embedding"]
+    cloned_head = composite.network.nodes["head"]
+
+    assert cloned_head.embedding_node is cloned_embedding
+    assert cloned_embedding is not embedding
+    assert torch.allclose(network(tokens=tokens)["out"], expected)

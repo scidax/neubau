@@ -5,9 +5,13 @@ from pathlib import Path
 import shutil
 from typing import Any
 
-from baukasten_core.persistence.checkpoints import checkpoints_dir
-from baukasten_core.persistence.networks import networks_dir
-from baukasten_core.persistence.nodes import nodes_dir
+from baukasten_core.persistence.backend import (
+    DEFAULT_BACKEND,
+    object_dir as persistence_object_dir,
+    read_current_state_id,
+    state_dir as persistence_state_dir,
+    store_dir as persistence_store_dir,
+)
 
 # A reference is a (object_id, state_id) pair identifying one persisted state.
 StateRef = tuple[str, str]
@@ -20,7 +24,7 @@ def _read_manifest(state_dir: Path, manifest_name: str) -> dict[str, Any] | None
     if not manifest_path.exists():
         return None
     try:
-        payload = json.loads(manifest_path.read_text(encoding="utf-8"))
+        payload = DEFAULT_BACKEND.read_manifest(path=manifest_path)
     except (json.JSONDecodeError, OSError):
         return None
     return payload if isinstance(payload, dict) else None
@@ -77,8 +81,10 @@ def _reachable_states(parts_dir: Path) -> tuple[set[StateRef], set[StateRef]]:
 
     # Roots: all retained checkpoint states point at network states.
     checkpoint_roots: list[StateRef] = []
-    for object_id, state_id, state_dir in _all_state_dirs(checkpoints_dir(parts_dir)):
-        manifest = _read_manifest(state_dir, "checkpoint.json")
+    for object_id, state_id, state_path in _all_state_dirs(
+        persistence_store_dir(parts_dir, "checkpoints")
+    ):
+        manifest = _read_manifest(state_path, "checkpoint.json")
         if manifest is None:
             continue
         for ref in manifest.get("networks") or []:
@@ -97,8 +103,13 @@ def _reachable_states(parts_dir: Path) -> tuple[set[StateRef], set[StateRef]]:
             continue
         network_refs.add(network_ref)
         network_object, network_state = network_ref
-        state_dir = networks_dir(parts_dir) / network_object / "states" / network_state
-        manifest = _read_manifest(state_dir, "network.json")
+        state_path = persistence_state_dir(
+            persistence_object_dir(
+                persistence_store_dir(parts_dir, "networks"), network_object
+            ),
+            network_state,
+        )
+        manifest = _read_manifest(state_path, "network.json")
         if manifest is None:
             continue
         node_manifest_refs = manifest.get("nodes")
@@ -127,8 +138,11 @@ def _expand_node(
         return []
     node_refs.add(node_ref)
     object_id, state_id = node_ref
-    state_dir = nodes_dir(parts_dir) / object_id / "states" / state_id
-    manifest = _read_manifest(state_dir, "node.json")
+    state_path = persistence_state_dir(
+        persistence_object_dir(persistence_store_dir(parts_dir, "nodes"), object_id),
+        state_id,
+    )
+    manifest = _read_manifest(state_path, "node.json")
     if manifest is None:
         return []
     config = manifest.get("config")
@@ -164,22 +178,25 @@ def collect_unreachable_states(parts_dir: Path) -> None:
     if not reachable_networks and not reachable_nodes:
         return
 
-    _prune_store(networks_dir(parts_dir), "network.json", reachable_networks)
-    _prune_store(nodes_dir(parts_dir), "node.json", reachable_nodes)
+    _prune_store(
+        persistence_store_dir(parts_dir, "networks"),
+        "network.json",
+        reachable_networks,
+    )
+    _prune_store(
+        persistence_store_dir(parts_dir, "nodes"), "node.json", reachable_nodes
+    )
 
 
 def _current_state_id(object_dir: Path, object_id: str) -> str | None:
     """Return the object's current state id, if a valid pointer exists."""
 
-    current_path = object_dir / "current.json"
-    if not current_path.exists():
+    if not (object_dir / "current.json").exists():
         return None
     try:
-        payload = json.loads(current_path.read_text(encoding="utf-8"))
-    except (json.JSONDecodeError, OSError):
+        return read_current_state_id(object_dir, object_id=object_id)
+    except (json.JSONDecodeError, OSError, ValueError):
         return None
-    state_id = payload.get("state_id")
-    return state_id if isinstance(state_id, str) else None
 
 
 def _prune_store(store_dir: Path, manifest_name: str, reachable: set[StateRef]) -> None:

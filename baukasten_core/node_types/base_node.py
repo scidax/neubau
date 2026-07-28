@@ -10,7 +10,7 @@ import uuid
 
 import torch
 
-from baukasten_core.utils import ensure_int_list
+from baukasten_core.utils import clone_node_mapping, ensure_int_list
 
 Schema = list[int]
 Schemas = list[Schema]
@@ -271,29 +271,7 @@ class Node:
         reference instead of duplicated.
         """
 
-        # Detach shared nodes so deepcopy does not duplicate them.
-        shared_names = self.clone_shared_attrs()
-        detached: dict[str, Any] = {}
-        for attr_name in shared_names:
-            if hasattr(self, attr_name):
-                detached[attr_name] = getattr(self, attr_name)
-                setattr(self, attr_name, None)
-        try:
-            cloned = copy.deepcopy(self)
-        finally:
-            # Restore originals on self and rebind by reference on the clone.
-            for attr_name, value in detached.items():
-                setattr(self, attr_name, value)
-                setattr(cloned, attr_name, value)
-
-        # Reset identity and graph state on the clone.
-        cloned.object_id = uuid.uuid4().hex
-        cloned.last_saved_state_id = None
-        cloned.used_in_networks = set()
-        cloned.configured_schema = None
-        cloned.input_schemas = None
-        cloned.output_schemas = None
-        return cloned
+        return clone_node_mapping({"node": self})["node"]
 
     def architecture(self) -> dict[str, Any]:
         """Return a JSON-friendly node architecture summary."""

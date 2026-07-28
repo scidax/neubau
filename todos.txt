@@ -1,6 +1,8 @@
 - Find new name for baukasten_core
 - Check child_nodes issue: Are child nodes supposed to be registered as nodes of the network or not? Is it implemented correctly at the moment?
+- Move review tests into more appropriate test locations
 - Review the repository, address any issues that come up:
+    - Is pruning called for each node/network? This would have massive overhead, we should only prune once per save operation.
 
     **Critical Findings**
     - DONE - `baukasten_core/network.py:285-288`, `node_types/base_node.py:244-257`, `node_types/transformer_blocks.py:218-228`: `Network.lock()` clones only `model`; shallow-copied attributes such as `self_attn`, norms, and `ffn` still reference original modules. Forward uses original parameters while optimizer/persistence sees clones. `lock()` breaks training correctness.

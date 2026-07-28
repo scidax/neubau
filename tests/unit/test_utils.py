@@ -4,13 +4,23 @@ import pytest
 import torch
 
 from baukasten_core import Network
-from baukasten_core.node_types import FullyConnectedNode, InputNode, OutputNode, ReLUNode
+from baukasten_core.node_types import (
+    FullyConnectedNode,
+    InputNode,
+    Node,
+    OutputNode,
+    ReLUNode,
+    TiedTokenProjectionNode,
+)
+from baukasten_core.node_types.embeddings import EmbeddingNode
 from baukasten_core.utils import (
     collect_parameter_sources,
     collect_unique_nodes,
     collect_unique_parameters,
     duplicate_network_object_ids,
+    freeze_network,
     make_causal_mask,
+    walk_child_nodes,
 )
 
 
@@ -93,3 +103,66 @@ def test_duplicate_network_object_ids_reuses_cache_for_shared_nodes() -> None:
     duplicate_network_object_ids(network)
     for key, node in network.nodes.items():
         assert node.object_id != old_ids[key]
+
+
+def test_walk_child_nodes_is_cycle_safe_and_deduplicates_identity() -> None:
+    class ChildNode(Node):
+        def __init__(self, name: str) -> None:
+            super().__init__(name=name)
+            self.children: list[Node] = []
+
+        def child_nodes(self) -> list[Node]:
+            return self.children
+
+    parent = ChildNode("parent")
+    child = ChildNode("child")
+    parent.children = [child, child]
+    child.children = [parent]
+
+    visits = list(walk_child_nodes([parent]))
+
+    assert [visit.node for visit in visits] == [parent, child]
+    assert visits[1].parent_node is parent
+    assert visits[1].child_path == (0,)
+
+
+def test_freeze_network_reaches_standalone_tied_embedding_child() -> None:
+    embedding = EmbeddingNode(name="embedding", vocab_size=8, d_model=4)
+    head = TiedTokenProjectionNode(
+        name="head", embedding_node=embedding, d_model=4
+    )
+    network = Network(
+        name="standalone_tie",
+        nodes={
+            "x": InputNode(name="x", schema=[2, 4]),
+            "head": head,
+            "out": OutputNode(name="out"),
+        },
+    )
+    network.link("x", "head")
+    network.link("head", "out")
+
+    assert network.device == torch.device("cpu")
+    freeze_network(network)
+    assert embedding.model is not None
+    assert all(not parameter.requires_grad for parameter in embedding.model.parameters())
+
+
+def test_network_device_uses_model_less_node_override() -> None:
+    class DeviceNode(Node):
+        @property
+        def device(self) -> torch.device:
+            return torch.device("meta")
+
+    network = Network(
+        name="custom_device",
+        nodes={
+            "x": InputNode(name="x", schema=[4]),
+            "custom": DeviceNode(name="custom"),
+            "out": OutputNode(name="out"),
+        },
+    )
+    network.link("x", "custom")
+    network.link("custom", "out")
+
+    assert network.device == torch.device("meta")

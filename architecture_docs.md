@@ -92,7 +92,10 @@ The child-node contract consists of two methods:
 
 This distinction prevents double-counting when a coordinator's `model` is only an
 aggregate view over child modules. Recursive module registration, parameter collection,
-visualization, and persistence all depend on the same ownership hierarchy.
+freezing, device inspection, cloning, identity duplication, visualization, and
+persistence all depend on the same hierarchy. Runtime consumers use the shared,
+identity-deduplicated `walk_child_nodes` traversal so shared or cyclic references do not
+recurse indefinitely.
 
 Child nodes retain independent object and state identities. They can therefore be saved,
 loaded, shared, inspected, and versioned separately from their parent.
@@ -105,6 +108,8 @@ be treated as one reusable component while retaining the internal network's stru
 
 `Network.lock()` can collapse an existing connected subgraph into a `CompositeNode`. It
 derives boundary ports, creates the internal network, and rewires the outer graph.
+Locked nodes are cloned as one group, preserving identity sharing between nodes in the
+group. References to nodes outside the locked group remain shared with the outer graph.
 
 ### Adding a node type
 
@@ -204,6 +209,11 @@ Each object directory contains content-addressed state directories plus `current
 which points to the active state. Save operations retain the current state and a bounded
 number of previous states.
 
+Canonical JSON hashing, current-pointer handling, state-history pruning, and generic
+store/object/state path construction are centralized in `persistence.backend`. Node,
+network, and checkpoint persistence use those primitives while retaining their
+type-specific public path helpers.
+
 Given a `parts_dir`, storage is divided into:
 
 ```text
@@ -292,9 +302,18 @@ components that subsequent factory calls should reuse. Passing one state object 
 calls is the explicit mechanism for producing related networks with shared node
 identity.
 
+Cache keys include a deterministic fingerprint of the bound factory specification plus
+the component namespace and processing role. This keeps cached architecture parts
+self-describing, while `FactoryState.bind_spec` also rejects reuse with a differing
+specification.
+
 Factory code must distinguish intentional sharing from accidental reuse. Cache keys
 should encode pathway and processing roles clearly. Signature or schema changes must be
 updated across factory call sites, examples, and persistence tests.
+
+Factory-family-specific code selects and builds default, MoE, or population bodies.
+Common input and output-head assembly lives in `factories.common`, preventing task-head
+and multimodal-input behavior from diverging between families.
 
 ## Architectural invariants
 

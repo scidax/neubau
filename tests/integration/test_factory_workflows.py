@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+from dataclasses import dataclass
+
+import pytest
 import torch
 
 from baukasten_core.factories import (
@@ -10,8 +13,19 @@ from baukasten_core.factories import (
     build_default_networks,
     build_default_rl_policy,
 )
+from baukasten_core.factories.specs import spec_fingerprint
 from baukasten_core.persistence.networks import load_network, save_network
 from baukasten_core.utils import make_causal_mask
+
+
+@dataclass(frozen=True)
+class _FingerprintSpec:
+    values: dict[str, int]
+
+
+@dataclass(frozen=True)
+class _OtherFingerprintSpec:
+    values: dict[str, int]
 
 
 def test_default_factories_build_tiny_networks() -> None:
@@ -42,6 +56,30 @@ def test_default_factories_share_nodes_through_factory_state() -> None:
     lm = build_default_lm(spec, state)
     second = build_default_lm(spec, state)
     assert lm.nodes["text_embed"] is second.nodes["text_embed"]
+
+
+def test_factory_state_cache_keys_use_deterministic_spec_fingerprint() -> None:
+    spec = ModelFactorySpec()
+    matching_spec = ModelFactorySpec()
+    state = FactoryState()
+
+    with pytest.raises(ValueError, match="bound"):
+        state.cache_key("body")
+
+    state.bind_spec(spec)
+    fingerprint = spec_fingerprint(spec)
+    assert fingerprint == spec_fingerprint(matching_spec)
+    assert len(fingerprint) == 64
+    assert state.cache_key("body", "causal", "text") == (
+        f"body:{fingerprint}:causal:text"
+    )
+    assert fingerprint != spec_fingerprint(ModelFactorySpec(d_model=16))
+    assert spec_fingerprint(_FingerprintSpec({"b": 2, "a": 1})) == (
+        spec_fingerprint(_FingerprintSpec({"a": 1, "b": 2}))
+    )
+    assert spec_fingerprint(_FingerprintSpec({"a": 1})) != spec_fingerprint(
+        _OtherFingerprintSpec({"a": 1})
+    )
 
 
 def test_build_default_networks_builds_and_forwards_full_collection() -> None:
@@ -109,7 +147,7 @@ def test_build_default_networks_shares_text_body() -> None:
     mtp = networks["multi_token_lm"]
     itc = networks["image_text_contrastive"]
     assert lm.nodes["text_embed"] is mtp.nodes["text_embed"]
-    shared_body = state.shared_nodes["causal_body"]
+    shared_body = state.shared_nodes[state.cache_key("causal_body")]
     for node in shared_body:
         assert lm.nodes[node.name] is mtp.nodes[node.name]
         assert lm.nodes[node.name] is itc.nodes[node.name]

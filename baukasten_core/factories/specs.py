@@ -1,7 +1,29 @@
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+import hashlib
+import json
+from dataclasses import asdict, dataclass, field, is_dataclass
 from typing import Any
+
+
+def spec_fingerprint(spec: Any) -> str:
+    """Return a deterministic SHA-256 fingerprint for a dataclass spec."""
+
+    if not is_dataclass(spec) or isinstance(spec, type):
+        raise ValueError(f"Factory spec must be a dataclass instance, got {spec!r}")
+    spec_type = type(spec)
+    payload = {
+        "class": f"{spec_type.__module__}.{spec_type.__qualname__}",
+        "fields": asdict(spec),
+    }
+    serialized = json.dumps(
+        payload,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=True,
+        allow_nan=False,
+    )
+    return hashlib.sha256(serialized.encode("utf-8")).hexdigest()
 
 
 @dataclass(frozen=True, slots=True)
@@ -110,3 +132,11 @@ class FactoryState:
                 "FactoryState was already bound to a different spec; reuse across "
                 f"differing specs is not supported. Bound: {self.bound_spec!r}, got: {spec!r}"
             )
+
+    def cache_key(self, namespace: str, *qualifiers: str) -> str:
+        """Return a spec-scoped cache key for a namespace and role qualifiers."""
+
+        if self.bound_spec is None:
+            raise ValueError("FactoryState must be bound to a spec before creating cache keys")
+        parts = [namespace, spec_fingerprint(self.bound_spec), *qualifiers]
+        return ":".join(parts)

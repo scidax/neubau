@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-from typing import cast
-
 from baukasten_core.builders import (
     build_causal_encoder_nodes,
     build_image_classification_network,
@@ -12,26 +10,30 @@ from baukasten_core.builders import (
     build_rl_policy_network,
     build_shared_encoder_nodes,
     build_sparse_top2_moe_ffn_nodes,
-    build_text_input_group,
-    build_vision_input_group,
-    mean_pool_tokens,
 )
-from baukasten_core.factories.specs import FactoryState, ModelFactorySpec, MoeFactorySpec
+from baukasten_core.factories.common import (
+    build_contrastive_heads,
+    build_contrastive_text_inputs,
+    build_contrastive_vision_inputs,
+    build_image_classifier_head,
+    build_image_reconstruction_head,
+    build_lm_head,
+    build_mtp_heads,
+    build_vision_inputs,
+    get_or_build_text_inputs,
+)
+from baukasten_core.factories.specs import FactoryState, MoeFactorySpec
 from baukasten_core.network import Network
 from baukasten_core.node_types import (
     FullyConnectedNode,
     InputNode,
     LayerNormNode,
     LogSoftmaxNode,
-    MultiTokenPredictionHeadNode,
     Node,
     OutputNode,
-    ReshapePatchesToImageNode,
     SqueezeSeqDimNode,
-    TiedTokenProjectionNode,
     UnsqueezeSeqDimNode,
 )
-from baukasten_core.node_types.embeddings import EmbeddingNode
 
 
 # ---------------------------------------------------------------------------
@@ -47,36 +49,17 @@ def _state(state: FactoryState | None, spec: MoeFactorySpec) -> FactoryState:
     return factory_state
 
 
-def _patch_count(base: ModelFactorySpec) -> int:
-    """Return the transformer patch count implied by the base spec."""
-
-    image_height, image_width = base.image_size
-    return (image_height // base.patch_size) * (image_width // base.patch_size)
-
-
 def build_moe_text_inputs(spec: MoeFactorySpec, state: FactoryState) -> dict[str, Node]:
     """Return cached shared text input nodes, building them on first use."""
 
-    shared_text = state.shared_nodes.get("text_inputs")
-    if shared_text is None:
-        shared_text = build_text_input_group(
-            vocab_size=spec.base.vocab_size,
-            d_model=spec.base.d_model,
-            max_seq_len=spec.base.max_seq_len,
-        )
-        state.shared_nodes["text_inputs"] = shared_text
-    return shared_text
+    state.bind_spec(spec)
+    return get_or_build_text_inputs(spec.base, state)
 
 
 def build_moe_vision_inputs(spec: MoeFactorySpec) -> dict[str, Node]:
     """Build raw and encoded vision input nodes."""
 
-    return build_vision_input_group(
-        in_channels=spec.base.in_channels,
-        image_size=spec.base.image_size,
-        patch_size=spec.base.patch_size,
-        d_model=spec.base.d_model,
-    )
+    return build_vision_inputs(spec.base)
 
 
 def _build_moe_ffn_nodes(spec: MoeFactorySpec, *, prefix: str, num_layers: int) -> list[Node]:
@@ -146,13 +129,14 @@ def _build_encoder_block(
 def _get_or_build_shared_core_moe_ffn_nodes(spec: MoeFactorySpec, state: FactoryState) -> list[Node]:
     """Build globally shared core MoE FFN nodes once."""
 
-    shared_core_ffn = state.shared_nodes.get("shared_core_moe_ffn")
+    cache_key = state.cache_key("shared_core_moe_ffn")
+    shared_core_ffn = state.shared_nodes.get(cache_key)
     if shared_core_ffn is not None:
         return shared_core_ffn
     shared_core_ffn = _build_moe_ffn_nodes(
         spec, prefix="shared_core_ffn_", num_layers=spec.num_shared_encoder_layers
     )
-    state.shared_nodes["shared_core_moe_ffn"] = shared_core_ffn
+    state.shared_nodes[cache_key] = shared_core_ffn
     return shared_core_ffn
 
 
@@ -168,8 +152,12 @@ def _get_or_build_processing_block(
 ) -> tuple[list[Node], list[Node]]:
     """Build or reuse one named MoE processing section."""
 
-    body_key = f"moe_body:{encoder_kind}:{section}:{processing_name}"
-    children_key = f"moe_children:{encoder_kind}:{section}:{processing_name}"
+    body_key = state.cache_key(
+        "moe_body", encoder_kind, section, processing_name
+    )
+    children_key = state.cache_key(
+        "moe_children", encoder_kind, section, processing_name
+    )
     body_nodes = state.shared_nodes.get(body_key)
     child_nodes = state.shared_nodes.get(children_key)
     if body_nodes is not None and child_nodes is not None:
@@ -210,6 +198,7 @@ def build_moe_blocks(
     Core sections wrap the globally shared core MoE FFN pool.
     """
 
+    state.bind_spec(spec)
     input_body, input_children = _get_or_build_processing_block(
         spec,
         state,
@@ -259,16 +248,9 @@ def build_moe_lm(spec: MoeFactorySpec, state: FactoryState | None = None) -> Net
         core_processing_name="text",
         output_processing_name="text",
     )
-    factory_state.shared_nodes["lm_body"] = body_nodes
-    factory_state.shared_nodes["lm_children"] = child_nodes
-    output_head_nodes: dict[str, Node] = {
-        "lm_head": TiedTokenProjectionNode(
-            name="lm_head",
-            embedding_node=cast(EmbeddingNode, shared_text["text_embed"]),
-            d_model=spec.base.d_model,
-        ),
-        "logits": OutputNode(name="logits"),
-    }
+    factory_state.shared_nodes[factory_state.cache_key("lm_body")] = body_nodes
+    factory_state.shared_nodes[factory_state.cache_key("lm_children")] = child_nodes
+    output_head_nodes = build_lm_head(spec.base, shared_text)
     return build_lm_network(
         network_name="lm",
         input_nodes=shared_text,
@@ -290,15 +272,7 @@ def build_moe_image_classifier(spec: MoeFactorySpec, state: FactoryState | None 
         core_processing_name="image",
         output_processing_name="image",
     )
-    output_head_nodes: dict[str, Node] = {
-        "mean_pool": Node(name="mean_pool", func=mean_pool_tokens),
-        "cls_head": FullyConnectedNode(
-            name="cls_head",
-            in_features=spec.base.d_model,
-            out_features=spec.base.num_classes,
-        ),
-        "output": OutputNode(name="output"),
-    }
+    output_head_nodes = build_image_classifier_head(spec.base)
     return build_image_classification_network(
         network_name="image_cls",
         input_nodes=vision_nodes,
@@ -322,28 +296,7 @@ def build_moe_image_reconstruction(
         core_processing_name="image",
         output_processing_name="image",
     )
-    patch_dim = spec.base.in_channels * spec.base.patch_size * spec.base.patch_size
-    output_head_nodes: dict[str, Node] = {
-        "decoder_head": FullyConnectedNode(
-            name="decoder_head",
-            in_features=spec.base.d_model,
-            out_features=patch_dim,
-        ),
-        "reshape_to_image": ReshapePatchesToImageNode(
-            name="reshape_to_image",
-            in_channels=spec.base.in_channels,
-            image_size=spec.base.image_size,
-            patch_size=spec.base.patch_size,
-        ),
-        "reconstruction": OutputNode(name="reconstruction"),
-        "image_pool": Node(name="image_pool", func=mean_pool_tokens),
-        "image_proj": FullyConnectedNode(
-            name="image_proj",
-            in_features=spec.base.d_model,
-            out_features=spec.base.d_model,
-        ),
-        "image_embedding": OutputNode(name="image_embedding"),
-    }
+    output_head_nodes = build_image_reconstruction_head(spec.base)
     return build_image_reconstruction_network(
         network_name="image_recon",
         input_nodes=vision_nodes,
@@ -400,25 +353,8 @@ def build_moe_image_text_contrastive(
     """Build the MoE dual-encoder image/text contrastive network."""
 
     factory_state = _state(state, spec)
-    text_seq_len = spec.base.max_seq_len - 1
-    text_nodes = build_text_input_group(
-        vocab_size=spec.base.vocab_size,
-        d_model=spec.base.d_model,
-        max_seq_len=spec.base.max_seq_len,
-        seq_len=text_seq_len,
-    )
-    text_nodes.pop("pad_mask")
-    text_nodes.pop("causal_mask")
-    text_nodes["text_pad_mask"] = InputNode(name="text_pad_mask", schema=[text_seq_len])
-    text_nodes["text_causal_mask"] = InputNode(
-        name="text_causal_mask", schema=[text_seq_len, text_seq_len], unbatched=True
-    )
-
-    vision_nodes = build_moe_vision_inputs(spec)
-    vision_nodes.pop("pad_mask")
-    vision_nodes["image_pad_mask"] = InputNode(
-        name="image_pad_mask", schema=[_patch_count(spec.base)]
-    )
+    text_nodes = build_contrastive_text_inputs(spec.base)
+    vision_nodes = build_contrastive_vision_inputs(spec.base)
 
     text_body, _ = build_moe_blocks(
         spec,
@@ -436,18 +372,7 @@ def build_moe_image_text_contrastive(
         core_processing_name="image",
         output_processing_name="itc_vision",
     )
-    output_head_nodes: dict[str, Node] = {
-        "image_pool": Node(name="image_pool", func=mean_pool_tokens),
-        "text_pool": Node(name="text_pool", func=mean_pool_tokens),
-        "image_proj": FullyConnectedNode(
-            name="image_proj", in_features=spec.base.d_model, out_features=spec.base.d_model
-        ),
-        "text_proj": FullyConnectedNode(
-            name="text_proj", in_features=spec.base.d_model, out_features=spec.base.d_model
-        ),
-        "image_embedding": OutputNode(name="image_embedding"),
-        "text_embedding": OutputNode(name="text_embedding"),
-    }
+    output_head_nodes = build_contrastive_heads(spec.base)
     return build_image_text_contrastive_network(
         network_name="image_text_contrastive",
         text_input_nodes=text_nodes,
@@ -463,8 +388,10 @@ def build_moe_multi_token_lm(spec: MoeFactorySpec, state: FactoryState | None = 
 
     factory_state = _state(state, spec)
     shared_text = build_moe_text_inputs(spec, factory_state)
-    body_nodes = factory_state.shared_nodes.get("lm_body")
-    child_nodes = factory_state.shared_nodes.get("lm_children")
+    body_key = factory_state.cache_key("lm_body")
+    children_key = factory_state.cache_key("lm_children")
+    body_nodes = factory_state.shared_nodes.get(body_key)
+    child_nodes = factory_state.shared_nodes.get(children_key)
     if body_nodes is None or child_nodes is None:
         body_nodes, child_nodes = build_moe_blocks(
             spec,
@@ -474,29 +401,10 @@ def build_moe_multi_token_lm(spec: MoeFactorySpec, state: FactoryState | None = 
             core_processing_name="text",
             output_processing_name="text",
         )
-        factory_state.shared_nodes["lm_body"] = body_nodes
-        factory_state.shared_nodes["lm_children"] = child_nodes
+        factory_state.shared_nodes[body_key] = body_nodes
+        factory_state.shared_nodes[children_key] = child_nodes
 
-    output_head_nodes: dict[str, Node] = {}
-    for offset_index, offset in enumerate(spec.base.mtp_head_offsets):
-        head_name = f"mtp_head_{offset_index}"
-        if int(offset) == 1:
-            output_head_nodes[head_name] = TiedTokenProjectionNode(
-                name=head_name,
-                embedding_node=cast(EmbeddingNode, shared_text["text_embed"]),
-                d_model=spec.base.d_model,
-            )
-        else:
-            output_head_nodes[head_name] = MultiTokenPredictionHeadNode(
-                name=head_name,
-                embedding_node=cast(EmbeddingNode, shared_text["text_embed"]),
-                d_model=spec.base.d_model,
-                adapter_hidden_dim=spec.base.mtp_adapter_hidden_dim,
-                adapter_type=spec.base.mtp_adapter_type,  # type: ignore[arg-type]
-                offset=int(offset),
-            )
-        output_name = f"multi_token_logits_{offset_index}"
-        output_head_nodes[output_name] = OutputNode(name=output_name)
+    output_head_nodes = build_mtp_heads(spec.base, shared_text)
 
     return build_multi_token_lm_network(
         network_name="multi_token_lm",
