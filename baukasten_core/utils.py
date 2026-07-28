@@ -43,6 +43,18 @@ def ensure_int_list(values: Sequence[int]) -> list[int]:
     return [int(value) for value in values]
 
 
+def resolve_router_dtype(name: str | None) -> torch.dtype | None:
+    """Map a router-dtype name to a torch dtype, or None to keep input dtype."""
+
+    if name is None:
+        return None
+    if name == "fp32":
+        return torch.float32
+    if name == "fp64":
+        return torch.float64
+    raise ValueError(f"router_dtype must be None, 'fp32', or 'fp64', got {name!r}")
+
+
 def infer_schema(data_sample: Tensor) -> list[int]:
     """Infer a per-sample schema from a batch-shaped tensor."""
 
@@ -121,10 +133,12 @@ def collect_parameter_sources(nodes: Iterable[Any]) -> list[ParameterSource]:
     """Collect trainable parameter sources, expanding child nodes."""
 
     sources: list[ParameterSource] = []
-    seen_sources: set[tuple[int | None, int]] = set()
+    seen_sources: set[int] = set()
     visited_edges: set[tuple[int | None, int]] = set()
 
     def visit(node: Any, parent_node: Any | None) -> None:
+        # Edge-keyed traversal still walks a shared node via every parent so all
+        # descendants stay reachable, while source emission dedups per node id.
         edge_key = (id(parent_node) if parent_node is not None else None, id(node))
         if edge_key in visited_edges:
             return
@@ -138,9 +152,11 @@ def collect_parameter_sources(nodes: Iterable[Any]) -> list[ParameterSource]:
         )
         collect_own = include_own or not child_nodes
         if collect_own:
-            source_key = (id(parent_node) if parent_node is not None else None, id(node))
-            if source_key not in seen_sources:
-                seen_sources.add(source_key)
+            # Dedup by node identity only: a shared child reached through two
+            # parents must yield a single ParameterSource so per-node optimizer
+            # groups never contain duplicate parameters.
+            if id(node) not in seen_sources:
+                seen_sources.add(id(node))
                 model = getattr(node, "model", None)
                 if model is not None and bool(getattr(node, "trainable", False)):
                     params = list(model.parameters())
@@ -263,6 +279,14 @@ def duplicate_node_object_ids(node: Any, node_cache: dict[str, Any]) -> Any:
     node.object_id = uuid.uuid4().hex
     node.last_saved_state_id = None
     node_cache[original_object_id] = node
+    # Recurse into every child node (experts, gating, tied deps), not only
+    # composite networks, so duplicated hierarchies never keep stale child
+    # object ids that would overwrite the original's persisted children.
+    child_nodes = list(node.child_nodes()) if hasattr(node, "child_nodes") else []
+    for child_node in child_nodes:
+        duplicate_node_object_ids(child_node, node_cache)
+    if child_nodes and callable(getattr(node, "rebuild_model", None)):
+        node.rebuild_model()
     if getattr(node, "type", None) == "composite_node" and hasattr(node, "network"):
         duplicate_network_object_ids(node.network, node_cache)
     return node

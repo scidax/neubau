@@ -5,7 +5,12 @@ import torch
 from torch import Tensor
 
 from baukasten_core.node_types.base_node import Node, Schema
-from baukasten_core.utils import ensure_int_list, get_activation_module, validate_activation_name
+from baukasten_core.utils import (
+    ensure_int_list,
+    get_activation_module,
+    resolve_router_dtype,
+    validate_activation_name,
+)
 
 
 class FFNExpertNode(Node):
@@ -141,6 +146,12 @@ class SoftmaxGatingNode(Node):
         logits = self.model(x)
         if self.use_noisy_gating and self.model.training:
             logits = logits + torch.randn_like(logits) * 1e-2
+        # Compute routing probabilities in the configured router precision, then
+        # cast back so downstream combine stays in the activation dtype.
+        router_dtype = resolve_router_dtype(self.router_dtype)
+        if router_dtype is not None:
+            probs = torch.softmax(logits.to(router_dtype), dim=-1)
+            return (probs.to(x.dtype),)
         return (torch.softmax(logits, dim=-1),)
 
 
@@ -230,7 +241,7 @@ class MoELayerNode(Node):
 
 
 class SparseTop2MoELayerNode(MoELayerNode):
-    """Top-2 MoE layer with dense execution and sparse combine weights."""
+    """Top-2 MoE layer with sparse per-token expert dispatch."""
 
     def __init__(
         self,
@@ -292,17 +303,69 @@ class SparseTop2MoELayerNode(MoELayerNode):
         )
 
     def __call__(self, x: Tensor, pad_mask: Tensor | None = None) -> tuple[Tensor, ...]:
-        """Apply top-2 routing with dense expert execution."""
+        """Apply top-2 routing with sparse per-token expert dispatch.
+
+        Each token is routed to its two highest-probability experts and only
+        those experts run on the token. ``capacity_factor`` caps how many tokens
+        an expert may accept; overflow tokens (lowest combine weight first) are
+        dropped for that expert. Input jitter is applied only during training.
+        """
 
         _ = pad_mask
-        if self.input_jitter_eps is not None and self.input_jitter_eps > 0:
+        # Optional training-only input jitter
+        if (
+            self.model is not None
+            and self.model.training
+            and self.input_jitter_eps is not None
+            and self.input_jitter_eps > 0
+        ):
             x = x + torch.randn_like(x) * float(self.input_jitter_eps)
+
+        # Router probabilities and top-2 selection
         weights = self.gating_node(x)[0]
-        top_values, top_indices = torch.topk(weights, k=min(2, weights.shape[-1]), dim=-1)
-        sparse_weights = torch.zeros_like(weights).scatter(-1, top_indices, top_values)
-        sparse_weights = sparse_weights / sparse_weights.sum(dim=-1, keepdim=True).clamp_min(1e-12)
-        expert_outputs = torch.stack([expert(x)[0] for expert in self.expert_nodes], dim=-2)
-        return ((expert_outputs * sparse_weights.unsqueeze(-1)).sum(dim=-2),)
+        num_experts = weights.shape[-1]
+        k = min(2, num_experts)
+        top_values, top_indices = torch.topk(weights, k=k, dim=-1)
+        top_values = top_values / top_values.sum(dim=-1, keepdim=True).clamp_min(1e-12)
+
+        # Flatten leading dims to a token axis for scatter/gather dispatch
+        lead_shape = x.shape[:-1]
+        num_tokens = int(x.numel() // x.shape[-1])
+        flat_x = x.reshape(num_tokens, x.shape[-1])
+        flat_indices = top_indices.reshape(num_tokens, k)
+        flat_values = top_values.reshape(num_tokens, k)
+
+        # Per-expert capacity: 0 or negative disables dropping
+        capacity = (
+            int((self.capacity_factor * num_tokens * k) // max(num_experts, 1) + 1)
+            if self.capacity_factor > 0
+            else None
+        )
+
+        output = torch.zeros_like(flat_x)
+        for expert_index, expert in enumerate(self.expert_nodes):
+            selected = flat_indices == expert_index
+            token_rows = selected.any(dim=-1).nonzero(as_tuple=False).flatten()
+            if token_rows.numel() == 0:
+                continue
+            # Combine weight this expert contributes to each selected token
+            row_weights = torch.where(
+                selected.index_select(0, token_rows),
+                flat_values.index_select(0, token_rows),
+                torch.zeros_like(flat_values.index_select(0, token_rows)),
+            ).sum(dim=-1)
+            # Enforce capacity by keeping the highest-weight tokens
+            if capacity is not None and token_rows.numel() > capacity:
+                keep = torch.topk(row_weights, k=capacity, dim=0).indices
+                token_rows = token_rows.index_select(0, keep)
+                row_weights = row_weights.index_select(0, keep)
+            expert_input = flat_x.index_select(0, token_rows)
+            expert_output = expert(expert_input)[0]
+            output.index_add_(
+                0, token_rows, expert_output * row_weights.to(expert_output.dtype).unsqueeze(-1)
+            )
+
+        return (output.reshape(*lead_shape, x.shape[-1]),)
 
 
 __all__ = ["FFNExpertNode", "MoELayerNode", "SoftmaxGatingNode", "SparseTop2MoELayerNode"]

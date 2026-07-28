@@ -14,7 +14,7 @@ from baukasten_core.node_types.base_node import (
 )
 from baukasten_core.node_types.moe import SoftmaxGatingNode
 from baukasten_core.node_types.transformer_blocks import CausalEncoderLayer, EncoderLayer
-from baukasten_core.utils import ensure_int_list
+from baukasten_core.utils import ensure_int_list, resolve_router_dtype
 
 
 Activation = Literal["relu", "gelu"]
@@ -207,6 +207,11 @@ class SparseTopKEncoderPopulationLayerNode(EncoderLayer):
         logits = self.gating_node.model(router_input)
         if self.use_noisy_gating and self.gating_node.model.training:
             logits = logits + torch.randn_like(logits) * 1e-2
+        # Compute the router softmax in the configured precision; return logits
+        # in the same dtype so downstream losses (z_loss) stay consistent.
+        router_dtype = resolve_router_dtype(self.router_dtype)
+        if router_dtype is not None:
+            logits = logits.to(router_dtype)
         return torch.softmax(logits, dim=-1), logits
 
     def configure_from_schemas(self, input_schemas: Schemas) -> Schemas:

@@ -3,6 +3,7 @@ from __future__ import annotations
 from datetime import UTC, datetime
 import hashlib
 import importlib
+import io
 import json
 from pathlib import Path
 import shutil
@@ -61,10 +62,15 @@ def _state_dict_digest(state: dict[str, Any]) -> str | None:
         hasher.update(str(key).encode("utf-8"))
         hasher.update(b"|")
         if isinstance(value, torch.Tensor):
-            tensor = value.detach().cpu().contiguous()
+            tensor = value.detach().cpu()
             hasher.update(str(tensor.dtype).encode("utf-8"))
             hasher.update(str(tuple(tensor.shape)).encode("utf-8"))
-            hasher.update(tensor.numpy().tobytes())
+            hasher.update(str(tensor.layout).encode("utf-8"))
+            # Serialize via torch so dtype-exotic states (bfloat16, sparse,
+            # quantized, float8) hash without a NumPy round-trip.
+            buffer = io.BytesIO()
+            torch.save(tensor, buffer)
+            hasher.update(buffer.getvalue())
         else:
             hasher.update(repr(value).encode("utf-8"))
     return hasher.hexdigest()
