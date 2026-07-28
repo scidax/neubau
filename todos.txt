@@ -1,5 +1,125 @@
 - Find new name for baukasten_core
 - Check child_nodes issue: Are child nodes supposed to be registered as nodes of the network or not? Is it implemented correctly at the moment?
-- Review the reposity, address any issues that come up.
+- Review the repository, address any issues that come up:
+    Each letter group should be one focused PR. C and D can proceed in parallel after B.
+
+    A. Graph Integrity
+
+    A1. Add explicit graph compile/finalize state. Graph edits invalidate compiled state; forward and persistence require successful compilation.
+
+    A2. Make link(), unlink(), and lock() transactional. Validate candidate graph before committing mutations.
+    
+    A3. During compilation validate cycles, ports, boundary-node direction, unique input/output names, reachability, schemas, and output-port arity.
+
+    A4. Define disconnected-node behavior. Recommended: allow during construction, reject during compile instead of optimizing nodes that never execute.
+
+    A5. Stop rebuilding module registration during forward. Add rollback, invalid-schema, disconnected-node, duplicate-name, and boundary-edge tests.
+
+
+    B. Child Ownership And Dependencies
+
+    B1. Preserve separation:
+    - Network.nodes = executable graph vertices
+    - child_nodes() = owned hierarchy
+    - dependencies() = referenced but non-owned nodes, such as tied embeddings
+
+    B2. Implement one cycle-safe, identity-deduplicated traversal for owned children and dependencies.
+
+    B3. Use shared traversal for module registration, device validation, train/eval, freezing, parameter collection, snapshots, visualization, and object-ID duplication.
+
+    B4. Reject distinct objects sharing one object_id. Deduplicate ParameterSource entries by parameter identity rather than parent-child path.
+
+    B5. Add tests for shared children, child-only coordinators, ownership cycles, mixed devices, duplicate IDs, and per-node optimizer groups.
+
+
+    C. Composite And Lock Correctness
+
+    C1. Change lock() to move existing nodes into internal network instead of shallow-cloning them. Preserve parameter identity and existing optimizers.
+
+    C2. Separate cloning into explicit deep-clone functionality. Rebind execution attributes and assign fresh IDs recursively when cloning is requested.
+
+    C3. Make complete lock operation transactional, including boundary derivation and outer-graph rewiring.
+
+    C4. Test parameter identity, gradients, optimizer updates, train/eval propagation, persistence, and nested child nodes after lock().
+
+
+    D. Node Persistence Correctness
+
+    D1. Persist PreprocessingNode steps through registered callable IDs. Reject save when any step is not registered instead of silently dropping behavior.
+
+    D2. Persist dependency closure for tied embeddings. Always derive references from live dependency state; remove stale loaded-reference precedence.
+
+    D3. Compute node state IDs from complete live config, interfaces, dependencies, metadata, and tensor state. Replace NumPy hashing with dtype/layout-safe tensor hashing.
+
+    D4. Verify loaded manifest object_id/state_id and reconstructed content. Use safe tensor-only loading.
+
+    D5. Add standalone-head, load-train-save-reload, preprocessing, bfloat16, sparse/quantized-state, and corruption tests.
+
+
+    E. Persistence Lifecycle And Storage
+
+    E1. Centralize path construction, object-ID validation, canonical JSON, current pointers, and atomic writes in persistence backend.
+
+    E2. Replace independent pruning with reachability-aware garbage collection. Preserve every state referenced by retained networks and checkpoints.
+
+    E3. Validate retention values and checkpoint slots before writing anything.
+
+    E4. Introduce loaded checkpoint/network metadata objects so metadata, phase, name, state ID, and timestamps round-trip. Include phase in checkpoint state hash.
+
+    E5. Add retention-across-shared-networks, historical-checkpoint, path traversal, interrupted-write, slot-collision, metadata, and phase-history tests.
+
+
+    F. Schema And Runtime Contracts
+
+    F1. Replace undocumented dimension-1 wildcard. Recommended: use explicit None wildcard so integer 1 remains exact.
+
+    F2. Define batched versus unbatched InputNode inputs. Mark causal masks unbatched with schema [T, T] instead of relying on accidental batch stripping.
+
+    F3. Validate all encoder/decoder hidden-state, padding-mask, causal-mask, and memory schemas during compilation.
+
+    F4. Enforce runtime tuple/output-port arity and audit manual shape formulas, including MaxPool2d ceil mode.
+
+    F5. Update schema documentation and add exact-one, dynamic-size, malformed-mask, unbatched-mask, multi-output, and pooling tests.
+
+
+    G. Model Option Fidelity
+
+    G1. Apply DecoderLayer.attention_dropout_p to both attention modules. Persist DropoutNode/Dropout2dNode inplace state.
+
+    G2. Define SparseTop2MoELayerNode contract. Recommended: implement actual sparse expert dispatch and capacity_factor; otherwise rename it and remove unsupported capacity controls.
+
+    G3. Apply router_dtype consistently and restrict input jitter to training mode.
+
+    G4. Unify multi-token prediction configuration. Recommended: keep mtp_head_offsets, remove mtp_num_predictions, derive output count from offsets, and document target alignment as external training policy.
+
+    G5. Add non-default configuration, deterministic evaluation, sparse dispatch, capacity, router dtype, decoder dropout, and MTP parity tests.
+
+
+    H. Factory State And Builder Correctness
+
+    H1. Add early validation for every factory specification: dimensions, divisibility, counts, patch geometry, offsets, and routing limits.
+
+    H2. Make FactoryState cache keys include component signatures. Reuse only schema-compatible nodes while permitting one state to hold several configurations.
+
+    H3. Replace unmasked mean pooling where padding masks exist with mask-aware pooling and wire masks into classification/contrastive heads.
+
+    H4. Test state reuse across compatible and incompatible specs, shared identity, masked pooling, and all factory-family output parity.
+
+
+    I. Maintainability And Documentation
+
+    I1. Consolidate repeated persistence helpers during Plan E, not as separate abstractions afterward.
+
+    I2. Consolidate duplicated default/MoE/population factory assembly only after behavior is aligned by Plans G and H.
+
+    I3. Remove duplicated optimizer, checkpoint, and generic factory tests. Replace them with focused regressions from Plans A-H.
+
+    I4. Update README.md and architecture_docs.md with compilation lifecycle, ownership versus dependency rules, schema wildcard syntax, sparse-routing semantics, persistence trust boundary, and retention guarantees.
+
+    I5. Run full pytest, mypy, and lint suite after each plan; finish with one complete integration run covering build, train, save, load, retrain, resave, and checkpoint restoration.
+
+
 - Fix remaining linting issues.
+    - DONE - ruff
+    - mypy
 - Move project to new github account
