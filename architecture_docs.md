@@ -1,0 +1,312 @@
+# baukasten_core architecture
+
+This document describes the internal architecture of `baukasten_core`. It is intended
+for repository developers and coding agents extending or reviewing the framework.
+
+The core abstraction stack is:
+
+```text
+Checkpoint
+  -> references one or more Networks
+Network
+  -> connects and references Nodes
+Node
+  -> owns computation, parameters, and optional child Nodes
+```
+
+Builders assemble repeatable node groups and graph templates. Factories apply user-provided specifications to those builders and coordinate sharing across complete network families.
+
+## Nodes
+
+### Foundational building block
+
+`Node` in `baukasten_core.node_types.base_node` is the foundational computation unit ; every core node type extends this contract.
+
+A node has:
+
+- A human-readable `name` used for graph inputs, outputs, and diagnostics.
+- A stable `object_id` used by persistence to identify the logical object.
+- An optional `torch.nn.Module` in `model`.
+- A `trainable` flag describing whether the node owns trainable computation.
+- Input and output schemas for graph validation.
+- Optional callable behavior or an overridden `__call__` implementation.
+- Persistence configuration, metadata, and a content-derived state identity.
+- Optional child nodes for hierarchical ownership.
+
+Nodes return tuples. Tuple positions are output ports, which lets one node expose one or
+many values to downstream connections. The base implementation either executes `func`
+or passes one input through unchanged.
+
+### Self-contained computation
+
+A node is a self-contained computational block, not necessarily one neural-network
+layer. Its scope can range from a small operation to a complete subsystem.
+
+Common forms include:
+
+- A wrapper around one PyTorch module, such as `FullyConnectedNode`.
+- A larger module composed from attention, normalization, and feed-forward layers, such
+  as `EncoderLayer`.
+- A parameter-free tensor transformation, such as `FlattenNode`.
+- A plain function wrapped by `Node(name=..., func=...)`.
+- A coordinator that delegates work to child routers or experts.
+- A `CompositeNode` that exposes an entire internal `Network` as one outer graph node.
+
+Trainable nodes assign their PyTorch module to `self.model` and set
+`self.trainable = True`. `Network` recursively registers node and child-node modules so
+standard PyTorch parameter discovery, device movement, and train/eval mode propagation
+work across the hierarchy.
+
+### Schemas and ports
+
+Schemas describe one sample and omit the batch dimension. For example, an image input
+schema is `[channels, height, width]`, while a sequence representation is
+`[sequence_length, hidden_size]`.
+
+When graph connections change, the network computes a topological order and configures
+schemas from inputs to outputs. Nodes implement `configure_from_schema` for one input or
+`configure_from_schemas` for multiple input ports. A node must validate the shape
+contract it depends on and return one schema per output port.
+
+Core nodes default to strict schema reuse. Reusing one node in incompatible graph
+positions raises rather than silently reconfiguring it. This protects shared parameters
+from being applied with conflicting interfaces.
+
+### Hierarchical composition
+
+Nodes can own other nodes. This creates a hierarchy without requiring child nodes to
+appear as independent vertices in the parent network graph.
+
+Examples include:
+
+- `EncoderLayer` owning an MoE feed-forward child.
+- An MoE layer owning a gating node and expert nodes.
+- A population layer owning shared routing and expert nodes.
+- `CompositeNode` exposing the nodes of an internal network as children.
+
+The child-node contract consists of two methods:
+
+- `child_nodes()` returns directly owned child nodes in deterministic order.
+- `include_own_parameters_with_children()` states whether the parent has parameters in
+  addition to its children.
+
+This distinction prevents double-counting when a coordinator's `model` is only an
+aggregate view over child modules. Recursive module registration, parameter collection,
+visualization, and persistence all depend on the same ownership hierarchy.
+
+Child nodes retain independent object and state identities. They can therefore be saved,
+loaded, shared, inspected, and versioned separately from their parent.
+
+### Composite nodes
+
+`CompositeNode` wraps an internal `Network` behind a node interface. Named internal
+inputs and outputs become the composite's ordered ports. This allows a graph section to
+be treated as one reusable component while retaining the internal network's structure.
+
+`Network.lock()` can collapse an existing connected subgraph into a `CompositeNode`. It
+derives boundary ports, creates the internal network, and rewires the outer graph.
+
+### Adding a node type
+
+A new persisted library node should normally provide:
+
+1. A typed constructor that calls `super().__init__` and sets a stable `type` string.
+2. `model` and `trainable` when it owns PyTorch parameters.
+3. `configure_from_schema` or `configure_from_schemas` when it changes or validates
+   shapes.
+4. `__call__` returning a tuple with one value per output port.
+5. `to_persisted_config` containing JSON-serializable constructor state.
+6. `from_persisted_config`, or `from_persisted_storage` when reconstruction needs child
+   nodes or other persisted objects.
+7. `child_nodes` and ownership behavior when it composes nodes hierarchically.
+8. Unit tests for schema behavior and integration tests for graph execution and
+   persistence round trips.
+
+Function-backed nodes must register persistence-safe callables through
+`register_callable`. Persisted classes and callables must remain importable by their
+stored module path or registered callable ID.
+
+## Networks
+
+### Directed graphs of nodes
+
+`Network` is a directed graph whose vertices are named node objects and whose edges are
+`Connection` records. Each connection specifies:
+
+- Source node key and source output port.
+- Target node key and target input port.
+
+Input ports on a node must be unique and contiguous. The graph must be acyclic. Linking
+or unlinking nodes refreshes reverse edges, topological execution order, schema
+configuration, and PyTorch module registration.
+
+At runtime, `Network.forward(**kwargs)`:
+
+1. Resolves required inputs from `InputNode.name`.
+2. Validates that tensor inputs use the network device.
+3. Executes nodes in topological order.
+4. Routes tuple outputs through explicit connection ports.
+5. Returns a dictionary keyed by `OutputNode.name`.
+
+This explicit graph representation is flexible and extendable. New node types do not
+require changes to the network executor as long as they follow node port and schema
+contracts.
+
+### Node sharing between networks
+
+Sharing is based on Python object identity. If the same node instance is inserted into
+multiple networks, those networks use the same module and parameters. An optimizer
+update through one network is immediately visible through every other network that
+references the node.
+
+When optimizing several networks together, use `collect_unique_parameters` rather than
+concatenating each network's parameter iterator. This prevents shared parameters from
+appearing in multiple optimizer groups.
+
+Factories use `FactoryState.shared_nodes` to cache and intentionally reuse node groups.
+Default, MoE, and population factory families use this mechanism for shared embeddings,
+encoder bodies, experts, and core processing sections.
+
+Schema reuse remains part of sharing safety. One strict node instance cannot be reused
+with incompatible inferred schemas.
+
+### PyTorch module integration
+
+`Network` extends `torch.nn.Module`. It recursively registers unique modules owned by
+graph nodes and child nodes. Consequently:
+
+- `network.parameters()` exposes trainable tensors to PyTorch optimizers.
+- `network.to(device)` moves the complete registered hierarchy.
+- `network.train()` and `network.eval()` propagate module mode.
+- Autograd traverses node execution normally.
+- PyTorch schedulers, losses, distributed wrappers, and compilation tooling can operate
+  on the network where their normal custom-module constraints are satisfied.
+
+This makes networks compatible with most state-of-the-art training frameworks that
+accept custom `torch.nn.Module` instances. Integrations that assume positional inputs or
+a tensor-only output may need a small batch/output adapter because core networks use
+keyword inputs and dictionary outputs.
+
+The framework deliberately does not own a training loop. Training policy, losses,
+optimizers, schedulers, mixed precision, and metric collection remain external PyTorch
+concerns.
+
+## Persistence
+
+### Identity model
+
+Persisted objects use two identities:
+
+- `object_id` identifies the logical node, network, or checkpoint across saves.
+- `state_id` identifies one content-derived state of that object.
+
+Each object directory contains content-addressed state directories plus `current.json`,
+which points to the active state. Save operations retain the current state and a bounded
+number of previous states.
+
+Given a `parts_dir`, storage is divided into:
+
+```text
+parts_dir/
+  .nodes/<object_id>/states/<state_id>/
+  .networks/<object_id>/states/<state_id>/
+  .checkpoints/<object_id>/states/<state_id>/
+```
+
+### Node-centric weight ownership
+
+Weights are persisted at the level of their respective nodes. A node manifest records
+its importable class, type, schemas, constructor configuration, metadata, child
+references, and weight information. Its weight file contains only tensors owned by that
+node.
+
+Child-owned tensors are excluded from a parent's weight file. Child nodes are saved
+first and referenced by object/state ID. This keeps ownership unambiguous and allows
+shared experts, routers, embeddings, and other components to remain independent
+persisted objects.
+
+### Network persistence
+
+A network manifest persists graph configuration rather than absorbing node weights. It
+contains:
+
+- Network name, object ID, and state ID.
+- Node keys mapped to exact node object/state references.
+- Directed edges and port indices.
+- User metadata.
+
+Saving a network first saves its reachable nodes. Loading reconstructs referenced nodes,
+then rebuilds connections, execution order, schemas, and module registration.
+
+### Checkpoints
+
+A checkpoint is a named collection of network references. It is useful for large systems
+that consist of multiple networks, especially when those networks share nodes. Slots
+give each network a stable role such as `encoder`, `decoder`, `policy`, or `critic`.
+
+Checkpoint loading uses one node cache across every referenced network. Repeated node
+object/state references therefore resolve to the same in-memory node object, restoring
+sharing rather than duplicating parameters.
+
+Checkpoint manifests can include metadata and a phase of `final` or `in_progress`.
+Checkpoints remain lightweight because network and node state stays in the corresponding
+ownership layers.
+
+## Builders and factories
+
+### Builders
+
+Builders are standardized construction tools parameterized by explicit function
+arguments. They operate close to graph structure and generally do one of two things:
+
+- Create a reusable group or sequence of nodes, such as vision inputs, text inputs,
+  encoder bodies, MoE feed-forward children, or population experts.
+- Assemble and link supplied node groups into a complete network template, such as an
+  image classifier, language model, RL policy, or multimodal network.
+
+Builders should remain focused. They should validate structural assumptions, use
+existing node types, assign deterministic names, and return nodes or networks without
+introducing hidden training behavior.
+
+### Factories
+
+Factories create nodes and complete network architectures, normally by combining
+builders according to a user-provided specification. Public specifications include:
+
+- `ModelFactorySpec` for shared model dimensions and task settings.
+- `MoeFactorySpec` for sparse Top-2 expert routing and processing sections.
+- `PopulationFactorySpec` for sparse Top-K population architectures.
+
+Factory families currently produce language modeling, multi-token language modeling,
+image classification, image reconstruction, reinforcement-learning policy, and
+image-text contrastive networks.
+
+Factories are useful when complex architectures must be produced consistently and
+repeatedly. A specification captures user intent; builders provide standard graph
+parts; the factory controls names, composition, and sharing.
+
+### Factory state and sharing
+
+`FactoryState` is mutable construction-time state. Its `shared_nodes` mapping caches
+components that subsequent factory calls should reuse. Passing one state object across
+calls is the explicit mechanism for producing related networks with shared node
+identity.
+
+Factory code must distinguish intentional sharing from accidental reuse. Cache keys
+should encode pathway and processing roles clearly. Signature or schema changes must be
+updated across factory call sites, examples, and persistence tests.
+
+## Architectural invariants
+
+Changes to core code should preserve these invariants:
+
+- Graphs remain acyclic, and each target input port has exactly one source.
+- Schemas describe per-sample values and propagate in execution order.
+- Node calls return tuples matching declared output ports.
+- Every trainable module is reachable through network module registration.
+- Shared node identity implies shared parameters and shared persistence identity.
+- Parent weight files never duplicate child-owned tensors.
+- Network manifests reference node states rather than owning node weights.
+- Checkpoint reload restores cross-network sharing.
+- Builders remain structural; training behavior remains outside the graph core.
+- Factories express repeatable architecture policy through explicit specifications.
