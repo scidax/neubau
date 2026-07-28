@@ -13,8 +13,8 @@
         - Checkpoint level
         - DONE - Fix issue with MoE roundtrip concerning FFN in child nodes
     - DONE - utils
-    - visualization
-        - Need pretty print for summarize_network
+    - DONE - visualization
+        - DONE - Need pretty print for summarize_network
     - DONE - Builders
         - DONE - We are missing builders for the MoE and the population network models
         - DONE - Split factory_parts.py over other builder files: build_text_input_group to language_inputs.py, build_vision_input_group to vision_inputs.py, build_causal_body and build_encoder_body to transformer_parts.py

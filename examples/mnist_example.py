@@ -6,12 +6,19 @@ import torch
 from torch.utils.data import DataLoader
 from torchvision import datasets, transforms
 
+from baukasten_core import Network
 from baukasten_core.factories import (
     ModelFactorySpec,
     MoeFactorySpec,
     build_moe_image_classifier,
 )
-from baukasten_core.visualization import render_graph_tree, summarize_network
+from baukasten_core.visualization import (
+    list_saved_nodes,
+    render_graph_tree,
+    render_network_summary,
+    render_saved_nodes_table,
+    summarize_network,
+)
 
 
 def main() -> None:
@@ -39,7 +46,8 @@ def main() -> None:
             transforms.Normalize((0.1307,), (0.3081,)),
         ]
     )
-    data_root = Path(__file__).resolve().parents[1] / ".data"
+    project_root = Path(__file__).resolve().parents[1]
+    data_root = project_root / ".data"
     train_dataset = datasets.MNIST(
         root=data_root,
         train=True,
@@ -67,7 +75,7 @@ def main() -> None:
     network = build_moe_image_classifier(
         MoeFactorySpec(base=model_spec, num_experts=2)
     ).to(device)
-    summarize_network(network)
+    print(render_network_summary(summarize_network(network)))
 
     optimizer = torch.optim.Adam(network.parameters(), lr=1e-3)
     criterion = torch.nn.CrossEntropyLoss()
@@ -121,8 +129,42 @@ def main() -> None:
             correct_predictions += (logits.argmax(dim=1) == labels).sum().item()
             sample_count += labels.shape[0]
 
-    print(f"Test accuracy: {100 * correct_predictions / sample_count:.2f}%")
+    print(
+        "Original network test accuracy: "
+        f"{100 * correct_predictions / sample_count:.2f}%"
+    )
     print(render_graph_tree(network.export_graph_repr()))
+
+    parts_dir = project_root / ".parts" / "mnist_example"
+    saved_object_id = network.save(parts_dir=parts_dir)
+    print(
+        f"Saved network object_id={saved_object_id} "
+        f"state_id={network.last_saved_state_id}"
+    )
+    print(render_saved_nodes_table(list_saved_nodes(parts_dir=parts_dir)))
+
+    loaded_network = Network.load(saved_object_id, parts_dir=parts_dir).to(device)
+    loaded_network.eval()
+    correct_predictions = 0
+    sample_count = 0
+    with torch.inference_mode():
+        for images, labels in test_loader:
+            images = images.to(device)
+            labels = labels.to(device)
+            pad_mask = torch.zeros(
+                images.shape[0],
+                patch_count,
+                dtype=torch.bool,
+                device=device,
+            )
+            logits = loaded_network(image=images, pad_mask=pad_mask)["output"]
+            correct_predictions += (logits.argmax(dim=1) == labels).sum().item()
+            sample_count += labels.shape[0]
+
+    print(
+        "Reloaded network test accuracy: "
+        f"{100 * correct_predictions / sample_count:.2f}%"
+    )
 
 
 if __name__ == "__main__":

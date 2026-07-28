@@ -136,27 +136,45 @@ def render_graph_tree(graph: dict[str, Any]) -> str:
 def summarize_network(network: Any) -> dict[str, Any]:
     """Return a structured summary of one network."""
 
+    if network is None:
+        raise ValueError("summarize_network requires a non-null Network")
+
     node_summaries: list[dict[str, Any]] = []
-    total_parameters = 0
-    trainable_parameters = 0
     input_dimensions: dict[str, Any] = {}
     output_dimensions: dict[str, Any] = {}
+
     for node_key, node in network.nodes.items():
+        parameters_by_id: dict[int, Any] = {}
+        visited_node_ids: set[int] = set()
+
+        def collect_node_parameters(current_node: Any) -> None:
+            if id(current_node) in visited_node_ids:
+                return
+            visited_node_ids.add(id(current_node))
+
+            current_model = getattr(current_node, "model", None)
+            if current_model is not None:
+                for parameter in current_model.parameters():
+                    parameters_by_id[id(parameter)] = parameter
+            for child_node in current_node.child_nodes():
+                collect_node_parameters(child_node)
+
+        collect_node_parameters(node)
         model = getattr(node, "model", None)
-        parameter_count = 0
-        if model is not None:
-            parameter_count = sum(int(parameter.numel()) for parameter in model.parameters())
-        total_parameters += parameter_count
-        if bool(getattr(node, "trainable", False)):
-            trainable_parameters += parameter_count
+        parameter_count = sum(int(parameter.numel()) for parameter in parameters_by_id.values())
         node_summaries.append(
             {
                 "key": str(node_key),
                 "name": str(node.name),
                 "node_type": getattr(node, "type", None),
+                "class": type(node).__name__,
                 "node_class": f"{node.__class__.__module__}.{node.__class__.__qualname__}",
                 "trainable": bool(getattr(node, "trainable", False)),
                 "parameters": int(parameter_count),
+                "has_module": model is not None,
+                "module_architecture": repr(model) if model is not None else None,
+                "input_schema": getattr(node, "input_schema", None),
+                "output_schema": getattr(node, "output_schema", None),
                 "input_schemas": getattr(node, "input_schemas", None),
                 "output_schemas": getattr(node, "output_schemas", None),
             }
@@ -165,6 +183,14 @@ def summarize_network(network: Any) -> dict[str, Any]:
             input_dimensions[str(node.name)] = getattr(node, "output_schema", None)
         if getattr(node, "type", None) == "output_node":
             output_dimensions[str(node.name)] = getattr(node, "input_schema", None)
+
+    network_parameters = {id(parameter): parameter for parameter in network.parameters()}
+    total_parameters = sum(int(parameter.numel()) for parameter in network_parameters.values())
+    trainable_parameters = sum(
+        int(parameter.numel())
+        for parameter in network_parameters.values()
+        if parameter.requires_grad
+    )
 
     return {
         "network_name": str(network.name),
@@ -177,6 +203,78 @@ def summarize_network(network: Any) -> dict[str, Any]:
         "edges": network_to_dict(network)["edges"],
         "nodes": node_summaries,
     }
+
+
+def render_network_summary(summary: dict[str, Any]) -> str:
+    """Render a structured network summary for terminal output."""
+
+    nodes = summary.get("nodes")
+    if not isinstance(nodes, list):
+        raise ValueError("Network summary missing 'nodes' list")
+
+    network_name = str(summary.get("network_name", "<unnamed>"))
+    node_count = int(summary.get("node_count", len(nodes)))
+    total_parameters = int(summary.get("total_parameters", 0))
+    trainable_parameters = int(summary.get("trainable_parameters", 0))
+    lines = [
+        f"Network Architecture: {network_name}",
+        f"Nodes: {node_count}",
+        (
+            f"Parameters: {total_parameters:,} total, "
+            f"{trainable_parameters:,} trainable"
+        ),
+    ]
+
+    for heading, dimensions_key in (
+        ("Inputs", "input_dimensions"),
+        ("Outputs", "output_dimensions"),
+    ):
+        lines.extend(["", f"{heading}:"])
+        dimensions = summary.get(dimensions_key)
+        if not isinstance(dimensions, dict) or not dimensions:
+            lines.append("  <none>")
+            continue
+        name_width = max(len(str(name)) for name in dimensions)
+        for name, schema in dimensions.items():
+            lines.append(f"  {str(name).ljust(name_width)}  {schema}")
+
+    columns = ["name", "type", "parameters", "trainable", "input", "output"]
+    rows: list[list[str]] = []
+    for node in nodes:
+        if not isinstance(node, dict):
+            continue
+        rows.append(
+            [
+                str(node.get("name", node.get("key", ""))),
+                str(node.get("node_type") or node.get("class") or ""),
+                f"{int(node.get('parameters', 0)):,}",
+                str(bool(node.get("trainable", False))),
+                str(node.get("input_schemas") or "-"),
+                str(node.get("output_schemas") or "-"),
+            ]
+        )
+    widths = [len(column) for column in columns]
+    for row in rows:
+        for index, value in enumerate(row):
+            widths[index] = max(widths[index], len(value))
+
+    def render_row(row: list[str]) -> str:
+        return " | ".join(value.ljust(widths[index]) for index, value in enumerate(row))
+
+    lines.extend(["", "Nodes:", f"  {render_row(columns)}"])
+    lines.append(f"  {'-+-'.join('-' * width for width in widths)}")
+    lines.extend(f"  {render_row(row)}" for row in rows)
+
+    lines.extend(["", "Execution order:"])
+    execution_order = summary.get("execution_order")
+    if not isinstance(execution_order, list) or not execution_order:
+        lines.append("  <none>")
+    else:
+        order_width = len(str(len(execution_order) - 1))
+        for index, node_name in enumerate(execution_order):
+            lines.append(f"  {index:>{order_width}}. {node_name}")
+
+    return "\n".join(lines) + "\n"
 
 
 def summarize_networks(networks: list[Any]) -> dict[str, Any]:
