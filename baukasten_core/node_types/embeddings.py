@@ -166,7 +166,16 @@ class TiedTokenProjectionNode(Node):
         self.type = "tied_token_projection"
         self.embedding_node = embedding_node
         self.d_model = int(d_model) if d_model is not None else None
-        self.embedding_node_ref: dict[str, str] | None = None
+
+    def child_nodes(self) -> list[Node]:
+        """Return the tied embedding as a child so it persists and moves together."""
+
+        return [self.embedding_node] if self.embedding_node is not None else []
+
+    def include_own_parameters_with_children(self) -> bool:
+        """The projection reuses the embedding weight and owns no parameters."""
+
+        return False
 
     def clone_shared_attrs(self) -> list[str]:
         """Keep the tied embedding node shared (by reference) when cloning."""
@@ -182,22 +191,37 @@ class TiedTokenProjectionNode(Node):
         if canonical is not None:
             self.embedding_node = cast(EmbeddingNode, canonical)
 
-    def set_embedding_node_ref(self, embedding_node_ref: dict[str, str]) -> None:
-        """Attach the persisted embedding node reference."""
-
-        self.embedding_node_ref = dict(embedding_node_ref)
-
     def to_persisted_config(self) -> dict[str, Any]:
         """Return persisted tied projection configuration."""
 
         if self.embedding_node is None or self.d_model is None:
             raise ValueError(f"TiedTokenProjectionNode {self.name!r} is missing embedding metadata")
-        embedding_ref = self.embedding_node_ref or {
-            "name": self.embedding_node.name,
-            "object_id": self.embedding_node.object_id,
-            "state_id": self.embedding_node.last_saved_state_id or self.embedding_node.state_id,
-        }
-        return {"d_model": self.d_model, "embedding_node_ref": dict(embedding_ref)}
+        return {"d_model": self.d_model}
+
+    @classmethod
+    def from_persisted_storage(
+        cls,
+        *,
+        name: str,
+        payload: dict[str, Any],
+        parts_dir: Any = None,
+        node_cache: dict[str, Node] | None = None,
+        child_nodes: list[Node] | None = None,
+    ) -> TiedTokenProjectionNode:
+        """Rebuild a tied projection from its reconstructed embedding child."""
+
+        _ = parts_dir, node_cache
+        children = list(child_nodes or [])
+        if not children:
+            raise ValueError("TiedTokenProjectionNode persisted payload missing embedding child")
+        embedding_node = children[0]
+        if not isinstance(embedding_node, EmbeddingNode):
+            raise ValueError("TiedTokenProjectionNode child must be an EmbeddingNode")
+        return cls(
+            name=name,
+            embedding_node=embedding_node,
+            d_model=int(payload.get("d_model", embedding_node.d_model)),
+        )
 
     def configure_from_schema(self, input_schema: Schema) -> Schema:
         """Infer `(seq_len, vocab_size)` logits schema."""

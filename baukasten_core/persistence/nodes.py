@@ -70,6 +70,19 @@ def _state_dict_digest(state: dict[str, Any]) -> str | None:
     return hasher.hexdigest()
 
 
+def _sync_aggregate_model(node: Any) -> None:
+    """Rebuild a node's aggregate model from live children when supported.
+
+    Nodes such as MoE layers hold an aggregate `ModuleDict` that can drift from
+    their live child modules after expert/gating swaps. Rebuilding before reading
+    weight state keeps parent/child tensor ownership classification correct.
+    """
+
+    rebuild = getattr(node, "rebuild_model", None)
+    if callable(rebuild):
+        rebuild()
+
+
 def _child_owned_storage_ptrs(node: Any) -> set[int]:
     """Return storage pointers of tensors owned by child-node models."""
 
@@ -87,6 +100,10 @@ def _child_owned_storage_ptrs(node: Any) -> set[int]:
 def _weight_state(node: Any) -> dict[str, torch.Tensor]:
     """Return the node-owned model state, excluding child-owned tensors."""
 
+    model = getattr(node, "model", None)
+    if model is None:
+        return {}
+    _sync_aggregate_model(node)
     model = getattr(node, "model", None)
     if model is None:
         return {}
@@ -418,41 +435,7 @@ def load_node(
         isinstance(child_ref_list, list) and hasattr(node_cls, "from_persisted_storage")
     )
     is_composite = class_name.endswith(".CompositeNode")
-    if class_name.endswith(".TiedTokenProjectionNode"):
-        embedding_ref = config.get("embedding_node_ref")
-        if not isinstance(embedding_ref, dict):
-            raise ValueError("TiedTokenProjectionNode persisted payload missing embedding_node_ref")
-        embedding_node = load_node(
-            str(embedding_ref["object_id"]),
-            parts_dir=parts_dir,
-            state_id=str(embedding_ref["state_id"]),
-            node_cache=node_cache,
-        )
-        node = node_cls(
-            name=str(spec["name"]),
-            embedding_node=embedding_node,
-            d_model=int(config.get("d_model", embedding_node.d_model)),
-        )
-        node.set_embedding_node_ref({str(k): str(v) for k, v in embedding_ref.items()})
-    elif class_name.endswith(".MultiTokenPredictionHeadNode"):
-        embedding_ref = config.get("embedding_node_ref")
-        if not isinstance(embedding_ref, dict):
-            raise ValueError("MultiTokenPredictionHeadNode persisted payload missing embedding_node_ref")
-        embedding_node = load_node(
-            str(embedding_ref["object_id"]),
-            parts_dir=parts_dir,
-            state_id=str(embedding_ref["state_id"]),
-            node_cache=node_cache,
-        )
-        node = node_cls(
-            name=str(spec["name"]),
-            embedding_node=embedding_node,
-            d_model=int(config["d_model"]),
-            adapter_hidden_dim=int(config["adapter_hidden_dim"]),
-            adapter_type=str(config["adapter_type"]),
-        )
-        node.set_embedding_node_ref({str(k): str(v) for k, v in embedding_ref.items()})
-    elif is_composite:
+    if is_composite:
         node = node_cls.from_persisted_storage(
             name=str(spec["name"]),
             payload=dict(config),

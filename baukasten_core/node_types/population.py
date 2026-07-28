@@ -102,7 +102,7 @@ class SparseTopKEncoderPopulationLayerNode(EncoderLayer):
         for expert_node in self.expert_nodes:
             expert_node.schema_reuse = "tolerant"
         self._validate_population_children()
-        self._refresh_model()
+        self.rebuild_model()
         self.trainable = any(p.requires_grad for p in self.model.parameters())
 
     def _validate_population_children(self) -> None:
@@ -128,7 +128,7 @@ class SparseTopKEncoderPopulationLayerNode(EncoderLayer):
                     f"expert {expert_index} d_model {expert_d_model} does not match {self.d_model}"
                 )
 
-    def _refresh_model(self) -> None:
+    def rebuild_model(self) -> None:
         """Expose child trainables as an aggregate module for checkpoints."""
 
         modules = torch.nn.ModuleDict()
@@ -362,7 +362,7 @@ class SparseTopKCausalEncoderPopulationLayerNode(
             for expert_node in self.expert_nodes:
                 expert_node.schema_reuse = "tolerant"
             self._validate_population_children()
-            self._refresh_model()
+            self.rebuild_model()
             self.trainable = any(p.requires_grad for p in self.model.parameters())
 
     @classmethod

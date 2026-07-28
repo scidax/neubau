@@ -89,6 +89,25 @@ class PopulationFactorySpec:
 
 @dataclass(slots=True)
 class FactoryState:
-    """Mutable shared state for node-sharing factories."""
+    """Mutable shared state for node-sharing factories.
+
+    A state is bound to the first spec it is used with. Reusing it with a
+    differing spec raises, since cached nodes carry spec-specific shapes
+    (``d_model``, vocabulary size, layer counts) that would otherwise be
+    silently reused with incompatible configurations.
+    """
 
     shared_nodes: dict[str, Any] = field(default_factory=dict)
+    bound_spec: Any = None
+
+    def bind_spec(self, spec: Any) -> None:
+        """Bind this state to a spec, raising on later mismatches."""
+
+        if self.bound_spec is None:
+            self.bound_spec = spec
+            return
+        if self.bound_spec != spec:
+            raise ValueError(
+                "FactoryState was already bound to a different spec; reuse across "
+                f"differing specs is not supported. Bound: {self.bound_spec!r}, got: {spec!r}"
+            )

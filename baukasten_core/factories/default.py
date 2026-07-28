@@ -31,10 +31,12 @@ from baukasten_core.node_types import (
 from baukasten_core.node_types.embeddings import EmbeddingNode
 
 
-def _state(state: FactoryState | None) -> FactoryState:
-    """Return a usable factory state."""
+def _state(state: FactoryState | None, spec: ModelFactorySpec) -> FactoryState:
+    """Return a usable factory state bound to `spec`."""
 
-    return state if state is not None else FactoryState()
+    factory_state = state if state is not None else FactoryState()
+    factory_state.bind_spec(spec)
+    return factory_state
 
 
 def _shared_text_inputs(spec: ModelFactorySpec, state: FactoryState) -> dict[str, Node]:
@@ -91,7 +93,7 @@ def _shared_vision_body(
 def build_default_lm(spec: ModelFactorySpec, state: FactoryState | None = None) -> Network:
     """Build a tiny default language-model network."""
 
-    factory_state = _state(state)
+    factory_state = _state(state, spec)
     shared_text = _shared_text_inputs(spec, factory_state)
     body = _shared_causal_body(spec, factory_state)
     output_head_nodes: dict[str, Node] = {
@@ -115,7 +117,7 @@ def build_default_multi_token_lm(
 ) -> Network:
     """Build a tiny multi-token LM network."""
 
-    factory_state = _state(state)
+    factory_state = _state(state, spec)
     shared_text = _shared_text_inputs(spec, factory_state)
     body = _shared_causal_body(spec, factory_state)
     output_head_nodes: dict[str, Node] = {}
@@ -151,7 +153,7 @@ def build_default_image_classifier(
 ) -> Network:
     """Build a tiny default image classifier."""
 
-    factory_state = _state(state)
+    factory_state = _state(state, spec)
     input_nodes = build_vision_input_group(
         in_channels=spec.in_channels,
         image_size=spec.image_size,
@@ -179,7 +181,7 @@ def build_default_image_reconstruction(
 ) -> Network:
     """Build a tiny default image-reconstruction autoencoder."""
 
-    factory_state = _state(state)
+    factory_state = _state(state, spec)
     input_nodes = build_vision_input_group(
         in_channels=spec.in_channels,
         image_size=spec.image_size,
@@ -218,7 +220,7 @@ def build_default_image_text_contrastive(
 ) -> Network:
     """Build a tiny default dual-encoder image/text contrastive network."""
 
-    factory_state = _state(state)
+    factory_state = _state(state, spec)
     text_seq_len = spec.max_seq_len - 1
     text_nodes = build_text_input_group(
         vocab_size=spec.vocab_size,
@@ -297,7 +299,7 @@ def build_default_networks(
     the multi-token LM so the latter reuses the shared body.
     """
 
-    factory_state = _state(state)
+    factory_state = _state(state, spec)
     return {
         "lm": build_default_lm(spec, factory_state),
         "image_cls": build_default_image_classifier(spec, factory_state),

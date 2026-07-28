@@ -160,16 +160,25 @@ class MoELayerNode(Node):
         self.type = "moe_layer"
         self.gating_node = gating_node
         self.expert_nodes = list(expert_nodes)
+        self.rebuild_model()
+        self.trainable = True
+
+    def rebuild_model(self) -> None:
+        """Rebuild the aggregate `ModuleDict` from live child modules.
+
+        Must be called after mutating `gating_node` or `expert_nodes` so the
+        aggregate module never references stale expert/gating submodules.
+        """
+
         self.model = torch.nn.ModuleDict(
             {
-                "gate": gating_node.model or torch.nn.Identity(),
+                "gate": self.gating_node.model or torch.nn.Identity(),
                 **{
                     f"expert_{index}": expert.model or torch.nn.Identity()
                     for index, expert in enumerate(self.expert_nodes)
                 },
             }
         )
-        self.trainable = True
 
     def child_nodes(self) -> list[Node]:
         """Return router and expert child nodes."""

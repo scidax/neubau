@@ -39,10 +39,12 @@ from baukasten_core.node_types.embeddings import EmbeddingNode
 # ---------------------------------------------------------------------------
 
 
-def _state(state: FactoryState | None) -> FactoryState:
-    """Return a usable factory state."""
+def _state(state: FactoryState | None, spec: MoeFactorySpec) -> FactoryState:
+    """Return a usable factory state bound to `spec`."""
 
-    return state if state is not None else FactoryState()
+    factory_state = state if state is not None else FactoryState()
+    factory_state.bind_spec(spec)
+    return factory_state
 
 
 def _patch_count(base: ModelFactorySpec) -> int:
@@ -247,7 +249,7 @@ def build_moe_blocks(
 def build_moe_lm(spec: MoeFactorySpec, state: FactoryState | None = None) -> Network:
     """Build the MoE language-model backbone and stash shared node groups."""
 
-    factory_state = _state(state)
+    factory_state = _state(state, spec)
     shared_text = build_moe_text_inputs(spec, factory_state)
     body_nodes, child_nodes = build_moe_blocks(
         spec,
@@ -278,7 +280,7 @@ def build_moe_lm(spec: MoeFactorySpec, state: FactoryState | None = None) -> Net
 def build_moe_image_classifier(spec: MoeFactorySpec, state: FactoryState | None = None) -> Network:
     """Build the MoE image-classification network."""
 
-    factory_state = _state(state)
+    factory_state = _state(state, spec)
     vision_nodes = build_moe_vision_inputs(spec)
     body_nodes, _ = build_moe_blocks(
         spec,
@@ -310,7 +312,7 @@ def build_moe_image_reconstruction(
 ) -> Network:
     """Build the MoE image-reconstruction autoencoder."""
 
-    factory_state = _state(state)
+    factory_state = _state(state, spec)
     vision_nodes = build_moe_vision_inputs(spec)
     body_nodes, _ = build_moe_blocks(
         spec,
@@ -353,7 +355,7 @@ def build_moe_image_reconstruction(
 def build_moe_rl_policy(spec: MoeFactorySpec, state: FactoryState | None = None) -> Network:
     """Build the MoE RL policy with per-token-routed input/core/output blocks."""
 
-    factory_state = _state(state)
+    factory_state = _state(state, spec)
     d_model = spec.base.d_model
     input_nodes: dict[str, Node] = {
         "states": InputNode(name="states", schema=[spec.base.rl_obs_dim]),
@@ -397,7 +399,7 @@ def build_moe_image_text_contrastive(
 ) -> Network:
     """Build the MoE dual-encoder image/text contrastive network."""
 
-    factory_state = _state(state)
+    factory_state = _state(state, spec)
     text_seq_len = spec.base.max_seq_len - 1
     text_nodes = build_text_input_group(
         vocab_size=spec.base.vocab_size,
@@ -457,7 +459,7 @@ def build_moe_image_text_contrastive(
 def build_moe_multi_token_lm(spec: MoeFactorySpec, state: FactoryState | None = None) -> Network:
     """Build the MoE multi-token-prediction LM, reusing the shared LM body."""
 
-    factory_state = _state(state)
+    factory_state = _state(state, spec)
     shared_text = build_moe_text_inputs(spec, factory_state)
     body_nodes = factory_state.shared_nodes.get("lm_body")
     child_nodes = factory_state.shared_nodes.get("lm_children")
@@ -510,7 +512,7 @@ def build_moe_networks(
     LM is built before the multi-token LM so the latter reuses the shared body.
     """
 
-    factory_state = _state(state)
+    factory_state = _state(state, spec)
     return {
         "lm": build_moe_lm(spec, factory_state),
         "image_cls": build_moe_image_classifier(spec, factory_state),

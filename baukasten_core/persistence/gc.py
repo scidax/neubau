@@ -46,14 +46,7 @@ def _node_refs_from_config(config: dict[str, Any]) -> list[StateRef]:
     """Extract nested node/network state refs from a node manifest config."""
 
     refs: list[StateRef] = []
-    # Tied embedding references (tied projection / MTP head).
-    embedding_ref = config.get("embedding_node_ref")
-    if isinstance(embedding_ref, dict):
-        object_id = embedding_ref.get("object_id")
-        state_id = embedding_ref.get("state_id")
-        if isinstance(object_id, str) and isinstance(state_id, str):
-            refs.append((object_id, state_id))
-    # Child-node references (MoE / population experts, gating).
+    # Child-node references (tied embeddings, MoE / population experts, gating).
     child_refs = config.get("child_node_refs")
     if isinstance(child_refs, list):
         for child_ref in child_refs:

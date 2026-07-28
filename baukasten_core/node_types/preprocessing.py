@@ -5,6 +5,7 @@ from typing import Any
 
 from torch import Tensor
 
+from baukasten_core.callables import callable_id_for, resolve_callable
 from baukasten_core.node_types.base_node import Node, Schema
 from baukasten_core.utils import ensure_int_list
 
@@ -23,6 +24,30 @@ class PreprocessingNode(Node):
         """Append one preprocessing step."""
 
         self.steps.append(step)
+
+    def to_persisted_config(self) -> dict[str, Any]:
+        """Return persisted configuration, referencing steps by callable id."""
+
+        step_ids: list[str] = []
+        for step in self.steps:
+            step_id = callable_id_for(step)
+            if step_id is None:
+                raise ValueError(
+                    f"PreprocessingNode {self.name!r} step {step!r} is an unregistered "
+                    f"callable and cannot be saved; register it with register_callable"
+                )
+            step_ids.append(step_id)
+        return {"step_ids": step_ids}
+
+    @classmethod
+    def from_persisted_config(cls, *, name: str, payload: dict[str, Any]) -> PreprocessingNode:
+        """Create a preprocessing node, resolving persisted step callables."""
+
+        raw_step_ids = payload.get("step_ids", [])
+        if not isinstance(raw_step_ids, list):
+            raise ValueError(f"PreprocessingNode payload 'step_ids' must be a list, got {payload}")
+        steps = [resolve_callable(str(step_id)) for step_id in raw_step_ids]
+        return cls(name=name, steps=steps)
 
     def __call__(self, x: Tensor) -> tuple[Tensor, ...]:
         """Apply all preprocessing steps in order."""

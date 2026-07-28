@@ -41,10 +41,12 @@ from baukasten_core.node_types.embeddings import EmbeddingNode
 # ---------------------------------------------------------------------------
 
 
-def _state(state: FactoryState | None) -> FactoryState:
-    """Return a usable factory state."""
+def _state(state: FactoryState | None, spec: PopulationFactorySpec) -> FactoryState:
+    """Return a usable factory state bound to `spec`."""
 
-    return state if state is not None else FactoryState()
+    factory_state = state if state is not None else FactoryState()
+    factory_state.bind_spec(spec)
+    return factory_state
 
 
 def _patch_count(base: ModelFactorySpec) -> int:
@@ -149,7 +151,7 @@ def build_population_lm(
 ) -> Network:
     """Build the population-network language-model backbone."""
 
-    factory_state = _state(state)
+    factory_state = _state(state, spec)
     shared_text = build_population_text_inputs(spec, factory_state)
     body_nodes, child_nodes = get_or_build_population_body(
         spec, factory_state, encoder_kind="causal", processing_name="text"
@@ -177,7 +179,7 @@ def build_population_image_classifier(
 ) -> Network:
     """Build the population-network image-classification network."""
 
-    factory_state = _state(state)
+    factory_state = _state(state, spec)
     vision_nodes = build_population_vision_inputs(spec)
     body_nodes, _ = get_or_build_population_body(
         spec, factory_state, encoder_kind="encoder", processing_name="image_cls"
@@ -204,7 +206,7 @@ def build_population_image_reconstruction(
 ) -> Network:
     """Build the population-network image-reconstruction autoencoder."""
 
-    factory_state = _state(state)
+    factory_state = _state(state, spec)
     vision_nodes = build_population_vision_inputs(spec)
     body_nodes, _ = get_or_build_population_body(
         spec, factory_state, encoder_kind="encoder", processing_name="image_recon"
@@ -276,7 +278,7 @@ def build_population_image_text_contrastive(
 ) -> Network:
     """Build the population-network dual-encoder contrastive network."""
 
-    factory_state = _state(state)
+    factory_state = _state(state, spec)
     text_seq_len = spec.base.max_seq_len - 1
     text_nodes = build_text_input_group(
         vocab_size=spec.base.vocab_size,
@@ -328,7 +330,7 @@ def build_population_multi_token_lm(
 ) -> Network:
     """Build the population-network multi-token-prediction LM, reusing the LM body."""
 
-    factory_state = _state(state)
+    factory_state = _state(state, spec)
     shared_text = build_population_text_inputs(spec, factory_state)
     body_nodes = factory_state.shared_nodes.get("lm_body")
     child_nodes = factory_state.shared_nodes.get("lm_children")
@@ -376,7 +378,7 @@ def build_population_networks(
     the multi-token LM so the latter reuses the shared body.
     """
 
-    factory_state = _state(state)
+    factory_state = _state(state, spec)
     return {
         "lm": build_population_lm(spec, factory_state),
         "image_cls": build_population_image_classifier(spec, factory_state),

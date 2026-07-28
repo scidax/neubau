@@ -3,9 +3,9 @@
 - Review the repository, address any issues that come up:
 
     **Critical Findings**
-    - `baukasten_core/network.py:285-288`, `node_types/base_node.py:244-257`, `node_types/transformer_blocks.py:218-228`: `Network.lock()` clones only `model`; shallow-copied attributes such as `self_attn`, norms, and `ffn` still reference original modules. Forward uses original parameters while optimizer/persistence sees clones. `lock()` breaks training correctness.
-    - `persistence/nodes.py:264-304`, `persistence/networks.py:83-103`, `persistence/checkpoints.py:95-107`: independent pruning deletes node/network states still referenced by current networks or checkpoints. Retained checkpoints eventually become unloadable. Retention needs reachability-aware garbage collection.
-    - `node_types/embeddings.py:181-185`, `node_types/transformer_heads.py:57-61`, `persistence/nodes.py:404-437`: loaded tied heads retain old embedding state references. Load, train, save, reload can produce separate embedding objects and stale projection weights, violating identity-based sharing.
+    - DONE - `baukasten_core/network.py:285-288`, `node_types/base_node.py:244-257`, `node_types/transformer_blocks.py:218-228`: `Network.lock()` clones only `model`; shallow-copied attributes such as `self_attn`, norms, and `ffn` still reference original modules. Forward uses original parameters while optimizer/persistence sees clones. `lock()` breaks training correctness.
+    - DONE - `persistence/nodes.py:264-304`, `persistence/networks.py:83-103`, `persistence/checkpoints.py:95-107`: independent pruning deletes node/network states still referenced by current networks or checkpoints. Retained checkpoints eventually become unloadable. Retention needs reachability-aware garbage collection.
+    - DONE - `node_types/embeddings.py:181-185`, `node_types/transformer_heads.py:57-61`, `persistence/nodes.py:404-437`: loaded tied heads retain old embedding state references. Load, train, save, reload can produce separate embedding objects and stale projection weights, violating identity-based sharing.
 
     **High Findings**
     - `network.py:224-233`, `network.py:392-467`: `link()` commits edge before validation. Cycle, port, or schema failure leaves rejected edge in graph. Schema errors are additionally swallowed through `strict=False`; no public compile/finalize validation exists.

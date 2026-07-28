@@ -81,7 +81,11 @@ def build_network_spec(
     network._update_graph_state(strict=True)
 
     node_refs: dict[str, dict[str, str]] = {}
-    for node_key in network.execution_order:
+    # Persist every registered node, not only connected ones. Disconnected nodes
+    # still hold trained parameters and must survive a save/load round-trip.
+    ordered_keys = list(network.execution_order)
+    ordered_keys += [key for key in network.nodes if key not in set(ordered_keys)]
+    for node_key in ordered_keys:
         node = network.nodes[node_key]
         if save_node_states:
             save_node(
