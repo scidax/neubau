@@ -13,6 +13,7 @@ from baukasten_core.node_types import (
     InputNode,
     Node,
     OutputNode,
+    WILDCARD_DIM,
 )
 
 
@@ -114,15 +115,24 @@ def _build_seq2seq_task_nodes(
 
     nodes = {} if task_nodes is None else {node.name: node for node in task_nodes.values()}
 
-    # Ensure required task-local I/O nodes exist
+    # Ensure required task-local I/O nodes exist. Token id and pad-mask inputs
+    # carry a batch axis with a dynamic sequence length (WILDCARD_DIM). The
+    # causal mask is an unbatched (T, T) attention mask.
     for input_name in (
         node_names.src_ids,
         node_names.tgt_in_ids,
         node_names.src_pad_mask,
         node_names.tgt_pad_mask,
-        node_names.causal_mask,
     ):
-        nodes.setdefault(input_name, InputNode(name=input_name, schema=[1]))
+        nodes.setdefault(input_name, InputNode(name=input_name, schema=[WILDCARD_DIM]))
+    nodes.setdefault(
+        node_names.causal_mask,
+        InputNode(
+            name=node_names.causal_mask,
+            schema=[WILDCARD_DIM, WILDCARD_DIM],
+            unbatched=True,
+        ),
+    )
 
     node_specs: tuple[tuple[str, Node], ...] = (
         (

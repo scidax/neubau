@@ -205,7 +205,7 @@ def test_default_multi_token_lm_factory_forward() -> None:
         causal_mask=make_causal_mask(spec.max_seq_len),
     )
     assert out["multi_token_logits_0"].shape == (2, spec.max_seq_len, spec.vocab_size)
-    assert f"multi_token_logits_{spec.mtp_num_predictions - 1}" in out
+    assert f"multi_token_logits_{len(spec.mtp_head_offsets) - 1}" in out
 
 
 def test_default_image_and_rl_factories_forward() -> None:

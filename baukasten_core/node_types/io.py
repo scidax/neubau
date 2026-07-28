@@ -7,20 +7,33 @@ from torch import Tensor
 from baukasten_core.node_types.base_node import Node, Schema
 from baukasten_core.utils import ensure_int_list, infer_schema
 
+# Schema dimension sentinel meaning "any size along this axis".
+WILDCARD_DIM = -1
+
 
 class InputNode(Node):
-    """A network input with a per-sample schema."""
+    """A network input with a per-sample schema.
+
+    By default the first tensor axis is treated as the batch dimension and the
+    schema describes the per-sample shape (``data.shape[1:]``). Set
+    ``unbatched=True`` for inputs that carry no batch axis, such as an unbatched
+    causal attention mask of shape ``(T, T)``; the schema then describes the full
+    tensor shape. A schema entry of :data:`WILDCARD_DIM` (``-1``) matches any size
+    along that axis.
+    """
 
     def __init__(
         self,
         name: str,
         schema: Schema | None = None,
         data_sample: Tensor | None = None,
+        unbatched: bool = False,
     ) -> None:
         """Create an input node from a schema or sample tensor."""
 
         super().__init__(name=name)
         self.type = "input_node"
+        self.unbatched = bool(unbatched)
         if schema is not None:
             self.schema = ensure_int_list(schema)
         elif data_sample is not None and data_sample.numel() > 0:
@@ -33,7 +46,7 @@ class InputNode(Node):
     def to_persisted_config(self) -> dict[str, Any]:
         """Return persisted input configuration."""
 
-        return {"schema": list(self.schema)}
+        return {"schema": list(self.schema), "unbatched": self.unbatched}
 
     @classmethod
     def from_persisted_config(cls, *, name: str, payload: dict[str, Any]) -> InputNode:
@@ -42,7 +55,7 @@ class InputNode(Node):
         schema = payload.get("schema")
         if not isinstance(schema, list):
             raise ValueError(f"InputNode payload missing list 'schema': {payload}")
-        return cls(name=name, schema=schema)
+        return cls(name=name, schema=schema, unbatched=bool(payload.get("unbatched", False)))
 
     def configure_from_schema(self, input_schema: Schema) -> Schema:
         """Configure this input to emit its declared schema."""
@@ -58,14 +71,16 @@ class InputNode(Node):
     def __call__(self, data: Tensor) -> tuple[Tensor, ...]:
         """Return `data` after shape validation."""
 
-        actual = list(data.shape[1:])
+        # Unbatched inputs validate the full shape; batched inputs skip axis 0.
+        actual = list(data.shape) if self.unbatched else list(data.shape[1:])
         if len(actual) != len(self.schema):
+            axis_note = "shape" if self.unbatched else "per-sample shape"
             raise ValueError(
-                f"InputNode {self.name!r}: input shape {actual} has {len(actual)} "
+                f"InputNode {self.name!r}: input {axis_note} {actual} has {len(actual)} "
                 f"dims but schema {self.schema} has {len(self.schema)} dims"
             )
         for actual_dim, expected_dim in zip(actual, self.schema, strict=True):
-            if int(expected_dim) != 1 and int(actual_dim) != int(expected_dim):
+            if int(expected_dim) != WILDCARD_DIM and int(actual_dim) != int(expected_dim):
                 raise ValueError(
                     f"InputNode {self.name!r}: input shape {actual} does not match "
                     f"schema {self.schema}"
@@ -123,4 +138,4 @@ class OutputNode(Node):
         return (data,)
 
 
-__all__ = ["InputNode", "OutputNode"]
+__all__ = ["InputNode", "OutputNode", "WILDCARD_DIM"]

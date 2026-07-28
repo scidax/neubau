@@ -79,6 +79,8 @@ def build_network_spec(
     if network.execution_order is None:
         raise ValueError(f"Network '{network.name}' is not initialized")
     network._update_graph_state(strict=True)
+    # Fall back to the network's own metadata when the caller does not override it.
+    effective_metadata = dict(metadata) if metadata is not None else dict(getattr(network, "metadata", {}) or {})
 
     node_refs: dict[str, dict[str, str]] = {}
     # Persist every registered node, not only connected ones. Disconnected nodes
@@ -122,7 +124,7 @@ def build_network_spec(
         "name": str(network.name),
         "nodes": node_refs,
         "edges": edges,
-        "metadata": dict(metadata or {}),
+        "metadata": effective_metadata,
     }
     state_id = _sha256_hex(_canonical_json_bytes(state_payload))
     return {
@@ -132,7 +134,7 @@ def build_network_spec(
         "name": str(network.name),
         "nodes": node_refs,
         "edges": edges,
-        "metadata": dict(metadata or {}),
+        "metadata": effective_metadata,
         "written_at": datetime.now(UTC).isoformat(),
     }
 
@@ -218,6 +220,7 @@ def load_network(
 
     network = Network(name=str(spec["name"]), nodes=nodes)
     network.object_id = str(spec["object_id"])
+    network.metadata = dict(spec.get("metadata") or {})
     # Reconcile shared-node identity: rebind dependencies (e.g. tied embeddings)
     # to the network's canonical instances so save/train/reload keeps sharing.
     nodes_by_object_id = {node.object_id: node for node in nodes.values()}

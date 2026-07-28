@@ -121,9 +121,9 @@ def build_default_multi_token_lm(
     shared_text = _shared_text_inputs(spec, factory_state)
     body = _shared_causal_body(spec, factory_state)
     output_head_nodes: dict[str, Node] = {}
-    for index in range(spec.mtp_num_predictions):
+    for index, offset in enumerate(spec.mtp_head_offsets):
         head_name = f"mtp_head_{index}"
-        if index == 0:
+        if int(offset) == 1:
             output_head_nodes[head_name] = TiedTokenProjectionNode(
                 name=head_name,
                 embedding_node=cast(EmbeddingNode, shared_text["text_embed"]),
@@ -136,6 +136,7 @@ def build_default_multi_token_lm(
                 d_model=spec.d_model,
                 adapter_hidden_dim=spec.mtp_adapter_hidden_dim,
                 adapter_type=spec.mtp_adapter_type,  # type: ignore[arg-type]
+                offset=int(offset),
             )
         output_head_nodes[f"multi_token_logits_{index}"] = OutputNode(
             name=f"multi_token_logits_{index}"
@@ -231,7 +232,9 @@ def build_default_image_text_contrastive(
     text_nodes.pop("pad_mask")
     text_nodes.pop("causal_mask")
     text_nodes["text_pad_mask"] = InputNode(name="text_pad_mask", schema=[text_seq_len])
-    text_nodes["text_causal_mask"] = InputNode(name="text_causal_mask", schema=[text_seq_len])
+    text_nodes["text_causal_mask"] = InputNode(
+        name="text_causal_mask", schema=[text_seq_len, text_seq_len], unbatched=True
+    )
 
     vision_nodes = build_vision_input_group(
         in_channels=spec.in_channels,

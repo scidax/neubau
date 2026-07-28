@@ -38,8 +38,25 @@ class Network(torch.nn.Module):
         self.reverse_connections: defaultdict[str, list[Connection]] | None = None
         self.execution_order: list[str] | None = None
         self.last_saved_state_id: str | None = None
+        self.metadata: dict[str, Any] = {}
+        # Set when the node/edge topology changes so forward() can lazily rebuild.
+        self._structure_dirty = True
         self._node_modules = torch.nn.ModuleDict()
+        self._validate_unique_node_names()
         self._refresh_modules()
+
+    def _validate_unique_node_names(self) -> None:
+        """Raise if two nodes share a `name`, which would alias inputs/outputs."""
+
+        names_by_key: dict[str, list[str]] = defaultdict(list)
+        for node_key, node in self.nodes.items():
+            names_by_key[str(node.name)].append(str(node_key))
+        duplicates = {name: keys for name, keys in names_by_key.items() if len(keys) > 1}
+        if duplicates:
+            detail = ", ".join(f"{name!r} -> {sorted(keys)}" for name, keys in sorted(duplicates.items()))
+            raise ValueError(
+                f"Network '{self.name}': duplicate node names alias inputs/outputs: {detail}"
+            )
 
     def add_node(self, key: str, node: BaseNode) -> None:
         """Add one node under `key` and refresh module registration."""
@@ -47,6 +64,8 @@ class Network(torch.nn.Module):
         if key in self.nodes:
             raise ValueError(f"Network '{self.name}' already has node {key!r}")
         self.nodes[str(key)] = node
+        self._validate_unique_node_names()
+        self._structure_dirty = True
         self._refresh_modules()
 
     def add_nodes(self, nodes: dict[str, BaseNode]) -> None:
@@ -56,6 +75,8 @@ class Network(torch.nn.Module):
             if key in self.nodes:
                 raise ValueError(f"Network '{self.name}' already has node {key!r}")
         self.nodes.update({str(key): node for key, node in nodes.items()})
+        self._validate_unique_node_names()
+        self._structure_dirty = True
         self._refresh_modules()
 
     @property
@@ -230,6 +251,7 @@ class Network(torch.nn.Module):
         if connection in self.connections.get(str(source), []):
             raise ValueError(f"Network '{self.name}': duplicate connection {connection}")
         self.connections.setdefault(str(source), []).append(connection)
+        self._structure_dirty = True
         self._update_graph_state(strict=False)
 
     def unlink(
@@ -251,6 +273,7 @@ class Network(torch.nn.Module):
             self.connections[str(source)] = updated
         else:
             self.connections.pop(str(source))
+        self._structure_dirty = True
         self._update_graph_state(strict=False)
 
     def lock(self, name: str, nodes: list[str]) -> "CompositeNode":
@@ -354,6 +377,7 @@ class Network(torch.nn.Module):
                     Connection(new_source, new_target, new_output, new_input)
                 )
         self.connections = rewired
+        self._structure_dirty = True
         self._update_graph_state(strict=False)
         return composite
 
@@ -380,14 +404,16 @@ class Network(torch.nn.Module):
                 reverse[connection.target].append(connection)
         return reverse
 
-    def _update_graph_state(self, *, strict: bool = True) -> None:
+    def _update_graph_state(self, *, strict: bool = True, refresh_modules: bool = True) -> None:
         """Validate graph, compute execution order, configure schemas, and register modules."""
 
         self.reverse_connections = self._create_reverse_connections()
         self.execution_order = self._topological_order()
         self._validate_input_ports()
         self._configure_schemas(strict=strict)
-        self._refresh_modules()
+        if refresh_modules:
+            self._refresh_modules()
+        self._structure_dirty = False
 
     def _topological_order(self) -> list[str]:
         all_nodes = set(self.nodes)
@@ -492,7 +518,10 @@ class Network(torch.nn.Module):
 
         if self.execution_order is None or self.reverse_connections is None:
             raise ValueError(f"Network '{self.name}': link nodes before calling")
-        self._update_graph_state(strict=True)
+        # Rebuild graph state only when topology changed; module registration
+        # stays stable across forwards so compile/DDP/hooks are not invalidated.
+        if self._structure_dirty:
+            self._update_graph_state(strict=True)
 
         required_inputs = self._required_input_names()
         missing = sorted(name for name in required_inputs if name not in kwargs)

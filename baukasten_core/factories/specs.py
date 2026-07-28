@@ -20,7 +20,6 @@ class ModelFactorySpec:
     num_classes: int = 4
     rl_obs_dim: int = 4
     rl_num_actions: int = 2
-    mtp_num_predictions: int = 2
     mtp_head_offsets: tuple[int, ...] = (1, 2)
     mtp_adapter_type: str = "residual_linear"
     mtp_adapter_hidden_dim: int = 8

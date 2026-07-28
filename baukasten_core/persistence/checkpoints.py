@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 import hashlib
 import json
@@ -15,6 +16,16 @@ from baukasten_core.persistence.nodes import prune_object_state_history
 
 
 CheckpointPhase = Literal["final", "in_progress"]
+
+
+@dataclass(slots=True)
+class LoadedCheckpoint:
+    """A loaded checkpoint with its restored networks and manifest metadata."""
+
+    name: str
+    phase: str
+    networks: dict[str, Network]
+    metadata: dict[str, Any] = field(default_factory=dict)
 
 
 def _canonical_json_bytes(payload: Any) -> bytes:
@@ -144,8 +155,8 @@ def load_checkpoint(
     *,
     parts_dir: Path = Path(".parts"),
     state_id: str | None = None,
-) -> dict[str, Network]:
-    """Load checkpoint networks keyed by checkpoint slot."""
+) -> LoadedCheckpoint:
+    """Load a checkpoint, restoring its networks plus name/phase/metadata."""
 
     resolved_state_id = state_id or _read_current_state_id(checkpoint_part_dir(parts_dir, object_id), object_id=object_id)
     state_dir = checkpoint_state_part_dir(parts_dir, object_id, resolved_state_id)
@@ -166,4 +177,9 @@ def load_checkpoint(
             state_id=str(ref["state_id"]),
             node_cache=node_cache,
         )
-    return loaded
+    return LoadedCheckpoint(
+        name=str(spec.get("name", "")),
+        phase=str(spec.get("phase", "final")),
+        networks=loaded,
+        metadata=dict(spec.get("metadata") or {}),
+    )

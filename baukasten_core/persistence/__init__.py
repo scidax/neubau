@@ -1,5 +1,6 @@
 from baukasten_core.persistence.backend import DEFAULT_BACKEND, PersistenceBackend
 from baukasten_core.persistence.checkpoints import (
+    LoadedCheckpoint,
     checkpoint_part_dir,
     checkpoints_dir,
     load_checkpoint,
@@ -24,6 +25,7 @@ from baukasten_core.persistence.nodes import (
 
 __all__ = [
     "DEFAULT_BACKEND",
+    "LoadedCheckpoint",
     "PersistenceBackend",
     "build_network_spec",
     "build_node_spec",

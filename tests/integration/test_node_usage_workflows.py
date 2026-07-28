@@ -71,7 +71,7 @@ def test_transformer_encoder_network_forward_with_masks() -> None:
     nodes = {
         "x": InputNode(name="x", schema=[5, 8]),
         "pad_mask": InputNode(name="pad_mask", schema=[5]),
-        "causal_mask": InputNode(name="causal_mask", schema=[5]),
+        "causal_mask": InputNode(name="causal_mask", schema=[5, 5], unbatched=True),
         **body,
         "output": OutputNode(name="output"),
     }

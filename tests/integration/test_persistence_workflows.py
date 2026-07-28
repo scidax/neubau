@@ -97,7 +97,7 @@ def test_checkpoint_round_trip_preserves_network_sharing(tmp_path) -> None:
     network = _network()
     checkpoint_id = save_checkpoint(name="bundle", networks={"main": network}, parts_dir=tmp_path)
     loaded = load_checkpoint(checkpoint_id, parts_dir=tmp_path)
-    assert loaded["main"](features=torch.randn(2, 3))["output"].shape == (2, 4)
+    assert loaded.networks["main"](features=torch.randn(2, 3))["output"].shape == (2, 4)
 
 
 def test_checkpoint_preserves_cross_network_shared_node(tmp_path) -> None:
@@ -118,7 +118,7 @@ def test_checkpoint_preserves_cross_network_shared_node(tmp_path) -> None:
 
     checkpoint_id = save_checkpoint(name="pair", networks={"a": net_a, "b": net_b}, parts_dir=tmp_path)
     loaded = load_checkpoint(checkpoint_id, parts_dir=tmp_path)
-    assert loaded["a"].nodes["shared"] is loaded["b"].nodes["shared"]
+    assert loaded.networks["a"].nodes["shared"] is loaded.networks["b"].nodes["shared"]
 
 
 def test_loaded_network_duplicate_object_ids_preserves_internal_sharing(tmp_path) -> None:
@@ -215,4 +215,4 @@ def test_old_checkpoint_states_pinned_against_pruning(tmp_path) -> None:
 
     # Checkpoint A's referenced states must still be loadable.
     loaded = load_checkpoint(checkpoint_a, parts_dir=tmp_path)
-    assert loaded["main"](features=torch.randn(2, 3))["output"].shape == (2, 4)
+    assert loaded.networks["main"](features=torch.randn(2, 3))["output"].shape == (2, 4)

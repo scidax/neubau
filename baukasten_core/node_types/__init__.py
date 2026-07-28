@@ -19,7 +19,7 @@ from baukasten_core.node_types.embeddings import (
     PositionalEncodingNode,
     TiedTokenProjectionNode,
 )
-from baukasten_core.node_types.io import InputNode, OutputNode
+from baukasten_core.node_types.io import InputNode, OutputNode, WILDCARD_DIM
 from baukasten_core.node_types.moe import (
     FFNExpertNode,
     MoELayerNode,
@@ -85,5 +85,6 @@ __all__ = [
     "SqueezeSeqDimNode",
     "TiedTokenProjectionNode",
     "UnsqueezeSeqDimNode",
+    "WILDCARD_DIM",
     "format_device_mismatch",
 ]

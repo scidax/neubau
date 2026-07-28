@@ -410,7 +410,9 @@ def build_moe_image_text_contrastive(
     text_nodes.pop("pad_mask")
     text_nodes.pop("causal_mask")
     text_nodes["text_pad_mask"] = InputNode(name="text_pad_mask", schema=[text_seq_len])
-    text_nodes["text_causal_mask"] = InputNode(name="text_causal_mask", schema=[text_seq_len])
+    text_nodes["text_causal_mask"] = InputNode(
+        name="text_causal_mask", schema=[text_seq_len, text_seq_len], unbatched=True
+    )
 
     vision_nodes = build_moe_vision_inputs(spec)
     vision_nodes.pop("pad_mask")
@@ -491,6 +493,7 @@ def build_moe_multi_token_lm(spec: MoeFactorySpec, state: FactoryState | None = 
                 d_model=spec.base.d_model,
                 adapter_hidden_dim=spec.base.mtp_adapter_hidden_dim,
                 adapter_type=spec.base.mtp_adapter_type,  # type: ignore[arg-type]
+                offset=int(offset),
             )
         output_name = f"multi_token_logits_{offset_index}"
         output_head_nodes[output_name] = OutputNode(name=output_name)

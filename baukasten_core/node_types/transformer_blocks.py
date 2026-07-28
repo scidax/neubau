@@ -208,9 +208,32 @@ class EncoderLayer(Node):
         )
 
     def configure_from_schemas(self, input_schemas: Schemas) -> Schemas:
-        """Configure from hidden states plus optional padding mask."""
+        """Configure from hidden states plus optional padding/causal mask schemas."""
 
-        return [self.configure_from_schema(input_schemas[0])]
+        if not input_schemas:
+            raise ValueError(f"EncoderLayer {self.name!r} requires a hidden-state input schema")
+        hidden_schema = ensure_int_list(input_schemas[0])
+        seq_len = hidden_schema[0] if len(hidden_schema) == 2 else None
+        # Optional pad_mask [T] and causal_mask [T, T] must agree with the sequence length.
+        if len(input_schemas) >= 2:
+            pad_schema = ensure_int_list(input_schemas[1])
+            if len(pad_schema) != 1 or (
+                -1 not in pad_schema and seq_len is not None and pad_schema[0] != seq_len
+            ):
+                raise ValueError(
+                    f"EncoderLayer {self.name!r} expected pad_mask schema [{seq_len}], "
+                    f"got {pad_schema}"
+                )
+        if len(input_schemas) >= 3:
+            causal_schema = ensure_int_list(input_schemas[2])
+            if len(causal_schema) != 2 or (
+                -1 not in causal_schema and seq_len is not None and causal_schema != [seq_len, seq_len]
+            ):
+                raise ValueError(
+                    f"EncoderLayer {self.name!r} expected causal_mask schema "
+                    f"[{seq_len}, {seq_len}], got {causal_schema}"
+                )
+        return [self.configure_from_schema(hidden_schema)]
 
     def configure_from_schema(self, input_schema: Schema) -> Schema:
         """Validate and preserve hidden-state schema."""
@@ -293,8 +316,18 @@ class DecoderLayer(Node):
         self.attention_dropout_p = float(attention_dropout_p)
         self.ffn_dropout_p = float(ffn_dropout_p)
         self.activation = str(activation)
-        self.self_attn = torch.nn.MultiheadAttention(self.d_model, self.num_heads, batch_first=True)
-        self.cross_attn = torch.nn.MultiheadAttention(self.d_model, self.num_heads, batch_first=True)
+        self.self_attn = torch.nn.MultiheadAttention(
+            self.d_model,
+            self.num_heads,
+            dropout=self.attention_dropout_p,
+            batch_first=True,
+        )
+        self.cross_attn = torch.nn.MultiheadAttention(
+            self.d_model,
+            self.num_heads,
+            dropout=self.attention_dropout_p,
+            batch_first=True,
+        )
         self.norm1 = torch.nn.LayerNorm(self.d_model)
         self.norm2 = torch.nn.LayerNorm(self.d_model)
         self.norm3 = torch.nn.LayerNorm(self.d_model)
@@ -345,9 +378,57 @@ class DecoderLayer(Node):
         )
 
     def configure_from_schemas(self, input_schemas: Schemas) -> Schemas:
-        """Configure from target, masks, and memory schemas."""
+        """Configure from target, optional masks, and memory schemas.
 
-        return [self.configure_from_schema(input_schemas[0])]
+        Ports follow :meth:`__call__`: ``(target, tgt_pad_mask, memory,
+        memory_pad_mask, causal_mask)`` where masks are optional.
+        """
+
+        if not input_schemas:
+            raise ValueError(f"DecoderLayer {self.name!r} requires a target input schema")
+        target_schema = ensure_int_list(input_schemas[0])
+        tgt_len = target_schema[0] if len(target_schema) == 2 else None
+        # tgt_pad_mask [T]
+        if len(input_schemas) >= 2:
+            tgt_pad_schema = ensure_int_list(input_schemas[1])
+            if len(tgt_pad_schema) != 1 or (
+                -1 not in tgt_pad_schema and tgt_len is not None and tgt_pad_schema[0] != tgt_len
+            ):
+                raise ValueError(
+                    f"DecoderLayer {self.name!r} expected tgt_pad_mask schema [{tgt_len}], "
+                    f"got {tgt_pad_schema}"
+                )
+        # memory [S, d_model]
+        if len(input_schemas) >= 3:
+            memory_schema = ensure_int_list(input_schemas[2])
+            if len(memory_schema) != 2 or memory_schema[1] != self.d_model:
+                raise ValueError(
+                    f"DecoderLayer {self.name!r} expected memory schema [S, {self.d_model}], "
+                    f"got {memory_schema}"
+                )
+            src_len = memory_schema[0]
+            # memory_pad_mask [S]
+            if len(input_schemas) >= 4:
+                mem_pad_schema = ensure_int_list(input_schemas[3])
+                if len(mem_pad_schema) != 1 or (
+                    -1 not in mem_pad_schema and mem_pad_schema[0] != src_len
+                ):
+                    raise ValueError(
+                        f"DecoderLayer {self.name!r} expected memory_pad_mask schema "
+                        f"[{src_len}], got {mem_pad_schema}"
+                    )
+        # causal_mask [T, T]
+        if len(input_schemas) >= 5:
+            causal_schema = ensure_int_list(input_schemas[4])
+            has_wildcard = -1 in causal_schema
+            if len(causal_schema) != 2 or (
+                not has_wildcard and tgt_len is not None and causal_schema != [tgt_len, tgt_len]
+            ):
+                raise ValueError(
+                    f"DecoderLayer {self.name!r} expected causal_mask schema "
+                    f"[{tgt_len}, {tgt_len}], got {causal_schema}"
+                )
+        return [self.configure_from_schema(target_schema)]
 
     def configure_from_schema(self, input_schema: Schema) -> Schema:
         """Validate and preserve hidden-state schema."""

@@ -128,8 +128,8 @@ def test_child_node_shared_across_networks_after_load(tmp_path) -> None:
     from baukasten_core.persistence import load_checkpoint
 
     loaded = load_checkpoint(checkpoint_id, parts_dir=tmp_path)
-    expert_a = loaded["a"].nodes["moe"].expert_nodes[0]
-    expert_b = loaded["b"].nodes["moe_b"].expert_nodes[0]
+    expert_a = loaded.networks["a"].nodes["moe"].expert_nodes[0]
+    expert_b = loaded.networks["b"].nodes["moe_b"].expert_nodes[0]
     assert expert_a is expert_b
 
 
