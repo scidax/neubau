@@ -9,7 +9,11 @@ import uuid
 import torch
 
 from baukasten_core.node_types import BaseNode, InputNode, OutputNode, format_device_mismatch
-from baukasten_core.utils import clone_node_mapping, walk_child_nodes
+from baukasten_core.utils import (
+    clone_node_mapping,
+    set_modules_training_mode,
+    walk_child_nodes,
+)
 
 if TYPE_CHECKING:
     from baukasten_core.node_types import CompositeNode
@@ -228,9 +232,14 @@ class Network(torch.nn.Module):
         return self
 
     def train(self, mode: bool = True) -> "Network":
-        """Set all registered node modules to train/eval mode."""
+        """Set all root and child node modules to train/eval mode."""
 
         super().train(mode)
+        set_modules_training_mode(self.nodes.values(), train=mode)
+        for visit in walk_child_nodes(self.nodes.values()):
+            nested_network = getattr(visit.node, "network", None)
+            if isinstance(nested_network, Network):
+                torch.nn.Module.train(nested_network, mode)
         return self
 
     def link(

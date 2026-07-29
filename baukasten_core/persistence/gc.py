@@ -67,7 +67,7 @@ def _all_state_dirs(store_path: Path) -> list[tuple[str, str, Path]]:
         if not object_path.is_dir() or not states_path.exists():
             continue
         for state_path in states_path.iterdir():
-            if state_path.is_dir():
+            if state_path.is_dir() and not state_path.name.startswith("."):
                 result.append((object_path.name, state_path.name, state_path))
     return result
 

@@ -120,7 +120,8 @@ def build_image_text_contrastive_network(
         body_nodes=vision_body_nodes,
         pad_mask_name="image_pad_mask",
     )
-    network.link(source=vision_terminal, target="image_pool")
+    network.link(source=vision_terminal, target="image_pool", input_index=0)
+    network.link(source="image_pad_mask", target="image_pool", input_index=1)
     network.link(source="image_pool", target="image_proj")
     network.link(source="image_proj", target="image_embedding")
 
@@ -133,7 +134,8 @@ def build_image_text_contrastive_network(
         pad_mask_name="text_pad_mask",
         causal_mask_name="text_causal_mask",
     )
-    network.link(source=text_terminal, target="text_pool")
+    network.link(source=text_terminal, target="text_pool", input_index=0)
+    network.link(source="text_pad_mask", target="text_pool", input_index=1)
     network.link(source="text_pool", target="text_proj")
     network.link(source="text_proj", target="text_embedding")
     return network

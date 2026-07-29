@@ -4,6 +4,7 @@ from datetime import UTC, datetime
 import hashlib
 import importlib
 import io
+import json
 from pathlib import Path
 from typing import Any
 
@@ -15,9 +16,12 @@ from baukasten_core.persistence.backend import (
     DEFAULT_BACKEND,
     content_state_id,
     object_dir,
+    persistence_transaction,
+    publish_state_directory,
     read_current_state_id,
     state_dir,
     store_dir,
+    temporary_state_directory,
     validate_keep_n_previous_states,
     write_current_pointer,
 )
@@ -183,11 +187,7 @@ def _child_node_refs(node: Any) -> list[dict[str, str]]:
     """Return persisted child-node references in child-node order."""
 
     refs: list[dict[str, str]] = []
-    direct_children = (
-        visit.node
-        for visit in walk_child_nodes([node])
-        if len(visit.child_path) == 1
-    )
+    direct_children = node.child_nodes() if hasattr(node, "child_nodes") else []
     for child_node in direct_children:
         state_id = child_node.last_saved_state_id or compute_node_state_id(child_node)
         refs.append(
@@ -246,6 +246,7 @@ def build_node_spec(node: Any, *, metadata: dict[str, Any] | None = None) -> dic
             "num_params": parameter_count,
             "format": NODE_WEIGHTS_BACKEND_FORMAT if parameter_count > 0 else None,
             "path": "weights.pt" if parameter_count > 0 else None,
+            "digest": weights_digest,
         },
         "metadata": dict(metadata or getattr(node, "metadata", {}) or {}),
         "written_at": datetime.now(UTC).isoformat(),
@@ -258,18 +259,76 @@ def compute_node_state_id(node: Any) -> str:
     return str(build_node_spec(node)["state_id"])
 
 
-def _saved_state_complete(parts_dir: Path, *, object_id: str, state_id: str, expects_weights: bool) -> bool:
+def _saved_state_complete(
+    parts_dir: Path,
+    *,
+    object_id: str,
+    state_id: str,
+    expects_weights: bool,
+) -> bool:
     """Return whether a node state is already fully written to disk."""
 
-    state_dir = node_state_part_dir(parts_dir, object_id, state_id)
-    if not (state_dir / "node.json").exists():
+    state_path = node_state_part_dir(parts_dir, object_id, state_id)
+    try:
+        spec = DEFAULT_BACKEND.read_manifest(path=state_path / "node.json")
+    except (json.JSONDecodeError, OSError):
         return False
-    if expects_weights and not (state_dir / "weights.pt").exists():
+    if not isinstance(spec, dict) or spec.get("format") != NODE_PART_FORMAT:
         return False
+    if spec.get("object_id") != object_id or spec.get("state_id") != state_id:
+        return False
+    if expects_weights:
+        weights_path = state_path / "weights.pt"
+        if not weights_path.is_file():
+            return False
+        try:
+            weight_state = DEFAULT_BACKEND.read_state_dict(path=weights_path)
+            if not isinstance(weight_state, dict):
+                return False
+            actual_digest = _state_dict_digest(weight_state)
+        except Exception:
+            return False
+        raw_weights = spec.get("weights")
+        weights = raw_weights if isinstance(raw_weights, dict) else {}
+        expected_digest = weights.get("digest")
+        if not isinstance(expected_digest, str):
+            return False
+        if actual_digest != expected_digest:
+            return False
     return True
 
 
 def save_node(
+    node: Any,
+    *,
+    parts_dir: Path = Path(".parts"),
+    overwrite: bool = True,
+    metadata: dict[str, Any] | None = None,
+    keep_n_previous_states: int = 2,
+    _save_context: SaveContext | None = None,
+) -> str:
+    """Save one node under a transaction spanning state, pointer, and pruning."""
+
+    if _save_context is not None:
+        return _save_node(
+            node,
+            parts_dir=parts_dir,
+            overwrite=overwrite,
+            metadata=metadata,
+            keep_n_previous_states=keep_n_previous_states,
+            _save_context=_save_context,
+        )
+    with persistence_transaction(parts_dir):
+        return _save_node(
+            node,
+            parts_dir=parts_dir,
+            overwrite=overwrite,
+            metadata=metadata,
+            keep_n_previous_states=keep_n_previous_states,
+        )
+
+
+def _save_node(
     node: Any,
     *,
     parts_dir: Path = Path(".parts"),
@@ -319,11 +378,26 @@ def save_node(
     state_is_complete = _saved_state_complete(
         parts_dir, object_id=object_id, state_id=state_id, expects_weights=expects_weights
     )
-    if overwrite or not state_is_complete:
-        state_dir = node_state_part_dir(parts_dir, object_id, state_id)
-        DEFAULT_BACKEND.write_manifest(path=state_dir / "node.json", payload=spec)
-        if weight_state:
-            DEFAULT_BACKEND.write_state_dict(path=state_dir / "weights.pt", state_dict=weight_state)
+    if not state_is_complete:
+        final_state_path = node_state_part_dir(parts_dir, object_id, state_id)
+        with temporary_state_directory(final_state_path) as staged_state_path:
+            DEFAULT_BACKEND.write_manifest(
+                path=staged_state_path / "node.json", payload=spec
+            )
+            if weight_state:
+                DEFAULT_BACKEND.write_state_dict(
+                    path=staged_state_path / "weights.pt", state_dict=weight_state
+                )
+            publish_state_directory(
+                staged_state_path,
+                final_state_path,
+                existing_state_complete=lambda: _saved_state_complete(
+                    parts_dir,
+                    object_id=object_id,
+                    state_id=state_id,
+                    expects_weights=expects_weights,
+                ),
+            )
     write_current_pointer(
         node_part_dir(parts_dir, object_id),
         object_id=object_id,
@@ -349,14 +423,41 @@ def load_node(
     parts_dir: Path = Path(".parts"),
     state_id: str | None = None,
     node_cache: dict[str, Any] | None = None,
+    _transaction_locked: bool = False,
+) -> Any:
+    """Load one node while preventing concurrent pruning of referenced state."""
+
+    if _transaction_locked:
+        return _load_node(
+            object_id,
+            parts_dir=parts_dir,
+            state_id=state_id,
+            node_cache={} if node_cache is None else node_cache,
+        )
+    with persistence_transaction(parts_dir, read_only=True):
+        return _load_node(
+            object_id,
+            parts_dir=parts_dir,
+            state_id=state_id,
+            node_cache={} if node_cache is None else node_cache,
+        )
+
+
+def _load_node(
+    object_id: str,
+    *,
+    parts_dir: Path = Path(".parts"),
+    state_id: str | None = None,
+    node_cache: dict[str, Any] | None = None,
 ) -> Any:
     """Load one node by object id."""
 
+    node_cache = {} if node_cache is None else node_cache
     resolved_state_id = state_id or read_current_state_id(
         node_part_dir(parts_dir, object_id), object_id=object_id
     )
     cache_key = f"{object_id}:{resolved_state_id}"
-    if node_cache is not None and cache_key in node_cache:
+    if cache_key in node_cache:
         return node_cache[cache_key]
     state_dir = node_state_part_dir(parts_dir, object_id, resolved_state_id)
     spec = DEFAULT_BACKEND.read_manifest(path=state_dir / "node.json")
@@ -386,6 +487,7 @@ def load_node(
                 parts_dir=parts_dir,
                 state_id=str(ref["state_id"]),
                 node_cache=node_cache,
+                _transaction_locked=True,
             )
             for ref in child_ref_items
             if isinstance(ref, dict)
@@ -421,6 +523,5 @@ def load_node(
         # weight state is a partial (own-tensors-only) load.
         strict = not (is_composite or has_child_storage)
         node.model.load_state_dict(state, strict=strict)
-    if node_cache is not None:
-        node_cache[cache_key] = node
+    node_cache[cache_key] = node
     return node

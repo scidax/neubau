@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+from pathlib import Path
+from typing import Any
+
 import pytest
 import torch
 
@@ -28,10 +31,14 @@ from baukasten_core.persistence import (
     save_node,
 )
 from baukasten_core.persistence.nodes import _state_dict_digest
-from baukasten_core.persistence.backend import read_current_state_id
+from baukasten_core.persistence.backend import DEFAULT_BACKEND, read_current_state_id
 from baukasten_core.persistence.checkpoints import checkpoint_part_dir
 from baukasten_core.persistence.networks import network_part_dir, network_state_part_dir
-from baukasten_core.persistence.nodes import node_part_dir
+from baukasten_core.persistence.nodes import (
+    compute_node_state_id,
+    node_part_dir,
+    node_state_part_dir,
+)
 from baukasten_core.utils import duplicate_network_object_ids
 
 from helpers import assert_networks_behave_identically, causal_mask, pad_mask
@@ -71,6 +78,78 @@ def test_node_persistence_round_trip(tmp_path) -> None:
     assert torch.equal(
         next(loaded.model.parameters()).detach(),
         next(node.model.parameters()).detach(),
+    )
+
+
+def test_node_staging_failure_preserves_pointer_and_cleans_temp(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    node = FullyConnectedNode(name="node", in_features=3, out_features=4)
+    old_state_id = save_node(node, parts_dir=tmp_path)
+    with torch.no_grad():
+        assert node.model is not None
+        next(node.model.parameters()).add_(1.0)
+    new_state_id = compute_node_state_id(node)
+
+    def fail_write_state_dict(
+        *, path: Path, state_dict: dict[str, Any]
+    ) -> None:
+        _ = path, state_dict
+        raise OSError("injected state write failure")
+
+    monkeypatch.setattr(DEFAULT_BACKEND, "write_state_dict", fail_write_state_dict)
+
+    with pytest.raises(OSError, match="injected state write failure"):
+        save_node(node, parts_dir=tmp_path)
+
+    object_path = node_part_dir(tmp_path, node.object_id)
+    assert read_current_state_id(object_path, object_id=node.object_id) == old_state_id
+    assert node.last_saved_state_id == old_state_id
+    assert not node_state_part_dir(tmp_path, node.object_id, new_state_id).exists()
+    assert not [
+        path
+        for path in (object_path / "states").iterdir()
+        if ".tmp-" in path.name or ".incomplete-" in path.name
+    ]
+
+
+def test_node_save_repairs_corrupt_weight_state(tmp_path: Path) -> None:
+    node = FullyConnectedNode(name="node", in_features=3, out_features=4)
+    state_id = save_node(node, parts_dir=tmp_path)
+    state_path = node_state_part_dir(tmp_path, node.object_id, state_id)
+    (state_path / "weights.pt").write_bytes(b"truncated")
+
+    assert save_node(node, parts_dir=tmp_path) == state_id
+
+    loaded = load_node(node.object_id, parts_dir=tmp_path)
+    assert loaded.model is not None
+    assert node.model is not None
+    assert torch.equal(
+        next(loaded.model.parameters()),
+        next(node.model.parameters()),
+    )
+
+
+def test_node_save_repairs_valid_but_wrong_weight_state(tmp_path: Path) -> None:
+    node = FullyConnectedNode(name="node", in_features=3, out_features=4)
+    state_id = save_node(node, parts_dir=tmp_path)
+    state_path = node_state_part_dir(tmp_path, node.object_id, state_id)
+    assert node.model is not None
+    wrong_state = {
+        key: torch.zeros_like(value)
+        for key, value in node.model.state_dict().items()
+    }
+    DEFAULT_BACKEND.write_state_dict(
+        path=state_path / "weights.pt", state_dict=wrong_state
+    )
+
+    assert save_node(node, parts_dir=tmp_path) == state_id
+
+    loaded = load_node(node.object_id, parts_dir=tmp_path)
+    assert loaded.model is not None
+    assert torch.equal(
+        next(loaded.model.parameters()),
+        next(node.model.parameters()),
     )
 
 

@@ -5,6 +5,7 @@ from dataclasses import dataclass
 import pytest
 import torch
 
+from baukasten_core import MaskedTokenMeanPoolNode
 from baukasten_core.factories import (
     FactoryState,
     ModelFactorySpec,
@@ -51,6 +52,106 @@ def test_default_factories_build_tiny_networks() -> None:
 
     policy = build_default_rl_policy(spec)
     assert policy(states=torch.randn(2, spec.rl_obs_dim))["log_probs"].shape == (2, spec.rl_num_actions)
+
+
+def test_default_factory_pools_have_mask_schemas_and_connections() -> None:
+    spec = ModelFactorySpec()
+    networks = build_default_networks(spec)
+    patch_count = (spec.image_size[0] // spec.patch_size) * (
+        spec.image_size[1] // spec.patch_size
+    )
+    expected_pools = (
+        (networks["image_cls"], "mean_pool", "pad_mask", patch_count),
+        (networks["image_recon"], "image_pool", "pad_mask", patch_count),
+        (
+            networks["image_text_contrastive"],
+            "image_pool",
+            "image_pad_mask",
+            patch_count,
+        ),
+        (
+            networks["image_text_contrastive"],
+            "text_pool",
+            "text_pad_mask",
+            spec.max_seq_len - 1,
+        ),
+    )
+
+    for network, pool_name, mask_name, seq_len in expected_pools:
+        pool = network.nodes[pool_name]
+        assert isinstance(pool, MaskedTokenMeanPoolNode)
+        assert pool.input_schemas == [[seq_len, spec.d_model], [seq_len]]
+        assert pool.output_schemas == [[spec.d_model]]
+        mask_connections = [
+            connection
+            for connection in network.connections[mask_name]
+            if connection.target == pool_name
+        ]
+        assert len(mask_connections) == 1
+        assert mask_connections[0].input_index == 1
+
+
+def test_default_factory_pools_apply_padding_masks() -> None:
+    spec = ModelFactorySpec()
+    networks = build_default_networks(spec)
+    pools = (
+        networks["image_cls"].nodes["mean_pool"],
+        networks["image_recon"].nodes["image_pool"],
+        networks["image_text_contrastive"].nodes["image_pool"],
+        networks["image_text_contrastive"].nodes["text_pool"],
+    )
+    tokens = torch.tensor([[[1.0] * spec.d_model, [100.0] * spec.d_model]])
+    pad_mask = torch.tensor([[False, True]])
+
+    for pool in pools:
+        assert torch.equal(pool(tokens, pad_mask)[0], tokens[:, 0])
+
+
+def test_default_factory_embeddings_ignore_masked_inputs() -> None:
+    spec = ModelFactorySpec()
+    networks = build_default_networks(spec)
+    patch_count = (spec.image_size[0] // spec.patch_size) * (
+        spec.image_size[1] // spec.patch_size
+    )
+    image_mask = torch.zeros(1, patch_count, dtype=torch.bool)
+    image_mask[:, -1] = True
+    image = torch.randn(1, spec.in_channels, *spec.image_size)
+    changed_image = image.clone()
+    changed_image[:, :, -spec.patch_size :, -spec.patch_size :] += 100.0
+
+    for network_name, output_name in (
+        ("image_cls", "output"),
+        ("image_recon", "image_embedding"),
+    ):
+        network = networks[network_name].eval()
+        expected = network(image=image, pad_mask=image_mask)[output_name]
+        actual = network(image=changed_image, pad_mask=image_mask)[output_name]
+        assert torch.allclose(actual, expected, atol=1e-6)
+
+    contrastive = networks["image_text_contrastive"].eval()
+    text_seq_len = spec.max_seq_len - 1
+    text_mask = torch.zeros(1, text_seq_len, dtype=torch.bool)
+    text_mask[:, -1] = True
+    input_ids = torch.randint(0, spec.vocab_size, (1, text_seq_len))
+    changed_input_ids = input_ids.clone()
+    changed_input_ids[:, -1] = (changed_input_ids[:, -1] + 1) % spec.vocab_size
+    shared_inputs = {
+        "text_pad_mask": text_mask,
+        "text_causal_mask": make_causal_mask(text_seq_len),
+        "image_pad_mask": image_mask,
+    }
+    expected = contrastive(input_ids=input_ids, image=image, **shared_inputs)
+    actual = contrastive(
+        input_ids=changed_input_ids,
+        image=changed_image,
+        **shared_inputs,
+    )
+    assert torch.allclose(
+        actual["image_embedding"], expected["image_embedding"], atol=1e-6
+    )
+    assert torch.allclose(
+        actual["text_embedding"], expected["text_embedding"], atol=1e-6
+    )
 
 
 def test_mtp_offset_count_matches_head_offsets() -> None:

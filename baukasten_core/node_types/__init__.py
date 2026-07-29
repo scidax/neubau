@@ -26,7 +26,7 @@ from baukasten_core.node_types.moe import (
     SoftmaxGatingNode,
     SparseTop2MoELayerNode,
 )
-from baukasten_core.node_types.pooling import MaxPool2dNode
+from baukasten_core.node_types.pooling import MaskedTokenMeanPoolNode, MaxPool2dNode
 from baukasten_core.node_types.population import (
     SparseTopKCausalEncoderPopulationLayerNode,
     SparseTopKEncoderPopulationLayerNode,
@@ -64,6 +64,7 @@ __all__ = [
     "InputNode",
     "LayerNormNode",
     "LogSoftmaxNode",
+    "MaskedTokenMeanPoolNode",
     "MaxPool2dNode",
     "MoELayerNode",
     "MultiHeadAttentionNode",

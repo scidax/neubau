@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime
+import json
 from pathlib import Path
 from typing import Any
 
@@ -10,9 +11,12 @@ from baukasten_core.persistence.backend import (
     DEFAULT_BACKEND,
     content_state_id,
     object_dir,
+    persistence_transaction,
+    publish_state_directory,
     read_current_state_id,
     state_dir,
     store_dir,
+    temporary_state_directory,
     validate_keep_n_previous_states,
     write_current_pointer,
 )
@@ -54,7 +58,26 @@ def build_network_spec(
 ) -> dict[str, Any]:
     """Build a lightweight network manifest."""
 
-    is_top_level_save = save_node_states and _save_context is None
+    if save_node_states and _save_context is None:
+        save_context = SaveContext()
+        with persistence_transaction(parts_dir):
+            spec = build_network_spec(
+                network,
+                parts_dir=parts_dir,
+                save_node_states=True,
+                metadata=metadata,
+                overwrite=overwrite,
+                keep_n_previous_states=keep_n_previous_states,
+                _save_context=save_context,
+            )
+            from baukasten_core.persistence.gc import prune_saved_state_history
+
+            prune_saved_state_history(
+                parts_dir,
+                context=save_context,
+                keep_n_previous_states=keep_n_previous_states,
+            )
+            return spec
     save_context = SaveContext() if _save_context is None else _save_context
     retention = validate_keep_n_previous_states(keep_n_previous_states)
     if network.execution_order is None:
@@ -119,14 +142,6 @@ def build_network_spec(
         "metadata": effective_metadata,
         "written_at": datetime.now(UTC).isoformat(),
     }
-    if is_top_level_save:
-        from baukasten_core.persistence.gc import prune_saved_state_history
-
-        prune_saved_state_history(
-            parts_dir,
-            context=save_context,
-            keep_n_previous_states=retention,
-        )
     return spec
 
 
@@ -137,7 +152,50 @@ def compute_network_state_id(network: Network) -> str:
     return str(spec["state_id"])
 
 
+def _saved_state_complete(parts_dir: Path, *, object_id: str, state_id: str) -> bool:
+    """Return whether a network state is already fully written to disk."""
+
+    state_path = network_state_part_dir(parts_dir, object_id, state_id)
+    try:
+        spec = DEFAULT_BACKEND.read_manifest(path=state_path / "network.json")
+    except (json.JSONDecodeError, OSError):
+        return False
+    if not isinstance(spec, dict) or spec.get("format") != NETWORK_PART_FORMAT:
+        return False
+    return spec.get("object_id") == object_id and spec.get("state_id") == state_id
+
+
 def save_network(
+    network: Network,
+    *,
+    parts_dir: Path = Path(".parts"),
+    overwrite: bool = True,
+    metadata: dict[str, Any] | None = None,
+    keep_n_previous_states: int = 2,
+    _save_context: SaveContext | None = None,
+) -> str:
+    """Save one network under a transaction spanning state, pointer, and pruning."""
+
+    if _save_context is not None:
+        return _save_network(
+            network,
+            parts_dir=parts_dir,
+            overwrite=overwrite,
+            metadata=metadata,
+            keep_n_previous_states=keep_n_previous_states,
+            _save_context=_save_context,
+        )
+    with persistence_transaction(parts_dir):
+        return _save_network(
+            network,
+            parts_dir=parts_dir,
+            overwrite=overwrite,
+            metadata=metadata,
+            keep_n_previous_states=keep_n_previous_states,
+        )
+
+
+def _save_network(
     network: Network,
     *,
     parts_dir: Path = Path(".parts"),
@@ -165,9 +223,19 @@ def save_network(
     )
     object_id = str(spec["object_id"])
     state_id = str(spec["state_id"])
-    state_dir = network_state_part_dir(parts_dir, object_id, state_id)
-    if not (overwrite is False and (state_dir / "network.json").exists()):
-        DEFAULT_BACKEND.write_manifest(path=state_dir / "network.json", payload=spec)
+    if not _saved_state_complete(parts_dir, object_id=object_id, state_id=state_id):
+        final_state_path = network_state_part_dir(parts_dir, object_id, state_id)
+        with temporary_state_directory(final_state_path) as staged_state_path:
+            DEFAULT_BACKEND.write_manifest(
+                path=staged_state_path / "network.json", payload=spec
+            )
+            publish_state_directory(
+                staged_state_path,
+                final_state_path,
+                existing_state_complete=lambda: _saved_state_complete(
+                    parts_dir, object_id=object_id, state_id=state_id
+                ),
+            )
     write_current_pointer(
         network_part_dir(parts_dir, object_id),
         object_id=object_id,
@@ -188,6 +256,32 @@ def save_network(
 
 
 def load_network(
+    object_id: str,
+    *,
+    parts_dir: Path = Path(".parts"),
+    state_id: str | None = None,
+    node_cache: dict[str, Any] | None = None,
+    _transaction_locked: bool = False,
+) -> Network:
+    """Load one network while preventing concurrent pruning of referenced state."""
+
+    if _transaction_locked:
+        return _load_network(
+            object_id,
+            parts_dir=parts_dir,
+            state_id=state_id,
+            node_cache={} if node_cache is None else node_cache,
+        )
+    with persistence_transaction(parts_dir, read_only=True):
+        return _load_network(
+            object_id,
+            parts_dir=parts_dir,
+            state_id=state_id,
+            node_cache={} if node_cache is None else node_cache,
+        )
+
+
+def _load_network(
     object_id: str,
     *,
     parts_dir: Path = Path(".parts"),
@@ -216,6 +310,7 @@ def load_network(
             parts_dir=parts_dir,
             state_id=str(node_ref["state_id"]),
             node_cache=node_cache,
+            _transaction_locked=True,
         )
 
     network = Network(name=str(spec["name"]), nodes=nodes)

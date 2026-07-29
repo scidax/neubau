@@ -5,13 +5,13 @@ from typing import cast
 from baukasten_core.builders import (
     build_text_input_group,
     build_vision_input_group,
-    mean_pool_tokens,
 )
 from baukasten_core.factories.specs import FactoryState, ModelFactorySpec
 from baukasten_core.node_types import (
     FullyConnectedNode,
     InputNode,
     LogSoftmaxNode,
+    MaskedTokenMeanPoolNode,
     MultiTokenPredictionHeadNode,
     Node,
     OutputNode,
@@ -98,7 +98,7 @@ def build_image_classifier_head(spec: ModelFactorySpec) -> dict[str, Node]:
     """Build mean-pooling image classification head nodes."""
 
     return {
-        "mean_pool": Node(name="mean_pool", func=mean_pool_tokens),
+        "mean_pool": MaskedTokenMeanPoolNode(name="mean_pool"),
         "cls_head": FullyConnectedNode(
             name="cls_head",
             in_features=spec.d_model,
@@ -125,7 +125,7 @@ def build_image_reconstruction_head(spec: ModelFactorySpec) -> dict[str, Node]:
             patch_size=spec.patch_size,
         ),
         "reconstruction": OutputNode(name="reconstruction"),
-        "image_pool": Node(name="image_pool", func=mean_pool_tokens),
+        "image_pool": MaskedTokenMeanPoolNode(name="image_pool"),
         "image_proj": FullyConnectedNode(
             name="image_proj",
             in_features=spec.d_model,
@@ -177,8 +177,8 @@ def build_contrastive_heads(spec: ModelFactorySpec) -> dict[str, Node]:
     """Build pooled text and image projection heads."""
 
     return {
-        "image_pool": Node(name="image_pool", func=mean_pool_tokens),
-        "text_pool": Node(name="text_pool", func=mean_pool_tokens),
+        "image_pool": MaskedTokenMeanPoolNode(name="image_pool"),
+        "text_pool": MaskedTokenMeanPoolNode(name="text_pool"),
         "image_proj": FullyConnectedNode(
             name="image_proj",
             in_features=spec.d_model,

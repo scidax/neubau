@@ -97,6 +97,10 @@ persistence all depend on the same hierarchy. Runtime consumers use the shared,
 identity-deduplicated `walk_child_nodes` traversal so shared or cyclic references do not
 recurse indefinitely.
 
+Persistence records direct children positionally rather than deduplicating them. If one
+child occupies multiple slots, each slot is stored while the load cache restores every
+repeated reference to the same in-memory object.
+
 Child nodes retain independent object and state identities. They can therefore be saved,
 loaded, shared, inspected, and versioned separately from their parent.
 
@@ -187,6 +191,10 @@ graph nodes and child nodes. Consequently:
 - PyTorch schedulers, losses, distributed wrappers, and compilation tooling can operate
   on the network where their normal custom-module constraints are satisfied.
 
+Mode propagation also traverses the complete node hierarchy. Coordinator aggregate
+modules and disconnected nodes inside composites therefore stay synchronized with
+`Network.train()` and `Network.eval()` even when only their child modules are registered.
+
 This makes networks compatible with most state-of-the-art training frameworks that
 accept custom `torch.nn.Module` instances. Integrations that assume positional inputs or
 a tensor-only output may need a small batch/output adapter because core networks use
@@ -217,6 +225,13 @@ network-to-node, child-node, and composite-network references transitively. Refe
 states remain loadable even when they exceed their own local history window. Node,
 network, and checkpoint persistence use those primitives while retaining their
 type-specific public path helpers.
+
+Completed content-addressed state directories are immutable. Saves stage and flush each
+complete state in a temporary sibling directory, atomically publish it under its state
+ID, and atomically replace `current.json` last. Readers therefore see either the previous
+complete current state or the newly published complete state. A persistence transaction
+lock spans dependency saves, pointer publication, pruning, and top-level loads so pruning
+cannot race a state being published or read.
 
 Given a `parts_dir`, storage is divided into:
 

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+import json
 from pathlib import Path
 from typing import Any, Iterable, Literal
 import uuid
@@ -12,9 +13,12 @@ from baukasten_core.persistence.backend import (
     DEFAULT_BACKEND,
     content_state_id,
     object_dir,
+    persistence_transaction,
+    publish_state_directory,
     read_current_state_id,
     state_dir,
     store_dir,
+    temporary_state_directory,
     validate_keep_n_previous_states,
     write_current_pointer,
 )
@@ -53,7 +57,44 @@ def checkpoint_state_part_dir(parts_dir: Path, object_id: str, state_id: str) ->
     return state_dir(checkpoint_part_dir(parts_dir, object_id), state_id)
 
 
+def _saved_state_complete(parts_dir: Path, *, object_id: str, state_id: str) -> bool:
+    """Return whether a checkpoint state is already fully written to disk."""
+
+    state_path = checkpoint_state_part_dir(parts_dir, object_id, state_id)
+    try:
+        spec = DEFAULT_BACKEND.read_manifest(path=state_path / "checkpoint.json")
+    except (json.JSONDecodeError, OSError):
+        return False
+    if not isinstance(spec, dict) or spec.get("format") != CHECKPOINT_PART_FORMAT:
+        return False
+    return spec.get("object_id") == object_id and spec.get("state_id") == state_id
+
+
 def save_checkpoint(
+    *,
+    name: str,
+    networks: dict[str, Network] | Iterable[Network],
+    parts_dir: Path = Path(".parts"),
+    checkpoint_object_id: str | None = None,
+    metadata: dict[str, Any] | None = None,
+    phase: CheckpointPhase = "final",
+    keep_n_previous_states: int = 2,
+) -> str:
+    """Save one checkpoint under a transaction spanning all referenced state."""
+
+    with persistence_transaction(parts_dir):
+        return _save_checkpoint(
+            name=name,
+            networks=networks,
+            parts_dir=parts_dir,
+            checkpoint_object_id=checkpoint_object_id,
+            metadata=metadata,
+            phase=phase,
+            keep_n_previous_states=keep_n_previous_states,
+        )
+
+
+def _save_checkpoint(
     *,
     name: str,
     networks: dict[str, Network] | Iterable[Network],
@@ -117,8 +158,19 @@ def save_checkpoint(
         "metadata": dict(metadata or {}),
         "written_at": datetime.now(UTC).isoformat(),
     }
-    state_dir = checkpoint_state_part_dir(parts_dir, object_id, state_id)
-    DEFAULT_BACKEND.write_manifest(path=state_dir / "checkpoint.json", payload=spec)
+    if not _saved_state_complete(parts_dir, object_id=object_id, state_id=state_id):
+        final_state_path = checkpoint_state_part_dir(parts_dir, object_id, state_id)
+        with temporary_state_directory(final_state_path) as staged_state_path:
+            DEFAULT_BACKEND.write_manifest(
+                path=staged_state_path / "checkpoint.json", payload=spec
+            )
+            publish_state_directory(
+                staged_state_path,
+                final_state_path,
+                existing_state_complete=lambda: _saved_state_complete(
+                    parts_dir, object_id=object_id, state_id=state_id
+                ),
+            )
     write_current_pointer(
         checkpoint_part_dir(parts_dir, object_id),
         object_id=object_id,
@@ -137,6 +189,22 @@ def save_checkpoint(
 
 
 def load_checkpoint(
+    object_id: str,
+    *,
+    parts_dir: Path = Path(".parts"),
+    state_id: str | None = None,
+) -> LoadedCheckpoint:
+    """Load a checkpoint while preventing concurrent pruning of referenced state."""
+
+    with persistence_transaction(parts_dir, read_only=True):
+        return _load_checkpoint(
+            object_id,
+            parts_dir=parts_dir,
+            state_id=state_id,
+        )
+
+
+def _load_checkpoint(
     object_id: str,
     *,
     parts_dir: Path = Path(".parts"),
@@ -164,6 +232,7 @@ def load_checkpoint(
             parts_dir=parts_dir,
             state_id=str(ref["state_id"]),
             node_cache=node_cache,
+            _transaction_locked=True,
         )
     return LoadedCheckpoint(
         name=str(spec.get("name", "")),

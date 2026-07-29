@@ -35,6 +35,7 @@ import baukasten_core.persistence.gc as persistence_gc
 from baukasten_core.persistence.gc import SaveContext
 from baukasten_core.persistence.networks import network_part_dir
 from baukasten_core.persistence.nodes import build_node_spec, node_part_dir
+from baukasten_core.utils import prepare_for_inference
 
 from helpers import assert_networks_behave_identically, pad_mask
 
@@ -186,6 +187,34 @@ def test_moe_constructor_shared_expert_persists_weights(tmp_path) -> None:
         next(loaded_moe.expert_nodes[0].model.parameters()),
         next(shared_expert.model.parameters()),
     )
+
+
+def test_standalone_node_preserves_duplicate_positional_child_refs(tmp_path) -> None:
+    shared_expert = FFNExpertNode(name="shared", d_model=8, d_ff=16)
+    moe = SparseTop2MoELayerNode(
+        name="moe",
+        d_model=8,
+        num_experts=2,
+        gating_node=SoftmaxGatingNode(
+            name="moe_gate", d_model=8, num_experts=2
+        ),
+        expert_nodes=[shared_expert, shared_expert],
+    )
+
+    save_node(moe, parts_dir=tmp_path)
+
+    child_refs = build_node_spec(moe)["config"]["child_node_refs"]
+    assert [ref["object_id"] for ref in child_refs] == [
+        moe.gating_node.object_id,
+        shared_expert.object_id,
+        shared_expert.object_id,
+    ]
+    loaded = cast(SparseTop2MoELayerNode, load_node(moe.object_id, parts_dir=tmp_path))
+    assert len(loaded.expert_nodes) == 2
+    assert loaded.expert_nodes[0] is loaded.expert_nodes[1]
+    prepare_for_inference([moe, loaded])
+    inputs = torch.randn(2, 5, 8)
+    assert torch.allclose(moe(inputs)[0], loaded(inputs)[0])
 
 
 def test_moe_experts_cannot_be_replaced_after_network_registration() -> None:

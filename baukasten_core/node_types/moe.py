@@ -313,7 +313,42 @@ class SparseTop2MoELayerNode(MoELayerNode):
         dropped for that expert. Input jitter is applied only during training.
         """
 
-        _ = pad_mask
+        valid_rows: Tensor | None = None
+        if pad_mask is not None:
+            if not isinstance(pad_mask, Tensor):
+                raise ValueError(
+                    f"SparseTop2MoELayerNode {self.name!r} pad_mask must be a "
+                    f"torch.Tensor, got {type(pad_mask)!r}"
+                )
+            if pad_mask.dtype != torch.bool:
+                raise ValueError(
+                    f"SparseTop2MoELayerNode {self.name!r} pad_mask must have "
+                    f"dtype=bool, got {pad_mask.dtype}"
+                )
+            expected_shape = tuple(x.shape[:-1])
+            if tuple(pad_mask.shape) != expected_shape:
+                raise ValueError(
+                    f"SparseTop2MoELayerNode {self.name!r} pad_mask must have shape "
+                    f"{expected_shape}, got {tuple(pad_mask.shape)}"
+                )
+            if pad_mask.device != x.device:
+                raise ValueError(
+                    f"SparseTop2MoELayerNode {self.name!r} pad_mask is on "
+                    f"{pad_mask.device}, expected {x.device}"
+                )
+
+        # Gather first so padding cannot consume random jitter or expert capacity.
+        lead_shape = x.shape[:-1]
+        flat_x = x.reshape(-1, x.shape[-1])
+        routed_x = flat_x
+        if pad_mask is not None:
+            valid_rows = (~pad_mask.reshape(-1)).nonzero(as_tuple=False).flatten()
+            if valid_rows.numel() == 0:
+                # Empty reduction keeps an autograd edge without reading padded values.
+                zeros = torch.zeros_like(x) + x.reshape(-1)[:0].sum()
+                return (zeros,)
+            routed_x = flat_x.index_select(0, valid_rows)
+
         # Optional training-only input jitter
         if (
             self.model is not None
@@ -321,19 +356,17 @@ class SparseTop2MoELayerNode(MoELayerNode):
             and self.input_jitter_eps is not None
             and self.input_jitter_eps > 0
         ):
-            x = x + torch.randn_like(x) * float(self.input_jitter_eps)
+            routed_x = routed_x + torch.randn_like(routed_x) * float(self.input_jitter_eps)
 
         # Router probabilities and top-2 selection
-        weights = self.gating_node(x)[0]
+        weights = self.gating_node(routed_x)[0]
         num_experts = weights.shape[-1]
         k = min(2, num_experts)
         top_values, top_indices = torch.topk(weights, k=k, dim=-1)
         top_values = top_values / top_values.sum(dim=-1, keepdim=True).clamp_min(1e-12)
 
         # Flatten leading dims to a token axis for scatter/gather dispatch
-        lead_shape = x.shape[:-1]
-        num_tokens = int(x.numel() // x.shape[-1])
-        flat_x = x.reshape(num_tokens, x.shape[-1])
+        num_tokens = int(routed_x.shape[0])
         flat_indices = top_indices.reshape(num_tokens, k)
         flat_values = top_values.reshape(num_tokens, k)
 
@@ -344,7 +377,7 @@ class SparseTop2MoELayerNode(MoELayerNode):
             else None
         )
 
-        output = torch.zeros_like(flat_x)
+        routed_output = torch.zeros_like(routed_x)
         for expert_index, expert in enumerate(self.expert_nodes):
             selected = flat_indices == expert_index
             token_rows = selected.any(dim=-1).nonzero(as_tuple=False).flatten()
@@ -361,12 +394,16 @@ class SparseTop2MoELayerNode(MoELayerNode):
                 keep = torch.topk(row_weights, k=capacity, dim=0).indices
                 token_rows = token_rows.index_select(0, keep)
                 row_weights = row_weights.index_select(0, keep)
-            expert_input = flat_x.index_select(0, token_rows)
+            expert_input = routed_x.index_select(0, token_rows)
             expert_output = expert(expert_input)[0]
-            output.index_add_(
+            routed_output.index_add_(
                 0, token_rows, expert_output * row_weights.to(expert_output.dtype).unsqueeze(-1)
             )
 
+        if valid_rows is None:
+            return (routed_output.reshape(*lead_shape, x.shape[-1]),)
+        zero_output = torch.zeros_like(flat_x) + flat_x.reshape(-1)[:0].sum()
+        output = zero_output.index_copy(0, valid_rows, routed_output)
         return (output.reshape(*lead_shape, x.shape[-1]),)
 
 

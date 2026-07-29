@@ -1,10 +1,16 @@
 from __future__ import annotations
 
+from contextlib import contextmanager
 import hashlib
+import importlib
 import json
+import os
 from pathlib import Path
 import shutil
-from typing import Any
+import tempfile
+import time
+from typing import Any, BinaryIO, Callable, Iterator
+import uuid
 
 import torch
 
@@ -13,10 +19,36 @@ class PersistenceBackend:
     """Small JSON + torch-state persistence backend."""
 
     def write_manifest(self, *, path: Path, payload: dict[str, Any]) -> None:
-        """Write one JSON manifest."""
+        """Write and flush one JSON manifest."""
 
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        with path.open("w", encoding="utf-8") as manifest_file:
+            manifest_file.write(json.dumps(payload, indent=2, sort_keys=True) + "\n")
+            manifest_file.flush()
+            os.fsync(manifest_file.fileno())
+        flush_directory(path.parent)
+
+    def write_atomic_manifest(
+        self, *, path: Path, payload: dict[str, Any]
+    ) -> None:
+        """Atomically replace one flushed JSON manifest."""
+
+        path.parent.mkdir(parents=True, exist_ok=True)
+        descriptor, temporary_name = tempfile.mkstemp(
+            prefix=f".{path.name}.tmp-", dir=path.parent
+        )
+        temporary_path = Path(temporary_name)
+        try:
+            with os.fdopen(descriptor, "w", encoding="utf-8") as manifest_file:
+                manifest_file.write(
+                    json.dumps(payload, indent=2, sort_keys=True) + "\n"
+                )
+                manifest_file.flush()
+                os.fsync(manifest_file.fileno())
+            os.replace(temporary_path, path)
+            flush_directory(path.parent)
+        finally:
+            temporary_path.unlink(missing_ok=True)
 
     def read_manifest(self, *, path: Path) -> dict[str, Any]:
         """Read one JSON manifest."""
@@ -24,10 +56,14 @@ class PersistenceBackend:
         return json.loads(path.read_text(encoding="utf-8"))
 
     def write_state_dict(self, *, path: Path, state_dict: dict[str, Any]) -> None:
-        """Write a tensor state dict."""
+        """Write and flush a tensor state dict."""
 
         path.parent.mkdir(parents=True, exist_ok=True)
-        torch.save(state_dict, path)
+        with path.open("wb") as state_file:
+            torch.save(state_dict, state_file)
+            state_file.flush()
+            os.fsync(state_file.fileno())
+        flush_directory(path.parent)
 
     def read_state_dict(self, *, path: Path) -> dict[str, Any]:
         """Read a tensor state dict."""
@@ -36,6 +72,139 @@ class PersistenceBackend:
 
 
 DEFAULT_BACKEND = PersistenceBackend()
+
+
+def flush_directory(path: Path) -> None:
+    """Flush directory entries to durable storage."""
+
+    if os.name == "nt":
+        return
+    descriptor = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
+@contextmanager
+def temporary_state_directory(final_path: Path) -> Iterator[Path]:
+    """Yield a unique temporary sibling for staging one immutable state."""
+
+    final_path.parent.mkdir(parents=True, exist_ok=True)
+    temporary_path = Path(
+        tempfile.mkdtemp(prefix=f".{final_path.name}.tmp-", dir=final_path.parent)
+    )
+    flush_directory(final_path.parent)
+    try:
+        yield temporary_path
+    finally:
+        shutil.rmtree(temporary_path, ignore_errors=True)
+
+
+def _lock_file(lock_file: Any) -> None:
+    """Acquire an exclusive cross-process file lock."""
+
+    if os.name == "nt":
+        msvcrt = importlib.import_module("msvcrt")
+        lock_file.seek(0)
+        while True:
+            try:
+                msvcrt.locking(lock_file.fileno(), msvcrt.LK_NBLCK, 1)
+                return
+            except OSError:
+                time.sleep(0.05)
+    fcntl = importlib.import_module("fcntl")
+    fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+
+
+def _unlock_file(lock_file: Any) -> None:
+    """Release a file lock acquired by `_lock_file`."""
+
+    lock_file.seek(0)
+    if os.name == "nt":
+        msvcrt = importlib.import_module("msvcrt")
+        msvcrt.locking(lock_file.fileno(), msvcrt.LK_UNLCK, 1)
+        return
+    fcntl = importlib.import_module("fcntl")
+    fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+
+
+@contextmanager
+def persistence_transaction(
+    parts_dir: Path, *, read_only: bool = False
+) -> Iterator[None]:
+    """Serialize persistence saves and loads against pruning."""
+
+    if not read_only:
+        parts_dir.mkdir(parents=True, exist_ok=True)
+    lock_path = parts_dir / ".persistence.lock"
+    lock_file: BinaryIO
+    if read_only:
+        try:
+            lock_file = lock_path.open("a+b")
+        except (FileNotFoundError, PermissionError):
+            try:
+                lock_file = lock_path.open("rb")
+            except (FileNotFoundError, PermissionError):
+                # No writable lock and no readable existing lock means this
+                # storage cannot participate in a cooperating write transaction.
+                yield
+                return
+    else:
+        lock_file = lock_path.open("a+b")
+    with lock_file:
+        if lock_path.stat().st_size == 0:
+            if read_only:
+                yield
+                return
+            lock_file.write(b"\0")
+            lock_file.flush()
+        _lock_file(lock_file)
+        try:
+            yield
+        finally:
+            _unlock_file(lock_file)
+
+
+def publish_state_directory(
+    staged_path: Path,
+    final_path: Path,
+    *,
+    existing_state_complete: Callable[[], bool] | None = None,
+) -> None:
+    """Publish a staged state without replacing an existing complete state."""
+
+    flush_directory(staged_path)
+    if (
+        final_path.exists()
+        and existing_state_complete is not None
+        and existing_state_complete()
+    ):
+        return
+    quarantine_path: Path | None = None
+    try:
+        if final_path.exists():
+            quarantine_path = final_path.with_name(
+                f".{final_path.name}.incomplete-{uuid.uuid4().hex}"
+            )
+            os.replace(final_path, quarantine_path)
+            flush_directory(final_path.parent)
+        os.replace(staged_path, final_path)
+        flush_directory(final_path.parent)
+    except BaseException:
+        if quarantine_path is not None and not final_path.exists():
+            os.replace(quarantine_path, final_path)
+            flush_directory(final_path.parent)
+        elif (
+            quarantine_path is None
+            and existing_state_complete is not None
+            and existing_state_complete()
+        ):
+            return
+        raise
+    if quarantine_path is not None:
+        shutil.rmtree(quarantine_path, ignore_errors=True)
+        flush_directory(final_path.parent)
 
 
 def canonical_json_bytes(payload: Any) -> bytes:
@@ -89,7 +258,7 @@ def write_current_pointer(
     """Write an object's current-state pointer."""
 
     retention = validate_keep_n_previous_states(keep_n_previous_states)
-    DEFAULT_BACKEND.write_manifest(
+    DEFAULT_BACKEND.write_atomic_manifest(
         path=object_path / "current.json",
         payload={
             "object_id": object_id,
@@ -151,7 +320,11 @@ def retained_state_ids(object_path: Path, *, manifest_name: str) -> set[str]:
     states_path = object_path / "states"
     if not states_path.exists():
         return set()
-    state_paths = [path for path in states_path.iterdir() if path.is_dir()]
+    state_paths = [
+        path
+        for path in states_path.iterdir()
+        if path.is_dir() and not path.name.startswith(".")
+    ]
     all_state_ids = {path.name for path in state_paths}
     current_path = object_path / "current.json"
     if not current_path.exists():
@@ -196,7 +369,11 @@ def prune_object_state_history(
         if not object_path.is_dir() or not states_path.exists():
             continue
         object_protected = protected.get(object_path.name, set())
-        state_paths = [path for path in states_path.iterdir() if path.is_dir()]
+        state_paths = [
+            path
+            for path in states_path.iterdir()
+            if path.is_dir() and not path.name.startswith(".")
+        ]
         if len(state_paths) <= max_states and not object_protected:
             continue
 
