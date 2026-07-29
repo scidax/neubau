@@ -15,12 +15,12 @@ from baukasten_core.persistence.backend import (
     DEFAULT_BACKEND,
     content_state_id,
     object_dir,
-    prune_object_state_history,
     read_current_state_id,
     state_dir,
     store_dir,
     write_current_pointer,
 )
+from baukasten_core.persistence.gc import SaveContext
 from baukasten_core.utils import walk_child_nodes
 
 
@@ -275,6 +275,7 @@ def save_node(
     overwrite: bool = True,
     metadata: dict[str, Any] | None = None,
     keep_n_previous_states: int = 2,
+    _save_context: SaveContext | None = None,
 ) -> str:
     """Save one node and return its state id.
 
@@ -282,6 +283,9 @@ def save_node(
     by object/state id. Composite nodes save their internal network. Old state
     history is pruned to the current state plus `keep_n_previous_states` backups.
     """
+
+    is_top_level_save = _save_context is None
+    save_context = SaveContext() if _save_context is None else _save_context
 
     # Persist dependencies first so child/internal refs resolve on load.
     if _is_composite_node(node):
@@ -292,6 +296,7 @@ def save_node(
             parts_dir=parts_dir,
             overwrite=overwrite,
             keep_n_previous_states=keep_n_previous_states,
+            _save_context=save_context,
         )
     else:
         for child_node in node.child_nodes() if hasattr(node, "child_nodes") else []:
@@ -300,6 +305,7 @@ def save_node(
                 parts_dir=parts_dir,
                 overwrite=overwrite,
                 keep_n_previous_states=keep_n_previous_states,
+                _save_context=save_context,
             )
 
     spec = build_node_spec(node, metadata=metadata)
@@ -308,40 +314,29 @@ def save_node(
     weight_state = _weight_state(node)
     expects_weights = bool(weight_state)
 
-    # Idempotent skip when the identical state is already fully written.
-    if not overwrite and _saved_state_complete(
+    state_is_complete = _saved_state_complete(
         parts_dir, object_id=object_id, state_id=state_id, expects_weights=expects_weights
-    ):
-        write_current_pointer(
-            node_part_dir(parts_dir, object_id),
-            object_id=object_id,
-            state_id=state_id,
-        )
-        node.last_saved_state_id = state_id
-        return state_id
-
-    state_dir = node_state_part_dir(parts_dir, object_id, state_id)
-    DEFAULT_BACKEND.write_manifest(path=state_dir / "node.json", payload=spec)
-    if weight_state:
-        DEFAULT_BACKEND.write_state_dict(path=state_dir / "weights.pt", state_dict=weight_state)
+    )
+    if overwrite or not state_is_complete:
+        state_dir = node_state_part_dir(parts_dir, object_id, state_id)
+        DEFAULT_BACKEND.write_manifest(path=state_dir / "node.json", payload=spec)
+        if weight_state:
+            DEFAULT_BACKEND.write_state_dict(path=state_dir / "weights.pt", state_dict=weight_state)
     write_current_pointer(
         node_part_dir(parts_dir, object_id),
         object_id=object_id,
         state_id=state_id,
     )
     node.last_saved_state_id = state_id
-    from baukasten_core.persistence.gc import reachable_state_refs
+    save_context.touched_stores.add("nodes")
+    if is_top_level_save:
+        from baukasten_core.persistence.gc import prune_saved_state_history
 
-    _, protected_nodes = reachable_state_refs(parts_dir)
-    protected_by_object: dict[str, set[str]] = {}
-    for object_id_ref, state_id_ref in protected_nodes:
-        protected_by_object.setdefault(object_id_ref, set()).add(state_id_ref)
-    prune_object_state_history(
-        nodes_dir(parts_dir),
-        manifest_name="node.json",
-        keep_n_previous_states=keep_n_previous_states,
-        protected_state_ids=protected_by_object,
-    )
+        prune_saved_state_history(
+            parts_dir,
+            context=save_context,
+            keep_n_previous_states=keep_n_previous_states,
+        )
     return state_id
 
 

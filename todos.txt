@@ -1,12 +1,33 @@
 - Find new name for baukasten_core
 - Check child_nodes issue: Are child nodes supposed to be registered as nodes of the network or not? Is it implemented correctly at the moment?
-- DONE - Move review tests into more appropriate test locations
 - Review the repository, address any issues that come up:
-    - Is pruning called for each node/network? This would have massive overhead, we should only prune once per save operation.
+    - DONE - Is pruning called for each node/network? This would have massive overhead, we should only prune once per save operation.
+        -> Yes, this is an issue. Fix and make sure prune is called after all save operations have commenced.
     - Skipped points:
         - `persistence/backend.py:30-33`: `weights_only=False` permits pickle execution when loading untrusted persisted state. README promotes component sharing but states no trust boundary.
         - `persistence/nodes.py:129-138`, `persistence/networks.py:38-47`, `persistence/checkpoints.py:38-47`: unsanitized object IDs permit path traversal outside `parts_dir`.
         - `network.py:224-233`, `network.py:392-467`: `link()` commits edge before validation. Cycle, port, or schema failure leaves rejected edge in graph. Schema errors are additionally swallowed through `strict=False`; no public compile/finalize validation exists.
+
+    - Review round 2:
+        1. `baukasten_core/persistence/gc.py:82-99`, `persistence/nodes.py:333-344`, `persistence/networks.py:157-168`: **Critical:** reachability roots include checkpoints only, not current network/node manifests. Saving several new states for a node referenced by current standalone network eventually prunes referenced old state, making current network unloadable. Include all current network/node states as GC roots.
+
+        2. `baukasten_core/persistence/gc.py:153-155`: **High:** nested composite network references are discarded. `_expand_node()` returns internal network refs, but recursive child call ignores return value. Checkpoint containing composite as child of encoder/MoE can still become unloadable. Accumulate and propagate returned network refs.
+
+        3. `baukasten_core/node_types/transformer_heads.py:147-155`: **High:** MTP fix shifts hidden states from future positions into earlier logits. Offset-2 output at position `t` uses hidden state `t+1`, defeating multi-token prediction and introducing future-context leakage. Keep hidden position fixed and shift targets/loss alignment, or implement architecture with explicit shifted token inputs.
+
+        4. `baukasten_core/node_types/moe.py:173-192`, `baukasten_core/network.py:193-212`: **High:** replacing `expert_nodes[i]` after network construction still leaves `Network._node_modules` pointing at old expert. `rebuild_model()` does not refresh network registration; optimizer, `.eval()`, and `.to()` affect stale expert while forward uses replacement. Prevent raw list mutation or provide replacement API that refreshes coordinator and owning network registration.
+
+        5. `baukasten_core/node_types/transformer_blocks.py:210-236`, `:380-431`: **High:** schema fixes still accept call signatures runtime cannot execute. Base `EncoderLayer` accepts third causal-mask schema although `__call__` accepts two inputs; `DecoderLayer` accepts 1-4 schemas although `__call__` requires five. Enforce exact valid port counts per concrete layer.
+
+        6. `baukasten_core/node_types/base_node.py:137-142`, `node_types/embeddings.py:170-183`, `node_types/transformer_heads.py:59-67`: **Medium:** tied dependencies move correctly through `Network.to()`, but standalone `head.to(device)` still omits embedding child. MTP head moves adapter only, producing cross-device forward failure. Make `Node.to()` traverse child nodes.
+
+        7. `baukasten_core/persistence/gc.py:164-188`, `:202-222`: **Medium:** saving any checkpoint deletes every non-current standalone node/network state, ignoring their `keep_n_previous_states` retention. Preserve recency-retained states alongside reachable states.
+
+        8. `baukasten_core/persistence/checkpoints.py:96-108`: **Medium:** checkpoint `phase` is excluded from state hash. Saving identical checkpoint as `in_progress`, then `final`, reuses and overwrites same content-addressed state. Include `phase` in `state_payload`.
+
+        9. `baukasten_core/network.py:67-81`: **Medium:** `add_node()` and `add_nodes()` mutate `self.nodes` before duplicate-name validation. Raised rejection leaves invalid nodes installed. Validate prospective mapping before assignment or roll back on failure.
+
+        10. `baukasten_core/node_types/io.py:39-40`, `:74-75`: **Low:** `InputNode(data_sample=mask, unbatched=True)` still calls batched `infer_schema()` and drops first axis. Same mask then fails validation. Infer full `data_sample.shape` when unbatched.
 
     **Child Nodes**
     `child_nodes` should not be inserted into `Network.nodes`. `Network.nodes` represents executable graph vertices; child nodes represent ownership hierarchy. Registering children as graph vertices would conflate execution, ports, visualization, and persistence.
@@ -27,8 +48,4 @@
     - `test_checkpoint_round_trip_preserves_network_sharing` at `test_persistence_workflows.py:96-100` contains one network and tests no sharing.
     - Missing regression coverage: failed-link rollback, load-train-resave tied weights, checkpoint retention, child replacement weights, standalone tied heads, hierarchical ID duplication, non-default MoE controls, bfloat16 persistence, duplicate boundary names, metadata round-trip, and `lock()` training.
 
-
-- DONE - Fix remaining linting issues.
-    - DONE - ruff
-    - DONE - mypy
 - Move project to new github account

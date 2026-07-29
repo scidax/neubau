@@ -12,12 +12,12 @@ from baukasten_core.persistence.backend import (
     DEFAULT_BACKEND,
     content_state_id,
     object_dir,
-    prune_object_state_history,
     read_current_state_id,
     state_dir,
     store_dir,
     write_current_pointer,
 )
+from baukasten_core.persistence.gc import SaveContext
 from baukasten_core.persistence.networks import load_network, save_network
 
 
@@ -79,10 +79,14 @@ def save_checkpoint(
     if not network_items:
         raise ValueError("checkpoint must include at least one network")
 
+    save_context = SaveContext()
     network_refs: list[dict[str, str]] = []
     for slot, network in network_items:
         state_id = save_network(
-            network, parts_dir=parts_dir, keep_n_previous_states=keep_n_previous_states
+            network,
+            parts_dir=parts_dir,
+            keep_n_previous_states=keep_n_previous_states,
+            _save_context=save_context,
         )
         network_refs.append(
             {
@@ -117,16 +121,14 @@ def save_checkpoint(
         object_id=object_id,
         state_id=state_id,
     )
-    prune_object_state_history(
-        checkpoints_dir(parts_dir),
-        manifest_name="checkpoint.json",
+    save_context.touched_stores.add("checkpoints")
+    from baukasten_core.persistence.gc import prune_saved_state_history
+
+    prune_saved_state_history(
+        parts_dir,
+        context=save_context,
         keep_n_previous_states=keep_n_previous_states,
     )
-    # Reachability-aware sweep: drop network/node states no retained checkpoint
-    # references so pruning stays consistent across stores.
-    from baukasten_core.persistence.gc import collect_unreachable_states
-
-    collect_unreachable_states(parts_dir)
     return object_id
 
 

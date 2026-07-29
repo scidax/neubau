@@ -1,13 +1,15 @@
 from __future__ import annotations
 
+from dataclasses import dataclass, field
 import json
 from pathlib import Path
 import shutil
-from typing import Any
+from typing import Any, Literal
 
 from baukasten_core.persistence.backend import (
     DEFAULT_BACKEND,
     object_dir as persistence_object_dir,
+    prune_object_state_history,
     read_current_state_id,
     state_dir as persistence_state_dir,
     store_dir as persistence_store_dir,
@@ -15,6 +17,14 @@ from baukasten_core.persistence.backend import (
 
 # A reference is a (object_id, state_id) pair identifying one persisted state.
 StateRef = tuple[str, str]
+StoreName = Literal["nodes", "networks", "checkpoints"]
+
+
+@dataclass
+class SaveContext:
+    """Track stores written by one top-level save operation."""
+
+    touched_stores: set[StoreName] = field(default_factory=set)
 
 
 def _read_manifest(state_dir: Path, manifest_name: str) -> dict[str, Any] | None:
@@ -66,6 +76,59 @@ def reachable_state_refs(parts_dir: Path) -> tuple[set[StateRef], set[StateRef]]
     """Public wrapper returning `(network_refs, node_refs)` pinned by checkpoints."""
 
     return _reachable_states(parts_dir)
+
+
+def prune_saved_state_history(
+    parts_dir: Path,
+    *,
+    context: SaveContext,
+    keep_n_previous_states: int,
+) -> None:
+    """Prune stores touched by one completed top-level save operation."""
+
+    if "checkpoints" in context.touched_stores:
+        prune_object_state_history(
+            persistence_store_dir(parts_dir, "checkpoints"),
+            manifest_name="checkpoint.json",
+            keep_n_previous_states=keep_n_previous_states,
+        )
+
+    reachable_networks, reachable_nodes = _reachable_states(parts_dir)
+    if "networks" in context.touched_stores:
+        prune_object_state_history(
+            persistence_store_dir(parts_dir, "networks"),
+            manifest_name="network.json",
+            keep_n_previous_states=keep_n_previous_states,
+            protected_state_ids=_group_state_ids_by_object(reachable_networks),
+        )
+    if "nodes" in context.touched_stores:
+        prune_object_state_history(
+            persistence_store_dir(parts_dir, "nodes"),
+            manifest_name="node.json",
+            keep_n_previous_states=keep_n_previous_states,
+            protected_state_ids=_group_state_ids_by_object(reachable_nodes),
+        )
+
+    if "checkpoints" in context.touched_stores and (reachable_networks or reachable_nodes):
+        _prune_store(
+            persistence_store_dir(parts_dir, "networks"),
+            "network.json",
+            reachable_networks,
+        )
+        _prune_store(
+            persistence_store_dir(parts_dir, "nodes"),
+            "node.json",
+            reachable_nodes,
+        )
+
+
+def _group_state_ids_by_object(refs: set[StateRef]) -> dict[str, set[str]]:
+    """Group state ids by their object id for history protection."""
+
+    grouped: dict[str, set[str]] = {}
+    for object_id, state_id in refs:
+        grouped.setdefault(object_id, set()).add(state_id)
+    return grouped
 
 
 def _reachable_states(parts_dir: Path) -> tuple[set[StateRef], set[StateRef]]:
@@ -222,4 +285,9 @@ def _prune_store(store_dir: Path, manifest_name: str, reachable: set[StateRef]) 
             shutil.rmtree(state_dir, ignore_errors=True)
 
 
-__all__ = ["collect_unreachable_states", "reachable_state_refs"]
+__all__ = [
+    "SaveContext",
+    "collect_unreachable_states",
+    "prune_saved_state_history",
+    "reachable_state_refs",
+]

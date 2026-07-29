@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 from typing import cast
 
 import torch
@@ -25,7 +26,11 @@ from baukasten_core.persistence.backend import read_current_state_id
 from baukasten_core.persistence.checkpoints import (
     checkpoint_part_dir,
     checkpoint_state_part_dir,
+    checkpoints_dir,
 )
+import baukasten_core.persistence.gc as persistence_gc
+from baukasten_core.persistence.gc import SaveContext
+from baukasten_core.persistence.networks import network_part_dir
 from baukasten_core.persistence.nodes import build_node_spec, node_part_dir
 
 from helpers import assert_networks_behave_identically, pad_mask
@@ -166,6 +171,98 @@ def test_moe_expert_swap_rebuilds_model_weights(tmp_path) -> None:
         next(loaded_moe.expert_nodes[0].model.parameters()),
         next(shared_expert.model.parameters()),
     )
+
+
+def test_standalone_node_prunes_once_after_hierarchy_is_saved(tmp_path, monkeypatch) -> None:
+    network = _moe_network()
+    moe = cast(SparseTop2MoELayerNode, network.nodes["moe"])
+    calls: list[set[str]] = []
+    original_prune = persistence_gc.prune_saved_state_history
+
+    def track_prune(
+        parts_dir: Path,
+        *,
+        context: SaveContext,
+        keep_n_previous_states: int,
+    ) -> None:
+        assert (node_part_dir(parts_dir, moe.object_id) / "current.json").exists()
+        for child in moe.child_nodes():
+            assert (node_part_dir(parts_dir, child.object_id) / "current.json").exists()
+        calls.append(set(context.touched_stores))
+        original_prune(
+            parts_dir,
+            context=context,
+            keep_n_previous_states=keep_n_previous_states,
+        )
+
+    monkeypatch.setattr(persistence_gc, "prune_saved_state_history", track_prune)
+
+    save_node(moe, parts_dir=tmp_path)
+
+    assert calls == [{"nodes"}]
+
+
+def test_standalone_network_prunes_once_after_composite_hierarchy_is_saved(
+    tmp_path, monkeypatch
+) -> None:
+    network = _composite_network()
+    composite = cast(CompositeNode, network.nodes["composite"])
+    calls: list[set[str]] = []
+    original_prune = persistence_gc.prune_saved_state_history
+
+    def track_prune(
+        parts_dir: Path,
+        *,
+        context: SaveContext,
+        keep_n_previous_states: int,
+    ) -> None:
+        assert (network_part_dir(parts_dir, network.object_id) / "current.json").exists()
+        assert (
+            network_part_dir(parts_dir, composite.network.object_id) / "current.json"
+        ).exists()
+        assert (node_part_dir(parts_dir, composite.object_id) / "current.json").exists()
+        calls.append(set(context.touched_stores))
+        original_prune(
+            parts_dir,
+            context=context,
+            keep_n_previous_states=keep_n_previous_states,
+        )
+
+    monkeypatch.setattr(persistence_gc, "prune_saved_state_history", track_prune)
+
+    save_network(network, parts_dir=tmp_path)
+
+    assert calls == [{"nodes", "networks"}]
+
+
+def test_checkpoint_prunes_once_after_all_networks_are_saved(tmp_path, monkeypatch) -> None:
+    networks = {"a": _moe_network(), "b": _composite_network()}
+    calls: list[set[str]] = []
+    original_prune = persistence_gc.prune_saved_state_history
+
+    def track_prune(
+        parts_dir: Path,
+        *,
+        context: SaveContext,
+        keep_n_previous_states: int,
+    ) -> None:
+        for network in networks.values():
+            assert (network_part_dir(parts_dir, network.object_id) / "current.json").exists()
+        checkpoint_objects = list(checkpoints_dir(parts_dir).iterdir())
+        assert len(checkpoint_objects) == 1
+        assert (checkpoint_objects[0] / "current.json").exists()
+        calls.append(set(context.touched_stores))
+        original_prune(
+            parts_dir,
+            context=context,
+            keep_n_previous_states=keep_n_previous_states,
+        )
+
+    monkeypatch.setattr(persistence_gc, "prune_saved_state_history", track_prune)
+
+    save_checkpoint(name="deferred", networks=networks, parts_dir=tmp_path)
+
+    assert calls == [{"nodes", "networks", "checkpoints"}]
 
 
 def test_node_state_history_pruned_to_keep_default(tmp_path) -> None:

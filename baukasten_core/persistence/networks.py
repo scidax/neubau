@@ -10,12 +10,12 @@ from baukasten_core.persistence.backend import (
     DEFAULT_BACKEND,
     content_state_id,
     object_dir,
-    prune_object_state_history,
     read_current_state_id,
     state_dir,
     store_dir,
     write_current_pointer,
 )
+from baukasten_core.persistence.gc import SaveContext
 from baukasten_core.persistence.nodes import (
     compute_node_state_id,
     load_node,
@@ -49,9 +49,12 @@ def build_network_spec(
     metadata: dict[str, Any] | None = None,
     overwrite: bool = True,
     keep_n_previous_states: int = 2,
+    _save_context: SaveContext | None = None,
 ) -> dict[str, Any]:
     """Build a lightweight network manifest."""
 
+    is_top_level_save = save_node_states and _save_context is None
+    save_context = SaveContext() if _save_context is None else _save_context
     if network.execution_order is None:
         raise ValueError(f"Network '{network.name}' is not initialized")
     network._update_graph_state(strict=True)
@@ -71,6 +74,7 @@ def build_network_spec(
                 parts_dir=parts_dir,
                 overwrite=overwrite,
                 keep_n_previous_states=keep_n_previous_states,
+                _save_context=save_context,
             )
             state_id = getattr(node, "last_saved_state_id", None)
             if state_id is None:
@@ -103,7 +107,7 @@ def build_network_spec(
         "metadata": effective_metadata,
     }
     state_id = content_state_id(state_payload)
-    return {
+    spec = {
         "format": NETWORK_PART_FORMAT,
         "object_id": str(network.object_id),
         "state_id": state_id,
@@ -113,6 +117,15 @@ def build_network_spec(
         "metadata": effective_metadata,
         "written_at": datetime.now(UTC).isoformat(),
     }
+    if is_top_level_save:
+        from baukasten_core.persistence.gc import prune_saved_state_history
+
+        prune_saved_state_history(
+            parts_dir,
+            context=save_context,
+            keep_n_previous_states=keep_n_previous_states,
+        )
+    return spec
 
 
 def compute_network_state_id(network: Network) -> str:
@@ -129,6 +142,7 @@ def save_network(
     overwrite: bool = True,
     metadata: dict[str, Any] | None = None,
     keep_n_previous_states: int = 2,
+    _save_context: SaveContext | None = None,
 ) -> str:
     """Save a network and return its state id.
 
@@ -136,12 +150,15 @@ def save_network(
     history is pruned to the current state plus `keep_n_previous_states` backups.
     """
 
+    is_top_level_save = _save_context is None
+    save_context = SaveContext() if _save_context is None else _save_context
     spec = build_network_spec(
         network,
         parts_dir=parts_dir,
         metadata=metadata,
         overwrite=overwrite,
         keep_n_previous_states=keep_n_previous_states,
+        _save_context=save_context,
     )
     object_id = str(spec["object_id"])
     state_id = str(spec["state_id"])
@@ -154,18 +171,15 @@ def save_network(
         state_id=state_id,
     )
     network.last_saved_state_id = state_id
-    from baukasten_core.persistence.gc import reachable_state_refs
+    save_context.touched_stores.add("networks")
+    if is_top_level_save:
+        from baukasten_core.persistence.gc import prune_saved_state_history
 
-    protected_networks, _ = reachable_state_refs(parts_dir)
-    protected_by_object: dict[str, set[str]] = {}
-    for object_id_ref, state_id_ref in protected_networks:
-        protected_by_object.setdefault(object_id_ref, set()).add(state_id_ref)
-    prune_object_state_history(
-        networks_dir(parts_dir),
-        manifest_name="network.json",
-        keep_n_previous_states=keep_n_previous_states,
-        protected_state_ids=protected_by_object,
-    )
+        prune_saved_state_history(
+            parts_dir,
+            context=save_context,
+            keep_n_previous_states=keep_n_previous_states,
+        )
     return state_id
 
 
