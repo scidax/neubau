@@ -120,6 +120,16 @@ def test_unbatched_causal_mask_schema_matches_square_mask() -> None:
         node(make_causal_mask(6))
 
 
+def test_unbatched_input_infers_full_sample_shape() -> None:
+    from baukasten_core.utils import make_causal_mask
+
+    mask = make_causal_mask(5)
+    node = InputNode(name="causal_mask", data_sample=mask, unbatched=True)
+
+    assert node.schema == [5, 5]
+    assert node(mask)[0] is mask
+
+
 def test_duplicate_node_names_rejected() -> None:
     nodes = {
         "a": InputNode(name="dup", schema=[2]),
@@ -128,3 +138,36 @@ def test_duplicate_node_names_rejected() -> None:
     }
     with pytest.raises(ValueError, match="duplicate node names"):
         Network(name="net", nodes=nodes)
+
+
+def test_add_node_duplicate_name_rejection_is_atomic() -> None:
+    network = _linear_network()
+    original_nodes = dict(network.nodes)
+    original_modules = network._node_modules
+    original_dirty = network._structure_dirty
+
+    with pytest.raises(ValueError, match="duplicate node names"):
+        network.add_node("duplicate", ReLUNode(name="fc"))
+
+    assert network.nodes == original_nodes
+    assert network._node_modules is original_modules
+    assert network._structure_dirty is original_dirty
+
+
+def test_add_nodes_duplicate_name_rejection_is_atomic() -> None:
+    network = _linear_network()
+    original_nodes = dict(network.nodes)
+    original_modules = network._node_modules
+    original_dirty = network._structure_dirty
+
+    with pytest.raises(ValueError, match="duplicate node names"):
+        network.add_nodes(
+            {
+                "valid": ReLUNode(name="valid"),
+                "duplicate": ReLUNode(name="out"),
+            }
+        )
+
+    assert network.nodes == original_nodes
+    assert network._node_modules is original_modules
+    assert network._structure_dirty is original_dirty

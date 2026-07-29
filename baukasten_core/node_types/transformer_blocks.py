@@ -208,13 +208,16 @@ class EncoderLayer(Node):
         )
 
     def configure_from_schemas(self, input_schemas: Schemas) -> Schemas:
-        """Configure from hidden states plus optional padding/causal mask schemas."""
+        """Configure from hidden states and an optional padding-mask schema."""
 
-        if not input_schemas:
-            raise ValueError(f"EncoderLayer {self.name!r} requires a hidden-state input schema")
+        if len(input_schemas) not in {1, 2}:
+            raise ValueError(
+                f"EncoderLayer {self.name!r} expected 1 or 2 input schemas, "
+                f"got {len(input_schemas)}"
+            )
         hidden_schema = ensure_int_list(input_schemas[0])
         seq_len = hidden_schema[0] if len(hidden_schema) == 2 else None
-        # Optional pad_mask [T] and causal_mask [T, T] must agree with the sequence length.
+        # Optional pad_mask [T] must agree with the sequence length.
         if len(input_schemas) >= 2:
             pad_schema = ensure_int_list(input_schemas[1])
             if len(pad_schema) != 1 or (
@@ -223,15 +226,6 @@ class EncoderLayer(Node):
                 raise ValueError(
                     f"EncoderLayer {self.name!r} expected pad_mask schema [{seq_len}], "
                     f"got {pad_schema}"
-                )
-        if len(input_schemas) >= 3:
-            causal_schema = ensure_int_list(input_schemas[2])
-            if len(causal_schema) != 2 or (
-                -1 not in causal_schema and seq_len is not None and causal_schema != [seq_len, seq_len]
-            ):
-                raise ValueError(
-                    f"EncoderLayer {self.name!r} expected causal_mask schema "
-                    f"[{seq_len}, {seq_len}], got {causal_schema}"
                 )
         return [self.configure_from_schema(hidden_schema)]
 
@@ -264,6 +258,29 @@ class CausalEncoderLayer(EncoderLayer):
 
         super().__init__(*args, **kwargs)
         self.type = "causal_encoder_layer"
+
+    def configure_from_schemas(self, input_schemas: Schemas) -> Schemas:
+        """Configure from hidden states and optional padding and causal masks."""
+
+        if len(input_schemas) not in {1, 2, 3}:
+            raise ValueError(
+                f"CausalEncoderLayer {self.name!r} expected 1 to 3 input schemas, "
+                f"got {len(input_schemas)}"
+            )
+        if len(input_schemas) == 3:
+            hidden_schema = ensure_int_list(input_schemas[0])
+            seq_len = hidden_schema[0] if len(hidden_schema) == 2 else None
+            causal_schema = ensure_int_list(input_schemas[2])
+            if len(causal_schema) != 2 or (
+                -1 not in causal_schema
+                and seq_len is not None
+                and causal_schema != [seq_len, seq_len]
+            ):
+                raise ValueError(
+                    f"CausalEncoderLayer {self.name!r} expected causal_mask schema "
+                    f"[{seq_len}, {seq_len}], got {causal_schema}"
+                )
+        return super().configure_from_schemas(input_schemas[:2])
 
     def __call__(
         self,
@@ -378,14 +395,17 @@ class DecoderLayer(Node):
         )
 
     def configure_from_schemas(self, input_schemas: Schemas) -> Schemas:
-        """Configure from target, optional masks, and memory schemas.
+        """Configure from target, masks, and memory schemas.
 
         Ports follow :meth:`__call__`: ``(target, tgt_pad_mask, memory,
-        memory_pad_mask, causal_mask)`` where masks are optional.
+        memory_pad_mask, causal_mask)``. Nullable masks still require ports.
         """
 
-        if not input_schemas:
-            raise ValueError(f"DecoderLayer {self.name!r} requires a target input schema")
+        if len(input_schemas) != 5:
+            raise ValueError(
+                f"DecoderLayer {self.name!r} expected 5 input schemas, "
+                f"got {len(input_schemas)}"
+            )
         target_schema = ensure_int_list(input_schemas[0])
         tgt_len = target_schema[0] if len(target_schema) == 2 else None
         # tgt_pad_mask [T]

@@ -9,9 +9,12 @@ from baukasten_core.node_types import (
     FFNExpertNode,
     FullyConnectedNode,
     InputNode,
+    MultiTokenPredictionHeadNode,
     Node,
     OutputNode,
     ReLUNode,
+    SoftmaxGatingNode,
+    SparseTop2MoELayerNode,
     TiedTokenProjectionNode,
 )
 from baukasten_core.node_types.embeddings import EmbeddingNode
@@ -40,6 +43,21 @@ def _network(name: str = "n") -> Network:
     return network
 
 
+def _moe_with_first_expert(name: str, expert: FFNExpertNode) -> SparseTop2MoELayerNode:
+    return SparseTop2MoELayerNode(
+        name=name,
+        d_model=8,
+        num_experts=2,
+        gating_node=SoftmaxGatingNode(
+            name=f"{name}_gate", d_model=8, num_experts=2
+        ),
+        expert_nodes=[
+            expert,
+            FFNExpertNode(name=f"{name}_expert_1", d_model=8, d_ff=16),
+        ],
+    )
+
+
 def test_causal_mask_shape_dtype_device() -> None:
     mask = make_causal_mask(4, device=torch.device("cpu"))
     assert mask.shape == (4, 4)
@@ -47,6 +65,30 @@ def test_causal_mask_shape_dtype_device() -> None:
     assert mask.device.type == "cpu"
     assert mask[0, 1]
     assert not mask[1, 0]
+
+
+def test_standalone_node_to_moves_child_modules() -> None:
+    mtp_embedding = EmbeddingNode(name="mtp_embedding", vocab_size=16, d_model=8)
+    mtp_head = MultiTokenPredictionHeadNode(
+        name="mtp_head",
+        embedding_node=mtp_embedding,
+        d_model=8,
+        adapter_hidden_dim=16,
+    )
+    tied_embedding = EmbeddingNode(name="tied_embedding", vocab_size=16, d_model=8)
+    tied_head = TiedTokenProjectionNode(
+        name="tied_head", embedding_node=tied_embedding, d_model=8
+    )
+
+    mtp_head.to(torch.device("meta"))
+    tied_head.to(torch.device("meta"))
+
+    assert mtp_head.model is not None
+    assert next(mtp_head.model.parameters()).device.type == "meta"
+    assert mtp_embedding.model is not None
+    assert next(mtp_embedding.model.parameters()).device.type == "meta"
+    assert tied_embedding.model is not None
+    assert next(tied_embedding.model.parameters()).device.type == "meta"
 
 
 def test_collect_unique_nodes_preserves_first_seen_order() -> None:
@@ -136,12 +178,8 @@ def test_duplicate_recurses_into_child_nodes() -> None:
 
 def test_duplicate_preserves_shared_child_identity() -> None:
     shared_expert = FFNExpertNode(name="shared", d_model=8, d_ff=16)
-    moe_a = build_sparse_top2_moe_ffn_node(name="moe_a", d_model=8, d_ff=16, num_experts=2)
-    moe_b = build_sparse_top2_moe_ffn_node(name="moe_b", d_model=8, d_ff=16, num_experts=2)
-    moe_a.expert_nodes[0] = shared_expert
-    moe_b.expert_nodes[0] = shared_expert
-    moe_a.rebuild_model()
-    moe_b.rebuild_model()
+    moe_a = _moe_with_first_expert("moe_a", shared_expert)
+    moe_b = _moe_with_first_expert("moe_b", shared_expert)
 
     network = Network(
         name="net",
@@ -159,12 +197,8 @@ def test_duplicate_preserves_shared_child_identity() -> None:
 
 def test_shared_child_single_parameter_source() -> None:
     shared_expert = FFNExpertNode(name="shared", d_model=8, d_ff=16)
-    moe_a = build_sparse_top2_moe_ffn_node(name="moe_a", d_model=8, d_ff=16, num_experts=2)
-    moe_b = build_sparse_top2_moe_ffn_node(name="moe_b", d_model=8, d_ff=16, num_experts=2)
-    moe_a.expert_nodes[0] = shared_expert
-    moe_b.expert_nodes[0] = shared_expert
-    moe_a.rebuild_model()
-    moe_b.rebuild_model()
+    moe_a = _moe_with_first_expert("moe_a", shared_expert)
+    moe_b = _moe_with_first_expert("moe_b", shared_expert)
 
     sources = collect_parameter_sources([moe_a, moe_b])
     shared_sources = [s for s in sources if s.node is shared_expert]

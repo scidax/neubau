@@ -10,7 +10,7 @@ import uuid
 
 import torch
 
-from baukasten_core.utils import clone_node_mapping, ensure_int_list
+from baukasten_core.utils import clone_node_mapping, ensure_int_list, walk_child_nodes
 
 Schema = list[int]
 Schemas = list[Schema]
@@ -135,10 +135,15 @@ class Node:
             return None
 
     def to(self, device: torch.device | str) -> Node:
-        """Move the wrapped module to `device` when this node has one."""
+        """Move this node and all child-node modules to `device`."""
 
-        if self.model is not None:
-            self.model.to(device)
+        seen_model_ids: set[int] = set()
+        for visit in walk_child_nodes([self]):
+            model = getattr(visit.node, "model", None)
+            if model is None or id(model) in seen_model_ids:
+                continue
+            seen_model_ids.add(id(model))
+            model.to(device)
         return self
 
     def child_nodes(self) -> list[Node]:

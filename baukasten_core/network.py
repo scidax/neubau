@@ -46,11 +46,13 @@ class Network(torch.nn.Module):
         self._validate_unique_node_names()
         self._refresh_modules()
 
-    def _validate_unique_node_names(self) -> None:
+    def _validate_unique_node_names(
+        self, nodes: dict[str, BaseNode] | None = None
+    ) -> None:
         """Raise if two nodes share a `name`, which would alias inputs/outputs."""
 
         names_by_key: dict[str, list[str]] = defaultdict(list)
-        for node_key, node in self.nodes.items():
+        for node_key, node in (self.nodes if nodes is None else nodes).items():
             names_by_key[str(node.name)].append(str(node_key))
         duplicates = {name: keys for name, keys in names_by_key.items() if len(keys) > 1}
         if duplicates:
@@ -62,21 +64,29 @@ class Network(torch.nn.Module):
     def add_node(self, key: str, node: BaseNode) -> None:
         """Add one node under `key` and refresh module registration."""
 
-        if key in self.nodes:
-            raise ValueError(f"Network '{self.name}' already has node {key!r}")
-        self.nodes[str(key)] = node
-        self._validate_unique_node_names()
+        normalized_key = str(key)
+        if normalized_key in self.nodes:
+            raise ValueError(f"Network '{self.name}' already has node {normalized_key!r}")
+        prospective_nodes = {**self.nodes, normalized_key: node}
+        self._validate_unique_node_names(prospective_nodes)
+        self.nodes[normalized_key] = node
         self._structure_dirty = True
         self._refresh_modules()
 
     def add_nodes(self, nodes: dict[str, BaseNode]) -> None:
         """Add multiple nodes."""
 
-        for key in nodes:
-            if key in self.nodes:
-                raise ValueError(f"Network '{self.name}' already has node {key!r}")
-        self.nodes.update({str(key): node for key, node in nodes.items()})
-        self._validate_unique_node_names()
+        normalized_nodes: dict[str, BaseNode] = {}
+        for key, node in nodes.items():
+            normalized_key = str(key)
+            if normalized_key in self.nodes or normalized_key in normalized_nodes:
+                raise ValueError(
+                    f"Network '{self.name}' already has node {normalized_key!r}"
+                )
+            normalized_nodes[normalized_key] = node
+        prospective_nodes = {**self.nodes, **normalized_nodes}
+        self._validate_unique_node_names(prospective_nodes)
+        self.nodes.update(normalized_nodes)
         self._structure_dirty = True
         self._refresh_modules()
 

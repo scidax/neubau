@@ -20,9 +20,11 @@ from baukasten_core.factories import (
     build_default_rl_policy,
 )
 from baukasten_core.node_types import (
+    CausalEncoderLayer,
     CrossAttentionNode,
     DecoderLayer,
     EmbeddingNode,
+    EncoderLayer,
     FullyConnectedNode,
     InputNode,
     LayerNormNode,
@@ -100,6 +102,33 @@ def test_decoder_rejects_wrong_memory_schema() -> None:
         decoder.configure_from_schemas(bad_memory)
 
 
+def test_transformer_layers_enforce_runtime_port_counts() -> None:
+    encoder = EncoderLayer(name="enc", d_model=8, num_heads=2, d_ff=16)
+    causal_encoder = CausalEncoderLayer(
+        name="causal", d_model=8, num_heads=2, d_ff=16
+    )
+    decoder = DecoderLayer(name="dec", d_model=8, num_heads=2, d_ff=16)
+
+    assert encoder.configure_from_schemas([[4, 8], [4]]) == [[4, 8]]
+    with pytest.raises(ValueError, match="expected 1 or 2 input schemas"):
+        encoder.configure_from_schemas([[4, 8], [4], [4, 4]])
+
+    assert causal_encoder.configure_from_schemas(
+        [[4, 8], [4], [4, 4]]
+    ) == [[4, 8]]
+    with pytest.raises(ValueError, match="expected 1 to 3 input schemas"):
+        causal_encoder.configure_from_schemas([[4, 8], [4], [4, 4], [4]])
+
+    for incomplete in (
+        [[4, 8]],
+        [[4, 8], [4]],
+        [[4, 8], [4], [5, 8]],
+        [[4, 8], [4], [5, 8], [5]],
+    ):
+        with pytest.raises(ValueError, match="expected 5 input schemas"):
+            decoder.configure_from_schemas(incomplete)
+
+
 def test_decoder_attention_dropout_passed_to_mha() -> None:
     decoder = DecoderLayer(
         name="dec", d_model=8, num_heads=2, d_ff=16, attention_dropout_p=0.3
@@ -108,11 +137,10 @@ def test_decoder_attention_dropout_passed_to_mha() -> None:
     assert decoder.cross_attn.dropout == pytest.approx(0.3)
 
 
-def test_mtp_head_shifts_tokens_by_offset() -> None:
+def test_mtp_head_keeps_hidden_positions_fixed_across_offsets() -> None:
     from baukasten_core.node_types.transformer_heads import MultiTokenPredictionHeadNode
 
     embedding = EmbeddingNode(name="emb", vocab_size=6, d_model=8, padding_idx=0)
-    # Use a linear adapter so the head is a deterministic function of shifted input.
     head_off1 = MultiTokenPredictionHeadNode(
         name="h1", embedding_node=embedding, d_model=8,
         adapter_hidden_dim=8, adapter_type="linear", offset=1,
@@ -121,7 +149,7 @@ def test_mtp_head_shifts_tokens_by_offset() -> None:
         name="h2", embedding_node=embedding, d_model=8,
         adapter_hidden_dim=8, adapter_type="linear", offset=2,
     )
-    # Share adapter weights so only the offset shift differs.
+    # Share adapter weights so offset metadata is the only difference.
     assert head_off1.model is not None
     assert head_off2.model is not None
     head_off2.model.load_state_dict(head_off1.model.state_dict())
@@ -129,11 +157,13 @@ def test_mtp_head_shifts_tokens_by_offset() -> None:
     logits1 = head_off1(hidden)[0]
     logits2 = head_off2(hidden)[0]
     assert logits2.shape == (1, 5, 6)
-    # offset=2 rolls hidden left by 1: position t of head2 == position t+1 of head1.
-    assert torch.allclose(logits2[:, :4], logits1[:, 1:5], atol=1e-5)
-    # Trailing position reads zeroed hidden state (no valid target position).
-    zero_logits = head_off2(torch.zeros(1, 1, 8))[0][:, 0]
-    assert torch.allclose(logits2[:, 4], zero_logits, atol=1e-5)
+    assert torch.allclose(logits2, logits1, atol=1e-5)
+
+    changed_future = hidden.clone()
+    changed_future[:, 1] += 10.0
+    changed_logits = head_off2(changed_future)[0]
+    assert torch.allclose(changed_logits[:, 0], logits2[:, 0], atol=1e-5)
+    assert not torch.allclose(changed_logits[:, 1], logits2[:, 1], atol=1e-5)
 
 
 def test_moe_layer_node_forward() -> None:

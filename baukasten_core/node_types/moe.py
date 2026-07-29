@@ -170,16 +170,18 @@ class MoELayerNode(Node):
         super().__init__(name=name)
         self.type = "moe_layer"
         self.gating_node = gating_node
-        self.expert_nodes = list(expert_nodes)
+        self._expert_nodes = tuple(expert_nodes)
         self.rebuild_model()
         self.trainable = True
 
-    def rebuild_model(self) -> None:
-        """Rebuild the aggregate `ModuleDict` from live child modules.
+    @property
+    def expert_nodes(self) -> tuple[Node, ...]:
+        """Return experts in stable routing order."""
 
-        Must be called after mutating `gating_node` or `expert_nodes` so the
-        aggregate module never references stale expert/gating submodules.
-        """
+        return self._expert_nodes
+
+    def rebuild_model(self) -> None:
+        """Rebuild the aggregate `ModuleDict` from live child modules."""
 
         self.model = torch.nn.ModuleDict(
             {

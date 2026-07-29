@@ -17,11 +17,8 @@ class MultiTokenPredictionHeadNode(Node):
 
     A multi-token prediction head predicts the token ``offset`` positions ahead:
     position ``t`` of the returned logits corresponds to predicting the target
-    token at ``t + offset``. The hidden states are rolled left by ``offset - 1``
-    relative to the standard next-token head (``offset == 1``) so every head's
-    output positions align to the same base label sequence, shifted per head.
-    Positions that would read past the sequence end are zeroed and should be
-    masked out by the loss.
+    token at ``t + offset``. Hidden positions are never shifted; callers align
+    the loss with ``logits[:, :-offset]`` and targets ``[:, offset:]``.
     """
 
     def __init__(
@@ -141,18 +138,6 @@ class MultiTokenPredictionHeadNode(Node):
             raise ValueError(f"MultiTokenPredictionHeadNode {self.name!r} has no embedding model")
         if self.model is None:
             raise ValueError(f"MultiTokenPredictionHeadNode {self.name!r} has no adapter")
-        # Roll hidden states so position t predicts token t + offset. The extra
-        # shift beyond the standard next-token head is (offset - 1); trailing
-        # positions with no valid target are zeroed for the loss to mask.
-        extra_shift = self.offset - 1
-        if extra_shift > 0:
-            seq_len = x.shape[1]
-            if extra_shift >= seq_len:
-                x = torch.zeros_like(x)
-            else:
-                shifted = torch.zeros_like(x)
-                shifted[:, : seq_len - extra_shift] = x[:, extra_shift:]
-                x = shifted
         adapted = self.model(x)
         if self.adapter_type == "residual_linear":
             adapted = adapted + x

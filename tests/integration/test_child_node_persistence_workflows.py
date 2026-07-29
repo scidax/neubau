@@ -4,14 +4,17 @@ import json
 from pathlib import Path
 from typing import cast
 
+import pytest
 import torch
 
 from baukasten_core import Network
 from baukasten_core.builders import build_sparse_top2_moe_ffn_node
 from baukasten_core.node_types import (
     CompositeNode,
+    FFNExpertNode,
     InputNode,
     OutputNode,
+    SoftmaxGatingNode,
     SparseTop2MoELayerNode,
     SparseTopKEncoderPopulationLayerNode,
 )
@@ -45,6 +48,21 @@ def _moe_network() -> Network:
     network.link("x", "moe")
     network.link("moe", "out")
     return network
+
+
+def _moe_with_first_expert(name: str, expert: FFNExpertNode) -> SparseTop2MoELayerNode:
+    return SparseTop2MoELayerNode(
+        name=name,
+        d_model=8,
+        num_experts=2,
+        gating_node=SoftmaxGatingNode(
+            name=f"{name}_gate", d_model=8, num_experts=2
+        ),
+        expert_nodes=[
+            expert,
+            FFNExpertNode(name=f"{name}_expert_1", d_model=8, d_ff=16),
+        ],
+    )
 
 
 def _population_network() -> Network:
@@ -127,8 +145,7 @@ def test_child_node_shared_across_networks_after_load(tmp_path) -> None:
     moe_a = cast(SparseTop2MoELayerNode, net_a.nodes["moe"])
     shared_expert = moe_a.expert_nodes[0]
     # Build a second network reusing the same expert node object.
-    moe_b = build_sparse_top2_moe_ffn_node(name="moe_b", d_model=8, d_ff=16, num_experts=2)
-    moe_b.expert_nodes[0] = shared_expert
+    moe_b = _moe_with_first_expert("moe_b", cast(FFNExpertNode, shared_expert))
     net_b = Network(
         name="moe_net_b",
         nodes={"x": InputNode(name="x", schema=[5, 8]), "moe_b": moe_b, "out": OutputNode(name="out")},
@@ -147,16 +164,14 @@ def test_child_node_shared_across_networks_after_load(tmp_path) -> None:
     assert expert_a is expert_b
 
 
-def test_moe_expert_swap_rebuilds_model_weights(tmp_path) -> None:
+def test_moe_constructor_shared_expert_persists_weights(tmp_path) -> None:
     moe_a = build_sparse_top2_moe_ffn_node(name="moe_a", d_model=8, d_ff=16, num_experts=2)
-    moe_b = build_sparse_top2_moe_ffn_node(name="moe_b", d_model=8, d_ff=16, num_experts=2)
     shared_expert = moe_a.expert_nodes[0]
     # Give the shared expert a recognizable weight signature.
     with torch.no_grad():
         assert shared_expert.model is not None
         next(shared_expert.model.parameters()).fill_(3.14)
-    moe_b.expert_nodes[0] = shared_expert
-    moe_b.rebuild_model()
+    moe_b = _moe_with_first_expert("moe_b", cast(FFNExpertNode, shared_expert))
 
     # Parent stores no own weights; the swapped expert is a child, not parent-owned.
     spec = build_node_spec(moe_b)
@@ -171,6 +186,15 @@ def test_moe_expert_swap_rebuilds_model_weights(tmp_path) -> None:
         next(loaded_moe.expert_nodes[0].model.parameters()),
         next(shared_expert.model.parameters()),
     )
+
+
+def test_moe_experts_cannot_be_replaced_after_network_registration() -> None:
+    network = _moe_network()
+    moe = cast(SparseTop2MoELayerNode, network.nodes["moe"])
+    replacement = FFNExpertNode(name="replacement", d_model=8, d_ff=16)
+
+    with pytest.raises(TypeError):
+        moe.expert_nodes[0] = replacement  # type: ignore[index]
 
 
 def test_standalone_node_prunes_once_after_hierarchy_is_saved(tmp_path, monkeypatch) -> None:

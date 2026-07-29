@@ -37,7 +37,11 @@ class InputNode(Node):
         if schema is not None:
             self.schema = ensure_int_list(schema)
         elif data_sample is not None and data_sample.numel() > 0:
-            self.schema = infer_schema(data_sample)
+            self.schema = (
+                list(data_sample.shape)
+                if self.unbatched
+                else infer_schema(data_sample)
+            )
         else:
             raise ValueError(
                 f"InputNode {name!r}: provide either a schema or a data sample"
