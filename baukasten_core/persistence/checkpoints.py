@@ -15,6 +15,7 @@ from baukasten_core.persistence.backend import (
     read_current_state_id,
     state_dir,
     store_dir,
+    validate_keep_n_previous_states,
     write_current_pointer,
 )
 from baukasten_core.persistence.gc import SaveContext
@@ -72,6 +73,7 @@ def save_checkpoint(
 
     if phase not in ("final", "in_progress"):
         raise ValueError(f"phase must be 'final' or 'in_progress', got {phase!r}")
+    retention = validate_keep_n_previous_states(keep_n_previous_states)
     if isinstance(networks, dict):
         network_items = list(networks.items())
     else:
@@ -85,7 +87,7 @@ def save_checkpoint(
         state_id = save_network(
             network,
             parts_dir=parts_dir,
-            keep_n_previous_states=keep_n_previous_states,
+            keep_n_previous_states=retention,
             _save_context=save_context,
         )
         network_refs.append(
@@ -98,8 +100,9 @@ def save_checkpoint(
         )
     object_id = checkpoint_object_id or uuid.uuid4().hex
     state_payload = {
-        "format": "baukasten_core.checkpoint_state_payload.v1",
+        "format": "baukasten_core.checkpoint_state_payload.v2",
         "name": str(name),
+        "phase": str(phase),
         "networks": network_refs,
         "metadata": dict(metadata or {}),
     }
@@ -120,6 +123,7 @@ def save_checkpoint(
         checkpoint_part_dir(parts_dir, object_id),
         object_id=object_id,
         state_id=state_id,
+        keep_n_previous_states=retention,
     )
     save_context.touched_stores.add("checkpoints")
     from baukasten_core.persistence.gc import prune_saved_state_history
@@ -127,7 +131,7 @@ def save_checkpoint(
     prune_saved_state_history(
         parts_dir,
         context=save_context,
-        keep_n_previous_states=keep_n_previous_states,
+        keep_n_previous_states=retention,
     )
     return object_id
 

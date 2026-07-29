@@ -9,13 +9,13 @@ from typing import Any, Literal
 from baukasten_core.persistence.backend import (
     DEFAULT_BACKEND,
     object_dir as persistence_object_dir,
-    prune_object_state_history,
-    read_current_state_id,
+    retained_state_ids,
     state_dir as persistence_state_dir,
     store_dir as persistence_store_dir,
+    validate_keep_n_previous_states,
 )
 
-# A reference is a (object_id, state_id) pair identifying one persisted state.
+# A reference is an (object_id, state_id) pair identifying one persisted state.
 StateRef = tuple[str, str]
 StoreName = Literal["nodes", "networks", "checkpoints"]
 
@@ -27,10 +27,26 @@ class SaveContext:
     touched_stores: set[StoreName] = field(default_factory=set)
 
 
-def _read_manifest(state_dir: Path, manifest_name: str) -> dict[str, Any] | None:
-    """Return a parsed state manifest, or None when absent/unreadable."""
+@dataclass(frozen=True)
+class _RetainedStates:
+    """State references retained locally or through persisted dependencies."""
 
-    manifest_path = state_dir / manifest_name
+    checkpoints: set[StateRef]
+    networks: set[StateRef]
+    nodes: set[StateRef]
+
+
+_STORE_MANIFESTS: dict[StoreName, str] = {
+    "nodes": "node.json",
+    "networks": "network.json",
+    "checkpoints": "checkpoint.json",
+}
+
+
+def _read_manifest(state_path: Path, manifest_name: str) -> dict[str, Any] | None:
+    """Return a parsed state manifest, or None when absent or unreadable."""
+
+    manifest_path = state_path / manifest_name
     if not manifest_path.exists():
         return None
     try:
@@ -40,42 +56,236 @@ def _read_manifest(state_dir: Path, manifest_name: str) -> dict[str, Any] | None
     return payload if isinstance(payload, dict) else None
 
 
-def _all_state_dirs(store_dir: Path) -> list[tuple[str, str, Path]]:
-    """Return `(object_id, state_id, state_dir)` for every state in a store."""
+def _all_state_dirs(store_path: Path) -> list[tuple[str, str, Path]]:
+    """Return `(object_id, state_id, state_path)` for every stored state."""
 
     result: list[tuple[str, str, Path]] = []
-    if not store_dir.exists():
+    if not store_path.exists():
         return result
-    for object_dir in store_dir.iterdir():
-        states_dir = object_dir / "states"
-        if not object_dir.is_dir() or not states_dir.exists():
+    for object_path in store_path.iterdir():
+        states_path = object_path / "states"
+        if not object_path.is_dir() or not states_path.exists():
             continue
-        for state_dir in states_dir.iterdir():
-            if state_dir.is_dir():
-                result.append((object_dir.name, state_dir.name, state_dir))
+        for state_path in states_path.iterdir():
+            if state_path.is_dir():
+                result.append((object_path.name, state_path.name, state_path))
     return result
 
 
-def _node_refs_from_config(config: dict[str, Any]) -> list[StateRef]:
-    """Extract nested node/network state refs from a node manifest config."""
+def _all_state_refs(parts_dir: Path, store_name: StoreName) -> set[StateRef]:
+    """Return all state references in one store."""
 
+    return {
+        (object_id, state_id)
+        for object_id, state_id, _ in _all_state_dirs(
+            persistence_store_dir(parts_dir, store_name)
+        )
+    }
+
+
+def _locally_retained_refs(parts_dir: Path, store_name: StoreName) -> set[StateRef]:
+    """Return current and recency-retained states for every object in a store."""
+
+    store_path = persistence_store_dir(parts_dir, store_name)
+    if not store_path.exists():
+        return set()
+    manifest_name = _STORE_MANIFESTS[store_name]
+    retained: set[StateRef] = set()
+    for object_path in store_path.iterdir():
+        if not object_path.is_dir():
+            continue
+        for state_id in retained_state_ids(
+            object_path, manifest_name=manifest_name
+        ):
+            retained.add((object_path.name, state_id))
+    return retained
+
+
+def _state_path(parts_dir: Path, store_name: StoreName, ref: StateRef) -> Path:
+    """Return the directory for one persisted state reference."""
+
+    object_id, state_id = ref
+    return persistence_state_dir(
+        persistence_object_dir(
+            persistence_store_dir(parts_dir, store_name), object_id
+        ),
+        state_id,
+    )
+
+
+def _network_refs_from_checkpoint(manifest: dict[str, Any]) -> list[StateRef] | None:
+    """Extract network references from a checkpoint manifest."""
+
+    raw_refs = manifest.get("networks")
+    if not isinstance(raw_refs, list):
+        return None
     refs: list[StateRef] = []
-    # Child-node references (tied embeddings, MoE / population experts, gating).
-    child_refs = config.get("child_node_refs")
-    if isinstance(child_refs, list):
-        for child_ref in child_refs:
-            if isinstance(child_ref, dict):
-                object_id = child_ref.get("object_id")
-                state_id = child_ref.get("state_id")
-                if isinstance(object_id, str) and isinstance(state_id, str):
-                    refs.append((object_id, state_id))
+    for raw_ref in raw_refs:
+        if not isinstance(raw_ref, dict):
+            return None
+        object_id = raw_ref.get("object_id")
+        state_id = raw_ref.get("state_id")
+        if not isinstance(object_id, str) or not isinstance(state_id, str):
+            return None
+        refs.append((object_id, state_id))
     return refs
 
 
-def reachable_state_refs(parts_dir: Path) -> tuple[set[StateRef], set[StateRef]]:
-    """Public wrapper returning `(network_refs, node_refs)` pinned by checkpoints."""
+def _node_refs_from_network(manifest: dict[str, Any]) -> list[StateRef] | None:
+    """Extract node references from a network manifest."""
 
-    return _reachable_states(parts_dir)
+    raw_refs = manifest.get("nodes")
+    if not isinstance(raw_refs, dict):
+        return None
+    refs: list[StateRef] = []
+    for raw_ref in raw_refs.values():
+        if not isinstance(raw_ref, dict):
+            return None
+        object_id = raw_ref.get("object_id")
+        state_id = raw_ref.get("state_id")
+        if not isinstance(object_id, str) or not isinstance(state_id, str):
+            return None
+        refs.append((object_id, state_id))
+    return refs
+
+
+def _refs_from_node(
+    manifest: dict[str, Any],
+) -> tuple[list[StateRef], list[StateRef]] | None:
+    """Extract child-node and internal-network references from a node manifest."""
+
+    config = manifest.get("config")
+    if not isinstance(config, dict):
+        return None
+
+    node_refs: list[StateRef] = []
+    raw_child_refs = config.get("child_node_refs", [])
+    if not isinstance(raw_child_refs, list):
+        return None
+    for raw_ref in raw_child_refs:
+        if not isinstance(raw_ref, dict):
+            return None
+        object_id = raw_ref.get("object_id")
+        state_id = raw_ref.get("state_id")
+        if not isinstance(object_id, str) or not isinstance(state_id, str):
+            return None
+        node_refs.append((object_id, state_id))
+
+    network_refs: list[StateRef] = []
+    internal_object_id = config.get("internal_network_object_id")
+    internal_state_id = config.get("internal_network_state_id")
+    if internal_object_id is not None or internal_state_id is not None:
+        if not isinstance(internal_object_id, str) or not isinstance(
+            internal_state_id, str
+        ):
+            return None
+        network_refs.append((internal_object_id, internal_state_id))
+    return node_refs, network_refs
+
+
+def _retained_state_closure(parts_dir: Path) -> _RetainedStates | None:
+    """Compute local retention plus full checkpoint/network/node dependency closure.
+
+    Returns None when a retained manifest is missing or malformed. Callers then
+    skip deletion so corrupt or partially-written storage cannot trigger data loss.
+    """
+
+    checkpoint_refs = _locally_retained_refs(parts_dir, "checkpoints")
+    network_refs = _locally_retained_refs(parts_dir, "networks")
+    node_refs = _locally_retained_refs(parts_dir, "nodes")
+
+    pending_networks = list(network_refs)
+    pending_nodes = list(node_refs)
+    for checkpoint_ref in checkpoint_refs:
+        manifest = _read_manifest(
+            _state_path(parts_dir, "checkpoints", checkpoint_ref),
+            _STORE_MANIFESTS["checkpoints"],
+        )
+        if manifest is None:
+            return None
+        referenced_networks = _network_refs_from_checkpoint(manifest)
+        if referenced_networks is None:
+            return None
+        pending_networks.extend(referenced_networks)
+
+    visited_networks: set[StateRef] = set()
+    visited_nodes: set[StateRef] = set()
+    while pending_networks or pending_nodes:
+        while pending_networks:
+            network_ref = pending_networks.pop()
+            if network_ref in visited_networks:
+                continue
+            visited_networks.add(network_ref)
+            manifest = _read_manifest(
+                _state_path(parts_dir, "networks", network_ref),
+                _STORE_MANIFESTS["networks"],
+            )
+            if manifest is None:
+                return None
+            referenced_nodes = _node_refs_from_network(manifest)
+            if referenced_nodes is None:
+                return None
+            pending_nodes.extend(referenced_nodes)
+
+        while pending_nodes:
+            node_ref = pending_nodes.pop()
+            if node_ref in visited_nodes:
+                continue
+            visited_nodes.add(node_ref)
+            manifest = _read_manifest(
+                _state_path(parts_dir, "nodes", node_ref),
+                _STORE_MANIFESTS["nodes"],
+            )
+            if manifest is None:
+                return None
+            referenced = _refs_from_node(manifest)
+            if referenced is None:
+                return None
+            referenced_nodes, referenced_networks = referenced
+            pending_nodes.extend(referenced_nodes)
+            pending_networks.extend(referenced_networks)
+
+    return _RetainedStates(
+        checkpoints=checkpoint_refs,
+        networks=visited_networks,
+        nodes=visited_nodes,
+    )
+
+
+def reachable_state_refs(parts_dir: Path) -> tuple[set[StateRef], set[StateRef]]:
+    """Return network and node states retained locally or by dependencies."""
+
+    retained = _retained_state_closure(parts_dir)
+    if retained is None:
+        return (
+            _all_state_refs(parts_dir, "networks"),
+            _all_state_refs(parts_dir, "nodes"),
+        )
+    return retained.networks, retained.nodes
+
+
+def _prune_store(
+    parts_dir: Path, store_name: StoreName, retained_refs: set[StateRef]
+) -> None:
+    """Delete states outside one store's local and transitive retention closure."""
+
+    store_path = persistence_store_dir(parts_dir, store_name)
+    for object_id, state_id, state_path in _all_state_dirs(store_path):
+        if (object_id, state_id) not in retained_refs:
+            shutil.rmtree(state_path, ignore_errors=True)
+
+
+def collect_unreachable_states(parts_dir: Path) -> None:
+    """Delete states outside object-local retention and dependency reachability."""
+
+    if not parts_dir.exists():
+        return
+    retained = _retained_state_closure(parts_dir)
+    if retained is None:
+        return
+    _prune_store(parts_dir, "checkpoints", retained.checkpoints)
+    _prune_store(parts_dir, "networks", retained.networks)
+    _prune_store(parts_dir, "nodes", retained.nodes)
 
 
 def prune_saved_state_history(
@@ -84,205 +294,11 @@ def prune_saved_state_history(
     context: SaveContext,
     keep_n_previous_states: int,
 ) -> None:
-    """Prune stores touched by one completed top-level save operation."""
+    """Prune once after a complete top-level save hierarchy is written."""
 
-    if "checkpoints" in context.touched_stores:
-        prune_object_state_history(
-            persistence_store_dir(parts_dir, "checkpoints"),
-            manifest_name="checkpoint.json",
-            keep_n_previous_states=keep_n_previous_states,
-        )
-
-    reachable_networks, reachable_nodes = _reachable_states(parts_dir)
-    if "networks" in context.touched_stores:
-        prune_object_state_history(
-            persistence_store_dir(parts_dir, "networks"),
-            manifest_name="network.json",
-            keep_n_previous_states=keep_n_previous_states,
-            protected_state_ids=_group_state_ids_by_object(reachable_networks),
-        )
-    if "nodes" in context.touched_stores:
-        prune_object_state_history(
-            persistence_store_dir(parts_dir, "nodes"),
-            manifest_name="node.json",
-            keep_n_previous_states=keep_n_previous_states,
-            protected_state_ids=_group_state_ids_by_object(reachable_nodes),
-        )
-
-    if "checkpoints" in context.touched_stores and (reachable_networks or reachable_nodes):
-        _prune_store(
-            persistence_store_dir(parts_dir, "networks"),
-            "network.json",
-            reachable_networks,
-        )
-        _prune_store(
-            persistence_store_dir(parts_dir, "nodes"),
-            "node.json",
-            reachable_nodes,
-        )
-
-
-def _group_state_ids_by_object(refs: set[StateRef]) -> dict[str, set[str]]:
-    """Group state ids by their object id for history protection."""
-
-    grouped: dict[str, set[str]] = {}
-    for object_id, state_id in refs:
-        grouped.setdefault(object_id, set()).add(state_id)
-    return grouped
-
-
-def _reachable_states(parts_dir: Path) -> tuple[set[StateRef], set[StateRef]]:
-    """Return reachable network and node state refs pinned by retained checkpoints.
-
-    Walks every retained checkpoint manifest to its networks, then each network
-    to its nodes, recursing through composite internal networks. Returns
-    `(network_refs, node_refs)` that must never be pruned.
-    """
-
-    network_refs: set[StateRef] = set()
-    node_refs: set[StateRef] = set()
-
-    # Roots: all retained checkpoint states point at network states.
-    checkpoint_roots: list[StateRef] = []
-    for object_id, state_id, state_path in _all_state_dirs(
-        persistence_store_dir(parts_dir, "checkpoints")
-    ):
-        manifest = _read_manifest(state_path, "checkpoint.json")
-        if manifest is None:
-            continue
-        for ref in manifest.get("networks") or []:
-            if isinstance(ref, dict):
-                network_object = ref.get("object_id")
-                network_state = ref.get("state_id")
-                if isinstance(network_object, str) and isinstance(network_state, str):
-                    checkpoint_roots.append((network_object, network_state))
-        _ = object_id, state_id
-
-    # BFS over network refs, collecting node refs and recursing composites.
-    pending_networks = list(checkpoint_roots)
-    while pending_networks:
-        network_ref = pending_networks.pop()
-        if network_ref in network_refs:
-            continue
-        network_refs.add(network_ref)
-        network_object, network_state = network_ref
-        state_path = persistence_state_dir(
-            persistence_object_dir(
-                persistence_store_dir(parts_dir, "networks"), network_object
-            ),
-            network_state,
-        )
-        manifest = _read_manifest(state_path, "network.json")
-        if manifest is None:
-            continue
-        node_manifest_refs = manifest.get("nodes")
-        if not isinstance(node_manifest_refs, dict):
-            continue
-        for node_ref in node_manifest_refs.values():
-            if not isinstance(node_ref, dict):
-                continue
-            node_object = node_ref.get("object_id")
-            node_state = node_ref.get("state_id")
-            if not (isinstance(node_object, str) and isinstance(node_state, str)):
-                continue
-            pending_networks.extend(
-                _expand_node(parts_dir, (node_object, node_state), node_refs)
-            )
-
-    return network_refs, node_refs
-
-
-def _expand_node(
-    parts_dir: Path, node_ref: StateRef, node_refs: set[StateRef]
-) -> list[StateRef]:
-    """Mark a node state reachable and return any composite network refs it holds."""
-
-    if node_ref in node_refs:
-        return []
-    node_refs.add(node_ref)
-    object_id, state_id = node_ref
-    state_path = persistence_state_dir(
-        persistence_object_dir(persistence_store_dir(parts_dir, "nodes"), object_id),
-        state_id,
-    )
-    manifest = _read_manifest(state_path, "node.json")
-    if manifest is None:
-        return []
-    config = manifest.get("config")
-    if not isinstance(config, dict):
-        return []
-
-    # Nested node refs (tied embeddings, child nodes) are followed immediately.
-    for nested_ref in _node_refs_from_config(config):
-        _expand_node(parts_dir, nested_ref, node_refs)
-
-    # Composite nodes reference an internal network to revisit in the BFS.
-    internal_object = config.get("internal_network_object_id")
-    internal_state = config.get("internal_network_state_id")
-    if isinstance(internal_object, str) and isinstance(internal_state, str):
-        return [(internal_object, internal_state)]
-    return []
-
-
-def collect_unreachable_states(parts_dir: Path) -> None:
-    """Delete network/node states unreachable from any retained checkpoint.
-
-    Checkpoints are authoritative: every network and node state referenced
-    (directly or transitively) by a retained checkpoint is pinned and never
-    deleted. Non-referenced states remain subject to normal recency pruning and
-    are removed here only when they are not the object's current pointer.
-    """
-
-    if not parts_dir.exists():
-        return
-    reachable_networks, reachable_nodes = _reachable_states(parts_dir)
-
-    # If no checkpoints pin anything, leave stores untouched (recency prune owns them).
-    if not reachable_networks and not reachable_nodes:
-        return
-
-    _prune_store(
-        persistence_store_dir(parts_dir, "networks"),
-        "network.json",
-        reachable_networks,
-    )
-    _prune_store(
-        persistence_store_dir(parts_dir, "nodes"), "node.json", reachable_nodes
-    )
-
-
-def _current_state_id(object_dir: Path, object_id: str) -> str | None:
-    """Return the object's current state id, if a valid pointer exists."""
-
-    if not (object_dir / "current.json").exists():
-        return None
-    try:
-        return read_current_state_id(object_dir, object_id=object_id)
-    except (json.JSONDecodeError, OSError, ValueError):
-        return None
-
-
-def _prune_store(store_dir: Path, manifest_name: str, reachable: set[StateRef]) -> None:
-    """Remove states not reachable and not the current pointer for their object."""
-
-    _ = manifest_name
-    if not store_dir.exists():
-        return
-    for object_dir in store_dir.iterdir():
-        states_dir = object_dir / "states"
-        if not object_dir.is_dir() or not states_dir.exists():
-            continue
-        object_id = object_dir.name
-        current_state_id = _current_state_id(object_dir, object_id)
-        for state_dir in states_dir.iterdir():
-            if not state_dir.is_dir():
-                continue
-            state_id = state_dir.name
-            if (object_id, state_id) in reachable:
-                continue
-            if state_id == current_state_id:
-                continue
-            shutil.rmtree(state_dir, ignore_errors=True)
+    validate_keep_n_previous_states(keep_n_previous_states)
+    if context.touched_stores:
+        collect_unreachable_states(parts_dir)
 
 
 __all__ = [

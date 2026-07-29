@@ -13,6 +13,7 @@ from baukasten_core.persistence.backend import (
     read_current_state_id,
     state_dir,
     store_dir,
+    validate_keep_n_previous_states,
     write_current_pointer,
 )
 from baukasten_core.persistence.gc import SaveContext
@@ -55,6 +56,7 @@ def build_network_spec(
 
     is_top_level_save = save_node_states and _save_context is None
     save_context = SaveContext() if _save_context is None else _save_context
+    retention = validate_keep_n_previous_states(keep_n_previous_states)
     if network.execution_order is None:
         raise ValueError(f"Network '{network.name}' is not initialized")
     network._update_graph_state(strict=True)
@@ -73,7 +75,7 @@ def build_network_spec(
                 node,
                 parts_dir=parts_dir,
                 overwrite=overwrite,
-                keep_n_previous_states=keep_n_previous_states,
+                keep_n_previous_states=retention,
                 _save_context=save_context,
             )
             state_id = getattr(node, "last_saved_state_id", None)
@@ -123,7 +125,7 @@ def build_network_spec(
         prune_saved_state_history(
             parts_dir,
             context=save_context,
-            keep_n_previous_states=keep_n_previous_states,
+            keep_n_previous_states=retention,
         )
     return spec
 
@@ -152,12 +154,13 @@ def save_network(
 
     is_top_level_save = _save_context is None
     save_context = SaveContext() if _save_context is None else _save_context
+    retention = validate_keep_n_previous_states(keep_n_previous_states)
     spec = build_network_spec(
         network,
         parts_dir=parts_dir,
         metadata=metadata,
         overwrite=overwrite,
-        keep_n_previous_states=keep_n_previous_states,
+        keep_n_previous_states=retention,
         _save_context=save_context,
     )
     object_id = str(spec["object_id"])
@@ -169,6 +172,7 @@ def save_network(
         network_part_dir(parts_dir, object_id),
         object_id=object_id,
         state_id=state_id,
+        keep_n_previous_states=retention,
     )
     network.last_saved_state_id = state_id
     save_context.touched_stores.add("networks")
@@ -178,7 +182,7 @@ def save_network(
         prune_saved_state_history(
             parts_dir,
             context=save_context,
-            keep_n_previous_states=keep_n_previous_states,
+            keep_n_previous_states=retention,
         )
     return state_id
 

@@ -210,7 +210,11 @@ which points to the active state. Save operations retain the current state and a
 number of previous states.
 
 Canonical JSON hashing, current-pointer handling, state-history pruning, and generic
-store/object/state path construction are centralized in `persistence.backend`. Node,
+store/object/state path construction are centralized in `persistence.backend`. Each
+current pointer records its object's local history-retention count. Pruning first keeps
+each object's current and recent states, then follows checkpoint-to-network,
+network-to-node, child-node, and composite-network references transitively. Referenced
+states remain loadable even when they exceed their own local history window. Node,
 network, and checkpoint persistence use those primitives while retaining their
 type-specific public path helpers.
 

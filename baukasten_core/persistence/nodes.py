@@ -18,6 +18,7 @@ from baukasten_core.persistence.backend import (
     read_current_state_id,
     state_dir,
     store_dir,
+    validate_keep_n_previous_states,
     write_current_pointer,
 )
 from baukasten_core.persistence.gc import SaveContext
@@ -286,6 +287,7 @@ def save_node(
 
     is_top_level_save = _save_context is None
     save_context = SaveContext() if _save_context is None else _save_context
+    retention = validate_keep_n_previous_states(keep_n_previous_states)
 
     # Persist dependencies first so child/internal refs resolve on load.
     if _is_composite_node(node):
@@ -295,7 +297,7 @@ def save_node(
             node.network,
             parts_dir=parts_dir,
             overwrite=overwrite,
-            keep_n_previous_states=keep_n_previous_states,
+            keep_n_previous_states=retention,
             _save_context=save_context,
         )
     else:
@@ -304,7 +306,7 @@ def save_node(
                 child_node,
                 parts_dir=parts_dir,
                 overwrite=overwrite,
-                keep_n_previous_states=keep_n_previous_states,
+                keep_n_previous_states=retention,
                 _save_context=save_context,
             )
 
@@ -326,6 +328,7 @@ def save_node(
         node_part_dir(parts_dir, object_id),
         object_id=object_id,
         state_id=state_id,
+        keep_n_previous_states=retention,
     )
     node.last_saved_state_id = state_id
     save_context.touched_stores.add("nodes")
@@ -335,7 +338,7 @@ def save_node(
         prune_saved_state_history(
             parts_dir,
             context=save_context,
-            keep_n_previous_states=keep_n_previous_states,
+            keep_n_previous_states=retention,
         )
     return state_id
 
