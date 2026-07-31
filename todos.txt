@@ -3,18 +3,18 @@
     - NEUBAU -> Neuronaler Baukasten
     - Tessella - Mosaik tile
 - Remaining review points:
-    - [ ] `baukasten_core/persistence/backend.py:103-106`, `persistence/nodes.py:512-519`: Persistence uses `torch.load(weights_only=False)` and does not verify stored weight digests during load. Use `weights_only=True`, validate `dict[str, Tensor]`, and verify digest/state identity before reconstruction.
+    - `baukasten_core/persistence/backend.py:103-106`, `persistence/nodes.py:512-519`: Persistence uses `torch.load(weights_only=False)` and does not verify stored weight digests during load. Use `weights_only=True`, validate `dict[str, Tensor]`, and verify digest/state identity before reconstruction.
 
-    - [ ] `baukasten_core/persistence/backend.py:195-204`, `persistence/checkpoints.py:140-165`: Object and state IDs are used as unchecked path components. Validate IDs, require canonical state hashes, resolve paths, and enforce containment within `parts_dir`.
+    - `baukasten_core/persistence/backend.py:195-204`, `persistence/checkpoints.py:140-165`: Object and state IDs are used as unchecked path components. Validate IDs, require canonical state hashes, resolve paths, and enforce containment within `parts_dir`.
 
-    - [ ] `baukasten_core/persistence/gc.py:46-56,116-183,186-252`: GC accepts structurally plausible but corrupted manifests without validating format, embedded identities, or content hashes. Validate every retained manifest and abort deletion on any inconsistency.
+    - `baukasten_core/persistence/gc.py:46-56,116-183,186-252`: GC accepts structurally plausible but corrupted manifests without validating format, embedded identities, or content hashes. Validate every retained manifest and abort deletion on any inconsistency.
 
-    - [ ] `baukasten_core/network.py:268-300`: `link()` and `unlink()` mutate connections before validation. Failed cycle, port, or schema validation can leave the graph corrupted. Validate staged topology or restore complete prior graph state on failure.
+    - `baukasten_core/network.py:268-300`: `link()` and `unlink()` mutate connections before validation. Failed cycle, port, or schema validation can leave the graph corrupted. Validate staged topology or restore complete prior graph state on failure.
 
-    - [ ] `baukasten_core/builders/seq2seq_model.py:64-67,92-93`: Seq2seq layer names are sorted lexicographically, producing incorrect order with 11+ layers (`enc_10` before `enc_2`). Preserve insertion order or sort numeric suffixes.
+    - `baukasten_core/builders/seq2seq_model.py:64-67,92-93`: Seq2seq layer names are sorted lexicographically, producing incorrect order with 11+ layers (`enc_10` before `enc_2`). Preserve insertion order or sort numeric suffixes.
 
-    - [ ] `baukasten_core/factories/specs.py:29-108`, `builders/vision_inputs.py:16,45`: Factory specifications lack central validation. Invalid values such as `patch_size=0` or incompatible attention dimensions leak incidental exceptions. Add early `__post_init__` validation with actionable `ValueError`s.
+    - `baukasten_core/factories/specs.py:29-108`, `builders/vision_inputs.py:16,45`: Factory specifications lack central validation. Invalid values such as `patch_size=0` or incompatible attention dimensions leak incidental exceptions. Add early `__post_init__` validation with actionable `ValueError`s.
 
-    - [ ] `baukasten_core/node_types/composite.py:124-157`: Composite boundary identifiers are treated as mapping keys during configuration but node names during execution. Map internal keys explicitly to `InputNode.name` and `OutputNode.name`, and test differing keys/names.
+    - `baukasten_core/node_types/composite.py:124-157`: Composite boundary identifiers are treated as mapping keys during configuration but node names during execution. Map internal keys explicitly to `InputNode.name` and `OutputNode.name`, and test differing keys/names.
 
 - Move project to new github account
