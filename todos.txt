@@ -1,25 +1,20 @@
 - Find new name for baukasten_core
     - MONA -> MOdulare Neuronale Architekturen
     - NEUBAU -> Neuronaler Baukasten
-- Check child_nodes issue: Are child nodes supposed to be registered as nodes of the network or not? Is it implemented correctly at the moment?
-- Review the repository, address any issues that come up:
-    - Force MoE eval handling to integrate natively with PyTorch
-    - Skipped points:
-        - `persistence/backend.py:30-33`: `weights_only=False` permits pickle execution when loading untrusted persisted state. README promotes component sharing but states no trust boundary.
-        - `persistence/nodes.py:129-138`, `persistence/networks.py:38-47`, `persistence/checkpoints.py:38-47`: unsanitized object IDs permit path traversal outside `parts_dir`.
-        - `network.py:224-233`, `network.py:392-467`: `link()` commits edge before validation. Cycle, port, or schema failure leaves rejected edge in graph. Schema errors are additionally swallowed through `strict=False`; no public compile/finalize validation exists.
+    - Tessella - Mosaik tile
+- Remaining review points:
+    - [ ] `baukasten_core/persistence/backend.py:103-106`, `persistence/nodes.py:512-519`: Persistence uses `torch.load(weights_only=False)` and does not verify stored weight digests during load. Use `weights_only=True`, validate `dict[str, Tensor]`, and verify digest/state identity before reconstruction.
 
-    - Fix review points:
-        baukasten_core/persistence/nodes.py:182-200, baukasten_core/utils.py:119-152: High: child references use identity-deduplicating traversal. Same expert intentionally occupying two slots serializes once, changing cardinality and routing after reload. Serialize direct child_nodes() positionally; rely on load cache to restore shared identity.
+    - [ ] `baukasten_core/persistence/backend.py:195-204`, `persistence/checkpoints.py:140-165`: Object and state IDs are used as unchecked path components. Validate IDs, require canonical state hashes, resolve paths, and enforce containment within `parts_dir`.
 
-        baukasten_core/node_types/moe.py:318-324, baukasten_core/network.py:209-221: High: Network.eval() does not disable sparse-MoE input jitter. Network registers child modules but skips parent aggregate ModuleDict; self.model.training remains true. Use registered gate state or synchronize node-level training state. Current test calls moe.model.eval() directly and masks defect.
+    - [ ] `baukasten_core/persistence/gc.py:46-56,116-183,186-252`: GC accepts structurally plausible but corrupted manifests without validating format, embedded identities, or content hashes. Validate every retained manifest and abort deletion on any inconsistency.
 
-        baukasten_core/node_types/transformer_blocks.py:240-250, transformer_blocks.py:285-307, node_types/moe.py:307-345: High: encoder drops pad_mask when invoking sparse FFN, and MoE explicitly ignores it. Padding tokens consume expert capacity and can evict valid tokens, changing valid outputs based on unrelated padding. Route only valid tokens.
+    - [ ] `baukasten_core/network.py:268-300`: `link()` and `unlink()` mutate connections before validation. Failed cycle, port, or schema validation can leave the graph corrupted. Validate staged topology or restore complete prior graph state on failure.
 
-        baukasten_core/factories/common.py:100-107, common.py:128-134, common.py:179-193, builders/vision_model.py:9-12: High: factory pooling uses schema-preserving plain Node, despite runtime [T,D] -> [D]. Declared downstream schemas remain sequence-shaped. Pooling also ignores explicit padding masks, making classifier and contrastive embeddings padding-dependent. Add dedicated mask-aware pooling node with correct schema inference.
+    - [ ] `baukasten_core/builders/seq2seq_model.py:64-67,92-93`: Seq2seq layer names are sorted lexicographically, producing incorrect order with 11+ layers (`enc_10` before `enc_2`). Preserve insertion order or sort numeric suffixes.
 
-        baukasten_core/node_types/composite.py:104-114, baukasten_core/network.py:209-221: High: composite child traversal omits disconnected internal nodes whenever execution order exists. Their modules disappear from outer parameters(), .to(), and train/eval propagation, violating module-reachability invariant. Include execution-order nodes followed by remaining nodes.
+    - [ ] `baukasten_core/factories/specs.py:29-108`, `builders/vision_inputs.py:16,45`: Factory specifications lack central validation. Invalid values such as `patch_size=0` or incompatible attention dimensions leak incidental exceptions. Add early `__post_init__` validation with actionable `ValueError`s.
 
-        baukasten_core/persistence/backend.py:15-35, persistence/nodes.py:319-332, persistence/networks.py:168-176: Medium: persistence writes manifests, weights, and current pointers directly to final paths. Interruption can publish incomplete content-addressed states. Write temporary siblings, flush, atomically rename completed states, then publish current.json last.
+    - [ ] `baukasten_core/node_types/composite.py:124-157`: Composite boundary identifiers are treated as mapping keys during configuration but node names during execution. Map internal keys explicitly to `InputNode.name` and `OutputNode.name`, and test differing keys/names.
 
 - Move project to new github account
