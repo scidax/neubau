@@ -1,7 +1,7 @@
 - Find new name for baukasten_core
     - MONA -> MOdulare Neuronale Architekturen
     - NEUBAU -> Neuronaler Baukasten
-    - Tessella - Mosaik tile
+    - Tessera - Mosaik tile
 - Remaining review points:
     - `baukasten_core/persistence/backend.py:103-106`, `persistence/nodes.py:512-519`: Persistence uses `torch.load(weights_only=False)` and does not verify stored weight digests during load. Use `weights_only=True`, validate `dict[str, Tensor]`, and verify digest/state identity before reconstruction.
 
