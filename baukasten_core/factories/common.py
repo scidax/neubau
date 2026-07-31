@@ -153,7 +153,6 @@ def build_contrastive_text_inputs(spec: ModelFactorySpec) -> dict[str, Node]:
     text_nodes["text_causal_mask"] = InputNode(
         name="text_causal_mask",
         schema=[text_seq_len, text_seq_len],
-        unbatched=True,
     )
     return text_nodes
 

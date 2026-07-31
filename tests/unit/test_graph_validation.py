@@ -110,24 +110,16 @@ def test_input_node_wildcard_dim_matches_any_size() -> None:
     assert node(torch.randn(4, 2))[0].shape == (4, 2)
 
 
-def test_unbatched_causal_mask_schema_matches_square_mask() -> None:
+def test_causal_mask_schema_matches_square_mask() -> None:
     from baukasten_core.utils import make_causal_mask
 
-    node = InputNode(name="causal_mask", schema=[5, 5], unbatched=True)
+    node = InputNode(name="causal_mask", schema=[5, 5])
+    output = OutputNode(name="output", schema=[5, 5])
     mask = make_causal_mask(5)
     assert node(mask)[0].shape == (5, 5)
+    assert output(mask)[0] is mask
     with pytest.raises(ValueError, match="does not match schema"):
         node(make_causal_mask(6))
-
-
-def test_unbatched_input_infers_full_sample_shape() -> None:
-    from baukasten_core.utils import make_causal_mask
-
-    mask = make_causal_mask(5)
-    node = InputNode(name="causal_mask", data_sample=mask, unbatched=True)
-
-    assert node.schema == [5, 5]
-    assert node(mask)[0] is mask
 
 
 def test_duplicate_node_names_rejected() -> None:

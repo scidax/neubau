@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import torch
 
+from baukasten_core import Network
 from baukasten_core.builders import build_sparse_top2_moe_ffn_node
 from baukasten_core.factories import (
     FactoryState,
@@ -13,13 +14,13 @@ from baukasten_core.factories import (
 from baukasten_core.node_types import (
     FFNExpertNode,
     EncoderLayer,
+    InputNode,
+    OutputNode,
     SoftmaxGatingNode,
     SparseTop2MoELayerNode,
 )
-from baukasten_core.factories.moe import build_moe_text_inputs
-from baukasten_core.factories.population import build_population_text_inputs
 from baukasten_core.persistence.networks import load_network, save_network
-from baukasten_core.utils import make_causal_mask, resolve_router_dtype
+from baukasten_core.utils import make_causal_mask
 
 
 def _round_trip_cases(spec_base, networks: dict) -> list[tuple[str, dict, str]]:
@@ -44,18 +45,6 @@ def _round_trip_cases(spec_base, networks: dict) -> list[tuple[str, dict, str]]:
         ("image_cls", image_inputs, "output"),
         ("image_recon", image_inputs, "reconstruction"),
     ]
-
-
-def test_exported_text_input_helpers_bind_fresh_factory_state() -> None:
-    moe_spec = MoeFactorySpec()
-    moe_state = FactoryState()
-    build_moe_text_inputs(moe_spec, moe_state)
-    assert moe_state.bound_spec == moe_spec
-
-    population_spec = PopulationFactorySpec()
-    population_state = FactoryState()
-    build_population_text_inputs(population_spec, population_state)
-    assert population_state.bound_spec == population_spec
 
 
 def _forward_all(networks: dict, spec_base) -> None:
@@ -220,20 +209,44 @@ def test_sparse_top2_moe_dispatches_sparsely() -> None:
     assert all(count < 5 for count in call_counts.values())
     assert sum(call_counts.values()) <= 10
 
+    pad_mask = torch.tensor([[False, False, True, True]])
+    values = torch.randn(1, 4, 8)
+    changed = values.clone()
+    changed[pad_mask] = float("nan")
+    output = moe(values, pad_mask)[0]
+    changed_output = moe(changed, pad_mask)[0]
+    assert torch.equal(output[~pad_mask], changed_output[~pad_mask])
+    assert torch.equal(output[pad_mask], torch.zeros_like(output[pad_mask]))
+
+    all_padded = torch.randn(1, 3, 8, requires_grad=True)
+    zero_output = moe(all_padded, torch.ones(1, 3, dtype=torch.bool))[0]
+    assert torch.equal(zero_output, torch.zeros_like(zero_output))
+    zero_output.sum().backward()
+    assert torch.equal(all_padded.grad, torch.zeros_like(all_padded))
+
 
 def test_sparse_top2_moe_jitter_only_in_training() -> None:
     moe = build_sparse_top2_moe_ffn_node(
         name="moe", d_model=8, d_ff=16, num_experts=2, input_jitter_eps=0.5
     )
-    moe.configure_from_schema([3, 8])
+    network = Network(
+        name="moe_network",
+        nodes={
+            "x": InputNode(name="x", schema=[3, 8]),
+            "moe": moe,
+            "out": OutputNode(name="out"),
+        },
+    )
+    network.link("x", "moe")
+    network.link("moe", "out")
+    network.eval()
     assert moe.model is not None
-    moe.model.eval()
-    x = torch.randn(3, 8)
+    assert not moe.model.training
+    x = torch.randn(2, 3, 8)
     torch.manual_seed(0)
-    out_a = moe(x)[0]
+    out_a = network(x=x)["out"]
     torch.manual_seed(1)
-    out_b = moe(x)[0]
-    # Eval mode -> deterministic, jitter disabled despite different seeds.
+    out_b = network(x=x)["out"]
     assert torch.allclose(out_a, out_b)
 
 
@@ -248,24 +261,22 @@ def test_sparse_top2_moe_capacity_drops_tokens() -> None:
         moe.gating_node.model.weight.zero_()
         moe.gating_node.model.bias.copy_(torch.tensor([10.0, 0.0]))
 
-    seen: dict[int, int] = {}
-    assert moe.expert_nodes[0].model is not None
-    original = moe.expert_nodes[0].model.forward
+    seen: list[int] = []
+    for expert in moe.expert_nodes:
+        assert expert.model is not None
+        original = expert.model.forward
 
-    def spy(x):
-        seen[0] = x.shape[0]
-        return original(x)
+        def spy(x, *, forward=original):
+            seen.append(int(x.shape[0]))
+            return forward(x)
 
-    moe.expert_nodes[0].model.forward = spy
-    moe(torch.randn(8, 4))
-    # capacity = floor(0.5 * 8 * 2 / 2) + 1 = 5 < 8 selected tokens.
-    assert seen[0] <= 5
+        expert.model.forward = spy
 
-
-def test_resolve_router_dtype() -> None:
-    assert resolve_router_dtype("fp32") == torch.float32
-    assert resolve_router_dtype("fp64") == torch.float64
-    assert resolve_router_dtype(None) is None
+    pad_mask = torch.tensor([[False, False, False, True, True, True, True, True]])
+    output = moe(torch.randn(1, 8, 4), pad_mask)[0]
+    # Capacity uses three valid tokens: floor(0.5 * 3 * 2 / 2) + 1 = 2.
+    assert seen == [2, 2]
+    assert torch.equal(output[pad_mask], torch.zeros_like(output[pad_mask]))
 
 
 def test_gating_node_router_dtype_affects_precision() -> None:

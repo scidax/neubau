@@ -9,8 +9,7 @@ from pathlib import Path
 import shutil
 import tempfile
 import time
-from typing import Any, BinaryIO, Callable, Iterator
-import uuid
+from typing import Any, BinaryIO, Iterator
 
 import torch
 
@@ -26,19 +25,21 @@ class PersistenceBackend:
             manifest_file.write(json.dumps(payload, indent=2, sort_keys=True) + "\n")
             manifest_file.flush()
             os.fsync(manifest_file.fileno())
-        flush_directory(path.parent)
 
     def write_atomic_manifest(
         self, *, path: Path, payload: dict[str, Any]
     ) -> None:
         """Atomically replace one flushed JSON manifest."""
 
+        parent_existed = path.parent.exists()
         path.parent.mkdir(parents=True, exist_ok=True)
-        descriptor, temporary_name = tempfile.mkstemp(
-            prefix=f".{path.name}.tmp-", dir=path.parent
-        )
-        temporary_path = Path(temporary_name)
+        temporary_path: Path | None = None
+        published = False
         try:
+            descriptor, temporary_name = tempfile.mkstemp(
+                prefix=f".{path.name}.tmp-", dir=path.parent
+            )
+            temporary_path = Path(temporary_name)
             with os.fdopen(descriptor, "w", encoding="utf-8") as manifest_file:
                 manifest_file.write(
                     json.dumps(payload, indent=2, sort_keys=True) + "\n"
@@ -46,9 +47,15 @@ class PersistenceBackend:
                 manifest_file.flush()
                 os.fsync(manifest_file.fileno())
             os.replace(temporary_path, path)
-            flush_directory(path.parent)
+            published = True
         finally:
-            temporary_path.unlink(missing_ok=True)
+            if temporary_path is not None:
+                temporary_path.unlink(missing_ok=True)
+            if not published and not parent_existed:
+                try:
+                    path.parent.rmdir()
+                except OSError:
+                    pass
 
     def read_manifest(self, *, path: Path) -> dict[str, Any]:
         """Read one JSON manifest."""
@@ -63,7 +70,35 @@ class PersistenceBackend:
             torch.save(state_dict, state_file)
             state_file.flush()
             os.fsync(state_file.fileno())
-        flush_directory(path.parent)
+
+    def write_atomic_state_dict(
+        self, *, path: Path, state_dict: dict[str, Any]
+    ) -> None:
+        """Atomically replace one flushed tensor state dict."""
+
+        parent_existed = path.parent.exists()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        temporary_path: Path | None = None
+        published = False
+        try:
+            descriptor, temporary_name = tempfile.mkstemp(
+                prefix=f".{path.name}.tmp-", dir=path.parent
+            )
+            temporary_path = Path(temporary_name)
+            with os.fdopen(descriptor, "wb") as state_file:
+                torch.save(state_dict, state_file)
+                state_file.flush()
+                os.fsync(state_file.fileno())
+            os.replace(temporary_path, path)
+            published = True
+        finally:
+            if temporary_path is not None:
+                temporary_path.unlink(missing_ok=True)
+            if not published and not parent_existed:
+                try:
+                    path.parent.rmdir()
+                except OSError:
+                    pass
 
     def read_state_dict(self, *, path: Path) -> dict[str, Any]:
         """Read a tensor state dict."""
@@ -72,33 +107,6 @@ class PersistenceBackend:
 
 
 DEFAULT_BACKEND = PersistenceBackend()
-
-
-def flush_directory(path: Path) -> None:
-    """Flush directory entries to durable storage."""
-
-    if os.name == "nt":
-        return
-    descriptor = os.open(path, os.O_RDONLY)
-    try:
-        os.fsync(descriptor)
-    finally:
-        os.close(descriptor)
-
-
-@contextmanager
-def temporary_state_directory(final_path: Path) -> Iterator[Path]:
-    """Yield a unique temporary sibling for staging one immutable state."""
-
-    final_path.parent.mkdir(parents=True, exist_ok=True)
-    temporary_path = Path(
-        tempfile.mkdtemp(prefix=f".{final_path.name}.tmp-", dir=final_path.parent)
-    )
-    flush_directory(final_path.parent)
-    try:
-        yield temporary_path
-    finally:
-        shutil.rmtree(temporary_path, ignore_errors=True)
 
 
 def _lock_file(lock_file: Any) -> None:
@@ -164,47 +172,6 @@ def persistence_transaction(
             yield
         finally:
             _unlock_file(lock_file)
-
-
-def publish_state_directory(
-    staged_path: Path,
-    final_path: Path,
-    *,
-    existing_state_complete: Callable[[], bool] | None = None,
-) -> None:
-    """Publish a staged state without replacing an existing complete state."""
-
-    flush_directory(staged_path)
-    if (
-        final_path.exists()
-        and existing_state_complete is not None
-        and existing_state_complete()
-    ):
-        return
-    quarantine_path: Path | None = None
-    try:
-        if final_path.exists():
-            quarantine_path = final_path.with_name(
-                f".{final_path.name}.incomplete-{uuid.uuid4().hex}"
-            )
-            os.replace(final_path, quarantine_path)
-            flush_directory(final_path.parent)
-        os.replace(staged_path, final_path)
-        flush_directory(final_path.parent)
-    except BaseException:
-        if quarantine_path is not None and not final_path.exists():
-            os.replace(quarantine_path, final_path)
-            flush_directory(final_path.parent)
-        elif (
-            quarantine_path is None
-            and existing_state_complete is not None
-            and existing_state_complete()
-        ):
-            return
-        raise
-    if quarantine_path is not None:
-        shutil.rmtree(quarantine_path, ignore_errors=True)
-        flush_directory(final_path.parent)
 
 
 def canonical_json_bytes(payload: Any) -> bytes:

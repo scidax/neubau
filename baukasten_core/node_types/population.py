@@ -266,16 +266,14 @@ class SparseTopKEncoderPopulationLayerNode(EncoderLayer):
         _ = causal_mask
         return expert_node(x, pad_mask)[0]
 
-    def __call__(
-        self, x: Tensor, src_pad_mask: Tensor | None = None
+    def __call__(  # type: ignore[override]
+        self, x: Tensor, src_pad_mask: Tensor
     ) -> tuple[Tensor, ...]:
         """Route sequence items to full encoder experts and mix their outputs."""
 
         batch_size, _seq_len, _hidden = validate_batch_sequence_hidden(
             x, name="x", d_model=self.d_model
         )
-        if src_pad_mask is None:
-            raise ValueError("src_pad_mask is required for population routing")
         validate_batch_sequence_mask(
             src_pad_mask,
             name="src_pad_mask",
@@ -470,21 +468,17 @@ class SparseTopKCausalEncoderPopulationLayerNode(
             raise ValueError("causal_mask is required for causal population experts")
         return cast(CausalEncoderLayer, expert_node)(x, pad_mask, causal_mask)[0]
 
-    def __call__(
+    def __call__(  # type: ignore[override]
         self,
         x: Tensor,
-        src_pad_mask: Tensor | None = None,
-        causal_mask: Tensor | None = None,
+        src_pad_mask: Tensor,
+        causal_mask: Tensor,
     ) -> tuple[Tensor, ...]:
         """Route sequence items to full causal experts and mix their outputs."""
 
         batch_size, seq_len, _hidden = validate_batch_sequence_hidden(
             x, name="x", d_model=self.d_model
         )
-        if src_pad_mask is None:
-            raise ValueError("src_pad_mask is required for population routing")
-        if causal_mask is None:
-            raise ValueError("causal_mask is required for causal population routing")
         validate_batch_sequence_mask(
             src_pad_mask,
             name="src_pad_mask",

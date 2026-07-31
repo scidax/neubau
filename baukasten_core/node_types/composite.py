@@ -81,7 +81,8 @@ class CompositeNode(Node):
             parts_dir=parts_dir,
             state_id=internal_state_id,
             node_cache=node_cache,
-            _transaction_locked=True,
+            # Parent node load already owns the persistence transaction.
+            _within_transaction=True,
         )
         return cls(
             name=name,
@@ -103,19 +104,9 @@ class CompositeNode(Node):
         return self
 
     def child_nodes(self) -> list[Node]:
-        """Return executing nodes first, then disconnected nodes in mapping order."""
+        """Return all internal nodes in deterministic mapping order."""
 
-        if self.network.execution_order is None:
-            return list(self.network.nodes.values())
-        executing_keys = set(self.network.execution_order)
-        return [
-            *(self.network.nodes[node_key] for node_key in self.network.execution_order),
-            *(
-                node
-                for node_key, node in self.network.nodes.items()
-                if node_key not in executing_keys
-            ),
-        ]
+        return list(self.network.nodes.values())
 
     def include_own_parameters_with_children(self) -> bool:
         """Avoid double-counting the wrapper ModuleDict."""

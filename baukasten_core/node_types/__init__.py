@@ -1,3 +1,4 @@
+from baukasten_core.constants import WILDCARD_DIM
 from baukasten_core.node_types.activation import LogSoftmaxNode, ReLUNode
 from baukasten_core.node_types.attention import (
     CrossAttentionNode,
@@ -19,7 +20,7 @@ from baukasten_core.node_types.embeddings import (
     PositionalEncodingNode,
     TiedTokenProjectionNode,
 )
-from baukasten_core.node_types.io import InputNode, OutputNode, WILDCARD_DIM
+from baukasten_core.node_types.io import InputNode, OutputNode
 from baukasten_core.node_types.moe import (
     FFNExpertNode,
     MoELayerNode,

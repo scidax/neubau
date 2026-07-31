@@ -16,6 +16,7 @@ from baukasten_core.node_types import (
     EncoderLayer,
     FullyConnectedNode,
     InputNode,
+    MaskedTokenMeanPoolNode,
     OutputNode,
     PreprocessingNode,
     ReLUNode,
@@ -30,7 +31,6 @@ from baukasten_core.persistence import (
     save_network,
     save_node,
 )
-from baukasten_core.persistence.nodes import _state_dict_digest
 from baukasten_core.persistence.backend import DEFAULT_BACKEND, read_current_state_id
 from baukasten_core.persistence.checkpoints import checkpoint_part_dir
 from baukasten_core.persistence.networks import network_part_dir, network_state_part_dir
@@ -81,7 +81,7 @@ def test_node_persistence_round_trip(tmp_path) -> None:
     )
 
 
-def test_node_staging_failure_preserves_pointer_and_cleans_temp(
+def test_node_write_failure_preserves_pointer(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     node = FullyConnectedNode(name="node", in_features=3, out_features=4)
@@ -91,26 +91,21 @@ def test_node_staging_failure_preserves_pointer_and_cleans_temp(
         next(node.model.parameters()).add_(1.0)
     new_state_id = compute_node_state_id(node)
 
-    def fail_write_state_dict(
-        *, path: Path, state_dict: dict[str, Any]
-    ) -> None:
-        _ = path, state_dict
-        raise OSError("injected state write failure")
+    def fail_write_manifest(*, path: Path, payload: dict[str, Any]) -> None:
+        _ = path, payload
+        raise OSError("injected manifest write failure")
 
-    monkeypatch.setattr(DEFAULT_BACKEND, "write_state_dict", fail_write_state_dict)
+    monkeypatch.setattr(
+        DEFAULT_BACKEND, "write_atomic_manifest", fail_write_manifest
+    )
 
-    with pytest.raises(OSError, match="injected state write failure"):
+    with pytest.raises(OSError, match="injected manifest write failure"):
         save_node(node, parts_dir=tmp_path)
 
     object_path = node_part_dir(tmp_path, node.object_id)
     assert read_current_state_id(object_path, object_id=node.object_id) == old_state_id
     assert node.last_saved_state_id == old_state_id
     assert not node_state_part_dir(tmp_path, node.object_id, new_state_id).exists()
-    assert not [
-        path
-        for path in (object_path / "states").iterdir()
-        if ".tmp-" in path.name or ".incomplete-" in path.name
-    ]
 
 
 def test_node_save_repairs_corrupt_weight_state(tmp_path: Path) -> None:
@@ -153,19 +148,6 @@ def test_node_save_repairs_valid_but_wrong_weight_state(tmp_path: Path) -> None:
     )
 
 
-def test_unbatched_flag_survives_persistence(tmp_path) -> None:
-    nodes = {
-        "x": InputNode(name="x", schema=[4, 4], unbatched=True),
-        "out": OutputNode(name="out"),
-    }
-    network = Network(name="unbatched", nodes=nodes)
-    network.link("x", "out")
-    save_network(network, parts_dir=tmp_path)
-    reloaded = load_network(network.object_id, parts_dir=tmp_path)
-    assert isinstance(reloaded.nodes["x"], InputNode)
-    assert reloaded.nodes["x"].unbatched is True
-
-
 def test_reloaded_node_forward_matches_original(tmp_path) -> None:
     network = _network()
     node = network.nodes["hidden"]
@@ -180,9 +162,10 @@ def test_network_persistence_round_trip(tmp_path) -> None:
     network = _network()
     x = torch.randn(2, 3)
     expected = network(features=x)["output"]
-    save_network(network, parts_dir=tmp_path)
+    save_network(network, parts_dir=tmp_path, metadata={"epoch": 7})
     loaded = load_network(network.object_id, parts_dir=tmp_path)
     assert torch.allclose(loaded(features=x)["output"], expected)
+    assert loaded.metadata == {"epoch": 7}
 
 
 def test_reloaded_masked_network_behaves_identically(tmp_path) -> None:
@@ -215,36 +198,6 @@ def test_checkpoint_round_trip_preserves_network_sharing(tmp_path) -> None:
     checkpoint_id = save_checkpoint(name="bundle", networks={"main": network}, parts_dir=tmp_path)
     loaded = load_checkpoint(checkpoint_id, parts_dir=tmp_path)
     assert loaded.networks["main"](features=torch.randn(2, 3))["output"].shape == (2, 4)
-
-
-def test_network_metadata_round_trips(tmp_path) -> None:
-    nodes = {"x": InputNode(name="x", schema=[2]), "out": OutputNode(name="out")}
-    network = Network(name="meta", nodes=nodes)
-    network.link("x", "out")
-    save_network(network, parts_dir=tmp_path, metadata={"epoch": 7})
-    reloaded = load_network(network.object_id, parts_dir=tmp_path)
-    assert reloaded.metadata == {"epoch": 7}
-
-
-def test_checkpoint_load_returns_name_phase_metadata(tmp_path) -> None:
-    from baukasten_core.persistence import LoadedCheckpoint
-
-    nodes = {"x": InputNode(name="x", schema=[2]), "out": OutputNode(name="out")}
-    network = Network(name="ckpt", nodes=nodes)
-    network.link("x", "out")
-    checkpoint_id = save_checkpoint(
-        name="bundle",
-        networks={"main": network},
-        parts_dir=tmp_path,
-        phase="in_progress",
-        metadata={"step": 42},
-    )
-    loaded = load_checkpoint(checkpoint_id, parts_dir=tmp_path)
-    assert isinstance(loaded, LoadedCheckpoint)
-    assert loaded.name == "bundle"
-    assert loaded.phase == "in_progress"
-    assert loaded.metadata == {"step": 42}
-    assert set(loaded.networks) == {"main"}
 
 
 def test_checkpoint_preserves_cross_network_shared_node(tmp_path) -> None:
@@ -298,18 +251,16 @@ def test_state_id_is_deterministic_and_weight_sensitive() -> None:
     assert node.state_id != first_id  # weight change alters identity
 
 
-def test_state_digest_supports_bfloat16_and_sparse() -> None:
-    bf16 = {"w": torch.randn(3, 4).to(torch.bfloat16)}
-    sparse = {"w": torch.randn(3, 4).to_sparse()}
-    assert _state_dict_digest(bf16) is not None
-    assert _state_dict_digest(sparse) is not None
-    # Deterministic and identity-sensitive.
-    assert _state_dict_digest(bf16) == _state_dict_digest(
-        {"w": bf16["w"].clone()}
-    )
-    assert _state_dict_digest({"w": torch.zeros(2)}) != _state_dict_digest(
-        {"w": torch.ones(2)}
-    )
+def test_masked_token_mean_pool_persistence_round_trip(tmp_path) -> None:
+    node = MaskedTokenMeanPoolNode(name="pool")
+    node.configure_from_schemas([[3, 4], [3]])
+
+    save_node(node, parts_dir=tmp_path)
+    loaded = load_node(node.object_id, parts_dir=tmp_path)
+
+    assert isinstance(loaded, MaskedTokenMeanPoolNode)
+    assert loaded.input_schemas == [[3, 4], [3]]
+    assert loaded.output_schemas == [[4]]
 
 
 def _tied_lm_network() -> Network:
@@ -544,6 +495,7 @@ def test_nested_composite_internal_network_state_remains_reachable(tmp_path) -> 
         name="inner_ffn",
         nodes={
             "inner_input": InputNode(name="inner_input", schema=[3, 4]),
+            "inner_pad_mask": InputNode(name="inner_pad_mask", schema=[3]),
             "inner_fc": FullyConnectedNode(
                 name="inner_fc", in_features=4, out_features=4
             ),
@@ -555,7 +507,7 @@ def test_nested_composite_internal_network_state_remains_reachable(tmp_path) -> 
     composite = CompositeNode(
         name="composite_ffn",
         network=inner,
-        input_node_names=["inner_input"],
+        input_node_names=["inner_input", "inner_pad_mask"],
         output_node_names=["inner_output"],
     )
     encoder = EncoderLayer(

@@ -6,6 +6,7 @@ import importlib
 import io
 import json
 from pathlib import Path
+import shutil
 from typing import Any
 
 import torch
@@ -17,11 +18,9 @@ from baukasten_core.persistence.backend import (
     content_state_id,
     object_dir,
     persistence_transaction,
-    publish_state_directory,
     read_current_state_id,
     state_dir,
     store_dir,
-    temporary_state_directory,
     validate_keep_n_previous_states,
     write_current_pointer,
 )
@@ -380,24 +379,19 @@ def _save_node(
     )
     if not state_is_complete:
         final_state_path = node_state_part_dir(parts_dir, object_id, state_id)
-        with temporary_state_directory(final_state_path) as staged_state_path:
-            DEFAULT_BACKEND.write_manifest(
-                path=staged_state_path / "node.json", payload=spec
-            )
+        state_path_existed = final_state_path.exists()
+        try:
             if weight_state:
-                DEFAULT_BACKEND.write_state_dict(
-                    path=staged_state_path / "weights.pt", state_dict=weight_state
+                DEFAULT_BACKEND.write_atomic_state_dict(
+                    path=final_state_path / "weights.pt", state_dict=weight_state
                 )
-            publish_state_directory(
-                staged_state_path,
-                final_state_path,
-                existing_state_complete=lambda: _saved_state_complete(
-                    parts_dir,
-                    object_id=object_id,
-                    state_id=state_id,
-                    expects_weights=expects_weights,
-                ),
+            DEFAULT_BACKEND.write_atomic_manifest(
+                path=final_state_path / "node.json", payload=spec
             )
+        except BaseException:
+            if not state_path_existed:
+                shutil.rmtree(final_state_path, ignore_errors=True)
+            raise
     write_current_pointer(
         node_part_dir(parts_dir, object_id),
         object_id=object_id,
@@ -423,11 +417,11 @@ def load_node(
     parts_dir: Path = Path(".parts"),
     state_id: str | None = None,
     node_cache: dict[str, Any] | None = None,
-    _transaction_locked: bool = False,
+    _within_transaction: bool = False,
 ) -> Any:
     """Load one node while preventing concurrent pruning of referenced state."""
 
-    if _transaction_locked:
+    if _within_transaction:
         return _load_node(
             object_id,
             parts_dir=parts_dir,
@@ -487,7 +481,7 @@ def _load_node(
                 parts_dir=parts_dir,
                 state_id=str(ref["state_id"]),
                 node_cache=node_cache,
-                _transaction_locked=True,
+                _within_transaction=True,
             )
             for ref in child_ref_items
             if isinstance(ref, dict)

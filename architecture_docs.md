@@ -217,21 +217,12 @@ Each object directory contains content-addressed state directories plus `current
 which points to the active state. Save operations retain the current state and a bounded
 number of previous states.
 
-Canonical JSON hashing, current-pointer handling, state-history pruning, and generic
-store/object/state path construction are centralized in `persistence.backend`. Each
-current pointer records its object's local history-retention count. Pruning first keeps
-each object's current and recent states, then follows checkpoint-to-network,
-network-to-node, child-node, and composite-network references transitively. Referenced
-states remain loadable even when they exceed their own local history window. Node,
-network, and checkpoint persistence use those primitives while retaining their
-type-specific public path helpers.
+`persistence.backend` centralizes state hashing, paths, current pointers, and retention.
+Pruning keeps recent states plus anything reachable through checkpoint, network, child,
+or composite references.
 
-Completed content-addressed state directories are immutable. Saves stage and flush each
-complete state in a temporary sibling directory, atomically publish it under its state
-ID, and atomically replace `current.json` last. Readers therefore see either the previous
-complete current state or the newly published complete state. A persistence transaction
-lock spans dependency saves, pointer publication, pruning, and top-level loads so pruning
-cannot race a state being published or read.
+Saves flush state files before atomically replacing `current.json`. A persistence lock
+prevents save, load, and pruning operations from racing each other.
 
 Given a `parts_dir`, storage is divided into:
 
@@ -321,10 +312,8 @@ components that subsequent factory calls should reuse. Passing one state object 
 calls is the explicit mechanism for producing related networks with shared node
 identity.
 
-Cache keys include a deterministic fingerprint of the bound factory specification plus
-the component namespace and processing role. This keeps cached architecture parts
-self-describing, while `FactoryState.bind_spec` also rejects reuse with a differing
-specification.
+Cache keys include a deterministic specification fingerprint so incompatible factory
+configurations cannot reuse shared components.
 
 Factory code must distinguish intentional sharing from accidental reuse. Cache keys
 should encode pathway and processing roles clearly. Signature or schema changes must be

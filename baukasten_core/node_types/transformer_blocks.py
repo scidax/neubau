@@ -5,7 +5,6 @@ import torch
 from torch import Tensor
 
 from baukasten_core.node_types.base_node import Node, Schema, Schemas
-from baukasten_core.node_types.moe import SparseTop2MoELayerNode
 from baukasten_core.utils import ensure_int_list, get_activation_module, validate_activation_name
 
 
@@ -141,7 +140,7 @@ class EncoderLayer(Node):
             modules["ffn"] = self.ffn
         self.model = torch.nn.ModuleDict(modules)
 
-    def clone_shared_attrs(self) -> list[str]:
+    def shared_node_attribute_names(self) -> list[str]:
         """Keep the attached FFN child shared (by reference) when cloning."""
 
         return ["ffn_node"]
@@ -246,10 +245,7 @@ class EncoderLayer(Node):
         if self.ffn_node is None:
             ffn_out = self.ffn(x)
         else:
-            if isinstance(self.ffn_node, SparseTop2MoELayerNode):
-                ffn_value = self.ffn_node(x, pad_mask)
-            else:
-                ffn_value = self.ffn_node(x)
+            ffn_value = self.ffn_node(x, pad_mask)
             ffn_out = ffn_value[0] if isinstance(ffn_value, tuple) else ffn_value
         return (self.norm2(x + self.dropout(ffn_out)),)
 
@@ -306,10 +302,7 @@ class CausalEncoderLayer(EncoderLayer):
         if self.ffn_node is None:
             ffn_out = self.ffn(x)
         else:
-            if isinstance(self.ffn_node, SparseTop2MoELayerNode):
-                ffn_value = self.ffn_node(x, pad_mask)
-            else:
-                ffn_value = self.ffn_node(x)
+            ffn_value = self.ffn_node(x, pad_mask)
             ffn_out = ffn_value[0] if isinstance(ffn_value, tuple) else ffn_value
         return (self.norm2(x + self.dropout(ffn_out)),)
 

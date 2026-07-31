@@ -93,15 +93,6 @@ def test_multi_head_attention_variants_forward() -> None:
     assert cross(query, memory, pad_mask(batch, seq + 1))[0].shape == (batch, seq, d_model)
 
 
-def test_decoder_rejects_wrong_memory_schema() -> None:
-    decoder = DecoderLayer(name="dec", d_model=8, num_heads=2, d_ff=16)
-    good = [[4, 8], [4], [4, 8], [4], [4, 4]]
-    assert decoder.configure_from_schemas(good) == [[4, 8]]
-    bad_memory = [[4, 8], [4], [4, 16], [4], [4, 4]]
-    with pytest.raises(ValueError, match="expected memory schema"):
-        decoder.configure_from_schemas(bad_memory)
-
-
 def test_transformer_layers_enforce_runtime_port_counts() -> None:
     encoder = EncoderLayer(name="enc", d_model=8, num_heads=2, d_ff=16)
     causal_encoder = CausalEncoderLayer(

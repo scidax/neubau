@@ -170,15 +170,9 @@ class MoELayerNode(Node):
         super().__init__(name=name)
         self.type = "moe_layer"
         self.gating_node = gating_node
-        self._expert_nodes = tuple(expert_nodes)
+        self.expert_nodes = tuple(expert_nodes)
         self.rebuild_model()
         self.trainable = True
-
-    @property
-    def expert_nodes(self) -> tuple[Node, ...]:
-        """Return experts in stable routing order."""
-
-        return self._expert_nodes
 
     def rebuild_model(self) -> None:
         """Rebuild the aggregate `ModuleDict` from live child modules."""

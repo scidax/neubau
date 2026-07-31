@@ -51,9 +51,8 @@ def build_text_input_group(
     nodes: dict[str, Node] = {
         "input_ids": InputNode(name="input_ids", schema=[effective_len]),
         "pad_mask": InputNode(name="pad_mask", schema=[effective_len]),
-        # Causal mask is an unbatched (T, T) attention mask, not a per-sample [T] vector.
         "causal_mask": InputNode(
-            name="causal_mask", schema=[effective_len, effective_len], unbatched=True
+            name="causal_mask", schema=[effective_len, effective_len]
         ),
     }
     nodes.update(

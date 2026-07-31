@@ -14,11 +14,9 @@ from baukasten_core.persistence.backend import (
     content_state_id,
     object_dir,
     persistence_transaction,
-    publish_state_directory,
     read_current_state_id,
     state_dir,
     store_dir,
-    temporary_state_directory,
     validate_keep_n_previous_states,
     write_current_pointer,
 )
@@ -160,17 +158,9 @@ def _save_checkpoint(
     }
     if not _saved_state_complete(parts_dir, object_id=object_id, state_id=state_id):
         final_state_path = checkpoint_state_part_dir(parts_dir, object_id, state_id)
-        with temporary_state_directory(final_state_path) as staged_state_path:
-            DEFAULT_BACKEND.write_manifest(
-                path=staged_state_path / "checkpoint.json", payload=spec
-            )
-            publish_state_directory(
-                staged_state_path,
-                final_state_path,
-                existing_state_complete=lambda: _saved_state_complete(
-                    parts_dir, object_id=object_id, state_id=state_id
-                ),
-            )
+        DEFAULT_BACKEND.write_atomic_manifest(
+            path=final_state_path / "checkpoint.json", payload=spec
+        )
     write_current_pointer(
         checkpoint_part_dir(parts_dir, object_id),
         object_id=object_id,
@@ -232,7 +222,7 @@ def _load_checkpoint(
             parts_dir=parts_dir,
             state_id=str(ref["state_id"]),
             node_cache=node_cache,
-            _transaction_locked=True,
+            _within_transaction=True,
         )
     return LoadedCheckpoint(
         name=str(spec.get("name", "")),

@@ -361,8 +361,8 @@ def clone_node_mapping(nodes: dict[str, Any]) -> dict[str, Any]:
     for visit in walk_child_nodes(roots):
         node = visit.node
         shared_names = (
-            list(node.clone_shared_attrs())
-            if callable(getattr(node, "clone_shared_attrs", None))
+            list(node.shared_node_attribute_names())
+            if callable(getattr(node, "shared_node_attribute_names", None))
             else []
         )
         for attr_name in shared_names:

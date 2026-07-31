@@ -12,11 +12,9 @@ from baukasten_core.persistence.backend import (
     content_state_id,
     object_dir,
     persistence_transaction,
-    publish_state_directory,
     read_current_state_id,
     state_dir,
     store_dir,
-    temporary_state_directory,
     validate_keep_n_previous_states,
     write_current_pointer,
 )
@@ -225,17 +223,9 @@ def _save_network(
     state_id = str(spec["state_id"])
     if not _saved_state_complete(parts_dir, object_id=object_id, state_id=state_id):
         final_state_path = network_state_part_dir(parts_dir, object_id, state_id)
-        with temporary_state_directory(final_state_path) as staged_state_path:
-            DEFAULT_BACKEND.write_manifest(
-                path=staged_state_path / "network.json", payload=spec
-            )
-            publish_state_directory(
-                staged_state_path,
-                final_state_path,
-                existing_state_complete=lambda: _saved_state_complete(
-                    parts_dir, object_id=object_id, state_id=state_id
-                ),
-            )
+        DEFAULT_BACKEND.write_atomic_manifest(
+            path=final_state_path / "network.json", payload=spec
+        )
     write_current_pointer(
         network_part_dir(parts_dir, object_id),
         object_id=object_id,
@@ -261,11 +251,11 @@ def load_network(
     parts_dir: Path = Path(".parts"),
     state_id: str | None = None,
     node_cache: dict[str, Any] | None = None,
-    _transaction_locked: bool = False,
+    _within_transaction: bool = False,
 ) -> Network:
     """Load one network while preventing concurrent pruning of referenced state."""
 
-    if _transaction_locked:
+    if _within_transaction:
         return _load_network(
             object_id,
             parts_dir=parts_dir,
@@ -310,17 +300,12 @@ def _load_network(
             parts_dir=parts_dir,
             state_id=str(node_ref["state_id"]),
             node_cache=node_cache,
-            _transaction_locked=True,
+            _within_transaction=True,
         )
 
     network = Network(name=str(spec["name"]), nodes=nodes)
     network.object_id = str(spec["object_id"])
     network.metadata = dict(spec.get("metadata") or {})
-    # Reconcile shared-node identity: rebind dependencies (e.g. tied embeddings)
-    # to the network's canonical instances so save/train/reload keeps sharing.
-    nodes_by_object_id = {node.object_id: node for node in nodes.values()}
-    for node in nodes.values():
-        node.rebind_shared_nodes(nodes_by_object_id)
     network.connections = {}
     edges = spec.get("edges")
     if not isinstance(edges, list):

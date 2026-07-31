@@ -4,7 +4,6 @@ import json
 from pathlib import Path
 from typing import cast
 
-import pytest
 import torch
 
 from baukasten_core import Network
@@ -215,15 +214,6 @@ def test_standalone_node_preserves_duplicate_positional_child_refs(tmp_path) -> 
     prepare_for_inference([moe, loaded])
     inputs = torch.randn(2, 5, 8)
     assert torch.allclose(moe(inputs)[0], loaded(inputs)[0])
-
-
-def test_moe_experts_cannot_be_replaced_after_network_registration() -> None:
-    network = _moe_network()
-    moe = cast(SparseTop2MoELayerNode, network.nodes["moe"])
-    replacement = FFNExpertNode(name="replacement", d_model=8, d_ff=16)
-
-    with pytest.raises(TypeError):
-        moe.expert_nodes[0] = replacement  # type: ignore[index]
 
 
 def test_standalone_node_prunes_once_after_hierarchy_is_saved(tmp_path, monkeypatch) -> None:

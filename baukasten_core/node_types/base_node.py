@@ -246,22 +246,11 @@ class Node:
                 )
         return [self.configure_from_schema(first)]
 
-    def rebind_shared_nodes(self, nodes_by_object_id: dict[str, Node]) -> None:
-        """Rebind shared node dependencies to canonical instances after load.
+    def shared_node_attribute_names(self) -> list[str]:
+        """Return node-reference attributes that remain shared during cloning.
 
-        Subclasses holding references to shared nodes (e.g. a tied embedding)
-        override this to adopt the network's already-loaded instance, preserving
-        object identity and weight sharing. Default is a no-op.
-        """
-
-        return None
-
-    def clone_shared_attrs(self) -> list[str]:
-        """Return attribute names holding shared nodes excluded from deep copy.
-
-        Attributes named here (e.g. an attached FFN child or tied embedding) are
-        rebound by reference on the clone so weight sharing and node identity are
-        preserved rather than duplicated.
+        Clone logic temporarily detaches these attributes before deep-copying and
+        then restores either a clone in the same group or the external reference.
         """
 
         return []
@@ -272,8 +261,8 @@ class Node:
         The whole node graph is deep-copied so internal module aliasing (for
         example an aggregate ``ModuleDict`` that also exposes its submodules as
         attributes) stays consistent between the clone's ``model`` and its
-        attributes. Shared nodes listed by ``clone_shared_attrs`` are rebound by
-        reference instead of duplicated.
+        attributes. Nodes listed by ``shared_node_attribute_names`` remain shared
+        by reference instead of being duplicated.
         """
 
         return clone_node_mapping({"node": self})["node"]

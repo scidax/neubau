@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+from baukasten_core.constants import WILDCARD_DIM
 from baukasten_core.builders.transformer_parts import (
     build_transformer_body_nodes,
     ensure_required_seq2seq_body_nodes,
@@ -13,7 +14,6 @@ from baukasten_core.node_types import (
     InputNode,
     Node,
     OutputNode,
-    WILDCARD_DIM,
 )
 
 
@@ -116,8 +116,7 @@ def _build_seq2seq_task_nodes(
     nodes = {} if task_nodes is None else {node.name: node for node in task_nodes.values()}
 
     # Ensure required task-local I/O nodes exist. Token id and pad-mask inputs
-    # carry a batch axis with a dynamic sequence length (WILDCARD_DIM). The
-    # causal mask is an unbatched (T, T) attention mask.
+    # carry a batch axis with a dynamic sequence length (WILDCARD_DIM).
     for input_name in (
         node_names.src_ids,
         node_names.tgt_in_ids,
@@ -130,7 +129,6 @@ def _build_seq2seq_task_nodes(
         InputNode(
             name=node_names.causal_mask,
             schema=[WILDCARD_DIM, WILDCARD_DIM],
-            unbatched=True,
         ),
     )
 
