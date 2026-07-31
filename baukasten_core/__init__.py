@@ -18,6 +18,7 @@ from baukasten_core.node_types import (
     InputNode,
     LayerNormNode,
     LogSoftmaxNode,
+    MaskedTokenMeanPoolNode,
     MaxPool2dNode,
     MoELayerNode,
     MultiHeadAttentionNode,
@@ -39,6 +40,7 @@ from baukasten_core.node_types import (
     format_device_mismatch,
 )
 from baukasten_core.persistence import (
+    LoadedCheckpoint,
     load_checkpoint,
     load_network,
     load_node,
@@ -67,6 +69,7 @@ __all__ = [
     "InputNode",
     "LayerNormNode",
     "LogSoftmaxNode",
+    "MaskedTokenMeanPoolNode",
     "MaxPool2dNode",
     "MoELayerNode",
     "MultiHeadAttentionNode",
@@ -85,6 +88,7 @@ __all__ = [
     "SparseTopKCausalEncoderPopulationLayerNode",
     "SparseTopKEncoderPopulationLayerNode",
     "TiedTokenProjectionNode",
+    "LoadedCheckpoint",
     "callable_id_for",
     "format_device_mismatch",
     "load_checkpoint",

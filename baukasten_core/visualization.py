@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Any
 
 from baukasten_core.persistence.nodes import nodes_dir
+from baukasten_core.utils import walk_child_nodes
 
 
 def network_to_dict(network: Any) -> dict[str, Any]:
@@ -145,21 +146,12 @@ def summarize_network(network: Any) -> dict[str, Any]:
 
     for node_key, node in network.nodes.items():
         parameters_by_id: dict[int, Any] = {}
-        visited_node_ids: set[int] = set()
-
-        def collect_node_parameters(current_node: Any) -> None:
-            if id(current_node) in visited_node_ids:
-                return
-            visited_node_ids.add(id(current_node))
-
+        for visit in walk_child_nodes([node]):
+            current_node = visit.node
             current_model = getattr(current_node, "model", None)
             if current_model is not None:
                 for parameter in current_model.parameters():
                     parameters_by_id[id(parameter)] = parameter
-            for child_node in current_node.child_nodes():
-                collect_node_parameters(child_node)
-
-        collect_node_parameters(node)
         model = getattr(node, "model", None)
         parameter_count = sum(int(parameter.numel()) for parameter in parameters_by_id.values())
         node_summaries.append(

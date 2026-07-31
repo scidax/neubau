@@ -2,9 +2,9 @@ from __future__ import annotations
 
 import copy
 import uuid
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
 import torch
 from torch import Tensor
@@ -34,13 +34,25 @@ def validate_activation_name(name: Any) -> Literal["relu", "gelu"]:
     value = str(name)
     if value not in {"relu", "gelu"}:
         raise ValueError(f"activation must be 'relu' or 'gelu', got {value!r}")
-    return value
+    return cast(Literal["relu", "gelu"], value)
 
 
 def ensure_int_list(values: Sequence[int]) -> list[int]:
     """Convert a sequence of ints into a concrete list."""
 
     return [int(value) for value in values]
+
+
+def resolve_router_dtype(name: str | None) -> torch.dtype | None:
+    """Map a router-dtype name to a torch dtype, or None to keep input dtype."""
+
+    if name is None:
+        return None
+    if name == "fp32":
+        return torch.float32
+    if name == "fp64":
+        return torch.float64
+    raise ValueError(f"router_dtype must be None, 'fp32', or 'fp64', got {name!r}")
 
 
 def infer_schema(data_sample: Tensor) -> list[int]:
@@ -94,6 +106,52 @@ class ParameterSource:
     parent_node: Any | None = None
 
 
+@dataclass(frozen=True, slots=True)
+class NodeVisit:
+    """One identity-deduplicated visit in a child-node hierarchy."""
+
+    node: Any
+    parent_node: Any | None
+    root_index: int
+    child_path: tuple[int, ...]
+
+
+def walk_child_nodes(nodes: Iterable[Any]) -> Iterator[NodeVisit]:
+    """Yield roots and descendants once in deterministic preorder.
+
+    Traversal follows the current ``child_nodes`` contract and terminates safely
+    when hierarchies contain sharing or cycles.
+    """
+
+    roots = list(nodes)
+    stack: list[tuple[Any, Any | None, int, tuple[int, ...]]] = [
+        (node, None, root_index, ())
+        for root_index, node in reversed(list(enumerate(roots)))
+    ]
+    seen_node_ids: set[int] = set()
+    while stack:
+        node, parent_node, root_index, child_path = stack.pop()
+        if id(node) in seen_node_ids:
+            continue
+        seen_node_ids.add(id(node))
+        yield NodeVisit(
+            node=node,
+            parent_node=parent_node,
+            root_index=root_index,
+            child_path=child_path,
+        )
+        child_nodes = list(node.child_nodes()) if hasattr(node, "child_nodes") else []
+        for child_index, child_node in reversed(list(enumerate(child_nodes))):
+            stack.append(
+                (
+                    child_node,
+                    node,
+                    root_index,
+                    (*child_path, child_index),
+                )
+            )
+
+
 def collect_unique_nodes(networks: Iterable[Any]) -> list[Any]:
     """Collect unique nodes from networks, preserving first encounter order."""
 
@@ -121,15 +179,8 @@ def collect_parameter_sources(nodes: Iterable[Any]) -> list[ParameterSource]:
     """Collect trainable parameter sources, expanding child nodes."""
 
     sources: list[ParameterSource] = []
-    seen_sources: set[tuple[int | None, int]] = set()
-    visited_edges: set[tuple[int | None, int]] = set()
-
-    def visit(node: Any, parent_node: Any | None) -> None:
-        edge_key = (id(parent_node) if parent_node is not None else None, id(node))
-        if edge_key in visited_edges:
-            return
-        visited_edges.add(edge_key)
-
+    for visit in walk_child_nodes(nodes):
+        node = visit.node
         child_nodes = list(node.child_nodes()) if hasattr(node, "child_nodes") else []
         include_own = (
             bool(node.include_own_parameters_with_children())
@@ -138,29 +189,18 @@ def collect_parameter_sources(nodes: Iterable[Any]) -> list[ParameterSource]:
         )
         collect_own = include_own or not child_nodes
         if collect_own:
-            source_key = (id(parent_node) if parent_node is not None else None, id(node))
-            if source_key not in seen_sources:
-                seen_sources.add(source_key)
-                model = getattr(node, "model", None)
-                if model is not None and bool(getattr(node, "trainable", False)):
-                    params = list(model.parameters())
-                    if params:
-                        sources.append(
-                            ParameterSource(
-                                node=node,
-                                params=params,
-                                named_params=list(model.named_parameters()),
-                                parent_node=parent_node,
-                            )
+            model = getattr(node, "model", None)
+            if model is not None and bool(getattr(node, "trainable", False)):
+                params = list(model.parameters())
+                if params:
+                    sources.append(
+                        ParameterSource(
+                            node=node,
+                            params=params,
+                            named_params=list(model.named_parameters()),
+                            parent_node=visit.parent_node,
                         )
-
-        if child_nodes and not bool(getattr(node, "trainable", False)):
-            return
-        for child_node in child_nodes:
-            visit(child_node, node)
-
-    for node in nodes:
-        visit(node, None)
+                    )
     return sources
 
 
@@ -195,7 +235,8 @@ def set_modules_training_mode(nodes: Iterable[Any], *, train: bool) -> None:
     """Set every model-bearing node to train or eval mode."""
 
     seen_modules: set[int] = set()
-    for node in nodes:
+    for visit in walk_child_nodes(nodes):
+        node = visit.node
         model = getattr(node, "model", None)
         if model is None or id(model) in seen_modules:
             continue
@@ -218,7 +259,8 @@ def prepare_for_inference(nodes: Iterable[Any]) -> None:
 def freeze_network(network: Any) -> Any:
     """Set all model-bearing nodes to eval mode and freeze parameters."""
 
-    for node in network.nodes.values():
+    for visit in walk_child_nodes(network.nodes.values()):
+        node = visit.node
         model = getattr(node, "model", None)
         if model is None:
             continue
@@ -256,15 +298,36 @@ def load_network_model_state(network: Any, state: dict[str, dict[str, Tensor]]) 
 def duplicate_node_object_ids(node: Any, node_cache: dict[str, Any]) -> Any:
     """Assign a fresh object id to a node graph while preserving sharing."""
 
+    for cached_node in node_cache.values():
+        if cached_node is node:
+            return node
     original_object_id = str(node.object_id)
     cached = node_cache.get(original_object_id)
     if cached is not None:
         return cached
-    node.object_id = uuid.uuid4().hex
-    node.last_saved_state_id = None
-    node_cache[original_object_id] = node
-    if getattr(node, "type", None) == "composite_node" and hasattr(node, "network"):
-        duplicate_network_object_ids(node.network, node_cache)
+
+    visits = list(walk_child_nodes([node]))
+    for visit in visits:
+        current_node = visit.node
+        if any(cached_node is current_node for cached_node in node_cache.values()):
+            continue
+        current_object_id = str(current_node.object_id)
+        existing = node_cache.get(current_object_id)
+        if existing is not None and existing is not current_node:
+            continue
+        current_node.object_id = uuid.uuid4().hex
+        current_node.last_saved_state_id = None
+        node_cache[current_object_id] = current_node
+
+    for visit in reversed(visits):
+        current_node = visit.node
+        if callable(getattr(current_node, "rebuild_model", None)):
+            current_node.rebuild_model()
+        if (
+            getattr(current_node, "type", None) == "composite_node"
+            and hasattr(current_node, "network")
+        ):
+            duplicate_network_object_ids(current_node.network, node_cache)
     return node
 
 
@@ -287,6 +350,64 @@ def duplicate_loaded_checkpoint_objects(networks: Iterable[Any]) -> None:
     node_cache: dict[str, Any] = {}
     for network in networks:
         duplicate_network_object_ids(network, node_cache)
+
+
+def clone_node_mapping(nodes: dict[str, Any]) -> dict[str, Any]:
+    """Clone a node group while preserving sharing inside and outside the group."""
+
+    roots = list(nodes.values())
+    original_node_ids = {id(visit.node) for visit in walk_child_nodes(roots)}
+    detached: list[tuple[Any, str, Any]] = []
+    for visit in walk_child_nodes(roots):
+        node = visit.node
+        shared_names = (
+            list(node.shared_node_attribute_names())
+            if callable(getattr(node, "shared_node_attribute_names", None))
+            else []
+        )
+        for attr_name in shared_names:
+            if not hasattr(node, attr_name):
+                continue
+            value = getattr(node, attr_name)
+            detached.append((node, attr_name, value))
+            setattr(node, attr_name, None)
+
+    memo: dict[int, Any] = {}
+    try:
+        cloned_nodes = copy.deepcopy(nodes, memo)
+    finally:
+        for owner, attr_name, value in detached:
+            setattr(owner, attr_name, value)
+
+    for owner, attr_name, value in detached:
+        cloned_owner = memo.get(id(owner))
+        if cloned_owner is None:
+            continue
+        # A shared target included as another root adopts that root's clone.
+        # Targets outside the group remain shared with the outer graph.
+        cloned_value = memo.get(id(value), value)
+        setattr(cloned_owner, attr_name, cloned_value)
+
+    visits = list(walk_child_nodes(cloned_nodes.values()))
+    for visit in visits:
+        node = visit.node
+        if id(node) in original_node_ids:
+            continue
+        node.object_id = uuid.uuid4().hex
+        node.last_saved_state_id = None
+        node.used_in_networks = set()
+        node.configured_schema = None
+        node.input_schemas = None
+        node.output_schemas = None
+        if getattr(node, "type", None) == "composite_node" and hasattr(node, "network"):
+            node.network.object_id = uuid.uuid4().hex
+            node.network.last_saved_state_id = None
+
+    for visit in reversed(visits):
+        node = visit.node
+        if id(node) not in original_node_ids and callable(getattr(node, "rebuild_model", None)):
+            node.rebuild_model()
+    return cloned_nodes
 
 
 def deepcopy_network(network: Any) -> Any:

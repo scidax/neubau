@@ -9,6 +9,11 @@ import uuid
 import torch
 
 from baukasten_core.node_types import BaseNode, InputNode, OutputNode, format_device_mismatch
+from baukasten_core.utils import (
+    clone_node_mapping,
+    set_modules_training_mode,
+    walk_child_nodes,
+)
 
 if TYPE_CHECKING:
     from baukasten_core.node_types import CompositeNode
@@ -38,24 +43,55 @@ class Network(torch.nn.Module):
         self.reverse_connections: defaultdict[str, list[Connection]] | None = None
         self.execution_order: list[str] | None = None
         self.last_saved_state_id: str | None = None
+        self.metadata: dict[str, Any] = {}
+        # Set when the node/edge topology changes so forward() can lazily rebuild.
+        self._structure_dirty = True
         self._node_modules = torch.nn.ModuleDict()
+        self._validate_unique_node_names()
         self._refresh_modules()
+
+    def _validate_unique_node_names(
+        self, nodes: dict[str, BaseNode] | None = None
+    ) -> None:
+        """Raise if two nodes share a `name`, which would alias inputs/outputs."""
+
+        names_by_key: dict[str, list[str]] = defaultdict(list)
+        for node_key, node in (self.nodes if nodes is None else nodes).items():
+            names_by_key[str(node.name)].append(str(node_key))
+        duplicates = {name: keys for name, keys in names_by_key.items() if len(keys) > 1}
+        if duplicates:
+            detail = ", ".join(f"{name!r} -> {sorted(keys)}" for name, keys in sorted(duplicates.items()))
+            raise ValueError(
+                f"Network '{self.name}': duplicate node names alias inputs/outputs: {detail}"
+            )
 
     def add_node(self, key: str, node: BaseNode) -> None:
         """Add one node under `key` and refresh module registration."""
 
-        if key in self.nodes:
-            raise ValueError(f"Network '{self.name}' already has node {key!r}")
-        self.nodes[str(key)] = node
+        normalized_key = str(key)
+        if normalized_key in self.nodes:
+            raise ValueError(f"Network '{self.name}' already has node {normalized_key!r}")
+        prospective_nodes = {**self.nodes, normalized_key: node}
+        self._validate_unique_node_names(prospective_nodes)
+        self.nodes[normalized_key] = node
+        self._structure_dirty = True
         self._refresh_modules()
 
     def add_nodes(self, nodes: dict[str, BaseNode]) -> None:
         """Add multiple nodes."""
 
-        for key in nodes:
-            if key in self.nodes:
-                raise ValueError(f"Network '{self.name}' already has node {key!r}")
-        self.nodes.update({str(key): node for key, node in nodes.items()})
+        normalized_nodes: dict[str, BaseNode] = {}
+        for key, node in nodes.items():
+            normalized_key = str(key)
+            if normalized_key in self.nodes or normalized_key in normalized_nodes:
+                raise ValueError(
+                    f"Network '{self.name}' already has node {normalized_key!r}"
+                )
+            normalized_nodes[normalized_key] = node
+        prospective_nodes = {**self.nodes, **normalized_nodes}
+        self._validate_unique_node_names(prospective_nodes)
+        self.nodes.update(normalized_nodes)
+        self._structure_dirty = True
         self._refresh_modules()
 
     @property
@@ -69,10 +105,22 @@ class Network(torch.nn.Module):
         """Return the single device used by model-bearing nodes, if any."""
 
         devices: dict[str, torch.device] = {}
-        for node_key, node in self.nodes.items():
-            node_device = node.device
-            if node_device is not None:
-                devices[node_key] = node_device
+        root_keys = list(self.nodes)
+        seen_tensors: set[int] = set()
+        for visit in walk_child_nodes(self.nodes.values()):
+            path = "".join(f".child[{index}]" for index in visit.child_path)
+            label = f"{root_keys[visit.root_index]}{path}"
+            reported_device = visit.node.device
+            if reported_device is not None:
+                devices[f"{label}:reported"] = reported_device
+            model = getattr(visit.node, "model", None)
+            if model is None:
+                continue
+            for tensor in (*model.parameters(), *model.buffers()):
+                if id(tensor) in seen_tensors:
+                    continue
+                seen_tensors.add(id(tensor))
+                devices[f"{label}:{len(devices)}"] = tensor.device
         if not devices:
             return None
         unique_devices = set(devices.values())
@@ -161,29 +209,20 @@ class Network(torch.nn.Module):
 
         modules = torch.nn.ModuleDict()
         seen_model_ids: set[int] = set()
-        seen_node_ids: set[int] = set()
-
-        def register_node(node_key: str, node: BaseNode) -> None:
-            if id(node) in seen_node_ids:
-                return
-            seen_node_ids.add(id(node))
-
+        root_keys = list(self.nodes)
+        for visit in walk_child_nodes(self.nodes.values()):
+            node = visit.node
             child_nodes = list(node.child_nodes())
             include_own = node.include_own_parameters_with_children()
             model = getattr(node, "model", None)
             if model is not None and (include_own or not child_nodes):
                 if id(model) not in seen_model_ids:
                     seen_model_ids.add(id(model))
-                    safe_key = str(node_key).replace(".", "_")
+                    path = "".join(f"__child_{index}" for index in visit.child_path)
+                    safe_key = f"{root_keys[visit.root_index]}{path}".replace(".", "_")
                     if safe_key in modules:
                         safe_key = f"{safe_key}_{len(modules)}"
                     modules[safe_key] = model
-
-            for child_index, child_node in enumerate(child_nodes):
-                register_node(f"{node_key}__child_{child_index}", child_node)
-
-        for node_key, node in self.nodes.items():
-            register_node(str(node_key), node)
         self._node_modules = modules
 
     def to(self, *args: Any, **kwargs: Any) -> "Network":
@@ -193,9 +232,14 @@ class Network(torch.nn.Module):
         return self
 
     def train(self, mode: bool = True) -> "Network":
-        """Set all registered node modules to train/eval mode."""
+        """Set all root and child node modules to train/eval mode."""
 
         super().train(mode)
+        set_modules_training_mode(self.nodes.values(), train=mode)
+        for visit in walk_child_nodes(self.nodes.values()):
+            nested_network = getattr(visit.node, "network", None)
+            if isinstance(nested_network, Network):
+                torch.nn.Module.train(nested_network, mode)
         return self
 
     def link(
@@ -230,6 +274,7 @@ class Network(torch.nn.Module):
         if connection in self.connections.get(str(source), []):
             raise ValueError(f"Network '{self.name}': duplicate connection {connection}")
         self.connections.setdefault(str(source), []).append(connection)
+        self._structure_dirty = True
         self._update_graph_state(strict=False)
 
     def unlink(
@@ -251,6 +296,7 @@ class Network(torch.nn.Module):
             self.connections[str(source)] = updated
         else:
             self.connections.pop(str(source))
+        self._structure_dirty = True
         self._update_graph_state(strict=False)
 
     def lock(self, name: str, nodes: list[str]) -> "CompositeNode":
@@ -283,9 +329,12 @@ class Network(torch.nn.Module):
         internal = [c for c in all_connections if c.source in locked and c.target in locked]
 
         # Build the internal network from cloned locked nodes plus boundary I/O.
-        internal_nodes: dict[str, BaseNode] = {
-            node_key: self.nodes[node_key].clone() for node_key in locked
+        locked_nodes = {
+            node_key: self.nodes[node_key]
+            for node_key in self.nodes
+            if node_key in locked
         }
+        internal_nodes: dict[str, BaseNode] = clone_node_mapping(locked_nodes)
         input_node_names: list[str] = []
         output_node_names: list[str] = []
         for index, connection in enumerate(boundary_in):
@@ -354,6 +403,7 @@ class Network(torch.nn.Module):
                     Connection(new_source, new_target, new_output, new_input)
                 )
         self.connections = rewired
+        self._structure_dirty = True
         self._update_graph_state(strict=False)
         return composite
 
@@ -380,14 +430,16 @@ class Network(torch.nn.Module):
                 reverse[connection.target].append(connection)
         return reverse
 
-    def _update_graph_state(self, *, strict: bool = True) -> None:
+    def _update_graph_state(self, *, strict: bool = True, refresh_modules: bool = True) -> None:
         """Validate graph, compute execution order, configure schemas, and register modules."""
 
         self.reverse_connections = self._create_reverse_connections()
         self.execution_order = self._topological_order()
         self._validate_input_ports()
         self._configure_schemas(strict=strict)
-        self._refresh_modules()
+        if refresh_modules:
+            self._refresh_modules()
+        self._structure_dirty = False
 
     def _topological_order(self) -> list[str]:
         all_nodes = set(self.nodes)
@@ -492,7 +544,10 @@ class Network(torch.nn.Module):
 
         if self.execution_order is None or self.reverse_connections is None:
             raise ValueError(f"Network '{self.name}': link nodes before calling")
-        self._update_graph_state(strict=True)
+        # Rebuild graph state only when topology changed; module registration
+        # stays stable across forwards so compile/DDP/hooks are not invalidated.
+        if self._structure_dirty:
+            self._update_graph_state(strict=True)
 
         required_inputs = self._required_input_names()
         missing = sorted(name for name in required_inputs if name not in kwargs)

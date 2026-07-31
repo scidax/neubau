@@ -1,11 +1,86 @@
 from __future__ import annotations
 
 from typing import Any
+
 import torch
 from torch import Tensor
 
-from baukasten_core.node_types.base_node import Node, Schema
+from baukasten_core.node_types.base_node import (
+    Node,
+    Schema,
+    Schemas,
+    format_device_mismatch,
+    validate_batch_sequence_hidden,
+    validate_batch_sequence_mask,
+)
 from baukasten_core.utils import ensure_int_list, get_value_pair
+
+
+class MaskedTokenMeanPoolNode(Node):
+    """Mean-pool valid sequence tokens using a boolean padding mask."""
+
+    def __init__(self, name: str) -> None:
+        """Create a masked token mean-pooling node."""
+
+        super().__init__(name=name)
+        self.type = "masked_token_mean_pool"
+
+    def configure_from_schemas(self, input_schemas: Schemas) -> Schemas:
+        """Configure from `[tokens, pad_mask]` schemas `[[T, D], [T]]`."""
+
+        schemas = [ensure_int_list(schema) for schema in input_schemas]
+        if len(schemas) != 2:
+            raise ValueError(
+                f"MaskedTokenMeanPoolNode {self.name!r} expected 2 input schemas "
+                f"[tokens, pad_mask], got {len(schemas)}"
+            )
+        tokens_schema, pad_mask_schema = schemas
+        if len(tokens_schema) != 2:
+            raise ValueError(
+                f"MaskedTokenMeanPoolNode {self.name!r} expected tokens schema "
+                f"[seq_len, hidden_size], got {tokens_schema}"
+            )
+        expected_mask_schema = [tokens_schema[0]]
+        if pad_mask_schema != expected_mask_schema:
+            raise ValueError(
+                f"MaskedTokenMeanPoolNode {self.name!r} expected pad_mask schema "
+                f"{expected_mask_schema}, got {pad_mask_schema}"
+            )
+
+        output_schema = [tokens_schema[1]]
+        self.input_schema = None
+        self.input_schemas = [list(tokens_schema), list(pad_mask_schema)]
+        self.output_schema = list(output_schema)
+        self.output_schemas = [list(output_schema)]
+        self.initialized_in_network = True
+        return [list(output_schema)]
+
+    def __call__(self, tokens: Tensor, pad_mask: Tensor) -> tuple[Tensor, ...]:
+        """Pool `(B, T, D)` tokens; True mask entries indicate padding."""
+
+        batch_size, seq_len, _hidden_size = validate_batch_sequence_hidden(
+            tokens,
+            name="tokens",
+        )
+        validate_batch_sequence_mask(
+            pad_mask,
+            name="pad_mask",
+            batch_size=batch_size,
+            seq_len=seq_len,
+        )
+        if pad_mask.device != tokens.device:
+            raise ValueError(
+                format_device_mismatch(
+                    context=f"MaskedTokenMeanPoolNode {self.name!r}",
+                    entity="pad_mask",
+                    actual=pad_mask.device,
+                    expected=tokens.device,
+                )
+            )
+
+        valid_tokens = tokens.masked_fill(pad_mask.unsqueeze(-1), 0)
+        valid_count = (~pad_mask).sum(dim=1, keepdim=True).clamp_min(1)
+        return (valid_tokens.sum(dim=1) / valid_count,)
 
 
 class MaxPool2dNode(Node):
@@ -100,4 +175,4 @@ class MaxPool2dNode(Node):
         return (self.model(x),)
 
 
-__all__ = ["MaxPool2dNode"]
+__all__ = ["MaskedTokenMeanPoolNode", "MaxPool2dNode"]

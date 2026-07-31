@@ -14,7 +14,7 @@ from baukasten_core.node_types.base_node import (
 )
 from baukasten_core.node_types.moe import SoftmaxGatingNode
 from baukasten_core.node_types.transformer_blocks import CausalEncoderLayer, EncoderLayer
-from baukasten_core.utils import ensure_int_list
+from baukasten_core.utils import ensure_int_list, resolve_router_dtype
 
 
 Activation = Literal["relu", "gelu"]
@@ -64,7 +64,7 @@ class SparseTopKEncoderPopulationLayerNode(EncoderLayer):
         self.num_experts = int(num_experts)
         self.top_k = int(top_k)
         self.dropout_p = float(dropout_p)
-        self.activation = str(activation)
+        self.activation: Activation = activation
         self.router_dtype = router_dtype
         self.use_noisy_gating = bool(use_noisy_gating)
 
@@ -102,7 +102,9 @@ class SparseTopKEncoderPopulationLayerNode(EncoderLayer):
         for expert_node in self.expert_nodes:
             expert_node.schema_reuse = "tolerant"
         self._validate_population_children()
-        self._refresh_model()
+        self.rebuild_model()
+        if self.model is None:
+            raise ValueError(f"Population layer {self.name!r} has no aggregate model")
         self.trainable = any(p.requires_grad for p in self.model.parameters())
 
     def _validate_population_children(self) -> None:
@@ -120,15 +122,15 @@ class SparseTopKEncoderPopulationLayerNode(EncoderLayer):
         if len(self.expert_nodes) != self.num_experts:
             raise ValueError(
                 f"expected {self.num_experts} expert nodes, got {len(self.expert_nodes)}"
-            )
+        )
         for expert_index, expert_node in enumerate(self.expert_nodes):
-            expert_d_model = getattr(expert_node, "d_model", None)
-            if int(expert_d_model) != self.d_model:
+            expert_d_model = expert_node.d_model
+            if expert_d_model != self.d_model:
                 raise ValueError(
                     f"expert {expert_index} d_model {expert_d_model} does not match {self.d_model}"
                 )
 
-    def _refresh_model(self) -> None:
+    def rebuild_model(self) -> None:
         """Expose child trainables as an aggregate module for checkpoints."""
 
         modules = torch.nn.ModuleDict()
@@ -207,6 +209,11 @@ class SparseTopKEncoderPopulationLayerNode(EncoderLayer):
         logits = self.gating_node.model(router_input)
         if self.use_noisy_gating and self.gating_node.model.training:
             logits = logits + torch.randn_like(logits) * 1e-2
+        # Compute the router softmax in the configured precision; return logits
+        # in the same dtype so downstream losses (z_loss) stay consistent.
+        router_dtype = resolve_router_dtype(self.router_dtype)
+        if router_dtype is not None:
+            logits = logits.to(router_dtype)
         return torch.softmax(logits, dim=-1), logits
 
     def configure_from_schemas(self, input_schemas: Schemas) -> Schemas:
@@ -259,7 +266,9 @@ class SparseTopKEncoderPopulationLayerNode(EncoderLayer):
         _ = causal_mask
         return expert_node(x, pad_mask)[0]
 
-    def __call__(self, x: Tensor, src_pad_mask: Tensor) -> tuple[Tensor, ...]:
+    def __call__(  # type: ignore[override]
+        self, x: Tensor, src_pad_mask: Tensor
+    ) -> tuple[Tensor, ...]:
         """Route sequence items to full encoder experts and mix their outputs."""
 
         batch_size, _seq_len, _hidden = validate_batch_sequence_hidden(
@@ -362,7 +371,9 @@ class SparseTopKCausalEncoderPopulationLayerNode(
             for expert_node in self.expert_nodes:
                 expert_node.schema_reuse = "tolerant"
             self._validate_population_children()
-            self._refresh_model()
+            self.rebuild_model()
+            if self.model is None:
+                raise ValueError(f"Population layer {self.name!r} has no aggregate model")
             self.trainable = any(p.requires_grad for p in self.model.parameters())
 
     @classmethod
@@ -457,8 +468,11 @@ class SparseTopKCausalEncoderPopulationLayerNode(
             raise ValueError("causal_mask is required for causal population experts")
         return cast(CausalEncoderLayer, expert_node)(x, pad_mask, causal_mask)[0]
 
-    def __call__(
-        self, x: Tensor, src_pad_mask: Tensor, causal_mask: Tensor
+    def __call__(  # type: ignore[override]
+        self,
+        x: Tensor,
+        src_pad_mask: Tensor,
+        causal_mask: Tensor,
     ) -> tuple[Tensor, ...]:
         """Route sequence items to full causal experts and mix their outputs."""
 

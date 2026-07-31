@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import pytest
 import torch
 
 from baukasten_core.factories import (
@@ -42,6 +43,21 @@ def test_default_factories_share_nodes_through_factory_state() -> None:
     lm = build_default_lm(spec, state)
     second = build_default_lm(spec, state)
     assert lm.nodes["text_embed"] is second.nodes["text_embed"]
+
+
+def test_factory_state_rejects_spec_mismatch() -> None:
+    state = FactoryState()
+    build_default_lm(ModelFactorySpec(d_model=8), state)
+    with pytest.raises(ValueError, match="different spec"):
+        build_default_lm(ModelFactorySpec(d_model=16), state)
+
+
+def test_factory_state_allows_matching_spec() -> None:
+    state = FactoryState()
+    spec = ModelFactorySpec(d_model=8)
+    first = build_default_lm(spec, state)
+    second = build_default_lm(spec, state)
+    assert first.nodes["text_embed"] is second.nodes["text_embed"]
 
 
 def test_build_default_networks_builds_and_forwards_full_collection() -> None:
@@ -109,7 +125,7 @@ def test_build_default_networks_shares_text_body() -> None:
     mtp = networks["multi_token_lm"]
     itc = networks["image_text_contrastive"]
     assert lm.nodes["text_embed"] is mtp.nodes["text_embed"]
-    shared_body = state.shared_nodes["causal_body"]
+    shared_body = state.shared_nodes[state.cache_key("causal_body")]
     for node in shared_body:
         assert lm.nodes[node.name] is mtp.nodes[node.name]
         assert lm.nodes[node.name] is itc.nodes[node.name]

@@ -4,12 +4,17 @@ from typing import Any
 
 from torch import Tensor
 
+from baukasten_core.constants import WILDCARD_DIM
 from baukasten_core.node_types.base_node import Node, Schema
 from baukasten_core.utils import ensure_int_list, infer_schema
 
 
 class InputNode(Node):
-    """A network input with a per-sample schema."""
+    """A network input with a per-sample or full unbatched schema.
+
+    A tensor may match the schema directly or have one leading batch axis. A
+    schema entry of :data:`WILDCARD_DIM` (``-1``) matches any size on that axis.
+    """
 
     def __init__(
         self,
@@ -58,14 +63,17 @@ class InputNode(Node):
     def __call__(self, data: Tensor) -> tuple[Tensor, ...]:
         """Return `data` after shape validation."""
 
-        actual = list(data.shape[1:])
-        if len(actual) != len(self.schema):
+        if data.ndim == len(self.schema):
+            actual = list(data.shape)
+        elif data.ndim == len(self.schema) + 1:
+            actual = list(data.shape[1:])
+        else:
             raise ValueError(
-                f"InputNode {self.name!r}: input shape {actual} has {len(actual)} "
-                f"dims but schema {self.schema} has {len(self.schema)} dims"
+                f"InputNode {self.name!r}: input shape {list(data.shape)} must match "
+                f"schema {self.schema} with at most one leading batch axis"
             )
         for actual_dim, expected_dim in zip(actual, self.schema, strict=True):
-            if int(expected_dim) != 1 and int(actual_dim) != int(expected_dim):
+            if int(expected_dim) != WILDCARD_DIM and int(actual_dim) != int(expected_dim):
                 raise ValueError(
                     f"InputNode {self.name!r}: input shape {actual} does not match "
                     f"schema {self.schema}"
@@ -115,12 +123,19 @@ class OutputNode(Node):
     def __call__(self, data: Tensor) -> tuple[Tensor, ...]:
         """Return `data` after optional shape validation."""
 
-        if self.schema is not None and list(data.shape[1:]) != self.schema:
-            raise ValueError(
-                f"OutputNode {self.name!r}: output shape {list(data.shape[1:])} "
-                f"does not match schema {self.schema}"
-            )
+        if self.schema is not None:
+            if data.ndim == len(self.schema):
+                actual = list(data.shape)
+            elif data.ndim == len(self.schema) + 1:
+                actual = list(data.shape[1:])
+            else:
+                actual = list(data.shape)
+            if actual != self.schema:
+                raise ValueError(
+                    f"OutputNode {self.name!r}: output shape {actual} does not match "
+                    f"schema {self.schema}"
+                )
         return (data,)
 
 
-__all__ = ["InputNode", "OutputNode"]
+__all__ = ["InputNode", "OutputNode", "WILDCARD_DIM"]

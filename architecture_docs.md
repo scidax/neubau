@@ -92,7 +92,14 @@ The child-node contract consists of two methods:
 
 This distinction prevents double-counting when a coordinator's `model` is only an
 aggregate view over child modules. Recursive module registration, parameter collection,
-visualization, and persistence all depend on the same ownership hierarchy.
+freezing, device inspection, cloning, identity duplication, visualization, and
+persistence all depend on the same hierarchy. Runtime consumers use the shared,
+identity-deduplicated `walk_child_nodes` traversal so shared or cyclic references do not
+recurse indefinitely.
+
+Persistence records direct children positionally rather than deduplicating them. If one
+child occupies multiple slots, each slot is stored while the load cache restores every
+repeated reference to the same in-memory object.
 
 Child nodes retain independent object and state identities. They can therefore be saved,
 loaded, shared, inspected, and versioned separately from their parent.
@@ -105,6 +112,8 @@ be treated as one reusable component while retaining the internal network's stru
 
 `Network.lock()` can collapse an existing connected subgraph into a `CompositeNode`. It
 derives boundary ports, creates the internal network, and rewires the outer graph.
+Locked nodes are cloned as one group, preserving identity sharing between nodes in the
+group. References to nodes outside the locked group remain shared with the outer graph.
 
 ### Adding a node type
 
@@ -182,6 +191,10 @@ graph nodes and child nodes. Consequently:
 - PyTorch schedulers, losses, distributed wrappers, and compilation tooling can operate
   on the network where their normal custom-module constraints are satisfied.
 
+Mode propagation also traverses the complete node hierarchy. Coordinator aggregate
+modules and disconnected nodes inside composites therefore stay synchronized with
+`Network.train()` and `Network.eval()` even when only their child modules are registered.
+
 This makes networks compatible with most state-of-the-art training frameworks that
 accept custom `torch.nn.Module` instances. Integrations that assume positional inputs or
 a tensor-only output may need a small batch/output adapter because core networks use
@@ -203,6 +216,13 @@ Persisted objects use two identities:
 Each object directory contains content-addressed state directories plus `current.json`,
 which points to the active state. Save operations retain the current state and a bounded
 number of previous states.
+
+`persistence.backend` centralizes state hashing, paths, current pointers, and retention.
+Pruning keeps recent states plus anything reachable through checkpoint, network, child,
+or composite references.
+
+Saves flush state files before atomically replacing `current.json`. A persistence lock
+prevents save, load, and pruning operations from racing each other.
 
 Given a `parts_dir`, storage is divided into:
 
@@ -292,9 +312,16 @@ components that subsequent factory calls should reuse. Passing one state object 
 calls is the explicit mechanism for producing related networks with shared node
 identity.
 
+Cache keys include a deterministic specification fingerprint so incompatible factory
+configurations cannot reuse shared components.
+
 Factory code must distinguish intentional sharing from accidental reuse. Cache keys
 should encode pathway and processing roles clearly. Signature or schema changes must be
 updated across factory call sites, examples, and persistence tests.
+
+Factory-family-specific code selects and builds default, MoE, or population bodies.
+Common input and output-head assembly lives in `factories.common`, preventing task-head
+and multimodal-input behavior from diverging between families.
 
 ## Architectural invariants
 

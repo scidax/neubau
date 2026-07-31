@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-from typing import cast
-
 from baukasten_core.builders import (
     build_image_classification_network,
     build_image_reconstruction_network,
@@ -11,29 +9,25 @@ from baukasten_core.builders import (
     build_rl_policy_network,
     build_sparse_topk_causal_encoder_population_nodes,
     build_sparse_topk_encoder_population_nodes,
-    build_text_input_group,
-    build_vision_input_group,
-    mean_pool_tokens,
+)
+from baukasten_core.factories.common import (
+    build_contrastive_heads,
+    build_contrastive_text_inputs,
+    build_contrastive_vision_inputs,
+    build_image_classifier_head,
+    build_image_reconstruction_head,
+    build_lm_head,
+    build_mlp_rl_groups,
+    build_mtp_heads,
+    build_vision_inputs,
+    get_or_build_text_inputs,
 )
 from baukasten_core.factories.specs import (
     FactoryState,
-    ModelFactorySpec,
     PopulationFactorySpec,
 )
 from baukasten_core.network import Network
-from baukasten_core.node_types import (
-    FullyConnectedNode,
-    InputNode,
-    LayerNormNode,
-    LogSoftmaxNode,
-    MultiTokenPredictionHeadNode,
-    Node,
-    OutputNode,
-    ReLUNode,
-    ReshapePatchesToImageNode,
-    TiedTokenProjectionNode,
-)
-from baukasten_core.node_types.embeddings import EmbeddingNode
+from baukasten_core.node_types import LayerNormNode, Node
 
 
 # ---------------------------------------------------------------------------
@@ -41,17 +35,12 @@ from baukasten_core.node_types.embeddings import EmbeddingNode
 # ---------------------------------------------------------------------------
 
 
-def _state(state: FactoryState | None) -> FactoryState:
-    """Return a usable factory state."""
+def _state(state: FactoryState | None, spec: PopulationFactorySpec) -> FactoryState:
+    """Return a usable factory state bound to `spec`."""
 
-    return state if state is not None else FactoryState()
-
-
-def _patch_count(base: ModelFactorySpec) -> int:
-    """Return the transformer patch count implied by the base spec."""
-
-    image_height, image_width = base.image_size
-    return (image_height // base.patch_size) * (image_width // base.patch_size)
+    factory_state = state if state is not None else FactoryState()
+    factory_state.bind_spec(spec)
+    return factory_state
 
 
 def build_population_text_inputs(
@@ -59,26 +48,14 @@ def build_population_text_inputs(
 ) -> dict[str, Node]:
     """Return cached shared text input nodes, building them on first use."""
 
-    shared_text = state.shared_nodes.get("text_inputs")
-    if shared_text is None:
-        shared_text = build_text_input_group(
-            vocab_size=spec.base.vocab_size,
-            d_model=spec.base.d_model,
-            max_seq_len=spec.base.max_seq_len,
-        )
-        state.shared_nodes["text_inputs"] = shared_text
-    return shared_text
+    state.bind_spec(spec)
+    return get_or_build_text_inputs(spec.base, state)
 
 
 def build_population_vision_inputs(spec: PopulationFactorySpec) -> dict[str, Node]:
     """Build raw and encoded vision input nodes."""
 
-    return build_vision_input_group(
-        in_channels=spec.base.in_channels,
-        image_size=spec.base.image_size,
-        patch_size=spec.base.patch_size,
-        d_model=spec.base.d_model,
-    )
+    return build_vision_inputs(spec.base)
 
 
 def get_or_build_population_body(
@@ -90,8 +67,11 @@ def get_or_build_population_body(
 ) -> tuple[list[Node], list[Node]]:
     """Build or reuse one fixed-template population body sharing an expert pool."""
 
-    body_key = f"population_body:{encoder_kind}:{processing_name}"
-    children_key = f"population_children:{encoder_kind}:{processing_name}"
+    state.bind_spec(spec)
+    body_key = state.cache_key("population_body", encoder_kind, processing_name)
+    children_key = state.cache_key(
+        "population_children", encoder_kind, processing_name
+    )
     cached_body = state.shared_nodes.get(body_key)
     cached_children = state.shared_nodes.get(children_key)
     if cached_body is not None and cached_children is not None:
@@ -149,21 +129,14 @@ def build_population_lm(
 ) -> Network:
     """Build the population-network language-model backbone."""
 
-    factory_state = _state(state)
+    factory_state = _state(state, spec)
     shared_text = build_population_text_inputs(spec, factory_state)
     body_nodes, child_nodes = get_or_build_population_body(
         spec, factory_state, encoder_kind="causal", processing_name="text"
     )
-    factory_state.shared_nodes["lm_body"] = body_nodes
-    factory_state.shared_nodes["lm_children"] = child_nodes
-    output_head_nodes: dict[str, Node] = {
-        "lm_head": TiedTokenProjectionNode(
-            name="lm_head",
-            embedding_node=cast(EmbeddingNode, shared_text["text_embed"]),
-            d_model=spec.base.d_model,
-        ),
-        "logits": OutputNode(name="logits"),
-    }
+    factory_state.shared_nodes[factory_state.cache_key("lm_body")] = body_nodes
+    factory_state.shared_nodes[factory_state.cache_key("lm_children")] = child_nodes
+    output_head_nodes = build_lm_head(spec.base, shared_text)
     return build_lm_network(
         network_name="lm",
         input_nodes=shared_text,
@@ -177,20 +150,12 @@ def build_population_image_classifier(
 ) -> Network:
     """Build the population-network image-classification network."""
 
-    factory_state = _state(state)
+    factory_state = _state(state, spec)
     vision_nodes = build_population_vision_inputs(spec)
     body_nodes, _ = get_or_build_population_body(
         spec, factory_state, encoder_kind="encoder", processing_name="image_cls"
     )
-    output_head_nodes: dict[str, Node] = {
-        "mean_pool": Node(name="mean_pool", func=mean_pool_tokens),
-        "cls_head": FullyConnectedNode(
-            name="cls_head",
-            in_features=spec.base.d_model,
-            out_features=spec.base.num_classes,
-        ),
-        "output": OutputNode(name="output"),
-    }
+    output_head_nodes = build_image_classifier_head(spec.base)
     return build_image_classification_network(
         network_name="image_cls",
         input_nodes=vision_nodes,
@@ -204,33 +169,12 @@ def build_population_image_reconstruction(
 ) -> Network:
     """Build the population-network image-reconstruction autoencoder."""
 
-    factory_state = _state(state)
+    factory_state = _state(state, spec)
     vision_nodes = build_population_vision_inputs(spec)
     body_nodes, _ = get_or_build_population_body(
         spec, factory_state, encoder_kind="encoder", processing_name="image_recon"
     )
-    patch_dim = spec.base.in_channels * spec.base.patch_size * spec.base.patch_size
-    output_head_nodes: dict[str, Node] = {
-        "decoder_head": FullyConnectedNode(
-            name="decoder_head",
-            in_features=spec.base.d_model,
-            out_features=patch_dim,
-        ),
-        "reshape_to_image": ReshapePatchesToImageNode(
-            name="reshape_to_image",
-            in_channels=spec.base.in_channels,
-            image_size=spec.base.image_size,
-            patch_size=spec.base.patch_size,
-        ),
-        "reconstruction": OutputNode(name="reconstruction"),
-        "image_pool": Node(name="image_pool", func=mean_pool_tokens),
-        "image_proj": FullyConnectedNode(
-            name="image_proj",
-            in_features=spec.base.d_model,
-            out_features=spec.base.d_model,
-        ),
-        "image_embedding": OutputNode(name="image_embedding"),
-    }
+    output_head_nodes = build_image_reconstruction_head(spec.base)
     return build_image_reconstruction_network(
         network_name="image_recon",
         input_nodes=vision_nodes,
@@ -245,24 +189,7 @@ def build_population_rl_policy(
     """Build the tiny MLP RL policy (unchanged from the default architecture)."""
 
     _ = state
-    input_nodes: dict[str, Node] = {
-        "states": InputNode(name="states", schema=[spec.base.rl_obs_dim]),
-        "fc1": FullyConnectedNode(
-            name="fc1",
-            in_features=spec.base.rl_obs_dim,
-            out_features=spec.base.d_model,
-        ),
-        "relu": ReLUNode(name="relu"),
-    }
-    output_head_nodes: dict[str, Node] = {
-        "fc2": FullyConnectedNode(
-            name="fc2",
-            in_features=spec.base.d_model,
-            out_features=spec.base.rl_num_actions,
-        ),
-        "log_softmax": LogSoftmaxNode(name="log_softmax", dim=1),
-        "log_probs": OutputNode(name="log_probs"),
-    }
+    input_nodes, output_head_nodes = build_mlp_rl_groups(spec.base)
     return build_rl_policy_network(
         network_name="rl_policy",
         input_nodes=input_nodes,
@@ -276,24 +203,9 @@ def build_population_image_text_contrastive(
 ) -> Network:
     """Build the population-network dual-encoder contrastive network."""
 
-    factory_state = _state(state)
-    text_seq_len = spec.base.max_seq_len - 1
-    text_nodes = build_text_input_group(
-        vocab_size=spec.base.vocab_size,
-        d_model=spec.base.d_model,
-        max_seq_len=spec.base.max_seq_len,
-        seq_len=text_seq_len,
-    )
-    text_nodes.pop("pad_mask")
-    text_nodes.pop("causal_mask")
-    text_nodes["text_pad_mask"] = InputNode(name="text_pad_mask", schema=[text_seq_len])
-    text_nodes["text_causal_mask"] = InputNode(name="text_causal_mask", schema=[text_seq_len])
-
-    vision_nodes = build_population_vision_inputs(spec)
-    vision_nodes.pop("pad_mask")
-    vision_nodes["image_pad_mask"] = InputNode(
-        name="image_pad_mask", schema=[_patch_count(spec.base)]
-    )
+    factory_state = _state(state, spec)
+    text_nodes = build_contrastive_text_inputs(spec.base)
+    vision_nodes = build_contrastive_vision_inputs(spec.base)
 
     text_body, _ = get_or_build_population_body(
         spec, factory_state, encoder_kind="causal", processing_name="text"
@@ -301,18 +213,7 @@ def build_population_image_text_contrastive(
     vision_body, _ = get_or_build_population_body(
         spec, factory_state, encoder_kind="encoder", processing_name="itc_vision"
     )
-    output_head_nodes: dict[str, Node] = {
-        "image_pool": Node(name="image_pool", func=mean_pool_tokens),
-        "text_pool": Node(name="text_pool", func=mean_pool_tokens),
-        "image_proj": FullyConnectedNode(
-            name="image_proj", in_features=spec.base.d_model, out_features=spec.base.d_model
-        ),
-        "text_proj": FullyConnectedNode(
-            name="text_proj", in_features=spec.base.d_model, out_features=spec.base.d_model
-        ),
-        "image_embedding": OutputNode(name="image_embedding"),
-        "text_embedding": OutputNode(name="text_embedding"),
-    }
+    output_head_nodes = build_contrastive_heads(spec.base)
     return build_image_text_contrastive_network(
         network_name="image_text_contrastive",
         text_input_nodes=text_nodes,
@@ -328,36 +229,20 @@ def build_population_multi_token_lm(
 ) -> Network:
     """Build the population-network multi-token-prediction LM, reusing the LM body."""
 
-    factory_state = _state(state)
+    factory_state = _state(state, spec)
     shared_text = build_population_text_inputs(spec, factory_state)
-    body_nodes = factory_state.shared_nodes.get("lm_body")
-    child_nodes = factory_state.shared_nodes.get("lm_children")
+    body_key = factory_state.cache_key("lm_body")
+    children_key = factory_state.cache_key("lm_children")
+    body_nodes = factory_state.shared_nodes.get(body_key)
+    child_nodes = factory_state.shared_nodes.get(children_key)
     if body_nodes is None or child_nodes is None:
         body_nodes, child_nodes = get_or_build_population_body(
             spec, factory_state, encoder_kind="causal", processing_name="text"
         )
-        factory_state.shared_nodes["lm_body"] = body_nodes
-        factory_state.shared_nodes["lm_children"] = child_nodes
+        factory_state.shared_nodes[body_key] = body_nodes
+        factory_state.shared_nodes[children_key] = child_nodes
 
-    output_head_nodes: dict[str, Node] = {}
-    for offset_index, offset in enumerate(spec.base.mtp_head_offsets):
-        head_name = f"mtp_head_{offset_index}"
-        if int(offset) == 1:
-            output_head_nodes[head_name] = TiedTokenProjectionNode(
-                name=head_name,
-                embedding_node=cast(EmbeddingNode, shared_text["text_embed"]),
-                d_model=spec.base.d_model,
-            )
-        else:
-            output_head_nodes[head_name] = MultiTokenPredictionHeadNode(
-                name=head_name,
-                embedding_node=cast(EmbeddingNode, shared_text["text_embed"]),
-                d_model=spec.base.d_model,
-                adapter_hidden_dim=spec.base.mtp_adapter_hidden_dim,
-                adapter_type=spec.base.mtp_adapter_type,  # type: ignore[arg-type]
-            )
-        output_name = f"multi_token_logits_{offset_index}"
-        output_head_nodes[output_name] = OutputNode(name=output_name)
+    output_head_nodes = build_mtp_heads(spec.base, shared_text)
 
     return build_multi_token_lm_network(
         network_name="multi_token_lm",
@@ -376,7 +261,7 @@ def build_population_networks(
     the multi-token LM so the latter reuses the shared body.
     """
 
-    factory_state = _state(state)
+    factory_state = _state(state, spec)
     return {
         "lm": build_population_lm(spec, factory_state),
         "image_cls": build_population_image_classifier(spec, factory_state),

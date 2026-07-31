@@ -6,16 +6,24 @@ from baukasten_core import Network
 from baukasten_core.builders import build_causal_encoder_nodes, build_vision_input_nodes
 from baukasten_core.node_types import (
     Conv2dNode,
-    DropoutNode,
     FlattenNode,
     FullyConnectedNode,
     InputNode,
     LogSoftmaxNode,
+    MaskedTokenMeanPoolNode,
     MaxPool2dNode,
     Node,
     OutputNode,
     ReLUNode,
 )
+
+
+def test_masked_token_mean_pool_excludes_padded_tokens() -> None:
+    pool = MaskedTokenMeanPoolNode(name="pool")
+    tokens = torch.tensor([[[1.0, 3.0], [100.0, 100.0]]])
+    pad_mask = torch.tensor([[False, True]])
+
+    assert torch.equal(pool(tokens, pad_mask)[0], tokens[:, 0])
 
 
 def test_cnn_node_stack_image_classification_forward() -> None:
@@ -72,7 +80,7 @@ def test_transformer_encoder_network_forward_with_masks() -> None:
     nodes = {
         "x": InputNode(name="x", schema=[5, 8]),
         "pad_mask": InputNode(name="pad_mask", schema=[5]),
-        "causal_mask": InputNode(name="causal_mask", schema=[5]),
+        "causal_mask": InputNode(name="causal_mask", schema=[5, 5]),
         **body,
         "output": OutputNode(name="output"),
     }

@@ -52,6 +52,7 @@ def test_summarize_network_counts_nested_moe_parameters() -> None:
         for node_summary in summary["nodes"]
         if node_summary["name"] == encoder.name
     )
+    assert encoder.model is not None
     encoder_model_parameters = sum(
         int(parameter.numel()) for parameter in encoder.model.parameters()
     )

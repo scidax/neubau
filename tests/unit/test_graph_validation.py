@@ -93,3 +93,73 @@ def test_structural_signature_differs_for_different_structure() -> None:
     other.link("fc", "relu")
     other.link("relu", "out")
     assert base.structural_signature() != other.structural_signature()
+
+
+def test_input_node_exact_length_one_dim_rejects_mismatch() -> None:
+    node = InputNode(name="x", schema=[1])
+    assert node(torch.randn(4, 1))[0].shape == (4, 1)
+    with pytest.raises(ValueError, match="does not match schema"):
+        node(torch.randn(4, 3))
+
+
+def test_input_node_wildcard_dim_matches_any_size() -> None:
+    from baukasten_core.node_types import WILDCARD_DIM
+
+    node = InputNode(name="x", schema=[WILDCARD_DIM])
+    assert node(torch.randn(4, 7))[0].shape == (4, 7)
+    assert node(torch.randn(4, 2))[0].shape == (4, 2)
+
+
+def test_causal_mask_schema_matches_square_mask() -> None:
+    from baukasten_core.utils import make_causal_mask
+
+    node = InputNode(name="causal_mask", schema=[5, 5])
+    output = OutputNode(name="output", schema=[5, 5])
+    mask = make_causal_mask(5)
+    assert node(mask)[0].shape == (5, 5)
+    assert output(mask)[0] is mask
+    with pytest.raises(ValueError, match="does not match schema"):
+        node(make_causal_mask(6))
+
+
+def test_duplicate_node_names_rejected() -> None:
+    nodes = {
+        "a": InputNode(name="dup", schema=[2]),
+        "b": InputNode(name="dup", schema=[2]),
+        "out": OutputNode(name="out"),
+    }
+    with pytest.raises(ValueError, match="duplicate node names"):
+        Network(name="net", nodes=nodes)
+
+
+def test_add_node_duplicate_name_rejection_is_atomic() -> None:
+    network = _linear_network()
+    original_nodes = dict(network.nodes)
+    original_modules = network._node_modules
+    original_dirty = network._structure_dirty
+
+    with pytest.raises(ValueError, match="duplicate node names"):
+        network.add_node("duplicate", ReLUNode(name="fc"))
+
+    assert network.nodes == original_nodes
+    assert network._node_modules is original_modules
+    assert network._structure_dirty is original_dirty
+
+
+def test_add_nodes_duplicate_name_rejection_is_atomic() -> None:
+    network = _linear_network()
+    original_nodes = dict(network.nodes)
+    original_modules = network._node_modules
+    original_dirty = network._structure_dirty
+
+    with pytest.raises(ValueError, match="duplicate node names"):
+        network.add_nodes(
+            {
+                "valid": ReLUNode(name="valid"),
+                "duplicate": ReLUNode(name="out"),
+            }
+        )
+
+    assert network.nodes == original_nodes
+    assert network._node_modules is original_modules
+    assert network._structure_dirty is original_dirty

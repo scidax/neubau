@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import torch
 
+from baukasten_core import Network
+from baukasten_core.builders import build_sparse_top2_moe_ffn_node
 from baukasten_core.factories import (
     FactoryState,
     MoeFactorySpec,
@@ -11,6 +13,9 @@ from baukasten_core.factories import (
 )
 from baukasten_core.node_types import (
     FFNExpertNode,
+    EncoderLayer,
+    InputNode,
+    OutputNode,
     SoftmaxGatingNode,
     SparseTop2MoELayerNode,
 )
@@ -141,7 +146,7 @@ def test_moe_networks_share_body_and_own_experts() -> None:
     lm = networks["lm"]
     mtp = networks["multi_token_lm"]
     assert lm.nodes["text_embed"] is mtp.nodes["text_embed"]
-    shared_body = state.shared_nodes["lm_body"]
+    shared_body = state.shared_nodes[state.cache_key("lm_body")]
     for node in shared_body:
         assert node.name in lm.nodes
         assert lm.nodes[node.name] is mtp.nodes[node.name]
@@ -151,7 +156,7 @@ def test_moe_networks_share_body_and_own_experts() -> None:
     moe_ffns = [
         node.ffn_node
         for node in lm.nodes.values()
-        if getattr(node, "ffn_node", None) is not None
+        if isinstance(node, EncoderLayer) and node.ffn_node is not None
     ]
     assert moe_ffns
     for moe_ffn in moe_ffns:
@@ -162,15 +167,127 @@ def test_moe_networks_share_body_and_own_experts() -> None:
         assert len(expert_children) == spec.num_experts
 
     # The globally shared core MoE FFN pool is one instance reused across networks.
-    shared_core = state.shared_nodes["shared_core_moe_ffn"]
+    shared_core = state.shared_nodes[state.cache_key("shared_core_moe_ffn")]
     assert shared_core
-    lm_ffn_ids = {id(node.ffn_node) for node in lm.nodes.values() if getattr(node, "ffn_node", None)}
+    lm_ffn_ids = {
+        id(node.ffn_node)
+        for node in lm.nodes.values()
+        if isinstance(node, EncoderLayer) and node.ffn_node is not None
+    }
     cls_ffn_ids = {
         id(node.ffn_node)
         for node in networks["image_cls"].nodes.values()
-        if getattr(node, "ffn_node", None)
+        if isinstance(node, EncoderLayer) and node.ffn_node is not None
     }
     assert {id(node) for node in shared_core} <= (lm_ffn_ids & cls_ffn_ids)
+
+
+def test_sparse_top2_moe_dispatches_sparsely() -> None:
+    moe = build_sparse_top2_moe_ffn_node(name="moe", d_model=8, d_ff=16, num_experts=4)
+    moe.configure_from_schema([5, 8])
+
+    call_counts: dict[int, int] = {}
+    for index, expert in enumerate(moe.expert_nodes):
+        assert expert.model is not None
+        original = expert.model.forward
+
+        def make_spy(idx: int, fn):
+            def spy(x):
+                call_counts[idx] = x.shape[0]
+                return fn(x)
+
+            return spy
+
+        expert.model.forward = make_spy(index, original)
+
+    x = torch.randn(5, 8)
+    out = moe(x)[0]
+    assert out.shape == (5, 8)
+    # k=2 per token, 5 tokens -> 10 dispatch slots across 4 experts. No expert
+    # can receive all 5 tokens under sparse routing (dense would give every
+    # expert all 5).
+    assert all(count < 5 for count in call_counts.values())
+    assert sum(call_counts.values()) <= 10
+
+    pad_mask = torch.tensor([[False, False, True, True]])
+    values = torch.randn(1, 4, 8)
+    changed = values.clone()
+    changed[pad_mask] = float("nan")
+    output = moe(values, pad_mask)[0]
+    changed_output = moe(changed, pad_mask)[0]
+    assert torch.equal(output[~pad_mask], changed_output[~pad_mask])
+    assert torch.equal(output[pad_mask], torch.zeros_like(output[pad_mask]))
+
+    all_padded = torch.randn(1, 3, 8, requires_grad=True)
+    zero_output = moe(all_padded, torch.ones(1, 3, dtype=torch.bool))[0]
+    assert torch.equal(zero_output, torch.zeros_like(zero_output))
+    zero_output.sum().backward()
+    assert torch.equal(all_padded.grad, torch.zeros_like(all_padded))
+
+
+def test_sparse_top2_moe_jitter_only_in_training() -> None:
+    moe = build_sparse_top2_moe_ffn_node(
+        name="moe", d_model=8, d_ff=16, num_experts=2, input_jitter_eps=0.5
+    )
+    network = Network(
+        name="moe_network",
+        nodes={
+            "x": InputNode(name="x", schema=[3, 8]),
+            "moe": moe,
+            "out": OutputNode(name="out"),
+        },
+    )
+    network.link("x", "moe")
+    network.link("moe", "out")
+    network.eval()
+    assert moe.model is not None
+    assert not moe.model.training
+    x = torch.randn(2, 3, 8)
+    torch.manual_seed(0)
+    out_a = network(x=x)["out"]
+    torch.manual_seed(1)
+    out_b = network(x=x)["out"]
+    assert torch.allclose(out_a, out_b)
+
+
+def test_sparse_top2_moe_capacity_drops_tokens() -> None:
+    moe = build_sparse_top2_moe_ffn_node(
+        name="moe", d_model=4, d_ff=8, num_experts=2, capacity_factor=0.5
+    )
+    moe.configure_from_schema([8, 4])
+    # Force all tokens toward expert 0 via router bias.
+    with torch.no_grad():
+        assert isinstance(moe.gating_node.model, torch.nn.Linear)
+        moe.gating_node.model.weight.zero_()
+        moe.gating_node.model.bias.copy_(torch.tensor([10.0, 0.0]))
+
+    seen: list[int] = []
+    for expert in moe.expert_nodes:
+        assert expert.model is not None
+        original = expert.model.forward
+
+        def spy(x, *, forward=original):
+            seen.append(int(x.shape[0]))
+            return forward(x)
+
+        expert.model.forward = spy
+
+    pad_mask = torch.tensor([[False, False, False, True, True, True, True, True]])
+    output = moe(torch.randn(1, 8, 4), pad_mask)[0]
+    # Capacity uses three valid tokens: floor(0.5 * 3 * 2 / 2) + 1 = 2.
+    assert seen == [2, 2]
+    assert torch.equal(output[pad_mask], torch.zeros_like(output[pad_mask]))
+
+
+def test_gating_node_router_dtype_affects_precision() -> None:
+    moe = build_sparse_top2_moe_ffn_node(
+        name="moe", d_model=8, d_ff=16, num_experts=2, router_dtype="fp64"
+    )
+    moe.configure_from_schema([3, 8])
+    probs = moe.gating_node(torch.randn(3, 8))[0]
+    # Probabilities cast back to input dtype but computed in fp64 internally.
+    assert probs.dtype == torch.float32
+    assert torch.allclose(probs.sum(dim=-1), torch.ones(3), atol=1e-6)
 
 
 def test_population_networks_share_expert_pool() -> None:
@@ -187,7 +304,9 @@ def test_population_networks_share_expert_pool() -> None:
         node for node in lm.nodes.values() if node.type == "sparse_topk_causal_encoder_population_layer"
     ]
     assert population_layers
-    shared_children = state.shared_nodes["population_children:causal:text"]
+    shared_children = state.shared_nodes[
+        state.cache_key("population_children", "causal", "text")
+    ]
     assert shared_children
     shared_child_ids = {id(node) for node in shared_children}
     graph_child_ids = {id(child) for layer in population_layers for child in layer.child_nodes()}
@@ -216,7 +335,7 @@ def test_moe_shared_ffn_persisted_once_and_restored_shared(tmp_path) -> None:
     networks = build_moe_networks(spec, state)
 
     # The shared core MoE FFN pool has a single object id, saved once on disk.
-    shared_core = state.shared_nodes["shared_core_moe_ffn"]
+    shared_core = state.shared_nodes[state.cache_key("shared_core_moe_ffn")]
     save_network(networks["lm"], parts_dir=tmp_path)
     save_network(networks["image_cls"], parts_dir=tmp_path)
     nodes_dir = tmp_path / ".nodes"
@@ -227,8 +346,16 @@ def test_moe_shared_ffn_persisted_once_and_restored_shared(tmp_path) -> None:
     node_cache: dict = {}
     lm = load_network(networks["lm"].object_id, parts_dir=tmp_path, node_cache=node_cache)
     cls = load_network(networks["image_cls"].object_id, parts_dir=tmp_path, node_cache=node_cache)
-    lm_ffn = {n.ffn_node.name: n.ffn_node for n in lm.nodes.values() if getattr(n, "ffn_node", None)}
-    cls_ffn = {n.ffn_node.name: n.ffn_node for n in cls.nodes.values() if getattr(n, "ffn_node", None)}
+    lm_ffn = {
+        n.ffn_node.name: n.ffn_node
+        for n in lm.nodes.values()
+        if isinstance(n, EncoderLayer) and n.ffn_node is not None
+    }
+    cls_ffn = {
+        n.ffn_node.name: n.ffn_node
+        for n in cls.nodes.values()
+        if isinstance(n, EncoderLayer) and n.ffn_node is not None
+    }
     shared_names = {node.name for node in shared_core}
     assert shared_names
     for name in shared_names:

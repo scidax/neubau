@@ -1,70 +1,23 @@
 - Find new name for baukasten_core
-- DONE - Check whether tests run
-- Manually check new functionality part by part, do this by running tests in debug and check functionality
-    - DONE - node_types:
-        - DONE - Base node
-        - DONE - Network
-        - DONE - Node type implementations (mainly whether they have been copied correctly, should not be much refactoring here)
-            - DONE - We are missing RL squeeze/unsqueeze nodes
-        - DONE - Move helper functions to utils (if appropriate)
-    - Persistence:
-        - Node level
-        - Network level
-        - Checkpoint level
-        - DONE - Fix issue with MoE roundtrip concerning FFN in child nodes
-    - DONE - utils
-    - DONE - visualization
-        - DONE - Need pretty print for summarize_network
-    - DONE - Builders
-        - DONE - We are missing builders for the MoE and the population network models
-        - DONE - Split factory_parts.py over other builder files: build_text_input_group to language_inputs.py, build_vision_input_group to vision_inputs.py, build_causal_body and build_encoder_body to transformer_parts.py
-    - DONE - Factories
-        - DONE - moe.py and population.py have build_moe_networks & build_population_networks to execute the whole build. Add the same functionality to default.py
-        - DONE - Add missing functionality for the default model from the default_model.py reference file
-    - DONE - Tests:
-        - CANCELLED - When testing construction workflows for different node & network types, also test persistence & loading + comparing outputs before and after save & reload to confirm functionality. Idea is that persistence for different node & network types might work differently, so we should test this additionally. -> Is this actually needed? Check before implementing.
-    - Check child_nodes issue: Are child nodes supposed to be registered as nodes of the network or not? Is it implemented correctly at the moment?
-- DONE - Add examples folder with 1-2 example use cases. We can take inspiration from mnist_cnn_training.py & similar. But we should have a bit clearer structure:
-    - Use moe.py build_moe_image_classifier factory to create a small network for MNIST
-    - Add some tooling, that we can as a optional section to pyproject.toml, to load MNIST. How can we add this as optional?
-    - Load MNIST data
-    - Run training with pytorch, should be a very basic setup, we don't want to complicate things. Run for a few epochs, not too long, but not too short either. Print training losses & accuracy.
-    - Use test set to calculate test accuracy
-    - Visualize networks with viz tooling in baukasten_core
-    - No helper functions for external tooling. Keep it simple
-    - Persist network & visualize saved nodes
-    - Reload network and print test results again
-- Create README
-    - What should the content look like?
-        - Intro: What is baukasten_core's purpose? What is the key functionality?
-        - Describe the main inspiration and design principles
-        - Installation
-        - First steps, incl. MNIST example
-        - Describe builders & factories
-        - Describe persistence
-        - Describe custom node types
-    - Target audience?
-        - Users of the framework
-- Create architecture docs
-    - What should the content look like?
-        - Nodes:
-            - Base node as fundational building block, all other nodes extend the base node and follow its way of working
-            - Nodes as self-contained blocks, that can contain NNs of any size, or generally other computational elements, e.g. a node can be solely function based as well
-            - Nodes can be composed hierarchically, allowing for complex architectures to be built from simpler components
-            - Explain concept of child nodes
-        - Networks:
-            - Networks as directed graphs of nodes, flexible and extendable
-            - Explain node sharing between networks
-            - Explain how networks extend torch.nn.Module and are usable in any training framework that supports custom torch modules -> Compatible with most SOTA training frameworks
-        - Persistence:
-            - Explain node centric persistence principle: Weights are persisted on the level of their respective nodes
-            - Networks are persisted by saving their configuration, but weights remain owned by nodes
-            - Checkpoints are collections of networks, useful for persisting large models, consisting of multiple networking possibly with shared nodes
-        - Builders & factories:
-            - Builders serve as standardized tooling to create network architecture based on some function parameters
-            - Factories build nodes and network architectures (using the builders) based on specifications passed by the user
-            - Factories are useful for creating complex network architectures in a consistent and reusable manner
+- Check child_nodes issue: Are child nodes supposed to be registered as nodes of the network or not? Is it implemented correctly at the moment?
+- Review the repository, address any issues that come up:
+    - Force MoE eval handling to integrate natively with PyTorch
+    - Skipped points:
+        - `persistence/backend.py:30-33`: `weights_only=False` permits pickle execution when loading untrusted persisted state. README promotes component sharing but states no trust boundary.
+        - `persistence/nodes.py:129-138`, `persistence/networks.py:38-47`, `persistence/checkpoints.py:38-47`: unsanitized object IDs permit path traversal outside `parts_dir`.
+        - `network.py:224-233`, `network.py:392-467`: `link()` commits edge before validation. Cycle, port, or schema failure leaves rejected edge in graph. Schema errors are additionally swallowed through `strict=False`; no public compile/finalize validation exists.
 
-    - Target audience?
-        - Developers of the repo, incl. agents
+    - Fix review points:
+        baukasten_core/persistence/nodes.py:182-200, baukasten_core/utils.py:119-152: High: child references use identity-deduplicating traversal. Same expert intentionally occupying two slots serializes once, changing cardinality and routing after reload. Serialize direct child_nodes() positionally; rely on load cache to restore shared identity.
+
+        baukasten_core/node_types/moe.py:318-324, baukasten_core/network.py:209-221: High: Network.eval() does not disable sparse-MoE input jitter. Network registers child modules but skips parent aggregate ModuleDict; self.model.training remains true. Use registered gate state or synchronize node-level training state. Current test calls moe.model.eval() directly and masks defect.
+
+        baukasten_core/node_types/transformer_blocks.py:240-250, transformer_blocks.py:285-307, node_types/moe.py:307-345: High: encoder drops pad_mask when invoking sparse FFN, and MoE explicitly ignores it. Padding tokens consume expert capacity and can evict valid tokens, changing valid outputs based on unrelated padding. Route only valid tokens.
+
+        baukasten_core/factories/common.py:100-107, common.py:128-134, common.py:179-193, builders/vision_model.py:9-12: High: factory pooling uses schema-preserving plain Node, despite runtime [T,D] -> [D]. Declared downstream schemas remain sequence-shaped. Pooling also ignores explicit padding masks, making classifier and contrastive embeddings padding-dependent. Add dedicated mask-aware pooling node with correct schema inference.
+
+        baukasten_core/node_types/composite.py:104-114, baukasten_core/network.py:209-221: High: composite child traversal omits disconnected internal nodes whenever execution order exists. Their modules disappear from outer parameters(), .to(), and train/eval propagation, violating module-reachability invariant. Include execution-order nodes followed by remaining nodes.
+
+        baukasten_core/persistence/backend.py:15-35, persistence/nodes.py:319-332, persistence/networks.py:168-176: Medium: persistence writes manifests, weights, and current pointers directly to final paths. Interruption can publish incomplete content-addressed states. Write temporary siblings, flush, atomically rename completed states, then publish current.json last.
+
 - Move project to new github account

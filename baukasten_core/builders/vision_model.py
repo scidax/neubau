@@ -48,7 +48,8 @@ def build_image_classification_network(
     network.link("image", "vision_patch_embed")
     network.link("vision_patch_embed", "vision_pos_enc")
     previous = _link_encoder_body(network, previous="vision_pos_enc", body_nodes=body_nodes, mask_name="pad_mask")
-    network.link(previous, "mean_pool")
+    network.link(previous, "mean_pool", input_index=0)
+    network.link("pad_mask", "mean_pool", input_index=1)
     network.link("mean_pool", "cls_head")
     network.link("cls_head", "output")
     return network
@@ -83,7 +84,8 @@ def build_image_reconstruction_network(
     network.link("decoder_head", "reshape_to_image")
     network.link("reshape_to_image", "reconstruction")
     # Embedding head: pool tokens then project.
-    network.link(previous, "image_pool")
+    network.link(previous, "image_pool", input_index=0)
+    network.link("pad_mask", "image_pool", input_index=1)
     network.link("image_pool", "image_proj")
     network.link("image_proj", "image_embedding")
     return network

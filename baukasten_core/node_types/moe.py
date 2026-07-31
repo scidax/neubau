@@ -1,11 +1,16 @@
 from __future__ import annotations
 
-from typing import Any, Literal, cast
+from typing import Any, Literal
 import torch
 from torch import Tensor
 
 from baukasten_core.node_types.base_node import Node, Schema
-from baukasten_core.utils import ensure_int_list, get_activation_module, validate_activation_name
+from baukasten_core.utils import (
+    ensure_int_list,
+    get_activation_module,
+    resolve_router_dtype,
+    validate_activation_name,
+)
 
 
 class FFNExpertNode(Node):
@@ -141,6 +146,12 @@ class SoftmaxGatingNode(Node):
         logits = self.model(x)
         if self.use_noisy_gating and self.model.training:
             logits = logits + torch.randn_like(logits) * 1e-2
+        # Compute routing probabilities in the configured router precision, then
+        # cast back so downstream combine stays in the activation dtype.
+        router_dtype = resolve_router_dtype(self.router_dtype)
+        if router_dtype is not None:
+            probs = torch.softmax(logits.to(router_dtype), dim=-1)
+            return (probs.to(x.dtype),)
         return (torch.softmax(logits, dim=-1),)
 
 
@@ -159,17 +170,22 @@ class MoELayerNode(Node):
         super().__init__(name=name)
         self.type = "moe_layer"
         self.gating_node = gating_node
-        self.expert_nodes = list(expert_nodes)
+        self.expert_nodes = tuple(expert_nodes)
+        self.rebuild_model()
+        self.trainable = True
+
+    def rebuild_model(self) -> None:
+        """Rebuild the aggregate `ModuleDict` from live child modules."""
+
         self.model = torch.nn.ModuleDict(
             {
-                "gate": gating_node.model or torch.nn.Identity(),
+                "gate": self.gating_node.model or torch.nn.Identity(),
                 **{
                     f"expert_{index}": expert.model or torch.nn.Identity()
                     for index, expert in enumerate(self.expert_nodes)
                 },
             }
         )
-        self.trainable = True
 
     def child_nodes(self) -> list[Node]:
         """Return router and expert child nodes."""
@@ -221,7 +237,7 @@ class MoELayerNode(Node):
 
 
 class SparseTop2MoELayerNode(MoELayerNode):
-    """Top-2 MoE layer with dense execution and sparse combine weights."""
+    """Top-2 MoE layer with sparse per-token expert dispatch."""
 
     def __init__(
         self,
@@ -283,17 +299,106 @@ class SparseTop2MoELayerNode(MoELayerNode):
         )
 
     def __call__(self, x: Tensor, pad_mask: Tensor | None = None) -> tuple[Tensor, ...]:
-        """Apply top-2 routing with dense expert execution."""
+        """Apply top-2 routing with sparse per-token expert dispatch.
 
-        _ = pad_mask
-        if self.input_jitter_eps is not None and self.input_jitter_eps > 0:
-            x = x + torch.randn_like(x) * float(self.input_jitter_eps)
-        weights = self.gating_node(x)[0]
-        top_values, top_indices = torch.topk(weights, k=min(2, weights.shape[-1]), dim=-1)
-        sparse_weights = torch.zeros_like(weights).scatter(-1, top_indices, top_values)
-        sparse_weights = sparse_weights / sparse_weights.sum(dim=-1, keepdim=True).clamp_min(1e-12)
-        expert_outputs = torch.stack([expert(x)[0] for expert in self.expert_nodes], dim=-2)
-        return ((expert_outputs * sparse_weights.unsqueeze(-1)).sum(dim=-2),)
+        Each token is routed to its two highest-probability experts and only
+        those experts run on the token. ``capacity_factor`` caps how many tokens
+        an expert may accept; overflow tokens (lowest combine weight first) are
+        dropped for that expert. Input jitter is applied only during training.
+        """
+
+        valid_rows: Tensor | None = None
+        if pad_mask is not None:
+            if not isinstance(pad_mask, Tensor):
+                raise ValueError(
+                    f"SparseTop2MoELayerNode {self.name!r} pad_mask must be a "
+                    f"torch.Tensor, got {type(pad_mask)!r}"
+                )
+            if pad_mask.dtype != torch.bool:
+                raise ValueError(
+                    f"SparseTop2MoELayerNode {self.name!r} pad_mask must have "
+                    f"dtype=bool, got {pad_mask.dtype}"
+                )
+            expected_shape = tuple(x.shape[:-1])
+            if tuple(pad_mask.shape) != expected_shape:
+                raise ValueError(
+                    f"SparseTop2MoELayerNode {self.name!r} pad_mask must have shape "
+                    f"{expected_shape}, got {tuple(pad_mask.shape)}"
+                )
+            if pad_mask.device != x.device:
+                raise ValueError(
+                    f"SparseTop2MoELayerNode {self.name!r} pad_mask is on "
+                    f"{pad_mask.device}, expected {x.device}"
+                )
+
+        # Gather first so padding cannot consume random jitter or expert capacity.
+        lead_shape = x.shape[:-1]
+        flat_x = x.reshape(-1, x.shape[-1])
+        routed_x = flat_x
+        if pad_mask is not None:
+            valid_rows = (~pad_mask.reshape(-1)).nonzero(as_tuple=False).flatten()
+            if valid_rows.numel() == 0:
+                # Empty reduction keeps an autograd edge without reading padded values.
+                zeros = torch.zeros_like(x) + x.reshape(-1)[:0].sum()
+                return (zeros,)
+            routed_x = flat_x.index_select(0, valid_rows)
+
+        # Optional training-only input jitter
+        if (
+            self.model is not None
+            and self.model.training
+            and self.input_jitter_eps is not None
+            and self.input_jitter_eps > 0
+        ):
+            routed_x = routed_x + torch.randn_like(routed_x) * float(self.input_jitter_eps)
+
+        # Router probabilities and top-2 selection
+        weights = self.gating_node(routed_x)[0]
+        num_experts = weights.shape[-1]
+        k = min(2, num_experts)
+        top_values, top_indices = torch.topk(weights, k=k, dim=-1)
+        top_values = top_values / top_values.sum(dim=-1, keepdim=True).clamp_min(1e-12)
+
+        # Flatten leading dims to a token axis for scatter/gather dispatch
+        num_tokens = int(routed_x.shape[0])
+        flat_indices = top_indices.reshape(num_tokens, k)
+        flat_values = top_values.reshape(num_tokens, k)
+
+        # Per-expert capacity: 0 or negative disables dropping
+        capacity = (
+            int((self.capacity_factor * num_tokens * k) // max(num_experts, 1) + 1)
+            if self.capacity_factor > 0
+            else None
+        )
+
+        routed_output = torch.zeros_like(routed_x)
+        for expert_index, expert in enumerate(self.expert_nodes):
+            selected = flat_indices == expert_index
+            token_rows = selected.any(dim=-1).nonzero(as_tuple=False).flatten()
+            if token_rows.numel() == 0:
+                continue
+            # Combine weight this expert contributes to each selected token
+            row_weights = torch.where(
+                selected.index_select(0, token_rows),
+                flat_values.index_select(0, token_rows),
+                torch.zeros_like(flat_values.index_select(0, token_rows)),
+            ).sum(dim=-1)
+            # Enforce capacity by keeping the highest-weight tokens
+            if capacity is not None and token_rows.numel() > capacity:
+                keep = torch.topk(row_weights, k=capacity, dim=0).indices
+                token_rows = token_rows.index_select(0, keep)
+                row_weights = row_weights.index_select(0, keep)
+            expert_input = routed_x.index_select(0, token_rows)
+            expert_output = expert(expert_input)[0]
+            routed_output.index_add_(
+                0, token_rows, expert_output * row_weights.to(expert_output.dtype).unsqueeze(-1)
+            )
+
+        if valid_rows is None:
+            return (routed_output.reshape(*lead_shape, x.shape[-1]),)
+        zero_output = torch.zeros_like(flat_x) + flat_x.reshape(-1)[:0].sum()
+        output = zero_output.index_copy(0, valid_rows, routed_output)
+        return (output.reshape(*lead_shape, x.shape[-1]),)
 
 
 __all__ = ["FFNExpertNode", "MoELayerNode", "SoftmaxGatingNode", "SparseTop2MoELayerNode"]

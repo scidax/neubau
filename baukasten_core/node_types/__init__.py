@@ -1,3 +1,4 @@
+from baukasten_core.constants import WILDCARD_DIM
 from baukasten_core.node_types.activation import LogSoftmaxNode, ReLUNode
 from baukasten_core.node_types.attention import (
     CrossAttentionNode,
@@ -26,7 +27,7 @@ from baukasten_core.node_types.moe import (
     SoftmaxGatingNode,
     SparseTop2MoELayerNode,
 )
-from baukasten_core.node_types.pooling import MaxPool2dNode
+from baukasten_core.node_types.pooling import MaskedTokenMeanPoolNode, MaxPool2dNode
 from baukasten_core.node_types.population import (
     SparseTopKCausalEncoderPopulationLayerNode,
     SparseTopKEncoderPopulationLayerNode,
@@ -64,6 +65,7 @@ __all__ = [
     "InputNode",
     "LayerNormNode",
     "LogSoftmaxNode",
+    "MaskedTokenMeanPoolNode",
     "MaxPool2dNode",
     "MoELayerNode",
     "MultiHeadAttentionNode",
@@ -74,6 +76,7 @@ __all__ = [
     "PositionalEncodingNode",
     "PreprocessingNode",
     "ReLUNode",
+    "ReshapePatchesToImageNode",
     "Schema",
     "Schemas",
     "SelfAttentionNode",
@@ -84,5 +87,6 @@ __all__ = [
     "SqueezeSeqDimNode",
     "TiedTokenProjectionNode",
     "UnsqueezeSeqDimNode",
+    "WILDCARD_DIM",
     "format_device_mismatch",
 ]

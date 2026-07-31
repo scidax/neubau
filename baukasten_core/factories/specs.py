@@ -1,7 +1,29 @@
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+import hashlib
+import json
+from dataclasses import asdict, dataclass, field, is_dataclass
 from typing import Any
+
+
+def spec_fingerprint(spec: Any) -> str:
+    """Return a deterministic SHA-256 fingerprint for a dataclass spec."""
+
+    if not is_dataclass(spec) or isinstance(spec, type):
+        raise ValueError(f"Factory spec must be a dataclass instance, got {spec!r}")
+    spec_type = type(spec)
+    payload = {
+        "class": f"{spec_type.__module__}.{spec_type.__qualname__}",
+        "fields": asdict(spec),
+    }
+    serialized = json.dumps(
+        payload,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=True,
+        allow_nan=False,
+    )
+    return hashlib.sha256(serialized.encode("utf-8")).hexdigest()
 
 
 @dataclass(frozen=True, slots=True)
@@ -20,7 +42,6 @@ class ModelFactorySpec:
     num_classes: int = 4
     rl_obs_dim: int = 4
     rl_num_actions: int = 2
-    mtp_num_predictions: int = 2
     mtp_head_offsets: tuple[int, ...] = (1, 2)
     mtp_adapter_type: str = "residual_linear"
     mtp_adapter_hidden_dim: int = 8
@@ -89,6 +110,33 @@ class PopulationFactorySpec:
 
 @dataclass(slots=True)
 class FactoryState:
-    """Mutable shared state for node-sharing factories."""
+    """Mutable shared state for node-sharing factories.
+
+    A state is bound to the first spec it is used with. Reusing it with a
+    differing spec raises, since cached nodes carry spec-specific shapes
+    (``d_model``, vocabulary size, layer counts) that would otherwise be
+    silently reused with incompatible configurations.
+    """
 
     shared_nodes: dict[str, Any] = field(default_factory=dict)
+    bound_spec: Any = None
+
+    def bind_spec(self, spec: Any) -> None:
+        """Bind this state to a spec, raising on later mismatches."""
+
+        if self.bound_spec is None:
+            self.bound_spec = spec
+            return
+        if self.bound_spec != spec:
+            raise ValueError(
+                "FactoryState was already bound to a different spec; reuse across "
+                f"differing specs is not supported. Bound: {self.bound_spec!r}, got: {spec!r}"
+            )
+
+    def cache_key(self, namespace: str, *qualifiers: str) -> str:
+        """Return a spec-scoped cache key for a namespace and role qualifiers."""
+
+        if self.bound_spec is None:
+            raise ValueError("FactoryState must be bound to a spec before creating cache keys")
+        parts = [namespace, spec_fingerprint(self.bound_spec), *qualifiers]
+        return ":".join(parts)

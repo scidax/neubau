@@ -10,7 +10,7 @@ import uuid
 
 import torch
 
-from baukasten_core.utils import ensure_int_list
+from baukasten_core.utils import clone_node_mapping, ensure_int_list, walk_child_nodes
 
 Schema = list[int]
 Schemas = list[Schema]
@@ -135,10 +135,15 @@ class Node:
             return None
 
     def to(self, device: torch.device | str) -> Node:
-        """Move the wrapped module to `device` when this node has one."""
+        """Move this node and all child-node modules to `device`."""
 
-        if self.model is not None:
-            self.model.to(device)
+        seen_model_ids: set[int] = set()
+        for visit in walk_child_nodes([self]):
+            model = getattr(visit.node, "model", None)
+            if model is None or id(model) in seen_model_ids:
+                continue
+            seen_model_ids.add(id(model))
+            model.to(device)
         return self
 
     def child_nodes(self) -> list[Node]:
@@ -241,20 +246,26 @@ class Node:
                 )
         return [self.configure_from_schema(first)]
 
-    def clone(self) -> Node:
-        """Return a shallow copy with fresh persistence and graph state."""
+    def shared_node_attribute_names(self) -> list[str]:
+        """Return node-reference attributes that remain shared during cloning.
 
-        cloned = copy.copy(self)
-        cloned.object_id = uuid.uuid4().hex
-        cloned.last_saved_state_id = None
-        cloned.used_in_networks = set()
-        cloned.configured_schema = None
-        cloned.input_schemas = None
-        cloned.output_schemas = None
-        cloned.metadata = copy.deepcopy(self.metadata)
-        if self.model is not None:
-            cloned.model = copy.deepcopy(self.model)
-        return cloned
+        Clone logic temporarily detaches these attributes before deep-copying and
+        then restores either a clone in the same group or the external reference.
+        """
+
+        return []
+
+    def clone(self) -> Node:
+        """Return a deep copy with fresh persistence and graph state.
+
+        The whole node graph is deep-copied so internal module aliasing (for
+        example an aggregate ``ModuleDict`` that also exposes its submodules as
+        attributes) stays consistent between the clone's ``model`` and its
+        attributes. Nodes listed by ``shared_node_attribute_names`` remain shared
+        by reference instead of being duplicated.
+        """
+
+        return clone_node_mapping({"node": self})["node"]
 
     def architecture(self) -> dict[str, Any]:
         """Return a JSON-friendly node architecture summary."""

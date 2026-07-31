@@ -13,7 +13,13 @@ AdapterType = Literal["linear", "residual_linear"]
 
 
 class MultiTokenPredictionHeadNode(Node):
-    """Adapt hidden states before tied vocabulary projection."""
+    """Adapt hidden states before tied vocabulary projection.
+
+    A multi-token prediction head predicts the token ``offset`` positions ahead:
+    position ``t`` of the returned logits corresponds to predicting the target
+    token at ``t + offset``. Hidden positions are never shifted; callers align
+    the loss with ``logits[:, :-offset]`` and targets ``[:, offset:]``.
+    """
 
     def __init__(
         self,
@@ -23,8 +29,9 @@ class MultiTokenPredictionHeadNode(Node):
         d_model: int,
         adapter_hidden_dim: int,
         adapter_type: AdapterType = "residual_linear",
+        offset: int = 1,
     ) -> None:
-        """Create a multi-token prediction head."""
+        """Create a multi-token prediction head predicting ``offset`` tokens ahead."""
 
         super().__init__(name=name)
         self.type = "multi_token_prediction_head"
@@ -32,11 +39,13 @@ class MultiTokenPredictionHeadNode(Node):
         self.d_model = int(d_model)
         self.adapter_hidden_dim = int(adapter_hidden_dim)
         self.adapter_type = str(adapter_type)
+        self.offset = int(offset)
+        if self.offset < 1:
+            raise ValueError(f"offset must be >= 1, got {self.offset}")
         if self.adapter_type not in {"linear", "residual_linear"}:
             raise ValueError(
                 f"adapter_type must be 'linear' or 'residual_linear', got {adapter_type!r}"
             )
-        self.embedding_node_ref: dict[str, str] | None = None
         self.model = torch.nn.Sequential(
             torch.nn.Linear(self.d_model, self.adapter_hidden_dim),
             torch.nn.GELU(),
@@ -44,27 +53,55 @@ class MultiTokenPredictionHeadNode(Node):
         )
         self.trainable = True
 
-    def set_embedding_node_ref(self, embedding_node_ref: dict[str, str]) -> None:
-        """Attach the persisted embedding node reference."""
+    def child_nodes(self) -> list[Node]:
+        """Return the tied embedding as a child so it persists and moves together."""
 
-        self.embedding_node_ref = dict(embedding_node_ref)
+        return [self.embedding_node] if self.embedding_node is not None else []
+
+    def shared_node_attribute_names(self) -> list[str]:
+        """Keep the tied embedding node shared (by reference) when cloning."""
+
+        return ["embedding_node"]
 
     def to_persisted_config(self) -> dict[str, Any]:
         """Return persisted MTP head configuration."""
 
         if self.embedding_node is None:
             raise ValueError(f"MultiTokenPredictionHeadNode {self.name!r} has no embedding_node")
-        embedding_ref = self.embedding_node_ref or {
-            "name": self.embedding_node.name,
-            "object_id": self.embedding_node.object_id,
-            "state_id": self.embedding_node.last_saved_state_id or self.embedding_node.state_id,
-        }
         return {
             "d_model": self.d_model,
             "adapter_hidden_dim": self.adapter_hidden_dim,
             "adapter_type": self.adapter_type,
-            "embedding_node_ref": dict(embedding_ref),
+            "offset": self.offset,
         }
+
+    @classmethod
+    def from_persisted_storage(
+        cls,
+        *,
+        name: str,
+        payload: dict[str, Any],
+        parts_dir: Any = None,
+        node_cache: dict[str, Any] | None = None,
+        child_nodes: list[Node] | None = None,
+    ) -> MultiTokenPredictionHeadNode:
+        """Rebuild an MTP head from its reconstructed embedding child."""
+
+        _ = parts_dir, node_cache
+        children = list(child_nodes or [])
+        if not children:
+            raise ValueError("MultiTokenPredictionHeadNode persisted payload missing embedding child")
+        embedding_node = children[0]
+        if not isinstance(embedding_node, EmbeddingNode):
+            raise ValueError("MultiTokenPredictionHeadNode child must be an EmbeddingNode")
+        return cls(
+            name=name,
+            embedding_node=embedding_node,
+            d_model=int(payload["d_model"]),
+            adapter_hidden_dim=int(payload["adapter_hidden_dim"]),
+            adapter_type=cast(AdapterType, str(payload["adapter_type"])),
+            offset=int(payload.get("offset", 1)),
+        )
 
     def configure_from_schema(self, input_schema: Schema) -> Schema:
         """Infer logits schema from hidden-state schema."""
@@ -86,7 +123,7 @@ class MultiTokenPredictionHeadNode(Node):
         return list(output_schema)
 
     def __call__(self, x: Tensor) -> tuple[Tensor, ...]:
-        """Adapt hidden states and project to vocabulary logits."""
+        """Adapt hidden states and project to vocabulary logits ``offset`` ahead."""
 
         if self.embedding_node is None or self.embedding_node.model is None:
             raise ValueError(f"MultiTokenPredictionHeadNode {self.name!r} has no embedding model")

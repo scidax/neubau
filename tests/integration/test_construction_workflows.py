@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+from typing import cast
+
+import pytest
 import torch
 
 from baukasten_core import Network
 from baukasten_core.builders import (
-    build_causal_encoder_nodes,
     build_multitask_seq2seq_transformer_networks,
     build_seq2seq_transformer_network,
     build_shared_encoder_nodes,
@@ -18,8 +20,11 @@ from baukasten_core.factories import (
     build_default_rl_policy,
 )
 from baukasten_core.node_types import (
+    CausalEncoderLayer,
     CrossAttentionNode,
+    DecoderLayer,
     EmbeddingNode,
+    EncoderLayer,
     FullyConnectedNode,
     InputNode,
     LayerNormNode,
@@ -86,6 +91,70 @@ def test_multi_head_attention_variants_forward() -> None:
     cross = CrossAttentionNode(name="cross", d_model=d_model, num_heads=2)
     memory = torch.randn(batch, seq + 1, d_model)
     assert cross(query, memory, pad_mask(batch, seq + 1))[0].shape == (batch, seq, d_model)
+
+
+def test_transformer_layers_enforce_runtime_port_counts() -> None:
+    encoder = EncoderLayer(name="enc", d_model=8, num_heads=2, d_ff=16)
+    causal_encoder = CausalEncoderLayer(
+        name="causal", d_model=8, num_heads=2, d_ff=16
+    )
+    decoder = DecoderLayer(name="dec", d_model=8, num_heads=2, d_ff=16)
+
+    assert encoder.configure_from_schemas([[4, 8], [4]]) == [[4, 8]]
+    with pytest.raises(ValueError, match="expected 1 or 2 input schemas"):
+        encoder.configure_from_schemas([[4, 8], [4], [4, 4]])
+
+    assert causal_encoder.configure_from_schemas(
+        [[4, 8], [4], [4, 4]]
+    ) == [[4, 8]]
+    with pytest.raises(ValueError, match="expected 1 to 3 input schemas"):
+        causal_encoder.configure_from_schemas([[4, 8], [4], [4, 4], [4]])
+
+    for incomplete in (
+        [[4, 8]],
+        [[4, 8], [4]],
+        [[4, 8], [4], [5, 8]],
+        [[4, 8], [4], [5, 8], [5]],
+    ):
+        with pytest.raises(ValueError, match="expected 5 input schemas"):
+            decoder.configure_from_schemas(incomplete)
+
+
+def test_decoder_attention_dropout_passed_to_mha() -> None:
+    decoder = DecoderLayer(
+        name="dec", d_model=8, num_heads=2, d_ff=16, attention_dropout_p=0.3
+    )
+    assert decoder.self_attn.dropout == pytest.approx(0.3)
+    assert decoder.cross_attn.dropout == pytest.approx(0.3)
+
+
+def test_mtp_head_keeps_hidden_positions_fixed_across_offsets() -> None:
+    from baukasten_core.node_types.transformer_heads import MultiTokenPredictionHeadNode
+
+    embedding = EmbeddingNode(name="emb", vocab_size=6, d_model=8, padding_idx=0)
+    head_off1 = MultiTokenPredictionHeadNode(
+        name="h1", embedding_node=embedding, d_model=8,
+        adapter_hidden_dim=8, adapter_type="linear", offset=1,
+    )
+    head_off2 = MultiTokenPredictionHeadNode(
+        name="h2", embedding_node=embedding, d_model=8,
+        adapter_hidden_dim=8, adapter_type="linear", offset=2,
+    )
+    # Share adapter weights so offset metadata is the only difference.
+    assert head_off1.model is not None
+    assert head_off2.model is not None
+    head_off2.model.load_state_dict(head_off1.model.state_dict())
+    hidden = torch.randn(1, 5, 8)
+    logits1 = head_off1(hidden)[0]
+    logits2 = head_off2(hidden)[0]
+    assert logits2.shape == (1, 5, 6)
+    assert torch.allclose(logits2, logits1, atol=1e-5)
+
+    changed_future = hidden.clone()
+    changed_future[:, 1] += 10.0
+    changed_logits = head_off2(changed_future)[0]
+    assert torch.allclose(changed_logits[:, 0], logits2[:, 0], atol=1e-5)
+    assert not torch.allclose(changed_logits[:, 1], logits2[:, 1], atol=1e-5)
 
 
 def test_moe_layer_node_forward() -> None:
@@ -206,7 +275,7 @@ def test_default_multi_token_lm_factory_forward() -> None:
         causal_mask=make_causal_mask(spec.max_seq_len),
     )
     assert out["multi_token_logits_0"].shape == (2, spec.max_seq_len, spec.vocab_size)
-    assert f"multi_token_logits_{spec.mtp_num_predictions - 1}" in out
+    assert f"multi_token_logits_{len(spec.mtp_head_offsets) - 1}" in out
 
 
 def test_default_image_and_rl_factories_forward() -> None:
@@ -245,3 +314,96 @@ def test_network_lock_collapses_subgraph_in_place() -> None:
     assert set(network.nodes) == {"x", "block", "out"}
     network.eval()
     assert torch.allclose(network(x=x)["out"], expected, atol=1e-6)
+
+
+def test_encoder_layer_clone_keeps_module_aliasing() -> None:
+    from baukasten_core.node_types import EncoderLayer
+
+    layer = EncoderLayer(name="enc", d_model=8, num_heads=2, d_ff=16)
+    clone = cast(EncoderLayer, layer.clone())
+    assert clone.model is not None
+    assert layer.model is not None
+    assert isinstance(clone.model, torch.nn.ModuleDict)
+
+    # Aggregate model submodules must be the same objects as the layer attrs.
+    assert clone.self_attn is clone.model["self_attn"]
+    assert clone.norm1 is clone.model["norm1"]
+    assert clone.ffn is clone.model["ffn"]
+
+    # Clone parameters are independent copies of the original.
+    assert clone.object_id != layer.object_id
+    with torch.no_grad():
+        for parameter in clone.model.parameters():
+            parameter.add_(1.0)
+    original_norm1 = layer.norm1.weight.detach().clone()
+    assert not torch.equal(clone.norm1.weight.detach(), original_norm1)
+    assert torch.equal(layer.norm1.weight.detach(), original_norm1)
+
+    # Forward uses the same (cloned) parameters the optimizer/persistence sees.
+    clone.model.eval()
+    x = torch.randn(2, 5, 8)
+    out = clone(x)[0]
+    assert out.shape == (2, 5, 8)
+
+
+def test_encoder_layer_clone_shares_ffn_child() -> None:
+    from baukasten_core.builders import build_sparse_top2_moe_ffn_node
+    from baukasten_core.node_types import EncoderLayer
+
+    ffn_node = build_sparse_top2_moe_ffn_node(name="moe", d_model=8, d_ff=16, num_experts=2)
+    layer = EncoderLayer(name="enc", d_model=8, num_heads=2, d_ff=16, ffn_node=ffn_node)
+    clone = cast(EncoderLayer, layer.clone())
+    assert clone.ffn_node is ffn_node
+
+
+def test_locked_encoder_layer_forward_matches_after_update() -> None:
+    from baukasten_core.node_types import EncoderLayer
+
+    nodes = {
+        "x": InputNode(name="x", schema=[5, 8]),
+        "enc": EncoderLayer(name="enc", d_model=8, num_heads=2, d_ff=16),
+        "out": OutputNode(name="out"),
+    }
+    network = Network(name="enc_lock", nodes=nodes)
+    network.link("x", "enc")
+    network.link("enc", "out")
+    x = torch.randn(3, 5, 8)
+    network.eval()
+    expected = network(x=x)["out"]
+
+    composite = network.lock("block", ["enc"])
+    assert composite.type == "composite_node"
+    network.eval()
+    assert torch.allclose(network(x=x)["out"], expected, atol=1e-5)
+
+
+def test_lock_preserves_tie_between_locked_embedding_and_head() -> None:
+    from baukasten_core.node_types import EmbeddingNode, TiedTokenProjectionNode
+
+    embedding = EmbeddingNode(name="embedding", vocab_size=16, d_model=4)
+    head = TiedTokenProjectionNode(
+        name="head", embedding_node=embedding, d_model=4
+    )
+    network = Network(
+        name="tied_lock",
+        nodes={
+            "tokens": InputNode(name="tokens", schema=[3]),
+            "embedding": embedding,
+            "head": head,
+            "out": OutputNode(name="out"),
+        },
+    )
+    network.link("tokens", "embedding")
+    network.link("embedding", "head")
+    network.link("head", "out")
+    tokens = torch.randint(0, 16, (2, 3))
+    expected = network(tokens=tokens)["out"]
+
+    composite = network.lock("tied", ["embedding", "head"])
+    cloned_embedding = composite.network.nodes["embedding"]
+    cloned_head = composite.network.nodes["head"]
+
+    assert isinstance(cloned_head, TiedTokenProjectionNode)
+    assert cloned_head.embedding_node is cloned_embedding
+    assert cloned_embedding is not embedding
+    assert torch.allclose(network(tokens=tokens)["out"], expected)
