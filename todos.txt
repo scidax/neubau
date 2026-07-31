@@ -1,4 +1,6 @@
 - Find new name for baukasten_core
+    - MONA -> MOdulare Neuronale Architekturen
+    - NEUBAU -> Neuronaler Baukasten
 - Check child_nodes issue: Are child nodes supposed to be registered as nodes of the network or not? Is it implemented correctly at the moment?
 - Review the repository, address any issues that come up:
     - Force MoE eval handling to integrate natively with PyTorch

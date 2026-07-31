@@ -5,6 +5,8 @@ import json
 from pathlib import Path
 from typing import Any
 
+import torch
+
 from baukasten_core.constants import NETWORK_PART_FORMAT
 from baukasten_core.network import Connection, Network
 from baukasten_core.persistence.backend import (
@@ -250,6 +252,7 @@ def load_network(
     *,
     parts_dir: Path = Path(".parts"),
     state_id: str | None = None,
+    map_location: torch.device | str | None = "cpu",
     node_cache: dict[str, Any] | None = None,
     _within_transaction: bool = False,
 ) -> Network:
@@ -260,6 +263,7 @@ def load_network(
             object_id,
             parts_dir=parts_dir,
             state_id=state_id,
+            map_location=map_location,
             node_cache={} if node_cache is None else node_cache,
         )
     with persistence_transaction(parts_dir, read_only=True):
@@ -267,6 +271,7 @@ def load_network(
             object_id,
             parts_dir=parts_dir,
             state_id=state_id,
+            map_location=map_location,
             node_cache={} if node_cache is None else node_cache,
         )
 
@@ -276,6 +281,7 @@ def _load_network(
     *,
     parts_dir: Path = Path(".parts"),
     state_id: str | None = None,
+    map_location: torch.device | str | None = "cpu",
     node_cache: dict[str, Any] | None = None,
 ) -> Network:
     """Load a network by object id."""
@@ -299,6 +305,7 @@ def _load_network(
             str(node_ref["object_id"]),
             parts_dir=parts_dir,
             state_id=str(node_ref["state_id"]),
+            map_location=map_location,
             node_cache=node_cache,
             _within_transaction=True,
         )

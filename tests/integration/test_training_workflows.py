@@ -3,6 +3,7 @@ from __future__ import annotations
 import torch
 
 from baukasten_core import Network
+from baukasten_core.builders import build_sparse_top2_moe_ffn_node
 from baukasten_core.node_types import FullyConnectedNode, InputNode, OutputNode
 from baukasten_core.persistence import load_network, save_network
 from baukasten_core.utils import (
@@ -136,9 +137,8 @@ def test_freeze_network_disables_grads_and_updates() -> None:
     optimizer.zero_grad()
     optimizer.step()
     after = snapshot_network_model_state(network)
-    for key, node_state in before.items():
-        for param_name, tensor in node_state.items():
-            assert torch.equal(tensor, after[key][param_name])
+    for key, tensor in before.items():
+        assert torch.equal(tensor, after[key])
 
 
 def test_snapshot_and_load_network_model_state_restores_weights() -> None:
@@ -150,9 +150,40 @@ def test_snapshot_and_load_network_model_state_restores_weights() -> None:
             parameter.add_(1.0)
     load_network_model_state(network, snapshot)
     restored = snapshot_network_model_state(network)
-    for key, node_state in snapshot.items():
-        for param_name, tensor in node_state.items():
-            assert torch.equal(tensor, restored[key][param_name])
+    for key, tensor in snapshot.items():
+        assert torch.equal(tensor, restored[key])
+
+
+def test_snapshot_restores_nested_moe_children() -> None:
+    moe = build_sparse_top2_moe_ffn_node(
+        name="moe", d_model=8, d_ff=16, num_experts=2
+    )
+    network = Network(
+        name="nested",
+        nodes={
+            "x": InputNode(name="x", schema=[5, 8]),
+            "moe": moe,
+            "out": OutputNode(name="out"),
+        },
+    )
+    network.link("x", "moe")
+    network.link("moe", "out")
+    snapshot = snapshot_network_model_state(network)
+    assert any("child" in key for key in snapshot)
+
+    with torch.no_grad():
+        for parameter in network.parameters():
+            parameter.add_(1.0)
+        for buffer in network.buffers():
+            if buffer.is_floating_point():
+                buffer.add_(1.0)
+
+    load_network_model_state(network, snapshot)
+
+    restored = network.state_dict()
+    assert restored.keys() == snapshot.keys()
+    for key, tensor in snapshot.items():
+        assert torch.equal(restored[key], tensor)
 
 
 def test_validate_runtime_ready_passes_and_raises() -> None:

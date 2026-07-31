@@ -62,6 +62,7 @@ class CompositeNode(Node):
         parts_dir: Any,
         node_cache: dict[str, Any] | None = None,
         child_nodes: list[Node] | None = None,
+        map_location: torch.device | str | None = "cpu",
     ) -> CompositeNode:
         """Rebuild a composite node by loading its referenced internal network."""
 
@@ -80,6 +81,7 @@ class CompositeNode(Node):
             internal_object_id,
             parts_dir=parts_dir,
             state_id=internal_state_id,
+            map_location=map_location,
             node_cache=node_cache,
             # Parent node load already owns the persistence transaction.
             _within_transaction=True,

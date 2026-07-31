@@ -7,6 +7,8 @@ from pathlib import Path
 from typing import Any, Iterable, Literal
 import uuid
 
+import torch
+
 from baukasten_core.constants import CHECKPOINT_PART_FORMAT
 from baukasten_core.network import Network
 from baukasten_core.persistence.backend import (
@@ -183,6 +185,7 @@ def load_checkpoint(
     *,
     parts_dir: Path = Path(".parts"),
     state_id: str | None = None,
+    map_location: torch.device | str | None = "cpu",
 ) -> LoadedCheckpoint:
     """Load a checkpoint while preventing concurrent pruning of referenced state."""
 
@@ -191,6 +194,7 @@ def load_checkpoint(
             object_id,
             parts_dir=parts_dir,
             state_id=state_id,
+            map_location=map_location,
         )
 
 
@@ -199,6 +203,7 @@ def _load_checkpoint(
     *,
     parts_dir: Path = Path(".parts"),
     state_id: str | None = None,
+    map_location: torch.device | str | None = "cpu",
 ) -> LoadedCheckpoint:
     """Load a checkpoint, restoring its networks plus name/phase/metadata."""
 
@@ -221,6 +226,7 @@ def _load_checkpoint(
             str(ref["object_id"]),
             parts_dir=parts_dir,
             state_id=str(ref["state_id"]),
+            map_location=map_location,
             node_cache=node_cache,
             _within_transaction=True,
         )

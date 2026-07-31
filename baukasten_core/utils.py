@@ -270,29 +270,19 @@ def freeze_network(network: Any) -> Any:
     return network
 
 
-def snapshot_network_model_state(network: Any) -> dict[str, dict[str, Tensor]]:
-    """Clone model state tensors for each model-bearing node in a network."""
+def snapshot_network_model_state(network: Any) -> dict[str, Tensor]:
+    """Clone the complete registered PyTorch state of a network."""
 
-    state: dict[str, dict[str, Tensor]] = {}
-    for node_key, node in network.nodes.items():
-        model = getattr(node, "model", None)
-        if model is None:
-            continue
-        state[str(node_key)] = {
-            key: value.detach().clone() for key, value in model.state_dict().items()
-        }
-    return state
+    return {
+        key: value.detach().clone()
+        for key, value in network.state_dict().items()
+    }
 
 
-def load_network_model_state(network: Any, state: dict[str, dict[str, Tensor]]) -> None:
-    """Load model state tensors into matching network nodes."""
+def load_network_model_state(network: Any, state: dict[str, Tensor]) -> None:
+    """Strictly restore a complete registered PyTorch network state."""
 
-    for node_key, node_state in state.items():
-        node = network.nodes.get(node_key)
-        model = None if node is None else getattr(node, "model", None)
-        if model is None:
-            raise ValueError(f"Unknown model-bearing node {node_key!r}")
-        model.load_state_dict(node_state)
+    network.load_state_dict(state, strict=True)
 
 
 def duplicate_node_object_ids(node: Any, node_cache: dict[str, Any]) -> Any:

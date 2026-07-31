@@ -64,6 +64,70 @@ def test_causal_population_requires_causal_mask() -> None:
     assert result[0].shape == (batch, seq, 8)
 
 
+def test_causal_population_routing_preserves_prefix_invariance() -> None:
+    torch.manual_seed(0)
+    node = SparseTopKCausalEncoderPopulationLayerNode(
+        name="cpop",
+        d_model=8,
+        num_heads=2,
+        d_ff=16,
+        num_experts=3,
+        top_k=2,
+    )
+    assert node.model is not None
+    node.model.eval()
+    batch, seq = 2, 5
+    inputs = torch.randn(batch, seq, 8)
+    mask = pad_mask(batch, seq)
+    causal = causal_mask(seq)
+    expected = node(inputs, mask, causal)[0]
+
+    changed = inputs.clone()
+    changed[:, 3:] += 50.0
+    actual = node(changed, mask, causal)[0]
+
+    assert torch.allclose(actual[:, :3], expected[:, :3], atol=1e-6)
+
+
+def test_causal_population_statistics_exclude_padding() -> None:
+    node = SparseTopKCausalEncoderPopulationLayerNode(
+        name="cpop",
+        d_model=8,
+        num_heads=2,
+        d_ff=16,
+        num_experts=3,
+        top_k=2,
+    )
+    batch, seq = 2, 5
+    mask = torch.zeros(batch, seq, dtype=torch.bool)
+    mask[0, -1] = True
+    result = node(torch.randn(batch, seq, 8), mask, causal_mask(seq))
+
+    assert float(result[2].sum()) == float((batch * seq - 1) * 2)
+    assert torch.equal(result[0][0, -1], torch.zeros(8))
+
+
+def test_causal_population_fully_padded_batch_is_finite_zero() -> None:
+    node = SparseTopKCausalEncoderPopulationLayerNode(
+        name="cpop",
+        d_model=8,
+        num_heads=2,
+        d_ff=16,
+        num_experts=3,
+        top_k=2,
+    )
+    batch, seq = 2, 5
+    result = node(
+        torch.randn(batch, seq, 8),
+        torch.ones(batch, seq, dtype=torch.bool),
+        causal_mask(seq),
+    )
+
+    for value in result:
+        assert torch.isfinite(value).all()
+        assert torch.count_nonzero(value) == 0
+
+
 def test_population_rejects_invalid_config() -> None:
     with pytest.raises(ValueError):
         SparseTopKEncoderPopulationLayerNode(

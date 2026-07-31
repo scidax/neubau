@@ -100,10 +100,15 @@ class PersistenceBackend:
                 except OSError:
                     pass
 
-    def read_state_dict(self, *, path: Path) -> dict[str, Any]:
+    def read_state_dict(
+        self,
+        *,
+        path: Path,
+        map_location: torch.device | str | None = "cpu",
+    ) -> dict[str, Any]:
         """Read a tensor state dict."""
 
-        return torch.load(path, map_location="cpu", weights_only=False)
+        return torch.load(path, map_location=map_location, weights_only=False)
 
 
 DEFAULT_BACKEND = PersistenceBackend()

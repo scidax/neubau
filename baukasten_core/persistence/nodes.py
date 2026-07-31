@@ -124,6 +124,38 @@ def _weight_state(node: Any) -> dict[str, torch.Tensor]:
     }
 
 
+def _tensor_alias_groups(
+    named_tensors: list[tuple[str, torch.Tensor]],
+) -> list[list[str]]:
+    """Return names sharing one Parameter or buffer object."""
+
+    names_by_id: dict[int, list[str]] = {}
+    for name, tensor in named_tensors:
+        names_by_id.setdefault(id(tensor), []).append(name)
+    return [names for names in names_by_id.values() if len(names) > 1]
+
+
+def _restore_tensor_alias_groups(
+    model: torch.nn.Module,
+    alias_groups: list[list[str]],
+) -> None:
+    """Restore module attribute identity for aliases split by assigned loading."""
+
+    for names in alias_groups:
+        canonical_name = names[0]
+        canonical_parent_name, _, canonical_attribute = canonical_name.rpartition(".")
+        canonical_parent = (
+            model.get_submodule(canonical_parent_name)
+            if canonical_parent_name
+            else model
+        )
+        canonical_tensor = getattr(canonical_parent, canonical_attribute)
+        for alias_name in names[1:]:
+            parent_name, _, attribute = alias_name.rpartition(".")
+            parent = model.get_submodule(parent_name) if parent_name else model
+            setattr(parent, attribute, canonical_tensor)
+
+
 
 def _clean_config(config: dict[str, Any]) -> dict[str, Any]:
     """Remove training-era fields from node config."""
@@ -416,6 +448,7 @@ def load_node(
     *,
     parts_dir: Path = Path(".parts"),
     state_id: str | None = None,
+    map_location: torch.device | str | None = "cpu",
     node_cache: dict[str, Any] | None = None,
     _within_transaction: bool = False,
 ) -> Any:
@@ -426,6 +459,7 @@ def load_node(
             object_id,
             parts_dir=parts_dir,
             state_id=state_id,
+            map_location=map_location,
             node_cache={} if node_cache is None else node_cache,
         )
     with persistence_transaction(parts_dir, read_only=True):
@@ -433,6 +467,7 @@ def load_node(
             object_id,
             parts_dir=parts_dir,
             state_id=state_id,
+            map_location=map_location,
             node_cache={} if node_cache is None else node_cache,
         )
 
@@ -442,6 +477,7 @@ def _load_node(
     *,
     parts_dir: Path = Path(".parts"),
     state_id: str | None = None,
+    map_location: torch.device | str | None = "cpu",
     node_cache: dict[str, Any] | None = None,
 ) -> Any:
     """Load one node by object id."""
@@ -472,6 +508,7 @@ def _load_node(
             payload=dict(config),
             parts_dir=parts_dir,
             node_cache=node_cache,
+            map_location=map_location,
         )
     elif has_child_storage:
         child_ref_items = child_ref_list if isinstance(child_ref_list, list) else []
@@ -480,6 +517,7 @@ def _load_node(
                 str(ref["object_id"]),
                 parts_dir=parts_dir,
                 state_id=str(ref["state_id"]),
+                map_location=map_location,
                 node_cache=node_cache,
                 _within_transaction=True,
             )
@@ -512,10 +550,20 @@ def _load_node(
     raw_weights = spec.get("weights")
     weights: dict[str, Any] = raw_weights if isinstance(raw_weights, dict) else {}
     if weights.get("path") and getattr(node, "model", None) is not None:
-        state = DEFAULT_BACKEND.read_state_dict(path=state_dir / str(weights["path"]))
+        parameter_aliases = _tensor_alias_groups(
+            list(node.model.named_parameters(remove_duplicate=False))
+        )
+        buffer_aliases = _tensor_alias_groups(
+            list(node.model.named_buffers(remove_duplicate=False))
+        )
+        state = DEFAULT_BACKEND.read_state_dict(
+            path=state_dir / str(weights["path"]), map_location=map_location
+        )
         # Child/internal modules are restored via their own refs, so parent
         # weight state is a partial (own-tensors-only) load.
         strict = not (is_composite or has_child_storage)
-        node.model.load_state_dict(state, strict=strict)
+        node.model.load_state_dict(state, strict=strict, assign=True)
+        _restore_tensor_alias_groups(node.model, parameter_aliases)
+        _restore_tensor_alias_groups(node.model, buffer_aliases)
     node_cache[cache_key] = node
     return node

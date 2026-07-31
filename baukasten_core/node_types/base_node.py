@@ -61,7 +61,7 @@ def validate_batch_sequence_mask(
 
 
 def validate_causal_mask(causal_mask: torch.Tensor, *, tgt_len: int) -> None:
-    """Validate `(T, T)` boolean causal attention masks."""
+    """Validate `(T, T)` boolean masks that block every future position."""
 
     if not isinstance(causal_mask, torch.Tensor):
         raise ValueError(
@@ -79,6 +79,11 @@ def validate_causal_mask(causal_mask: torch.Tensor, *, tgt_len: int) -> None:
         raise ValueError(
             f"causal_mask must have shape ({tgt_len}, {tgt_len}), got {tuple(causal_mask.shape)}"
         )
+    future_positions = torch.triu(
+        torch.ones_like(causal_mask, dtype=torch.bool), diagonal=1
+    )
+    if not bool(causal_mask[future_positions].all()):
+        raise ValueError("causal_mask must block every future sequence position")
 
 
 def format_device_mismatch(
@@ -199,12 +204,22 @@ class Node:
         return self.object_id
 
     @classmethod
-    def load(cls, object_id: str, *, parts_dir: Path | None = None) -> Node:
+    def load(
+        cls,
+        object_id: str,
+        *,
+        parts_dir: Path | None = None,
+        map_location: torch.device | str | None = "cpu",
+    ) -> Node:
         """Load a node through core persistence."""
 
         from baukasten_core.persistence.nodes import load_node
 
-        node = load_node(object_id, parts_dir=Path(".parts") if parts_dir is None else parts_dir)
+        node = load_node(
+            object_id,
+            parts_dir=Path(".parts") if parts_dir is None else parts_dir,
+            map_location=map_location,
+        )
         if not isinstance(node, cls):
             raise TypeError(
                 f"Loaded node is {type(node).__name__}, cannot return as {cls.__name__}"
@@ -245,6 +260,30 @@ class Node:
                     f"Node {self.name!r} received mismatched input schemas: {input_schemas}"
                 )
         return [self.configure_from_schema(first)]
+
+    def _capture_schema_state(self) -> dict[str, Any]:
+        """Return a detached snapshot of mutable graph-schema state."""
+
+        return {
+            "input_schema": copy.deepcopy(self.input_schema),
+            "input_schemas": copy.deepcopy(self.input_schemas),
+            "output_schema": copy.deepcopy(self.output_schema),
+            "output_schemas": copy.deepcopy(self.output_schemas),
+            "initialized_in_network": self.initialized_in_network,
+            "used_in_networks": set(self.used_in_networks),
+            "configured_schema": copy.deepcopy(self.configured_schema),
+        }
+
+    def _restore_schema_state(self, state: dict[str, Any]) -> None:
+        """Restore mutable graph-schema state from a captured snapshot."""
+
+        self.input_schema = copy.deepcopy(state["input_schema"])
+        self.input_schemas = copy.deepcopy(state["input_schemas"])
+        self.output_schema = copy.deepcopy(state["output_schema"])
+        self.output_schemas = copy.deepcopy(state["output_schemas"])
+        self.initialized_in_network = bool(state["initialized_in_network"])
+        self.used_in_networks = set(state["used_in_networks"])
+        self.configured_schema = copy.deepcopy(state["configured_schema"])
 
     def shared_node_attribute_names(self) -> list[str]:
         """Return node-reference attributes that remain shared during cloning.

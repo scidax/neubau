@@ -175,7 +175,7 @@ from baukasten_core import Network
 
 parts_dir = Path(".parts/my_model")
 object_id = network.save(parts_dir=parts_dir)
-loaded_network = Network.load(object_id, parts_dir=parts_dir)
+loaded_network = Network.load(object_id, parts_dir=parts_dir, map_location="cpu")
 ```
 
 For collections of networks, use 'checkpoints':
@@ -194,6 +194,8 @@ loaded_networks = load_checkpoint(checkpoint_id, parts_dir=parts_dir)
 Checkpoints preserve network slots and restore shared nodes through a common load cache.
 Persistence also tracks content-derived state IDs, current-state pointers, metadata,
 checkpoint phase, and bounded state history.
+All node, network, and checkpoint load APIs accept `map_location`; persisted tensor dtypes
+are preserved while tensors default to CPU placement.
 
 As a PyTorch-native architecture framework baukasten only persists networks & nodes, not training tooling such as optimizer state. These are typically handled by the training framework.
 

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import pytest
 import torch
 
 from baukasten_core import Network
@@ -40,6 +41,56 @@ def test_cnn_node_stack_image_classification_forward() -> None:
     for source, target in [("image", "conv"), ("conv", "relu"), ("relu", "pool"), ("pool", "flat"), ("flat", "head"), ("head", "output")]:
         network.link(source, target)
     assert network(image=torch.randn(2, 1, 8, 8))["output"].shape == (2, 4)
+
+
+@pytest.mark.parametrize(
+    ("schema", "input_shape", "expected_shape"),
+    [
+        ([6], (6,), (6,)),
+        ([6], (3, 6), (3, 6)),
+        ([2, 3, 4], (2, 3, 4), (24,)),
+        ([2, 3, 4], (5, 2, 3, 4), (5, 24)),
+    ],
+)
+def test_flatten_runtime_matches_batched_and_unbatched_schema(
+    schema: list[int],
+    input_shape: tuple[int, ...],
+    expected_shape: tuple[int, ...],
+) -> None:
+    node = FlattenNode(name="flat")
+    assert node.configure_from_schema(schema) == [int(torch.tensor(schema).prod())]
+
+    assert node(torch.randn(input_shape))[0].shape == expected_shape
+
+
+@pytest.mark.parametrize(
+    ("height", "width", "kernel", "stride", "padding", "dilation"),
+    [
+        (5, 5, 2, 2, 1, 1),
+        (7, 9, 3, 2, 1, 1),
+        (9, 11, 3, 3, 1, 2),
+    ],
+)
+def test_maxpool_ceil_schema_matches_pytorch_runtime(
+    height: int,
+    width: int,
+    kernel: int,
+    stride: int,
+    padding: int,
+    dilation: int,
+) -> None:
+    node = MaxPool2dNode(
+        name="pool",
+        kernel_size=kernel,
+        stride=stride,
+        padding=padding,
+        dilation=dilation,
+        ceil_mode=True,
+    )
+    inferred = node.configure_from_schema([2, height, width])
+    output = node(torch.randn(3, 2, height, width))[0]
+
+    assert inferred == list(output.shape[1:])
 
 
 def test_log_softmax_head_outputs_log_probabilities() -> None:

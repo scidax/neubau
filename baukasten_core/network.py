@@ -312,9 +312,21 @@ class Network(torch.nn.Module):
         if name in self.nodes:
             raise ValueError(f"Network '{self.name}': node name {name!r} already exists")
         locked = set(nodes)
+        if not locked:
+            raise ValueError(f"Network '{self.name}': cannot lock an empty node selection")
         missing = sorted(node_key for node_key in locked if node_key not in self.nodes)
         if missing:
             raise ValueError(f"Network '{self.name}': cannot lock missing nodes: {missing}")
+        boundary_nodes = sorted(
+            node_key
+            for node_key in locked
+            if isinstance(self.nodes[node_key], (InputNode, OutputNode))
+        )
+        if boundary_nodes:
+            raise ValueError(
+                f"Network '{self.name}': cannot lock input/output boundary nodes: "
+                f"{boundary_nodes}"
+            )
 
         self._update_graph_state(strict=True)
         all_connections = [conn for conns in self.connections.values() for conn in conns]
@@ -436,10 +448,10 @@ class Network(torch.nn.Module):
         self.reverse_connections = self._create_reverse_connections()
         self.execution_order = self._topological_order()
         self._validate_input_ports()
-        self._configure_schemas(strict=strict)
+        schemas_configured = self._configure_schemas(strict=strict)
         if refresh_modules:
             self._refresh_modules()
-        self._structure_dirty = False
+        self._structure_dirty = not schemas_configured
 
     def _topological_order(self) -> list[str]:
         all_nodes = set(self.nodes)
@@ -484,51 +496,75 @@ class Network(torch.nn.Module):
                     f"0..{len(indices) - 1}, got {sorted(indices)}"
                 )
 
-    def _configure_schemas(self, *, strict: bool = True) -> None:
+    def _configure_schemas(self, *, strict: bool = True) -> bool:
         if self.execution_order is None or self.reverse_connections is None:
-            return
-        output_schemas_by_node: dict[str, list[list[int]]] = {}
-        for node_key in self.execution_order:
-            node = self.nodes[node_key]
-            parents = self.reverse_connections.get(node_key, [])
-            if isinstance(node, InputNode):
-                if node.output_schemas is None:
-                    node.configure_from_schema(node.schema)
-                schemas = node.output_schemas or ([node.output_schema] if node.output_schema else [])
-                if not schemas:
-                    raise ValueError(f"Input node {node_key!r} has no output schema")
-                output_schemas_by_node[node_key] = [list(schema) for schema in schemas]
-                continue
-            if not parents:
-                continue
-            input_schemas: list[list[int] | None] = [None] * len(parents)
-            for connection in sorted(parents, key=lambda item: item.input_index):
-                parent_schemas = output_schemas_by_node[connection.source]
-                if connection.output_index >= len(parent_schemas):
-                    raise ValueError(
-                        f"Network '{self.name}': source {connection.source!r} does not have "
-                        f"output port {connection.output_index}"
+            return False
+
+        schema_states = {
+            id(visit.node): (visit.node, visit.node._capture_schema_state())
+            for visit in walk_child_nodes(self.nodes.values())
+        }
+
+        try:
+            output_schemas_by_node: dict[str, list[list[int]]] = {}
+            for node_key in self.execution_order:
+                node = self.nodes[node_key]
+                parents = self.reverse_connections.get(node_key, [])
+                if isinstance(node, InputNode):
+                    if node.output_schemas is None:
+                        node.configure_from_schema(node.schema)
+                    schemas = node.output_schemas or (
+                        [node.output_schema] if node.output_schema else []
                     )
-                input_schemas[connection.input_index] = parent_schemas[connection.output_index]
-            concrete_input_schemas = [list(schema) for schema in input_schemas if schema is not None]
-            try:
+                    if not schemas:
+                        raise ValueError(f"Input node {node_key!r} has no output schema")
+                    output_schemas_by_node[node_key] = [list(schema) for schema in schemas]
+                    continue
+                if not parents:
+                    continue
+                input_schemas: list[list[int] | None] = [None] * len(parents)
+                for connection in sorted(parents, key=lambda item: item.input_index):
+                    parent_schemas = output_schemas_by_node[connection.source]
+                    if connection.output_index >= len(parent_schemas):
+                        raise ValueError(
+                            f"Network '{self.name}': source {connection.source!r} does not have "
+                            f"output port {connection.output_index}"
+                        )
+                    input_schemas[connection.input_index] = parent_schemas[
+                        connection.output_index
+                    ]
+                concrete_input_schemas = [
+                    list(schema) for schema in input_schemas if schema is not None
+                ]
                 output_schemas = node.configure_from_schemas(concrete_input_schemas)
-            except ValueError:
-                if strict:
-                    raise
-                return
-            output_schemas_by_node[node_key] = [list(schema) for schema in output_schemas]
-            configured = (concrete_input_schemas, [list(schema) for schema in output_schemas])
-            previous = getattr(node, "configured_schema", None)
-            if getattr(node, "schema_reuse", "strict") == "strict":
-                if previous is None:
-                    node.configured_schema = configured
-                elif previous != configured:
-                    raise ValueError(
-                        f"Node {node.name!r} was reused with incompatible schemas: "
-                        f"previous={previous}, current={configured}"
-                    )
-            node.used_in_networks.add(self.name)
+                output_schemas_by_node[node_key] = [
+                    list(schema) for schema in output_schemas
+                ]
+                configured = (
+                    concrete_input_schemas,
+                    [list(schema) for schema in output_schemas],
+                )
+                previous = schema_states[id(node)][1]["configured_schema"]
+                if getattr(node, "schema_reuse", "strict") == "strict":
+                    if previous is None:
+                        node.configured_schema = configured
+                    elif previous != configured:
+                        raise ValueError(
+                            f"Node {node.name!r} was reused with incompatible schemas: "
+                            f"previous={previous}, current={configured}"
+                        )
+                node.used_in_networks.add(self.name)
+        except ValueError:
+            for schema_node, state in schema_states.values():
+                schema_node._restore_schema_state(state)
+            if strict:
+                raise
+            return False
+        except BaseException:
+            for schema_node, state in schema_states.values():
+                schema_node._restore_schema_state(state)
+            raise
+        return True
 
     def _required_input_names(self) -> set[str]:
         if self.execution_order is None:
@@ -631,11 +667,22 @@ class Network(torch.nn.Module):
         return self.object_id
 
     @classmethod
-    def load(cls, object_id: str, *, parts_dir: Path | None = None) -> "Network":
+    def load(
+        cls,
+        object_id: str,
+        *,
+        parts_dir: Path | None = None,
+        map_location: torch.device | str | None = "cpu",
+    ) -> "Network":
         """Load a saved network."""
 
         from baukasten_core.persistence.networks import load_network
-        return load_network(object_id, parts_dir=Path(".parts") if parts_dir is None else parts_dir)
+
+        return load_network(
+            object_id,
+            parts_dir=Path(".parts") if parts_dir is None else parts_dir,
+            map_location=map_location,
+        )
 
 
 __all__ = ["Connection", "Network"]

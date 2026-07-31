@@ -20,13 +20,14 @@ class DropoutNode(Node):
         super().__init__(name=name)
         self.type = "dropout_node"
         self.p = float(p)
-        self.model = torch.nn.Dropout(p=self.p, inplace=inplace)
+        self.inplace = bool(inplace)
+        self.model = torch.nn.Dropout(p=self.p, inplace=self.inplace)
         self.trainable = False
 
     def to_persisted_config(self) -> dict[str, Any]:
         """Return persisted dropout configuration."""
 
-        return {"p": float(self.p)}
+        return {"p": float(self.p), "inplace": self.inplace}
 
     @classmethod
     def from_persisted_config(cls, *, name: str, payload: dict[str, Any]) -> DropoutNode:
@@ -35,7 +36,11 @@ class DropoutNode(Node):
         p = payload.get("p")
         if p is None:
             raise ValueError(f"DropoutNode persisted payload missing 'p': {payload}")
-        return cls(name=name, p=float(p))
+        return cls(
+            name=name,
+            p=float(p),
+            inplace=bool(payload.get("inplace", False)),
+        )
 
     def __call__(self, x: Tensor) -> tuple[Tensor, ...]:
         """Apply dropout."""
@@ -58,13 +63,14 @@ class Dropout2dNode(Node):
         super().__init__(name=name)
         self.type = "dropout2d_node"
         self.p = float(p)
-        self.model = torch.nn.Dropout2d(p=self.p, inplace=inplace)
+        self.inplace = bool(inplace)
+        self.model = torch.nn.Dropout2d(p=self.p, inplace=self.inplace)
         self.trainable = False
 
     def to_persisted_config(self) -> dict[str, Any]:
         """Return persisted dropout configuration."""
 
-        return {"p": float(self.p)}
+        return {"p": float(self.p), "inplace": self.inplace}
 
     @classmethod
     def from_persisted_config(cls, *, name: str, payload: dict[str, Any]) -> Dropout2dNode:
@@ -73,7 +79,11 @@ class Dropout2dNode(Node):
         p = payload.get("p")
         if p is None:
             raise ValueError(f"Dropout2dNode persisted payload missing 'p': {payload}")
-        return cls(name=name, p=float(p))
+        return cls(
+            name=name,
+            p=float(p),
+            inplace=bool(payload.get("inplace", False)),
+        )
 
     def __call__(self, x: Tensor) -> tuple[Tensor, ...]:
         """Apply 2D dropout."""

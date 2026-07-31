@@ -171,8 +171,37 @@ class MoELayerNode(Node):
         self.type = "moe_layer"
         self.gating_node = gating_node
         self.expert_nodes = tuple(expert_nodes)
+        self._validate_moe_children(
+            d_model=self.gating_node.d_model,
+            num_experts=self.gating_node.num_experts,
+        )
         self.rebuild_model()
         self.trainable = True
+
+    def _validate_moe_children(self, *, d_model: int, num_experts: int) -> None:
+        """Validate router and expert topology against expected dimensions."""
+
+        if self.gating_node.d_model != int(d_model):
+            raise ValueError(
+                f"gating_node d_model {self.gating_node.d_model} does not match "
+                f"{int(d_model)}"
+            )
+        if self.gating_node.num_experts != int(num_experts):
+            raise ValueError(
+                f"gating_node num_experts {self.gating_node.num_experts} does not match "
+                f"{int(num_experts)}"
+            )
+        if len(self.expert_nodes) != int(num_experts):
+            raise ValueError(
+                f"expected {int(num_experts)} expert nodes, got {len(self.expert_nodes)}"
+            )
+        for expert_index, expert in enumerate(self.expert_nodes):
+            expert_d_model = getattr(expert, "d_model", None)
+            if expert_d_model != int(d_model):
+                raise ValueError(
+                    f"expert {expert_index} d_model {expert_d_model!r} does not match "
+                    f"{int(d_model)}"
+                )
 
     def rebuild_model(self) -> None:
         """Rebuild the aggregate `ModuleDict` from live child modules."""
@@ -252,10 +281,15 @@ class SparseTop2MoELayerNode(MoELayerNode):
     ) -> None:
         """Create a top-2 MoE layer."""
 
-        super().__init__(name=name, gating_node=gating_node, expert_nodes=expert_nodes)
-        self.type = "sparse_top2_moe_layer"
         self.d_model = int(d_model)
         self.num_experts = int(num_experts)
+        if self.num_experts < 2:
+            raise ValueError(f"num_experts must be >= 2, got {self.num_experts}")
+        super().__init__(name=name, gating_node=gating_node, expert_nodes=expert_nodes)
+        self._validate_moe_children(
+            d_model=self.d_model, num_experts=self.num_experts
+        )
+        self.type = "sparse_top2_moe_layer"
         self.capacity_factor = float(capacity_factor)
         self.input_jitter_eps = input_jitter_eps
 

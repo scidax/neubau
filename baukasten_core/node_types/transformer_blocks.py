@@ -4,7 +4,12 @@ from typing import Any, Literal
 import torch
 from torch import Tensor
 
-from baukasten_core.node_types.base_node import Node, Schema, Schemas
+from baukasten_core.node_types.base_node import (
+    Node,
+    Schema,
+    Schemas,
+    validate_causal_mask,
+)
 from baukasten_core.utils import ensure_int_list, get_activation_module, validate_activation_name
 
 
@@ -260,36 +265,40 @@ class CausalEncoderLayer(EncoderLayer):
         self.type = "causal_encoder_layer"
 
     def configure_from_schemas(self, input_schemas: Schemas) -> Schemas:
-        """Configure from hidden states and optional padding and causal masks."""
+        """Configure from hidden states, padding mask, and causal mask."""
 
-        if len(input_schemas) not in {1, 2, 3}:
+        if len(input_schemas) != 3:
             raise ValueError(
-                f"CausalEncoderLayer {self.name!r} expected 1 to 3 input schemas, "
+                f"CausalEncoderLayer {self.name!r} expected 3 input schemas, "
                 f"got {len(input_schemas)}"
             )
-        if len(input_schemas) == 3:
-            hidden_schema = ensure_int_list(input_schemas[0])
-            seq_len = hidden_schema[0] if len(hidden_schema) == 2 else None
-            causal_schema = ensure_int_list(input_schemas[2])
-            if len(causal_schema) != 2 or (
-                -1 not in causal_schema
-                and seq_len is not None
-                and causal_schema != [seq_len, seq_len]
-            ):
-                raise ValueError(
-                    f"CausalEncoderLayer {self.name!r} expected causal_mask schema "
-                    f"[{seq_len}, {seq_len}], got {causal_schema}"
-                )
-        return super().configure_from_schemas(input_schemas[:2])
+        schemas = [ensure_int_list(schema) for schema in input_schemas]
+        hidden_schema = schemas[0]
+        seq_len = hidden_schema[0] if len(hidden_schema) == 2 else None
+        causal_schema = schemas[2]
+        if len(causal_schema) != 2 or (
+            -1 not in causal_schema
+            and seq_len is not None
+            and causal_schema != [seq_len, seq_len]
+        ):
+            raise ValueError(
+                f"CausalEncoderLayer {self.name!r} expected causal_mask schema "
+                f"[{seq_len}, {seq_len}], got {causal_schema}"
+            )
+        output_schemas = super().configure_from_schemas(schemas[:2])
+        self.input_schema = None
+        self.input_schemas = schemas
+        return output_schemas
 
-    def __call__(
+    def __call__(  # type: ignore[override]
         self,
         x: Tensor,
-        pad_mask: Tensor | None = None,
-        causal_mask: Tensor | None = None,
+        pad_mask: Tensor,
+        causal_mask: Tensor,
     ) -> tuple[Tensor, ...]:
         """Apply causal self-attention and FFN."""
 
+        validate_causal_mask(causal_mask, tgt_len=int(x.shape[1]))
         attn_out, _ = self.self_attn(
             x,
             x,

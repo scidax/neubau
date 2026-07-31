@@ -163,3 +163,60 @@ def test_add_nodes_duplicate_name_rejection_is_atomic() -> None:
     assert network.nodes == original_nodes
     assert network._node_modules is original_modules
     assert network._structure_dirty is original_dirty
+
+
+def test_rejected_shared_schema_reuse_restores_original_node_state() -> None:
+    shared = ReLUNode(name="shared")
+    first = Network(
+        name="first",
+        nodes={
+            "x": InputNode(name="first_x", schema=[4]),
+            "shared": shared,
+            "out": OutputNode(name="first_out"),
+        },
+    )
+    first.link("x", "shared")
+    first.link("shared", "out")
+    original_state = shared._capture_schema_state()
+    original_state_id = shared.state_id
+
+    second = Network(
+        name="second",
+        nodes={
+            "x": InputNode(name="second_x", schema=[3]),
+            "shared": shared,
+            "out": OutputNode(name="second_out"),
+        },
+    )
+    second.link("x", "shared")
+    second.link("shared", "out")
+
+    with pytest.raises(ValueError, match="reused with incompatible schemas"):
+        second(second_x=torch.randn(2, 3))
+
+    assert shared._capture_schema_state() == original_state
+    assert shared.state_id == original_state_id
+    assert first(first_x=torch.randn(2, 4))["first_out"].shape == (2, 4)
+
+
+@pytest.mark.parametrize("selection", [[], ["x"], ["out"], ["x", "fc"]])
+def test_lock_rejects_empty_and_boundary_selections_atomically(
+    selection: list[str],
+) -> None:
+    network = _linear_network()
+    original_nodes = dict(network.nodes)
+    original_connections = {
+        source: list(connections)
+        for source, connections in network.connections.items()
+    }
+    original_modules = network._node_modules
+    original_order = list(network.execution_order or [])
+
+    with pytest.raises(ValueError, match="cannot lock"):
+        network.lock("block", selection)
+
+    assert network.nodes == original_nodes
+    assert network.connections == original_connections
+    assert network._node_modules is original_modules
+    assert network.execution_order == original_order
+    assert network(x=torch.randn(2, 4))["out"].shape == (2, 2)
