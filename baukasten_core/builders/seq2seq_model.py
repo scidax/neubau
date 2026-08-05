@@ -61,10 +61,10 @@ def _task_node_name(*, base_name: str, task_name: str | None) -> str:
     return f"{base_name}_{task_name}"
 
 
-def _sorted_layer_names(body_nodes: dict[str, Node], *, prefix: str) -> tuple[str, ...]:
-    """Return body node names matching a layer prefix in sorted order."""
+def _ordered_layer_names(body_nodes: dict[str, Node], *, prefix: str) -> tuple[str, ...]:
+    """Return matching body node names in mapping insertion order."""
 
-    return tuple(sorted(name for name in body_nodes if name.startswith(prefix)))
+    return tuple(node.name for node in body_nodes.values() if node.name.startswith(prefix))
 
 
 def _resolve_seq2seq_node_names(
@@ -89,8 +89,8 @@ def _resolve_seq2seq_node_names(
         tgt_emb=_task_node_name(base_name="tgt_emb", task_name=task_name),
         src_pos="src_pos",
         tgt_pos="tgt_pos",
-        encoder_layers=_sorted_layer_names(resolved_body_nodes, prefix="enc_"),
-        decoder_layers=_sorted_layer_names(resolved_body_nodes, prefix="dec_"),
+        encoder_layers=_ordered_layer_names(resolved_body_nodes, prefix="enc_"),
+        decoder_layers=_ordered_layer_names(resolved_body_nodes, prefix="dec_"),
         proj=_task_node_name(base_name="proj", task_name=task_name),
         logits=_task_node_name(base_name="logits", task_name=task_name),
     )

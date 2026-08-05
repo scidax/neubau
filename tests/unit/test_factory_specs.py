@@ -1,0 +1,57 @@
+from __future__ import annotations
+
+from collections.abc import Callable
+
+import pytest
+
+from baukasten_core.builders import build_vision_input_group, build_vision_input_nodes
+from baukasten_core.factories import ModelFactorySpec, MoeFactorySpec, PopulationFactorySpec
+
+
+@pytest.mark.parametrize(
+    ("build_spec", "message"),
+    [
+        (lambda: ModelFactorySpec(patch_size=0), "patch_size"),
+        (lambda: ModelFactorySpec(image_size=(8, 10), patch_size=4), "divisible"),
+        (lambda: ModelFactorySpec(d_model=10, num_heads=3), "divisible by num_heads"),
+        (lambda: ModelFactorySpec(num_encoder_layers=0), "num_encoder_layers"),
+        (lambda: ModelFactorySpec(mtp_head_offsets=()), "mtp_head_offsets"),
+        (lambda: ModelFactorySpec(mtp_adapter_type="mlp"), "mtp_adapter_type"),
+        (lambda: MoeFactorySpec(num_experts=1), "num_experts"),
+        (lambda: MoeFactorySpec(attention_dropout_p=1.1), "attention_dropout_p"),
+        (lambda: MoeFactorySpec(input_layers={"text": 0}), "input_layers"),
+        (lambda: MoeFactorySpec(router_dtype="bf16"), "router_dtype"),
+        (lambda: PopulationFactorySpec(top_k=0), "top_k"),
+        (lambda: PopulationFactorySpec(num_experts=2, top_k=3), "num_experts"),
+        (lambda: PopulationFactorySpec(activation="silu"), "activation"),
+    ],
+)
+def test_factory_specs_reject_invalid_values(
+    build_spec: Callable[[], object], message: str
+) -> None:
+    with pytest.raises(ValueError, match=message):
+        build_spec()
+
+
+@pytest.mark.parametrize("builder", [build_vision_input_nodes, build_vision_input_group])
+def test_vision_input_builders_reject_zero_patch_size(builder: Callable[..., object]) -> None:
+    with pytest.raises(ValueError, match="patch_size must be > 0"):
+        builder(
+            in_channels=3,
+            image_size=(8, 8),
+            patch_size=0,
+            d_model=8,
+        )
+
+
+@pytest.mark.parametrize("builder", [build_vision_input_nodes, build_vision_input_group])
+def test_vision_input_builders_reject_non_divisible_images(
+    builder: Callable[..., object],
+) -> None:
+    with pytest.raises(ValueError, match="divisible by patch_size"):
+        builder(
+            in_channels=3,
+            image_size=(8, 10),
+            patch_size=4,
+            d_model=8,
+        )

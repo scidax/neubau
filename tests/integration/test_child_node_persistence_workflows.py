@@ -87,11 +87,17 @@ def _population_network() -> Network:
 def _composite_network() -> Network:
     inner = Network(
         name="inner",
-        nodes={"i": InputNode(name="i", schema=[3]), "o": OutputNode(name="o")},
+        nodes={
+            "input_key": InputNode(name="internal_input", schema=[3]),
+            "output_key": OutputNode(name="internal_output"),
+        },
     )
-    inner.link("i", "o")
+    inner.link("input_key", "output_key")
     composite = CompositeNode(
-        name="composite", network=inner, input_node_names=["i"], output_node_names=["o"]
+        name="composite",
+        network=inner,
+        input_node_names=["input_key"],
+        output_node_names=["output_key"],
     )
     network = Network(
         name="outer",

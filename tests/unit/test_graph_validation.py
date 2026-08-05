@@ -4,7 +4,7 @@ import pytest
 import torch
 
 from baukasten_core import Network
-from baukasten_core.node_types import FullyConnectedNode, InputNode, OutputNode, ReLUNode
+from baukasten_core.node_types import FullyConnectedNode, InputNode, Node, OutputNode, ReLUNode
 
 
 def _linear_network(name: str = "g") -> Network:
@@ -28,8 +28,18 @@ def test_cycle_detection_raises() -> None:
     network = Network(name="cycle", nodes=nodes)
     network.link("x", "a")
     network.link("a", "b")
+    original_connections = network.connections
+    original_reverse_connections = network.reverse_connections
+    original_execution_order = network.execution_order
+    original_modules = network._node_modules
+    original_dirty = network._structure_dirty
     with pytest.raises(ValueError):
         network.link("b", "a")
+    assert network.connections is original_connections
+    assert network.reverse_connections is original_reverse_connections
+    assert network.execution_order is original_execution_order
+    assert network._node_modules is original_modules
+    assert network._structure_dirty is original_dirty
 
 
 def test_duplicate_connection_raises() -> None:
@@ -46,9 +56,98 @@ def test_non_contiguous_input_index_raises() -> None:
     }
     network = Network(name="ports", nodes=nodes)
     network.link("x", "sink", input_index=0)
+    original_connections = network.connections
+    original_reverse_connections = network.reverse_connections
+    original_execution_order = network.execution_order
+    original_modules = network._node_modules
+    original_dirty = network._structure_dirty
     with pytest.raises(ValueError):
         # input_index 2 leaves a gap (missing index 1).
         network.link("fc", "sink", input_index=2)
+    assert network.connections is original_connections
+    assert network.reverse_connections is original_reverse_connections
+    assert network.execution_order is original_execution_order
+    assert network._node_modules is original_modules
+    assert network._structure_dirty is original_dirty
+
+
+def test_invalid_source_output_port_rejection_is_atomic() -> None:
+    network = _linear_network()
+    original_connections = network.connections
+    original_reverse_connections = network.reverse_connections
+    original_execution_order = network.execution_order
+    original_modules = network._node_modules
+    original_dirty = network._structure_dirty
+
+    with pytest.raises(ValueError, match="does not have output port 1"):
+        network.link("fc", "out", output_index=1)
+
+    assert network.connections is original_connections
+    assert network.reverse_connections is original_reverse_connections
+    assert network.execution_order is original_execution_order
+    assert network._node_modules is original_modules
+    assert network._structure_dirty is original_dirty
+    assert network(x=torch.randn(2, 4))["out"].shape == (2, 2)
+
+
+def test_unlink_input_gap_rejection_is_atomic() -> None:
+    merge = Node(name="merge", func=lambda left, _right: left)
+    merge.schema_reuse = "tolerant"
+    nodes = {
+        "left": InputNode(name="left", schema=[4]),
+        "right": InputNode(name="right", schema=[4]),
+        "merge": merge,
+        "out": OutputNode(name="out"),
+    }
+    network = Network(name="unlink_ports", nodes=nodes)
+    network.link("left", "merge", input_index=0)
+    network.link("right", "merge", input_index=1)
+    network.link("merge", "out")
+    original_connections = network.connections
+    original_reverse_connections = network.reverse_connections
+    original_execution_order = network.execution_order
+    original_modules = network._node_modules
+    original_dirty = network._structure_dirty
+
+    with pytest.raises(ValueError, match="must be contiguous"):
+        network.unlink("left", "merge", input_index=0)
+
+    assert network.connections is original_connections
+    assert network.reverse_connections is original_reverse_connections
+    assert network.execution_order is original_execution_order
+    assert network._node_modules is original_modules
+    assert network._structure_dirty is original_dirty
+    output = network(left=torch.randn(2, 4), right=torch.randn(2, 4))["out"]
+    assert output.shape == (2, 4)
+
+
+def test_schema_update_rejection_is_atomic(monkeypatch: pytest.MonkeyPatch) -> None:
+    network = _linear_network()
+    network.add_node("extra_out", OutputNode(name="extra_out"))
+    original_connections = network.connections
+    original_reverse_connections = network.reverse_connections
+    original_execution_order = network.execution_order
+    original_modules = network._node_modules
+    original_dirty = network._structure_dirty
+    original_schema_state = network.nodes["fc"]._capture_schema_state()
+
+    def reject_schema_update(*, strict: bool = True) -> bool:
+        _ = strict
+        network.nodes["fc"].output_schema = [99]
+        raise ValueError("schema validation failed")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(network, "_configure_schemas", reject_schema_update)
+        with pytest.raises(ValueError, match="schema validation failed"):
+            network.link("fc", "extra_out")
+
+    assert network.connections is original_connections
+    assert network.reverse_connections is original_reverse_connections
+    assert network.execution_order is original_execution_order
+    assert network._node_modules is original_modules
+    assert network._structure_dirty is original_dirty
+    assert network.nodes["fc"]._capture_schema_state() == original_schema_state
+    assert network(x=torch.randn(2, 4))["out"].shape == (2, 2)
 
 
 def test_link_to_missing_node_raises() -> None:

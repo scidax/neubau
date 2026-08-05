@@ -264,6 +264,14 @@ class Network(torch.nn.Module):
             )
         if int(output_index) < 0 or int(input_index) < 0:
             raise ValueError("output_index and input_index must be >= 0")
+        source_output_schemas = self.nodes[source].output_schemas
+        if source_output_schemas is not None and int(output_index) >= len(
+            source_output_schemas
+        ):
+            raise ValueError(
+                f"Network '{self.name}': source {source!r} does not have output port "
+                f"{int(output_index)}; available ports: 0..{len(source_output_schemas) - 1}"
+            )
 
         connection = Connection(
             source=str(source),
@@ -273,9 +281,12 @@ class Network(torch.nn.Module):
         )
         if connection in self.connections.get(str(source), []):
             raise ValueError(f"Network '{self.name}': duplicate connection {connection}")
-        self.connections.setdefault(str(source), []).append(connection)
-        self._structure_dirty = True
-        self._update_graph_state(strict=False)
+        updated_connections = {
+            source_key: list(connections)
+            for source_key, connections in self.connections.items()
+        }
+        updated_connections.setdefault(str(source), []).append(connection)
+        self._replace_connections(updated_connections)
 
     def unlink(
         self,
@@ -291,13 +302,45 @@ class Network(torch.nn.Module):
         current = self.connections.get(str(source), [])
         if connection not in current:
             raise ValueError(f"Network '{self.name}': connection does not exist: {connection}")
+        updated_connections = {
+            source_key: list(connections)
+            for source_key, connections in self.connections.items()
+        }
         updated = [item for item in current if item != connection]
         if updated:
-            self.connections[str(source)] = updated
+            updated_connections[str(source)] = updated
         else:
-            self.connections.pop(str(source))
+            updated_connections.pop(str(source))
+        self._replace_connections(updated_connections)
+
+    def _replace_connections(
+        self, connections: dict[str, list[Connection]]
+    ) -> None:
+        """Apply candidate connections atomically and refresh graph state."""
+
+        previous_connections = self.connections
+        previous_reverse_connections = self.reverse_connections
+        previous_execution_order = self.execution_order
+        previous_structure_dirty = self._structure_dirty
+        previous_node_modules = self._node_modules
+        schema_states = {
+            id(visit.node): (visit.node, visit.node._capture_schema_state())
+            for visit in walk_child_nodes(self.nodes.values())
+        }
+
+        self.connections = connections
         self._structure_dirty = True
-        self._update_graph_state(strict=False)
+        try:
+            self._update_graph_state(strict=False)
+        except BaseException:
+            self.connections = previous_connections
+            self.reverse_connections = previous_reverse_connections
+            self.execution_order = previous_execution_order
+            self._structure_dirty = previous_structure_dirty
+            self._node_modules = previous_node_modules
+            for schema_node, state in schema_states.values():
+                schema_node._restore_schema_state(state)
+            raise
 
     def lock(self, name: str, nodes: list[str]) -> "CompositeNode":
         """Collapse a subgraph into a single `CompositeNode`, in place.
