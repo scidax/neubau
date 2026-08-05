@@ -658,6 +658,13 @@ class Network(torch.nn.Module):
                         )
                     )
 
+        # Count remaining consumers per source so activations can be freed
+        # once all downstream nodes have read them, bounding peak memory.
+        remaining_consumers: defaultdict[str, int] = defaultdict(int)
+        for parents in self.reverse_connections.values():
+            for connection in parents:
+                remaining_consumers[connection.source] += 1
+
         data_buffer: dict[str, tuple[Any, ...]] = {}
         outputs: dict[str, Any] = {}
         for node_key in self.execution_order:
@@ -681,6 +688,11 @@ class Network(torch.nn.Module):
                 args[connection.input_index] = parent_outputs[connection.output_index]
             if any(arg is None for arg in args):
                 raise ValueError(f"Network '{self.name}': unassigned inputs for {node_key!r}")
+            # Release consumed activations no longer needed by later nodes.
+            for connection in parents:
+                remaining_consumers[connection.source] -= 1
+                if remaining_consumers[connection.source] == 0:
+                    del data_buffer[connection.source]
             value = node(*args)
             value_tuple = value if isinstance(value, tuple) else (value,)
             data_buffer[node_key] = value_tuple
