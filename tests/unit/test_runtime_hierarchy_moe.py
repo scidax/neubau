@@ -1,13 +1,18 @@
 from __future__ import annotations
 
+import pytest
 import torch
 
 from baukasten_core import Network
 from baukasten_core.node_types import (
     CompositeNode,
+    FFNExpertNode,
     FullyConnectedNode,
     InputNode,
+    MoELayerNode,
     OutputNode,
+    SoftmaxGatingNode,
+    SparseTop2MoELayerNode,
 )
 from baukasten_core.utils import resolve_router_dtype
 
@@ -76,3 +81,59 @@ def test_composite_reaches_disconnected_parameters_and_training_mode() -> None:
     assert composite.model.training
     assert inner.training
     assert disconnected.model.training
+
+
+def test_moe_rejects_router_expert_count_mismatch() -> None:
+    gate = SoftmaxGatingNode(name="gate", d_model=8, num_experts=2)
+    expert = FFNExpertNode(name="expert", d_model=8, d_ff=16)
+
+    with pytest.raises(ValueError, match="expected 2 expert nodes, got 1"):
+        MoELayerNode(name="moe", gating_node=gate, expert_nodes=[expert])
+
+
+def test_sparse_moe_rejects_declared_router_dimension_mismatch() -> None:
+    gate = SoftmaxGatingNode(name="gate", d_model=4, num_experts=2)
+    experts = [
+        FFNExpertNode(name=f"expert_{index}", d_model=4, d_ff=16)
+        for index in range(2)
+    ]
+
+    with pytest.raises(ValueError, match="gating_node d_model 4 does not match 8"):
+        SparseTop2MoELayerNode(
+            name="moe",
+            d_model=8,
+            num_experts=2,
+            gating_node=gate,
+            expert_nodes=experts,
+        )
+
+
+def test_sparse_moe_rejects_expert_dimension_mismatch() -> None:
+    gate = SoftmaxGatingNode(name="gate", d_model=8, num_experts=2)
+    experts = [
+        FFNExpertNode(name="expert_0", d_model=8, d_ff=16),
+        FFNExpertNode(name="expert_1", d_model=4, d_ff=16),
+    ]
+
+    with pytest.raises(ValueError, match="expert 1 d_model 4 does not match 8"):
+        SparseTop2MoELayerNode(
+            name="moe",
+            d_model=8,
+            num_experts=2,
+            gating_node=gate,
+            expert_nodes=experts,
+        )
+
+
+def test_sparse_top2_moe_requires_two_experts() -> None:
+    gate = SoftmaxGatingNode(name="gate", d_model=8, num_experts=1)
+    expert = FFNExpertNode(name="expert", d_model=8, d_ff=16)
+
+    with pytest.raises(ValueError, match="num_experts must be >= 2"):
+        SparseTop2MoELayerNode(
+            name="moe",
+            d_model=8,
+            num_experts=1,
+            gating_node=gate,
+            expert_nodes=[expert],
+        )

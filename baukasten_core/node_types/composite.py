@@ -62,6 +62,7 @@ class CompositeNode(Node):
         parts_dir: Any,
         node_cache: dict[str, Any] | None = None,
         child_nodes: list[Node] | None = None,
+        map_location: torch.device | str | None = "cpu",
     ) -> CompositeNode:
         """Rebuild a composite node by loading its referenced internal network."""
 
@@ -80,6 +81,7 @@ class CompositeNode(Node):
             internal_object_id,
             parts_dir=parts_dir,
             state_id=internal_state_id,
+            map_location=map_location,
             node_cache=node_cache,
             # Parent node load already owns the persistence transaction.
             _within_transaction=True,
@@ -121,23 +123,33 @@ class CompositeNode(Node):
                 f"CompositeNode {self.name!r} expected {len(self.input_node_names)} inputs, "
                 f"got {len(input_schemas)}"
             )
-        for schema, node_name in zip(input_schemas, self.input_node_names, strict=True):
-            node = self.network.nodes[node_name]
+        for schema, node_key in zip(input_schemas, self.input_node_names, strict=True):
+            node = self.network.nodes.get(node_key)
+            if node is None:
+                raise ValueError(
+                    f"CompositeNode {self.name!r} internal input key {node_key!r} "
+                    f"is not available; available keys: {sorted(self.network.nodes)}"
+                )
             if getattr(node, "type", None) != "input_node":
-                raise ValueError(f"Internal node {node_name!r} is not an input node")
+                raise ValueError(f"Internal node {node_key!r} is not an input node")
             expected_schema = list(getattr(node, "schema", []))
             if expected_schema != list(schema):
                 raise ValueError(
-                    f"CompositeNode {self.name!r} schema mismatch for {node_name!r}: "
+                    f"CompositeNode {self.name!r} schema mismatch for {node_key!r}: "
                     f"expected {expected_schema}, got {list(schema)}"
                 )
         output_schemas: Schemas = []
-        for node_name in self.output_node_names:
-            node = self.network.nodes[node_name]
+        for node_key in self.output_node_names:
+            node = self.network.nodes.get(node_key)
+            if node is None:
+                raise ValueError(
+                    f"CompositeNode {self.name!r} internal output key {node_key!r} "
+                    f"is not available; available keys: {sorted(self.network.nodes)}"
+                )
             if getattr(node, "type", None) != "output_node":
-                raise ValueError(f"Internal node {node_name!r} is not an output node")
+                raise ValueError(f"Internal node {node_key!r} is not an output node")
             if node.input_schema is None:
-                raise ValueError(f"Internal output {node_name!r} is not configured")
+                raise ValueError(f"Internal output {node_key!r} is not configured")
             output_schemas.append(list(node.input_schema))
         self.input_schemas = [list(schema) for schema in input_schemas]
         self.output_schemas = [list(schema) for schema in output_schemas]
@@ -150,11 +162,14 @@ class CompositeNode(Node):
         """Execute the internal network with positional inputs mapped by name."""
 
         kwargs = {
-            input_name: value
-            for input_name, value in zip(self.input_node_names, inputs, strict=True)
+            self.network.nodes[input_key].name: value
+            for input_key, value in zip(self.input_node_names, inputs, strict=True)
         }
         outputs = self.network(**kwargs)
-        return tuple(outputs[output_name] for output_name in self.output_node_names)
+        return tuple(
+            outputs[self.network.nodes[output_key].name]
+            for output_key in self.output_node_names
+        )
 
 
 __all__ = ["CompositeNode"]

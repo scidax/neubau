@@ -6,12 +6,17 @@ import importlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import tempfile
 import time
 from typing import Any, BinaryIO, Iterator
 
 import torch
+
+
+_OBJECT_ID_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*\Z")
+_STATE_ID_PATTERN = re.compile(r"[0-9a-f]{64}\Z")
 
 
 class PersistenceBackend:
@@ -60,7 +65,13 @@ class PersistenceBackend:
     def read_manifest(self, *, path: Path) -> dict[str, Any]:
         """Read one JSON manifest."""
 
-        return json.loads(path.read_text(encoding="utf-8"))
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(payload, dict):
+            raise ValueError(
+                f"Manifest at {path} must contain a JSON object, "
+                f"got {type(payload).__name__}"
+            )
+        return payload
 
     def write_state_dict(self, *, path: Path, state_dict: dict[str, Any]) -> None:
         """Write and flush a tensor state dict."""
@@ -100,10 +111,30 @@ class PersistenceBackend:
                 except OSError:
                     pass
 
-    def read_state_dict(self, *, path: Path) -> dict[str, Any]:
+    def read_state_dict(
+        self,
+        *,
+        path: Path,
+        map_location: torch.device | str | None = "cpu",
+    ) -> dict[str, torch.Tensor]:
         """Read a tensor state dict."""
 
-        return torch.load(path, map_location="cpu", weights_only=False)
+        payload = torch.load(path, map_location=map_location, weights_only=True)
+        if not isinstance(payload, dict):
+            raise ValueError(
+                f"State dict at {path} must be a dict, got {type(payload).__name__}"
+            )
+        for key, value in payload.items():
+            if not isinstance(key, str):
+                raise ValueError(
+                    f"State dict at {path} has non-string key: {key!r}"
+                )
+            if not isinstance(value, torch.Tensor):
+                raise ValueError(
+                    f"State dict entry {key!r} at {path} must be a Tensor, "
+                    f"got {type(value).__name__}"
+                )
+        return payload
 
 
 DEFAULT_BACKEND = PersistenceBackend()
@@ -145,7 +176,7 @@ def persistence_transaction(
 
     if not read_only:
         parts_dir.mkdir(parents=True, exist_ok=True)
-    lock_path = parts_dir / ".persistence.lock"
+    lock_path = resolve_contained_path(parts_dir, ".persistence.lock")
     lock_file: BinaryIO
     if read_only:
         try:
@@ -186,22 +217,61 @@ def content_state_id(payload: Any) -> str:
     return hashlib.sha256(canonical_json_bytes(payload)).hexdigest()
 
 
+def validate_object_id(object_id: str) -> str:
+    """Validate an object ID as one safe portable path component."""
+
+    if not isinstance(object_id, str) or _OBJECT_ID_PATTERN.fullmatch(object_id) is None:
+        raise ValueError(
+            "object_id must match [A-Za-z0-9][A-Za-z0-9._-]*, "
+            f"got {object_id!r}"
+        )
+    return object_id
+
+
+def validate_state_id(state_id: str) -> str:
+    """Validate a canonical lowercase SHA-256 state ID."""
+
+    if not isinstance(state_id, str) or _STATE_ID_PATTERN.fullmatch(state_id) is None:
+        raise ValueError(
+            f"state_id must be 64 lowercase hexadecimal characters, got {state_id!r}"
+        )
+    return state_id
+
+
+def resolve_contained_path(root: Path, *components: str) -> Path:
+    """Resolve a path and require it to remain below its resolved root."""
+
+    resolved_root = root.resolve(strict=False)
+    resolved_path = resolved_root.joinpath(*components).resolve(strict=False)
+    if resolved_path == resolved_root or not resolved_path.is_relative_to(resolved_root):
+        raise ValueError(
+            f"Resolved persistence path {resolved_path} escapes root {resolved_root}"
+        )
+    return resolved_path
+
+
 def store_dir(parts_dir: Path, store_name: str) -> Path:
     """Return a named persistence store directory."""
 
-    return parts_dir / f".{store_name}"
+    if _OBJECT_ID_PATTERN.fullmatch(store_name) is None:
+        raise ValueError(f"Invalid persistence store name: {store_name!r}")
+    return resolve_contained_path(parts_dir, f".{store_name}")
 
 
 def object_dir(store_path: Path, object_id: str) -> Path:
     """Return an object directory within a persistence store."""
 
-    return store_path / object_id
+    return resolve_contained_path(store_path, validate_object_id(object_id))
 
 
 def state_dir(object_path: Path, state_id: str) -> Path:
     """Return a content-addressed state directory for an object."""
 
-    return object_path / "states" / state_id
+    return resolve_contained_path(
+        object_path,
+        "states",
+        validate_state_id(state_id),
+    )
 
 
 def validate_keep_n_previous_states(keep_n_previous_states: int) -> int:
@@ -224,9 +294,11 @@ def write_current_pointer(
 ) -> None:
     """Write an object's current-state pointer."""
 
+    validate_object_id(object_id)
+    validate_state_id(state_id)
     retention = validate_keep_n_previous_states(keep_n_previous_states)
     DEFAULT_BACKEND.write_atomic_manifest(
-        path=object_path / "current.json",
+        path=resolve_contained_path(object_path, "current.json"),
         payload={
             "object_id": object_id,
             "state_id": state_id,
@@ -240,12 +312,16 @@ def read_current_pointer(
 ) -> tuple[str, int | None]:
     """Read current state and optional object-local retention policy."""
 
-    payload = DEFAULT_BACKEND.read_manifest(path=object_path / "current.json")
+    validate_object_id(object_id)
+    payload = DEFAULT_BACKEND.read_manifest(
+        path=resolve_contained_path(object_path, "current.json")
+    )
     if payload.get("object_id") != object_id:
         raise ValueError(f"Current pointer object_id mismatch for {object_id!r}")
     state_id = payload.get("state_id")
     if not isinstance(state_id, str):
         raise ValueError(f"Current pointer for {object_id!r} is missing state_id")
+    validate_state_id(state_id)
     raw_retention = payload.get("keep_n_previous_states")
     if raw_retention is None:
         return state_id, None
@@ -268,7 +344,7 @@ def _state_sort_key(state_path: Path, *, manifest_name: str) -> tuple[str, str]:
     """Return a newest-last sort key for a persisted state directory."""
 
     written_at = ""
-    manifest_path = state_path / manifest_name
+    manifest_path = resolve_contained_path(state_path, manifest_name)
     if manifest_path.exists():
         manifest = DEFAULT_BACKEND.read_manifest(path=manifest_path)
         raw_written_at = manifest.get("written_at")
@@ -287,27 +363,25 @@ def retained_state_ids(object_path: Path, *, manifest_name: str) -> set[str]:
     states_path = object_path / "states"
     if not states_path.exists():
         return set()
-    state_paths = [
-        path
-        for path in states_path.iterdir()
-        if path.is_dir() and not path.name.startswith(".")
-    ]
+    validate_object_id(object_path.name)
+    state_paths: list[Path] = []
+    for path in states_path.iterdir():
+        if path.is_dir() and not path.name.startswith("."):
+            validate_state_id(path.name)
+            state_paths.append(path)
     all_state_ids = {path.name for path in state_paths}
-    current_path = object_path / "current.json"
+    current_path = resolve_contained_path(object_path, "current.json")
     if not current_path.exists():
         return all_state_ids
-    try:
-        current_state_id, keep_n_previous_states = read_current_pointer(
-            object_path, object_id=object_path.name
-        )
-        if keep_n_previous_states is None:
-            return all_state_ids
-        ordered = sorted(
-            state_paths,
-            key=lambda path: _state_sort_key(path, manifest_name=manifest_name),
-        )
-    except (json.JSONDecodeError, OSError, ValueError):
+    current_state_id, keep_n_previous_states = read_current_pointer(
+        object_path, object_id=object_path.name
+    )
+    if keep_n_previous_states is None:
         return all_state_ids
+    ordered = sorted(
+        state_paths,
+        key=lambda path: _state_sort_key(path, manifest_name=manifest_name),
+    )
 
     retained = {
         path.name for path in ordered[-(keep_n_previous_states + 1) :]
@@ -345,7 +419,7 @@ def prune_object_state_history(
             continue
 
         current_state_id: str | None = None
-        current_path = object_path / "current.json"
+        current_path = resolve_contained_path(object_path, "current.json")
         if current_path.exists():
             current_payload = DEFAULT_BACKEND.read_manifest(path=current_path)
             raw_current = current_payload.get("state_id")

@@ -107,8 +107,19 @@ def test_transformer_layers_enforce_runtime_port_counts() -> None:
     assert causal_encoder.configure_from_schemas(
         [[4, 8], [4], [4, 4]]
     ) == [[4, 8]]
-    with pytest.raises(ValueError, match="expected 1 to 3 input schemas"):
+    assert causal_encoder.input_schemas == [[4, 8], [4], [4, 4]]
+    for incomplete in ([[4, 8]], [[4, 8], [4]]):
+        with pytest.raises(ValueError, match="expected 3 input schemas"):
+            causal_encoder.configure_from_schemas(incomplete)
+    with pytest.raises(ValueError, match="expected 3 input schemas"):
         causal_encoder.configure_from_schemas([[4, 8], [4], [4, 4], [4]])
+
+    x = torch.randn(2, 4, 8)
+    padding = torch.zeros(2, 4, dtype=torch.bool)
+    with pytest.raises(ValueError, match="block every future"):
+        causal_encoder(x, padding, torch.zeros(4, 4, dtype=torch.bool))
+    with pytest.raises(TypeError):
+        causal_encoder(x, padding)  # type: ignore[call-arg]
 
     for incomplete in (
         [[4, 8]],
@@ -176,18 +187,18 @@ def test_composite_node_wraps_subnetwork_forward() -> None:
     from baukasten_core.node_types import CompositeNode
 
     inner_nodes = {
-        "inner_in": InputNode(name="inner_in", schema=[3]),
-        "inner_fc": FullyConnectedNode(name="inner_fc", in_features=3, out_features=3),
-        "inner_out": OutputNode(name="inner_out"),
+        "input_key": InputNode(name="inner_in", schema=[3]),
+        "fc_key": FullyConnectedNode(name="inner_fc", in_features=3, out_features=3),
+        "output_key": OutputNode(name="inner_out"),
     }
     inner = Network(name="inner", nodes=inner_nodes)
-    inner.link("inner_in", "inner_fc")
-    inner.link("inner_fc", "inner_out")
+    inner.link("input_key", "fc_key")
+    inner.link("fc_key", "output_key")
     composite = CompositeNode(
         name="composite",
         network=inner,
-        input_node_names=["inner_in"],
-        output_node_names=["inner_out"],
+        input_node_names=["input_key"],
+        output_node_names=["output_key"],
     )
     nodes = {
         "x": InputNode(name="x", schema=[3]),
@@ -243,6 +254,25 @@ def test_seq2seq_builder_network_forward() -> None:
         causal_mask=causal_mask(seq),
     )["logits"]
     assert out.shape == (batch, seq, 20)
+
+
+def test_seq2seq_builder_preserves_numeric_layer_order_above_ten() -> None:
+    network = build_seq2seq_transformer_network(
+        name="deep_s2s",
+        src_vocab_size=8,
+        tgt_vocab_size=8,
+        d_model=4,
+        num_heads=1,
+        d_ff=8,
+        num_encoder_layers=11,
+        num_decoder_layers=11,
+        max_len=3,
+    )
+
+    assert any(connection.target == "enc_10" for connection in network.connections["enc_9"])
+    assert any(connection.target == "dec_10" for connection in network.connections["dec_9"])
+    assert not any(connection.target == "enc_2" for connection in network.connections["enc_10"])
+    assert not any(connection.target == "dec_2" for connection in network.connections["dec_10"])
 
 
 def test_multitask_seq2seq_shares_body_nodes() -> None:

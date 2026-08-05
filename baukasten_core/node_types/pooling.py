@@ -154,6 +154,10 @@ class MaxPool2dNode(Node):
         extra_w = stride_w - 1 if self.ceil_mode else 0
         height_out = ((height + 2 * pad_h - dil_h * (kernel_h - 1) - 1 + extra_h) // stride_h) + 1
         width_out = ((width + 2 * pad_w - dil_w * (kernel_w - 1) - 1 + extra_w) // stride_w) + 1
+        if self.ceil_mode and (height_out - 1) * stride_h >= height + pad_h:
+            height_out -= 1
+        if self.ceil_mode and (width_out - 1) * stride_w >= width + pad_w:
+            width_out -= 1
         if height_out <= 0 or width_out <= 0:
             raise ValueError(
                 f"MaxPool2dNode {self.name!r} produced invalid output size "

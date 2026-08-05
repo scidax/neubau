@@ -14,9 +14,12 @@ from baukasten_core.factories.specs import ModelFactorySpec
 from baukasten_core.node_types import (
     EmbeddingNode,
     EncoderLayer,
+    Dropout2dNode,
+    DropoutNode,
     FullyConnectedNode,
     InputNode,
     MaskedTokenMeanPoolNode,
+    Node,
     OutputNode,
     PreprocessingNode,
     ReLUNode,
@@ -53,6 +56,32 @@ def _double_tensor(x: torch.Tensor) -> torch.Tensor:
 register_callable("test.double_tensor", _double_tensor)
 
 
+class _TiedLinearNode(Node):
+    """Test node with two module paths sharing one Parameter object."""
+
+    def __init__(self, name: str, width: int) -> None:
+        super().__init__(name=name)
+        self.width = int(width)
+        left = torch.nn.Linear(self.width, self.width)
+        right = torch.nn.Linear(self.width, self.width)
+        right.weight = left.weight
+        self.model = torch.nn.ModuleDict({"left": left, "right": right})
+        self.trainable = True
+
+    def to_persisted_config(self) -> dict[str, Any]:
+        """Return tied-layer width."""
+
+        return {"width": self.width}
+
+    @classmethod
+    def from_persisted_config(
+        cls, *, name: str, payload: dict[str, Any]
+    ) -> _TiedLinearNode:
+        """Reconstruct tied test layers."""
+
+        return cls(name=name, width=int(payload["width"]))
+
+
 def _network() -> Network:
     nodes = {
         "features": InputNode(name="features", schema=[3]),
@@ -79,6 +108,77 @@ def test_node_persistence_round_trip(tmp_path) -> None:
         next(loaded.model.parameters()).detach(),
         next(node.model.parameters()).detach(),
     )
+
+
+def test_node_load_preserves_dtype_and_accepts_map_location(tmp_path: Path) -> None:
+    node = FullyConnectedNode(name="node", in_features=3, out_features=4)
+    assert node.model is not None
+    node.model.to(dtype=torch.float64)
+    inputs = torch.randn(2, 3, dtype=torch.float64)
+    expected = node(inputs)[0]
+    node.save(parts_dir=tmp_path)
+
+    loaded = FullyConnectedNode.load(
+        node.object_id,
+        parts_dir=tmp_path,
+        map_location=torch.device("cpu"),
+    )
+
+    assert loaded.model is not None
+    assert next(loaded.model.parameters()).dtype == torch.float64
+    assert next(loaded.model.parameters()).device == torch.device("cpu")
+    assert torch.equal(loaded(inputs)[0], expected)
+
+
+def test_assigned_load_preserves_parameter_alias_identity(tmp_path: Path) -> None:
+    node = _TiedLinearNode(name="tied", width=4)
+    assert node.model is not None
+    node.model.to(dtype=torch.float64)
+    save_node(node, parts_dir=tmp_path)
+
+    loaded = load_node(node.object_id, parts_dir=tmp_path)
+
+    assert loaded.model is not None
+    left = loaded.model["left"]
+    right = loaded.model["right"]
+    assert left.weight is right.weight
+    assert left.weight.dtype == torch.float64
+    assert len(list(loaded.model.parameters())) == 3
+
+
+def test_checkpoint_load_propagates_dtype_and_map_location(tmp_path: Path) -> None:
+    network = _network().to(dtype=torch.float64)
+    checkpoint_id = save_checkpoint(
+        name="dtype", networks={"model": network}, parts_dir=tmp_path
+    )
+
+    loaded = load_checkpoint(
+        checkpoint_id,
+        parts_dir=tmp_path,
+        map_location="cpu",
+    ).networks["model"]
+
+    assert all(parameter.dtype == torch.float64 for parameter in loaded.parameters())
+    assert all(parameter.device.type == "cpu" for parameter in loaded.parameters())
+    inputs = torch.randn(2, 3, dtype=torch.float64)
+    assert torch.equal(
+        loaded(features=inputs)["output"],
+        network(features=inputs)["output"],
+    )
+
+
+@pytest.mark.parametrize("node_cls", [DropoutNode, Dropout2dNode])
+def test_dropout_persistence_preserves_inplace(tmp_path: Path, node_cls: type) -> None:
+    node = node_cls(name="drop", p=0.25, inplace=True)
+    save_node(node, parts_dir=tmp_path)
+
+    loaded = load_node(node.object_id, parts_dir=tmp_path)
+
+    assert loaded.inplace is True
+    assert loaded.model is not None
+    assert loaded.model.inplace is True
+    legacy = node_cls.from_persisted_config(name="legacy", payload={"p": 0.25})
+    assert legacy.inplace is False
 
 
 def test_node_write_failure_preserves_pointer(

@@ -40,9 +40,29 @@ class FlattenNode(Node):
         return list(output_schema)
 
     def __call__(self, x: Tensor) -> tuple[Tensor, ...]:
-        """Flatten `x` from dimension 1 onward."""
+        """Flatten one sample or each sample in a batch to a vector."""
 
-        return (torch.flatten(x, start_dim=1),)
+        if self.input_schema is not None:
+            sample_rank = len(self.input_schema)
+            if x.ndim == sample_rank:
+                start_dim = 0
+            elif x.ndim == sample_rank + 1:
+                start_dim = 1
+            else:
+                raise ValueError(
+                    f"FlattenNode {self.name!r} expected rank {sample_rank} or "
+                    f"{sample_rank + 1}, got shape {tuple(x.shape)}"
+                )
+        elif x.ndim in {1, 3}:
+            start_dim = 0
+        elif x.ndim in {2, 4}:
+            start_dim = 1
+        else:
+            raise ValueError(
+                f"FlattenNode {self.name!r} expected vector or CHW input with an "
+                f"optional batch axis, got shape {tuple(x.shape)}"
+            )
+        return (torch.flatten(x, start_dim=start_dim),)
 
 
 class FullyConnectedNode(Node):

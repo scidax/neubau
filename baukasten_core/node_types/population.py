@@ -320,7 +320,7 @@ class SparseTopKEncoderPopulationLayerNode(EncoderLayer):
 class SparseTopKCausalEncoderPopulationLayerNode(
     SparseTopKEncoderPopulationLayerNode, CausalEncoderLayer
 ):
-    """Causal sequence-routed population layer with full causal experts."""
+    """Per-token routed population layer with full causal experts."""
 
     def __init__(
         self,
@@ -437,7 +437,7 @@ class SparseTopKCausalEncoderPopulationLayerNode(
                 f"{self.__class__.__name__} '{self.name}' expects src_pad_mask schema "
                 f"{[seq_len]} but got {mask_schema}"
             )
-        if causal_schema not in ([seq_len], [seq_len, seq_len]):
+        if causal_schema != [seq_len, seq_len]:
             raise ValueError(
                 f"{self.__class__.__name__} '{self.name}' expects causal_mask schema "
                 f"{[seq_len, seq_len]} but got {causal_schema}"
@@ -474,7 +474,7 @@ class SparseTopKCausalEncoderPopulationLayerNode(
         src_pad_mask: Tensor,
         causal_mask: Tensor,
     ) -> tuple[Tensor, ...]:
-        """Route sequence items to full causal experts and mix their outputs."""
+        """Route valid tokens to full causal experts and mix token outputs."""
 
         batch_size, seq_len, _hidden = validate_batch_sequence_hidden(
             x, name="x", d_model=self.d_model
@@ -487,7 +487,22 @@ class SparseTopKCausalEncoderPopulationLayerNode(
         )
         validate_causal_mask(causal_mask, tgt_len=seq_len)
 
-        router_input = _masked_sequence_mean(x, src_pad_mask)
+        valid_mask = ~src_pad_mask
+        valid_coordinates = valid_mask.nonzero(as_tuple=False)
+        if valid_coordinates.numel() == 0:
+            zero_scalar = x.reshape(-1)[:0].sum().float()
+            zero_experts = torch.zeros(
+                self.num_experts, dtype=torch.float32, device=x.device
+            )
+            return (
+                torch.zeros_like(x) + x.reshape(-1)[:0].sum(),
+                zero_experts,
+                zero_experts.clone(),
+                zero_scalar,
+                zero_scalar.clone(),
+            )
+
+        router_input = x[valid_mask]
         scores, logits = self._router_scores_and_logits(router_input)
         topk_probs, topk_indices = torch.topk(scores, k=self.top_k, dim=-1, sorted=True)
         topk_probs = topk_probs / topk_probs.sum(dim=-1, keepdim=True).clamp(min=1e-20)
@@ -495,7 +510,8 @@ class SparseTopKCausalEncoderPopulationLayerNode(
         output = torch.zeros_like(x)
         for expert_index, expert_node in enumerate(self.expert_nodes):
             route_positions = topk_indices == expert_index
-            rows = route_positions.any(dim=-1).nonzero(as_tuple=False).flatten()
+            routed_tokens = route_positions.any(dim=-1)
+            rows = torch.unique(valid_coordinates[routed_tokens, 0], sorted=True)
             if rows.numel() == 0:
                 continue
             expert_input = x.index_select(0, rows)
@@ -503,13 +519,21 @@ class SparseTopKCausalEncoderPopulationLayerNode(
             expert_output = self._expert_output(
                 expert_node, expert_input, expert_mask, causal_mask
             )
-            weights = torch.where(
-                route_positions.index_select(0, rows),
-                topk_probs.index_select(0, rows),
-                torch.zeros_like(topk_probs.index_select(0, rows)),
+            token_coordinates = valid_coordinates[routed_tokens]
+            token_weights = torch.where(
+                route_positions[routed_tokens],
+                topk_probs[routed_tokens],
+                torch.zeros_like(topk_probs[routed_tokens]),
             ).sum(dim=-1)
+            local_rows = torch.searchsorted(rows, token_coordinates[:, 0].contiguous())
+            weights = torch.zeros(
+                (rows.numel(), seq_len), dtype=topk_probs.dtype, device=x.device
+            )
+            weights.index_put_(
+                (local_rows, token_coordinates[:, 1]), token_weights, accumulate=True
+            )
             output.index_add_(
-                0, rows, expert_output * weights.to(expert_output.dtype).view(-1, 1, 1)
+                0, rows, expert_output * weights.to(expert_output.dtype).unsqueeze(-1)
             )
 
         importance = scores.sum(dim=0).to(dtype=torch.float32)
@@ -518,7 +542,11 @@ class SparseTopKCausalEncoderPopulationLayerNode(
         ).scatter_add_(
             0,
             topk_indices.reshape(-1),
-            torch.ones(batch_size * self.top_k, dtype=torch.float32, device=x.device),
+            torch.ones(
+                valid_coordinates.shape[0] * self.top_k,
+                dtype=torch.float32,
+                device=x.device,
+            ),
         )
         z_loss = torch.square(torch.logsumexp(logits.float(), dim=-1)).mean()
         entropy = -(scores * scores.clamp(min=1e-20).log()).sum(dim=-1).mean()

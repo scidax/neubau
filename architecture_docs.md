@@ -72,6 +72,10 @@ Core nodes default to strict schema reuse. Reusing one node in incompatible grap
 positions raises rather than silently reconfiguring it. This protects shared parameters
 from being applied with conflicting interfaces.
 
+Schema propagation is transactional across each node hierarchy. Validation computes a
+candidate interface and restores every affected node and child when configuration fails,
+so rejected shared-node reuse cannot alter an already-valid network.
+
 ### Hierarchical composition
 
 Nodes can own other nodes. This creates a hierarchy without requiring child nodes to
@@ -83,6 +87,11 @@ Examples include:
 - An MoE layer owning a gating node and expert nodes.
 - A population layer owning shared routing and expert nodes.
 - `CompositeNode` exposing the nodes of an internal network as children.
+
+Causal encoder layers require explicit padding and causal-mask ports. Causal population
+layers route each valid token independently, then run selected full-sequence experts with
+the causal mask. Routing and expert execution therefore cannot use future token state for
+an earlier output.
 
 The child-node contract consists of two methods:
 
@@ -195,6 +204,10 @@ Mode propagation also traverses the complete node hierarchy. Coordinator aggrega
 modules and disconnected nodes inside composites therefore stay synchronized with
 `Network.train()` and `Network.eval()` even when only their child modules are registered.
 
+Training-time snapshots use the network's flat PyTorch `state_dict`, which covers every
+registered root and child parameter or buffer and restores through strict
+`load_state_dict` validation.
+
 This makes networks compatible with most state-of-the-art training frameworks that
 accept custom `torch.nn.Module` instances. Integrations that assume positional inputs or
 a tensor-only output may need a small batch/output adapter because core networks use
@@ -224,6 +237,10 @@ or composite references.
 Saves flush state files before atomically replacing `current.json`. A persistence lock
 prevents save, load, and pruning operations from racing each other.
 
+Object IDs are validated portable path components, while state IDs are canonical
+lowercase SHA-256 hashes. Every derived storage path is resolved and required to remain
+inside its persistence root, including when symlinks are present.
+
 Given a `parts_dir`, storage is divided into:
 
 ```text
@@ -244,6 +261,10 @@ Child-owned tensors are excluded from a parent's weight file. Child nodes are sa
 first and referenced by object/state ID. This keeps ownership unambiguous and allows
 shared experts, routers, embeddings, and other components to remain independent
 persisted objects.
+
+Load APIs accept a PyTorch `map_location` device and default to CPU. Reconstructed modules
+adopt persisted tensors rather than copying them into constructor-default tensors, so
+floating dtype and requested placement survive reload.
 
 ### Network persistence
 
@@ -271,6 +292,8 @@ sharing rather than duplicating parameters.
 Checkpoint manifests can include metadata and a phase of `final` or `in_progress`.
 Checkpoints remain lightweight because network and node state stays in the corresponding
 ownership layers.
+
+Garbage collection validates manifests preventing partial pruning from corrupted storage.
 
 ## Builders and factories
 
