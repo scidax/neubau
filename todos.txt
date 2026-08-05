@@ -3,11 +3,11 @@
     - NEUBAU -> Neuronaler Baukasten
     - Tessera - Mosaik tile
 - Remaining review points:
-    - `baukasten_core/persistence/backend.py:103-106`, `persistence/nodes.py:512-519`: Persistence uses `torch.load(weights_only=False)` and does not verify stored weight digests during load. Use `weights_only=True`, validate `dict[str, Tensor]`, and verify digest/state identity before reconstruction.
+    - DONE - `baukasten_core/persistence/backend.py:103-106`, `persistence/nodes.py:512-519`: Persistence uses `torch.load(weights_only=False)` and does not verify stored weight digests during load. Use `weights_only=True`, validate `dict[str, Tensor]`, and verify digest/state identity before reconstruction.
 
-    - `baukasten_core/persistence/backend.py:195-204`, `persistence/checkpoints.py:140-165`: Object and state IDs are used as unchecked path components. Validate IDs, require canonical state hashes, resolve paths, and enforce containment within `parts_dir`.
+    - DONE - `baukasten_core/persistence/backend.py:195-204`, `persistence/checkpoints.py:140-165`: Object and state IDs are used as unchecked path components. Validate IDs, require canonical state hashes, resolve paths, and enforce containment within `parts_dir`.
 
-    - `baukasten_core/persistence/gc.py:46-56,116-183,186-252`: GC accepts structurally plausible but corrupted manifests without validating format, embedded identities, or content hashes. Validate every retained manifest and abort deletion on any inconsistency.
+    - DONE - `baukasten_core/persistence/gc.py:46-56,116-183,186-252`: GC accepts structurally plausible but corrupted manifests without validating format, embedded identities, or content hashes. Validate every retained manifest and abort deletion on any inconsistency.
 
     - `baukasten_core/network.py:268-300`: `link()` and `unlink()` mutate connections before validation. Failed cycle, port, or schema validation can leave the graph corrupted. Validate staged topology or restore complete prior graph state on failure.
 

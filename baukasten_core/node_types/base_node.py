@@ -61,7 +61,7 @@ def validate_batch_sequence_mask(
 
 
 def validate_causal_mask(causal_mask: torch.Tensor, *, tgt_len: int) -> None:
-    """Validate `(T, T)` boolean masks that block every future position."""
+    """Validate `(T, T)` boolean causal attention masks."""
 
     if not isinstance(causal_mask, torch.Tensor):
         raise ValueError(
