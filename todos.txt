@@ -2,11 +2,11 @@
     - MONA -> MOdulare Neuronale Architekturen
     - NEUBAU -> Neuronaler Baukasten
     - Tessera - Mosaik tile
-- Fix critical review issues:
+- DONE - Fix critical review issues:
 
     Critical functional issues
 
-    1. Network.lock() breaks shared child identity
+    DONE - 1. Network.lock() breaks shared child identity
        Location: baukasten_core/network.py:386-392
        Related: baukasten_core/utils.py:345-400
 
@@ -19,7 +19,7 @@
        - Optimizer updates no longer affect both users.
        - Persistence identity and intended architecture sharing diverge.
 
-    2. Network.lock() can create networks that cannot be reloaded
+    DONE - 2. Network.lock() can create networks that cannot be reloaded
        Location: baukasten_core/network.py:355, 438-462
 
        lock() checks whether the requested name is an existing mapping key, but does
@@ -62,7 +62,7 @@
        - Training receives additional Python references on top of autograd storage,
          increasing peak memory and risk of out-of-memory failures.
 
-    5. Causal population routing is not computationally sparse
+    DONE - 5. Causal population routing is not computationally sparse
        Location: baukasten_core/node_types/population.py:511-520, 529-536
 
        Causal population routing selects experts per token, but each selected expert

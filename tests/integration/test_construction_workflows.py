@@ -430,10 +430,53 @@ def test_lock_preserves_tie_between_locked_embedding_and_head() -> None:
     expected = network(tokens=tokens)["out"]
 
     composite = network.lock("tied", ["embedding", "head"])
-    cloned_embedding = composite.network.nodes["embedding"]
-    cloned_head = composite.network.nodes["head"]
+    locked_embedding = composite.network.nodes["embedding"]
+    locked_head = composite.network.nodes["head"]
 
-    assert isinstance(cloned_head, TiedTokenProjectionNode)
-    assert cloned_head.embedding_node is cloned_embedding
-    assert cloned_embedding is not embedding
+    assert isinstance(locked_head, TiedTokenProjectionNode)
+    assert locked_head.embedding_node is locked_embedding
+    # lock() moves nodes rather than cloning, so identity is preserved.
+    assert locked_embedding is embedding
     assert torch.allclose(network(tokens=tokens)["out"], expected)
+
+
+def test_lock_preserves_expert_shared_with_unlocked_node() -> None:
+    from baukasten_core.node_types import EncoderLayer
+
+    ffn_node = build_sparse_top2_moe_ffn_node(name="moe", d_model=8, d_ff=16, num_experts=2)
+    layer_a = EncoderLayer(name="enc_a", d_model=8, num_heads=2, d_ff=16, ffn_node=ffn_node)
+    layer_b = EncoderLayer(name="enc_b", d_model=8, num_heads=2, d_ff=16, ffn_node=ffn_node)
+    network = Network(
+        name="shared_expert_lock",
+        nodes={
+            "x": InputNode(name="x", schema=[5, 8]),
+            "enc_a": layer_a,
+            "enc_b": layer_b,
+            "out": OutputNode(name="out"),
+        },
+    )
+    network.link("x", "enc_a")
+    network.link("enc_a", "enc_b")
+    network.link("enc_b", "out")
+
+    network.lock("block_a", ["enc_a"])
+
+    # The expert stays shared: enc_b still references the same object that was
+    # moved into the composite rather than a forked clone.
+    locked_a = network.nodes["block_a"].network.nodes["enc_a"]
+    assert locked_a.ffn_node is network.nodes["enc_b"].ffn_node
+
+
+def test_lock_rejects_name_colliding_with_existing_node_name() -> None:
+    nodes = {
+        "x": InputNode(name="x", schema=[4]),
+        "fc1": FullyConnectedNode(name="fc1", in_features=4, out_features=8),
+        "fc2_key": FullyConnectedNode(name="shared", in_features=8, out_features=2),
+        "out": OutputNode(name="out"),
+    }
+    network = Network(name="collision", nodes=nodes)
+    for source, target in [("x", "fc1"), ("fc1", "fc2_key"), ("fc2_key", "out")]:
+        network.link(source, target)
+
+    with pytest.raises(ValueError, match="duplicates existing node name"):
+        network.lock("shared", ["fc1"])

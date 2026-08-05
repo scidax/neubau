@@ -342,6 +342,19 @@ def duplicate_loaded_checkpoint_objects(networks: Iterable[Any]) -> None:
         duplicate_network_object_ids(network, node_cache)
 
 
+def reset_node_graph_state(node: Any) -> None:
+    """Clear a node's schema/graph derivation state so it can be re-placed.
+
+    Leaves persistence identity (``object_id``) untouched; only the topology
+    dependent fields are reset so a subsequent graph build re-derives them.
+    """
+
+    node.used_in_networks = set()
+    node.configured_schema = None
+    node.input_schemas = None
+    node.output_schemas = None
+
+
 def clone_node_mapping(nodes: dict[str, Any]) -> dict[str, Any]:
     """Clone a node group while preserving sharing inside and outside the group."""
 
@@ -385,10 +398,7 @@ def clone_node_mapping(nodes: dict[str, Any]) -> dict[str, Any]:
             continue
         node.object_id = uuid.uuid4().hex
         node.last_saved_state_id = None
-        node.used_in_networks = set()
-        node.configured_schema = None
-        node.input_schemas = None
-        node.output_schemas = None
+        reset_node_graph_state(node)
         if getattr(node, "type", None) == "composite_node" and hasattr(node, "network"):
             node.network.object_id = uuid.uuid4().hex
             node.network.last_saved_state_id = None
