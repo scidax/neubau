@@ -25,7 +25,7 @@ from baukasten_core.node_types.moe import (
     FFNExpertNode,
     MoELayerNode,
     SoftmaxGatingNode,
-    SparseTop2MoELayerNode,
+    SparseTopKMoELayerNode,
 )
 from baukasten_core.node_types.pooling import MaskedTokenMeanPoolNode, MaxPool2dNode
 from baukasten_core.node_types.population import (
@@ -81,7 +81,7 @@ __all__ = [
     "Schemas",
     "SelfAttentionNode",
     "SoftmaxGatingNode",
-    "SparseTop2MoELayerNode",
+    "SparseTopKMoELayerNode",
     "SparseTopKCausalEncoderPopulationLayerNode",
     "SparseTopKEncoderPopulationLayerNode",
     "SqueezeSeqDimNode",

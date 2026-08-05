@@ -14,7 +14,7 @@ from baukasten_core.node_types import (
     OutputNode,
     ReLUNode,
     SoftmaxGatingNode,
-    SparseTop2MoELayerNode,
+    SparseTopKMoELayerNode,
     TiedTokenProjectionNode,
 )
 from baukasten_core.node_types.embeddings import EmbeddingNode
@@ -43,8 +43,8 @@ def _network(name: str = "n") -> Network:
     return network
 
 
-def _moe_with_first_expert(name: str, expert: FFNExpertNode) -> SparseTop2MoELayerNode:
-    return SparseTop2MoELayerNode(
+def _moe_with_first_expert(name: str, expert: FFNExpertNode) -> SparseTopKMoELayerNode:
+    return SparseTopKMoELayerNode(
         name=name,
         d_model=8,
         num_experts=2,

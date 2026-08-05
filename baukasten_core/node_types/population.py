@@ -12,7 +12,11 @@ from baukasten_core.node_types.base_node import (
     validate_batch_sequence_mask,
     validate_causal_mask,
 )
-from baukasten_core.node_types.moe import SoftmaxGatingNode
+from baukasten_core.node_types.moe import (
+    FFNExpertNode,
+    SoftmaxGatingNode,
+    SparseTopKMoELayerNode,
+)
 from baukasten_core.node_types.transformer_blocks import CausalEncoderLayer, EncoderLayer
 from baukasten_core.utils import ensure_int_list, resolve_router_dtype
 
@@ -317,10 +321,18 @@ class SparseTopKEncoderPopulationLayerNode(EncoderLayer):
         return output.to(dtype=x.dtype), importance, selected, z_loss, entropy
 
 
-class SparseTopKCausalEncoderPopulationLayerNode(
-    SparseTopKEncoderPopulationLayerNode, CausalEncoderLayer
-):
-    """Per-token routed population layer with full causal experts."""
+class SparseTopKCausalEncoderPopulationLayerNode(CausalEncoderLayer):
+    """Per-token routed causal encoder layer with sparse FFN experts.
+
+    Self-attention is shared and dense (run once over all tokens with a causal
+    mask), matching standard sparse mixture-of-experts transformers. Only the
+    position-wise feed-forward network is routed: each token is dispatched to
+    its ``top_k`` experts via a :class:`SparseTopKMoELayerNode`, so the
+    feed-forward compute scales with ``top_k`` rather than ``num_experts``.
+
+    Returns ``(output, importance, selected, z_loss, entropy)`` where the last
+    four are router auxiliary statistics computed over the valid tokens.
+    """
 
     def __init__(
         self,
@@ -335,46 +347,154 @@ class SparseTopKCausalEncoderPopulationLayerNode(
         activation: Activation = "gelu",
         router_dtype: RouterDType | None = "fp32",
         use_noisy_gating: bool = False,
-        gating_node: SoftmaxGatingNode | None = None,
-        expert_nodes: list[CausalEncoderLayer] | None = None,
+        capacity_factor: float = 1.25,
+        moe_node: SparseTopKMoELayerNode | None = None,
     ) -> None:
-        """Create a causal routed encoder population layer."""
+        """Create a causal per-token routed FFN-expert population layer."""
 
-        super().__init__(
+        # Validate population config early
+        num_experts = int(num_experts)
+        top_k = int(top_k)
+        if num_experts < 2:
+            raise ValueError(f"num_experts must be >= 2, got {num_experts}")
+        if top_k <= 0 or top_k > num_experts:
+            raise ValueError(f"top_k must be in [1, {num_experts}], got {top_k}")
+        if activation not in {"relu", "gelu"}:
+            raise ValueError(f"activation must be 'relu' or 'gelu', got {activation!r}")
+
+        # Build or reuse the shared sparse FFN mixture-of-experts
+        moe = moe_node if moe_node is not None else self._build_moe(
             name=name,
-            d_model=d_model,
-            num_heads=num_heads,
-            d_ff=d_ff,
+            d_model=int(d_model),
+            d_ff=int(d_ff),
             num_experts=num_experts,
             top_k=top_k,
-            dropout_p=dropout_p,
+            dropout_p=float(dropout_p),
             activation=activation,
             router_dtype=router_dtype,
-            use_noisy_gating=use_noisy_gating,
-            gating_node=gating_node,
-            expert_nodes=expert_nodes,  # type: ignore[arg-type]
+            use_noisy_gating=bool(use_noisy_gating),
+            capacity_factor=float(capacity_factor),
+        )
+
+        # Attention/norm parameters live on this node; the MoE is the FFN child
+        super().__init__(
+            name=name,
+            d_model=int(d_model),
+            num_heads=int(num_heads),
+            d_ff=int(d_ff),
+            attention_dropout_p=float(dropout_p),
+            ffn_dropout_p=float(dropout_p),
+            activation=activation,
+            ffn_node=moe,
         )
         self.type = "sparse_topk_causal_encoder_population_layer"
-        if expert_nodes is None:
-            self.expert_nodes = [
-                CausalEncoderLayer(
-                    name=f"{name}_expert_{expert_index}",
-                    d_model=self.d_model,
-                    num_heads=self.num_heads,
-                    d_ff=self.d_ff,
-                    attention_dropout_p=self.dropout_p,
-                    ffn_dropout_p=self.dropout_p,
-                    activation=cast(Activation, self.activation),
-                )
-                for expert_index in range(self.num_experts)
-            ]
-            for expert_node in self.expert_nodes:
-                expert_node.schema_reuse = "tolerant"
-            self._validate_population_children()
-            self.rebuild_model()
-            if self.model is None:
-                raise ValueError(f"Population layer {self.name!r} has no aggregate model")
-            self.trainable = any(p.requires_grad for p in self.model.parameters())
+        self.schema_reuse = "tolerant"
+        self.num_experts = num_experts
+        self.top_k = top_k
+        self.router_dtype = router_dtype
+        self.use_noisy_gating = bool(use_noisy_gating)
+        self.capacity_factor = float(capacity_factor)
+        self.dropout_p = float(dropout_p)
+
+    @staticmethod
+    def _build_moe(
+        *,
+        name: str,
+        d_model: int,
+        d_ff: int,
+        num_experts: int,
+        top_k: int,
+        dropout_p: float,
+        activation: Activation,
+        router_dtype: RouterDType | None,
+        use_noisy_gating: bool,
+        capacity_factor: float,
+    ) -> SparseTopKMoELayerNode:
+        """Construct the shared sparse FFN mixture-of-experts for this layer."""
+
+        gating_node = SoftmaxGatingNode(
+            name=f"{name}_gate",
+            d_model=d_model,
+            num_experts=num_experts,
+            router_dtype=router_dtype,
+            use_noisy_gating=use_noisy_gating,
+        )
+        gating_node.schema_reuse = "tolerant"
+        expert_nodes: list[Node] = [
+            FFNExpertNode(
+                name=f"{name}_expert_{expert_index}",
+                d_model=d_model,
+                d_ff=d_ff,
+                dropout_p=dropout_p,
+                activation=activation,
+            )
+            for expert_index in range(num_experts)
+        ]
+        for expert_node in expert_nodes:
+            expert_node.schema_reuse = "tolerant"
+        return SparseTopKMoELayerNode(
+            name=f"{name}_moe",
+            d_model=d_model,
+            num_experts=num_experts,
+            top_k=top_k,
+            capacity_factor=capacity_factor,
+            gating_node=gating_node,
+            expert_nodes=expert_nodes,
+        )
+
+    @property
+    def moe_node(self) -> SparseTopKMoELayerNode:
+        """Return the attached sparse FFN mixture-of-experts."""
+
+        return cast(SparseTopKMoELayerNode, self.ffn_node)
+
+    @property
+    def gating_node(self) -> SoftmaxGatingNode:
+        """Return the shared router of the FFN mixture-of-experts."""
+
+        return cast(SoftmaxGatingNode, self.moe_node.gating_node)
+
+    @property
+    def expert_nodes(self) -> tuple[Node, ...]:
+        """Return the shared FFN experts."""
+
+        return self.moe_node.expert_nodes
+
+    def to_persisted_config(self) -> dict[str, Any]:
+        """Return persisted causal population coordinator configuration."""
+
+        return {
+            "d_model": int(self.d_model),
+            "num_heads": int(self.num_heads),
+            "d_ff": int(self.d_ff),
+            "num_experts": int(self.num_experts),
+            "top_k": int(self.top_k),
+            "dropout_p": float(self.dropout_p),
+            "activation": str(self.activation),
+            "router_dtype": self.router_dtype,
+            "use_noisy_gating": bool(self.use_noisy_gating),
+            "capacity_factor": float(self.capacity_factor),
+        }
+
+    @classmethod
+    def from_persisted_config(
+        cls, *, name: str, payload: dict[str, Any]
+    ) -> SparseTopKCausalEncoderPopulationLayerNode:
+        """Create a causal population layer from persisted configuration."""
+
+        return cls(
+            name=name,
+            d_model=int(payload["d_model"]),
+            num_heads=int(payload["num_heads"]),
+            d_ff=int(payload["d_ff"]),
+            num_experts=int(payload["num_experts"]),
+            top_k=int(payload["top_k"]),
+            dropout_p=float(payload.get("dropout_p", 0.0)),
+            activation=cast(Activation, str(payload.get("activation", "gelu"))),
+            router_dtype=payload.get("router_dtype"),
+            use_noisy_gating=bool(payload.get("use_noisy_gating", False)),
+            capacity_factor=float(payload.get("capacity_factor", 1.25)),
+        )
 
     @classmethod
     def from_persisted_storage(
@@ -386,16 +506,17 @@ class SparseTopKCausalEncoderPopulationLayerNode(
         node_cache: dict[str, Node] | None = None,
         child_nodes: list[Node] | None = None,
     ) -> SparseTopKCausalEncoderPopulationLayerNode:
-        """Rebuild a causal population layer with persisted children."""
+        """Rebuild a causal population layer with its persisted MoE child."""
 
         _ = parts_dir, node_cache
         children = list(child_nodes or [])
         if not children:
             raise ValueError("Population layer persisted payload missing children")
-        gate = children[0]
-        experts = children[1:]
-        if not isinstance(gate, SoftmaxGatingNode):
-            raise ValueError("Population layer first child must be SoftmaxGatingNode")
+        moe = children[0]
+        if not isinstance(moe, SparseTopKMoELayerNode):
+            raise ValueError(
+                "Causal population first child must be SparseTopKMoELayerNode"
+            )
         return cls(
             name=name,
             d_model=int(payload["d_model"]),
@@ -403,12 +524,12 @@ class SparseTopKCausalEncoderPopulationLayerNode(
             d_ff=int(payload["d_ff"]),
             num_experts=int(payload["num_experts"]),
             top_k=int(payload["top_k"]),
-            dropout_p=float(payload["dropout_p"]),
-            activation=cast(Activation, str(payload["activation"])),
+            dropout_p=float(payload.get("dropout_p", 0.0)),
+            activation=cast(Activation, str(payload.get("activation", "gelu"))),
             router_dtype=payload.get("router_dtype"),
             use_noisy_gating=bool(payload.get("use_noisy_gating", False)),
-            gating_node=gate,
-            expert_nodes=[cast(CausalEncoderLayer, expert) for expert in experts],
+            capacity_factor=float(payload.get("capacity_factor", 1.25)),
+            moe_node=moe,
         )
 
     def configure_from_schemas(self, input_schemas: Schemas) -> Schemas:
@@ -417,37 +538,40 @@ class SparseTopKCausalEncoderPopulationLayerNode(
         schemas = [ensure_int_list(schema) for schema in input_schemas]
         if len(schemas) != 3:
             raise ValueError(
-                f"{self.__class__.__name__} '{self.name}' expects 3 inputs: x, src_pad_mask, "
-                f"causal_mask. Got {len(schemas)}"
+                f"{self.__class__.__name__} '{self.name}' expects 3 inputs: x, "
+                f"src_pad_mask, causal_mask. Got {len(schemas)}"
             )
         x_schema, mask_schema, causal_schema = schemas
         if len(x_schema) != 2:
             raise ValueError(
-                f"{self.__class__.__name__} '{self.name}' expects x schema [seq_len, d_model], "
-                f"got {x_schema}"
+                f"{self.__class__.__name__} '{self.name}' expects x schema "
+                f"[seq_len, d_model], got {x_schema}"
             )
         seq_len = int(x_schema[0])
         if int(x_schema[1]) != self.d_model:
             raise ValueError(
-                f"{self.__class__.__name__} '{self.name}' expected d_model={self.d_model} "
-                f"but got {x_schema[1]}"
+                f"{self.__class__.__name__} '{self.name}' expected d_model="
+                f"{self.d_model} but got {x_schema[1]}"
             )
         if mask_schema != [seq_len]:
             raise ValueError(
-                f"{self.__class__.__name__} '{self.name}' expects src_pad_mask schema "
-                f"{[seq_len]} but got {mask_schema}"
+                f"{self.__class__.__name__} '{self.name}' expects src_pad_mask "
+                f"schema {[seq_len]} but got {mask_schema}"
             )
         if causal_schema != [seq_len, seq_len]:
             raise ValueError(
-                f"{self.__class__.__name__} '{self.name}' expects causal_mask schema "
-                f"{[seq_len, seq_len]} but got {causal_schema}"
+                f"{self.__class__.__name__} '{self.name}' expects causal_mask "
+                f"schema {[seq_len, seq_len]} but got {causal_schema}"
             )
 
-        self.gating_node.configure_from_schema(x_schema)
+        # Router and experts operate on flattened token vectors [tokens, d_model]
+        self.gating_node.configure_from_schema([seq_len, self.d_model])
         for expert_node in self.expert_nodes:
-            expert_node.configure_from_schemas([x_schema, mask_schema, [seq_len, seq_len]])
+            expert_node.configure_from_schema([seq_len, self.d_model])
 
-        output_schemas = [list(x_schema), [self.num_experts], [self.num_experts], [], []]
+        output_schemas = [
+            list(x_schema), [self.num_experts], [self.num_experts], [], []
+        ]
         self.input_schemas = schemas
         self.output_schemas = output_schemas
         self.input_schema = None
@@ -455,27 +579,15 @@ class SparseTopKCausalEncoderPopulationLayerNode(
         self.initialized_in_network = True
         return output_schemas
 
-    def _expert_output(
-        self,
-        expert_node: EncoderLayer,
-        x: Tensor,
-        pad_mask: Tensor,
-        causal_mask: Tensor | None = None,
-    ) -> Tensor:
-        """Run one selected causal expert on a batch subset."""
-
-        if causal_mask is None:
-            raise ValueError("causal_mask is required for causal population experts")
-        return cast(CausalEncoderLayer, expert_node)(x, pad_mask, causal_mask)[0]
-
     def __call__(  # type: ignore[override]
         self,
         x: Tensor,
         src_pad_mask: Tensor,
         causal_mask: Tensor,
     ) -> tuple[Tensor, ...]:
-        """Route valid tokens to full causal experts and mix token outputs."""
+        """Run shared causal attention then route tokens through FFN experts."""
 
+        # Validate inputs
         batch_size, seq_len, _hidden = validate_batch_sequence_hidden(
             x, name="x", d_model=self.d_model
         )
@@ -487,69 +599,24 @@ class SparseTopKCausalEncoderPopulationLayerNode(
         )
         validate_causal_mask(causal_mask, tgt_len=seq_len)
 
-        valid_mask = ~src_pad_mask
-        valid_coordinates = valid_mask.nonzero(as_tuple=False)
-        if valid_coordinates.numel() == 0:
-            zero_scalar = x.reshape(-1)[:0].sum().float()
-            zero_experts = torch.zeros(
-                self.num_experts, dtype=torch.float32, device=x.device
-            )
-            return (
-                torch.zeros_like(x) + x.reshape(-1)[:0].sum(),
-                zero_experts,
-                zero_experts.clone(),
-                zero_scalar,
-                zero_scalar.clone(),
-            )
-
-        router_input = x[valid_mask]
-        scores, logits = self._router_scores_and_logits(router_input)
-        topk_probs, topk_indices = torch.topk(scores, k=self.top_k, dim=-1, sorted=True)
-        topk_probs = topk_probs / topk_probs.sum(dim=-1, keepdim=True).clamp(min=1e-20)
-
-        output = torch.zeros_like(x)
-        for expert_index, expert_node in enumerate(self.expert_nodes):
-            route_positions = topk_indices == expert_index
-            routed_tokens = route_positions.any(dim=-1)
-            rows = torch.unique(valid_coordinates[routed_tokens, 0], sorted=True)
-            if rows.numel() == 0:
-                continue
-            expert_input = x.index_select(0, rows)
-            expert_mask = src_pad_mask.index_select(0, rows)
-            expert_output = self._expert_output(
-                expert_node, expert_input, expert_mask, causal_mask
-            )
-            token_coordinates = valid_coordinates[routed_tokens]
-            token_weights = torch.where(
-                route_positions[routed_tokens],
-                topk_probs[routed_tokens],
-                torch.zeros_like(topk_probs[routed_tokens]),
-            ).sum(dim=-1)
-            local_rows = torch.searchsorted(rows, token_coordinates[:, 0].contiguous())
-            weights = torch.zeros(
-                (rows.numel(), seq_len), dtype=topk_probs.dtype, device=x.device
-            )
-            weights.index_put_(
-                (local_rows, token_coordinates[:, 1]), token_weights, accumulate=True
-            )
-            output.index_add_(
-                0, rows, expert_output * weights.to(expert_output.dtype).unsqueeze(-1)
-            )
-
-        importance = scores.sum(dim=0).to(dtype=torch.float32)
-        selected = torch.zeros(
-            self.num_experts, dtype=torch.float32, device=x.device
-        ).scatter_add_(
-            0,
-            topk_indices.reshape(-1),
-            torch.ones(
-                valid_coordinates.shape[0] * self.top_k,
-                dtype=torch.float32,
-                device=x.device,
-            ),
+        # Shared dense causal self-attention (run once over all tokens)
+        attn_out, _ = self.self_attn(
+            x,
+            x,
+            x,
+            key_padding_mask=src_pad_mask,
+            attn_mask=causal_mask,
+            need_weights=False,
         )
-        z_loss = torch.square(torch.logsumexp(logits.float(), dim=-1)).mean()
-        entropy = -(scores * scores.clamp(min=1e-20).log()).sum(dim=-1).mean()
+        hidden = self.norm1(x + self.dropout(attn_out))
+
+        # Token-sparse FFN mixture-of-experts with router auxiliary statistics
+        moe_output, importance, selected, z_loss, entropy = self.moe_node(
+            hidden, src_pad_mask, return_router_stats=True
+        )
+        output = self.norm2(hidden + self.dropout(moe_output))
+        # Zero padded positions so padding never contributes to downstream state
+        output = output.masked_fill(src_pad_mask.unsqueeze(-1), 0.0)
         return output.to(dtype=x.dtype), importance, selected, z_loss, entropy
 
 

@@ -14,8 +14,9 @@ from baukasten_core.node_types import (
     InputNode,
     OutputNode,
     SoftmaxGatingNode,
-    SparseTop2MoELayerNode,
+    SparseTopKMoELayerNode,
     SparseTopKEncoderPopulationLayerNode,
+    SparseTopKCausalEncoderPopulationLayerNode,
 )
 from baukasten_core.persistence import (
     load_network,
@@ -36,7 +37,7 @@ from baukasten_core.persistence.networks import network_part_dir
 from baukasten_core.persistence.nodes import build_node_spec, node_part_dir
 from baukasten_core.utils import prepare_for_inference
 
-from helpers import assert_networks_behave_identically, pad_mask
+from helpers import assert_networks_behave_identically, causal_mask, pad_mask
 
 
 def _moe_network() -> Network:
@@ -50,8 +51,8 @@ def _moe_network() -> Network:
     return network
 
 
-def _moe_with_first_expert(name: str, expert: FFNExpertNode) -> SparseTop2MoELayerNode:
-    return SparseTop2MoELayerNode(
+def _moe_with_first_expert(name: str, expert: FFNExpertNode) -> SparseTopKMoELayerNode:
+    return SparseTopKMoELayerNode(
         name=name,
         d_model=8,
         num_experts=2,
@@ -127,6 +128,37 @@ def test_network_with_population_round_trips(tmp_path) -> None:
     assert torch.allclose(network(**inputs)["out"], loaded(**inputs)["out"], atol=1e-6)
 
 
+def test_network_with_causal_population_round_trips(tmp_path) -> None:
+    pop = SparseTopKCausalEncoderPopulationLayerNode(
+        name="cpop", d_model=8, num_heads=2, d_ff=16, num_experts=3, top_k=2
+    )
+    network = Network(
+        name="cpop_net",
+        nodes={
+            "x": InputNode(name="x", schema=[5, 8]),
+            "pad_mask": InputNode(name="pad_mask", schema=[5]),
+            "causal_mask": InputNode(name="causal_mask", schema=[5, 5]),
+            "population": pop,
+            "out": OutputNode(name="out"),
+        },
+    )
+    network.link("x", "population", input_index=0)
+    network.link("pad_mask", "population", input_index=1)
+    network.link("causal_mask", "population", input_index=2)
+    network.link("population", "out")
+
+    inputs = {
+        "x": torch.randn(2, 5, 8),
+        "pad_mask": pad_mask(2, 5),
+        "causal_mask": causal_mask(5),
+    }
+    save_network(network, parts_dir=tmp_path)
+    loaded = load_network(network.object_id, parts_dir=tmp_path)
+    network.eval()
+    loaded.eval()
+    assert torch.allclose(network(**inputs)["out"], loaded(**inputs)["out"], atol=1e-6)
+
+
 def test_network_with_composite_round_trips(tmp_path) -> None:
     network = _composite_network()
     inputs = {"x": torch.randn(2, 3)}
@@ -148,7 +180,7 @@ def test_moe_parent_weights_exclude_child_tensors() -> None:
 
 def test_child_node_shared_across_networks_after_load(tmp_path) -> None:
     net_a = _moe_network()
-    moe_a = cast(SparseTop2MoELayerNode, net_a.nodes["moe"])
+    moe_a = cast(SparseTopKMoELayerNode, net_a.nodes["moe"])
     shared_expert = moe_a.expert_nodes[0]
     # Build a second network reusing the same expert node object.
     moe_b = _moe_with_first_expert("moe_b", cast(FFNExpertNode, shared_expert))
@@ -165,8 +197,8 @@ def test_child_node_shared_across_networks_after_load(tmp_path) -> None:
     from baukasten_core.persistence import load_checkpoint
 
     loaded = load_checkpoint(checkpoint_id, parts_dir=tmp_path)
-    expert_a = cast(SparseTop2MoELayerNode, loaded.networks["a"].nodes["moe"]).expert_nodes[0]
-    expert_b = cast(SparseTop2MoELayerNode, loaded.networks["b"].nodes["moe_b"]).expert_nodes[0]
+    expert_a = cast(SparseTopKMoELayerNode, loaded.networks["a"].nodes["moe"]).expert_nodes[0]
+    expert_b = cast(SparseTopKMoELayerNode, loaded.networks["b"].nodes["moe_b"]).expert_nodes[0]
     assert expert_a is expert_b
 
 
@@ -185,7 +217,7 @@ def test_moe_constructor_shared_expert_persists_weights(tmp_path) -> None:
 
     save_node(moe_b, parts_dir=tmp_path)
     loaded = load_node(moe_b.object_id, parts_dir=tmp_path)
-    loaded_moe = cast(SparseTop2MoELayerNode, loaded)
+    loaded_moe = cast(SparseTopKMoELayerNode, loaded)
     assert loaded_moe.expert_nodes[0].model is not None
     assert shared_expert.model is not None
     assert torch.allclose(
@@ -196,7 +228,7 @@ def test_moe_constructor_shared_expert_persists_weights(tmp_path) -> None:
 
 def test_standalone_node_preserves_duplicate_positional_child_refs(tmp_path) -> None:
     shared_expert = FFNExpertNode(name="shared", d_model=8, d_ff=16)
-    moe = SparseTop2MoELayerNode(
+    moe = SparseTopKMoELayerNode(
         name="moe",
         d_model=8,
         num_experts=2,
@@ -214,7 +246,7 @@ def test_standalone_node_preserves_duplicate_positional_child_refs(tmp_path) -> 
         shared_expert.object_id,
         shared_expert.object_id,
     ]
-    loaded = cast(SparseTop2MoELayerNode, load_node(moe.object_id, parts_dir=tmp_path))
+    loaded = cast(SparseTopKMoELayerNode, load_node(moe.object_id, parts_dir=tmp_path))
     assert len(loaded.expert_nodes) == 2
     assert loaded.expert_nodes[0] is loaded.expert_nodes[1]
     prepare_for_inference([moe, loaded])
@@ -224,7 +256,7 @@ def test_standalone_node_preserves_duplicate_positional_child_refs(tmp_path) -> 
 
 def test_standalone_node_prunes_once_after_hierarchy_is_saved(tmp_path, monkeypatch) -> None:
     network = _moe_network()
-    moe = cast(SparseTop2MoELayerNode, network.nodes["moe"])
+    moe = cast(SparseTopKMoELayerNode, network.nodes["moe"])
     calls: list[set[str]] = []
     original_prune = persistence_gc.prune_saved_state_history
 
@@ -316,7 +348,7 @@ def test_checkpoint_prunes_once_after_all_networks_are_saved(tmp_path, monkeypat
 
 def test_node_state_history_pruned_to_keep_default(tmp_path) -> None:
     network = _moe_network()
-    moe = cast(SparseTop2MoELayerNode, network.nodes["moe"])
+    moe = cast(SparseTopKMoELayerNode, network.nodes["moe"])
     # Save several distinct states by mutating gating weights each time.
     for _ in range(5):
         with torch.no_grad():
@@ -331,7 +363,7 @@ def test_node_state_history_pruned_to_keep_default(tmp_path) -> None:
 
 def test_pruning_keeps_current_state(tmp_path) -> None:
     network = _moe_network()
-    moe = cast(SparseTop2MoELayerNode, network.nodes["moe"])
+    moe = cast(SparseTopKMoELayerNode, network.nodes["moe"])
     current_state_id = None
     for _ in range(5):
         with torch.no_grad():

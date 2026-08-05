@@ -12,7 +12,7 @@ from baukasten_core.node_types import (
     MoELayerNode,
     OutputNode,
     SoftmaxGatingNode,
-    SparseTop2MoELayerNode,
+    SparseTopKMoELayerNode,
 )
 from baukasten_core.utils import resolve_router_dtype
 
@@ -99,7 +99,7 @@ def test_sparse_moe_rejects_declared_router_dimension_mismatch() -> None:
     ]
 
     with pytest.raises(ValueError, match="gating_node d_model 4 does not match 8"):
-        SparseTop2MoELayerNode(
+        SparseTopKMoELayerNode(
             name="moe",
             d_model=8,
             num_experts=2,
@@ -116,7 +116,7 @@ def test_sparse_moe_rejects_expert_dimension_mismatch() -> None:
     ]
 
     with pytest.raises(ValueError, match="expert 1 d_model 4 does not match 8"):
-        SparseTop2MoELayerNode(
+        SparseTopKMoELayerNode(
             name="moe",
             d_model=8,
             num_experts=2,
@@ -130,10 +130,74 @@ def test_sparse_top2_moe_requires_two_experts() -> None:
     expert = FFNExpertNode(name="expert", d_model=8, d_ff=16)
 
     with pytest.raises(ValueError, match="num_experts must be >= 2"):
-        SparseTop2MoELayerNode(
+        SparseTopKMoELayerNode(
             name="moe",
             d_model=8,
             num_experts=1,
             gating_node=gate,
             expert_nodes=[expert],
         )
+
+
+def _sparse_moe(num_experts: int, top_k: int) -> SparseTopKMoELayerNode:
+    gate = SoftmaxGatingNode(name="gate", d_model=8, num_experts=num_experts)
+    experts = [
+        FFNExpertNode(name=f"expert_{index}", d_model=8, d_ff=16)
+        for index in range(num_experts)
+    ]
+    return SparseTopKMoELayerNode(
+        name="moe",
+        d_model=8,
+        num_experts=num_experts,
+        top_k=top_k,
+        gating_node=gate,
+        expert_nodes=experts,
+    )
+
+
+def test_sparse_moe_rejects_invalid_top_k() -> None:
+    with pytest.raises(ValueError, match="top_k must be in"):
+        _sparse_moe(num_experts=3, top_k=4)
+    with pytest.raises(ValueError, match="top_k must be in"):
+        _sparse_moe(num_experts=3, top_k=0)
+
+
+def test_sparse_moe_router_stats_shapes_and_topk_counts() -> None:
+    num_experts, top_k = 4, 3
+    moe = _sparse_moe(num_experts=num_experts, top_k=top_k)
+    batch, seq = 2, 5
+    x = torch.randn(batch, seq, 8)
+    pad = torch.zeros(batch, seq, dtype=torch.bool)
+
+    output, importance, selected, z_loss, entropy = moe(
+        x, pad, return_router_stats=True
+    )
+
+    assert output.shape == (batch, seq, 8)
+    assert importance.shape == (num_experts,)
+    assert selected.shape == (num_experts,)
+    assert z_loss.shape == ()
+    assert entropy.shape == ()
+    # Every valid token selects exactly top_k experts.
+    assert float(selected.sum()) == float(batch * seq * top_k)
+
+
+def test_sparse_moe_topk_dispatch_runs_at_most_topk_experts() -> None:
+    num_experts, top_k = 8, 2
+    moe = _sparse_moe(num_experts=num_experts, top_k=top_k)
+
+    invoked: set[str] = set()
+    for expert in moe.expert_nodes:
+        model = expert.model
+
+        def counting(x: torch.Tensor, _name: str = expert.name, _m=model) -> torch.Tensor:
+            invoked.add(_name)
+            return _m(x)
+
+        expert.model = counting  # type: ignore[assignment]
+
+    # Single token can select at most top_k experts, independent of pool size.
+    moe(torch.randn(1, 1, 8), torch.zeros(1, 1, dtype=torch.bool))
+    assert 1 <= len(invoked) <= top_k
+    assert len(invoked) < num_experts
+

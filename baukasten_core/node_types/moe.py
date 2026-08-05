@@ -138,21 +138,29 @@ class SoftmaxGatingNode(Node):
         self.initialized_in_network = True
         return list(output_schema)
 
-    def __call__(self, x: Tensor) -> tuple[Tensor, ...]:
-        """Return softmax routing probabilities."""
+    def probs_and_logits(self, x: Tensor) -> tuple[Tensor, Tensor]:
+        """Return routing probabilities and the raw logits used to produce them.
+
+        Logits are returned in the configured router precision so downstream
+        auxiliary losses (such as router z-loss) stay numerically consistent
+        with the softmax that produced the probabilities.
+        """
 
         if self.model is None:
             raise ValueError(f"SoftmaxGatingNode {self.name!r} has no model")
         logits = self.model(x)
         if self.use_noisy_gating and self.model.training:
             logits = logits + torch.randn_like(logits) * 1e-2
-        # Compute routing probabilities in the configured router precision, then
-        # cast back so downstream combine stays in the activation dtype.
         router_dtype = resolve_router_dtype(self.router_dtype)
         if router_dtype is not None:
-            probs = torch.softmax(logits.to(router_dtype), dim=-1)
-            return (probs.to(x.dtype),)
-        return (torch.softmax(logits, dim=-1),)
+            logits = logits.to(router_dtype)
+            return torch.softmax(logits, dim=-1).to(x.dtype), logits
+        return torch.softmax(logits, dim=-1), logits
+
+    def __call__(self, x: Tensor) -> tuple[Tensor, ...]:
+        """Return softmax routing probabilities."""
+
+        return (self.probs_and_logits(x)[0],)
 
 
 class MoELayerNode(Node):
@@ -265,8 +273,8 @@ class MoELayerNode(Node):
         return ((expert_outputs * weights.unsqueeze(-1)).sum(dim=-2),)
 
 
-class SparseTop2MoELayerNode(MoELayerNode):
-    """Top-2 MoE layer with sparse per-token expert dispatch."""
+class SparseTopKMoELayerNode(MoELayerNode):
+    """Top-k MoE layer with sparse per-token expert dispatch."""
 
     def __init__(
         self,
@@ -274,22 +282,28 @@ class SparseTop2MoELayerNode(MoELayerNode):
         *,
         d_model: int,
         num_experts: int,
+        top_k: int = 2,
         capacity_factor: float = 1.25,
         gating_node: SoftmaxGatingNode,
         expert_nodes: list[Node],
         input_jitter_eps: float | None = None,
     ) -> None:
-        """Create a top-2 MoE layer."""
+        """Create a top-k MoE layer."""
 
         self.d_model = int(d_model)
         self.num_experts = int(num_experts)
         if self.num_experts < 2:
             raise ValueError(f"num_experts must be >= 2, got {self.num_experts}")
+        self.top_k = int(top_k)
+        if self.top_k <= 0 or self.top_k > self.num_experts:
+            raise ValueError(
+                f"top_k must be in [1, {self.num_experts}], got {self.top_k}"
+            )
         super().__init__(name=name, gating_node=gating_node, expert_nodes=expert_nodes)
         self._validate_moe_children(
             d_model=self.d_model, num_experts=self.num_experts
         )
-        self.type = "sparse_top2_moe_layer"
+        self.type = "sparse_topk_moe_layer"
         self.capacity_factor = float(capacity_factor)
         self.input_jitter_eps = input_jitter_eps
 
@@ -299,6 +313,7 @@ class SparseTop2MoELayerNode(MoELayerNode):
         return {
             "d_model": self.d_model,
             "num_experts": self.num_experts,
+            "top_k": self.top_k,
             "capacity_factor": self.capacity_factor,
             "input_jitter_eps": self.input_jitter_eps,
         }
@@ -312,8 +327,8 @@ class SparseTop2MoELayerNode(MoELayerNode):
         parts_dir: Any = None,
         node_cache: dict[str, Node] | None = None,
         child_nodes: list[Node] | None = None,
-    ) -> SparseTop2MoELayerNode:
-        """Rebuild a top-2 MoE layer from config and reconstructed children."""
+    ) -> SparseTopKMoELayerNode:
+        """Rebuild a top-k MoE layer from config and reconstructed children."""
 
         _ = parts_dir, node_cache
         children = list(child_nodes or [])
@@ -326,42 +341,54 @@ class SparseTop2MoELayerNode(MoELayerNode):
             name=name,
             d_model=int(payload["d_model"]),
             num_experts=int(payload["num_experts"]),
+            top_k=int(payload.get("top_k", 2)),
             capacity_factor=float(payload.get("capacity_factor", 1.25)),
             gating_node=gating_node,
             expert_nodes=children[1:],
             input_jitter_eps=payload.get("input_jitter_eps"),
         )
 
-    def __call__(self, x: Tensor, pad_mask: Tensor | None = None) -> tuple[Tensor, ...]:
-        """Apply top-2 routing with sparse per-token expert dispatch.
+    def __call__(  # type: ignore[override]
+        self,
+        x: Tensor,
+        pad_mask: Tensor | None = None,
+        *,
+        return_router_stats: bool = False,
+    ) -> tuple[Tensor, ...]:
+        """Apply top-k routing with sparse per-token expert dispatch.
 
-        Each token is routed to its two highest-probability experts and only
-        those experts run on the token. ``capacity_factor`` caps how many tokens
-        an expert may accept; overflow tokens (lowest combine weight first) are
-        dropped for that expert. Input jitter is applied only during training.
+        Each token is routed to its ``top_k`` highest-probability experts and
+        only those experts run on the token. ``capacity_factor`` caps how many
+        tokens an expert may accept; overflow tokens (lowest combine weight
+        first) are dropped for that expert. Input jitter is applied only during
+        training.
+
+        When ``return_router_stats`` is set the return value is
+        ``(output, importance, selected, z_loss, entropy)`` with auxiliary
+        router statistics computed over the valid (non-padded) tokens.
         """
 
         valid_rows: Tensor | None = None
         if pad_mask is not None:
             if not isinstance(pad_mask, Tensor):
                 raise ValueError(
-                    f"SparseTop2MoELayerNode {self.name!r} pad_mask must be a "
+                    f"SparseTopKMoELayerNode {self.name!r} pad_mask must be a "
                     f"torch.Tensor, got {type(pad_mask)!r}"
                 )
             if pad_mask.dtype != torch.bool:
                 raise ValueError(
-                    f"SparseTop2MoELayerNode {self.name!r} pad_mask must have "
+                    f"SparseTopKMoELayerNode {self.name!r} pad_mask must have "
                     f"dtype=bool, got {pad_mask.dtype}"
                 )
             expected_shape = tuple(x.shape[:-1])
             if tuple(pad_mask.shape) != expected_shape:
                 raise ValueError(
-                    f"SparseTop2MoELayerNode {self.name!r} pad_mask must have shape "
+                    f"SparseTopKMoELayerNode {self.name!r} pad_mask must have shape "
                     f"{expected_shape}, got {tuple(pad_mask.shape)}"
                 )
             if pad_mask.device != x.device:
                 raise ValueError(
-                    f"SparseTop2MoELayerNode {self.name!r} pad_mask is on "
+                    f"SparseTopKMoELayerNode {self.name!r} pad_mask is on "
                     f"{pad_mask.device}, expected {x.device}"
                 )
 
@@ -374,6 +401,8 @@ class SparseTop2MoELayerNode(MoELayerNode):
             if valid_rows.numel() == 0:
                 # Empty reduction keeps an autograd edge without reading padded values.
                 zeros = torch.zeros_like(x) + x.reshape(-1)[:0].sum()
+                if return_router_stats:
+                    return (zeros, *self._zero_router_stats(x))
                 return (zeros,)
             routed_x = flat_x.index_select(0, valid_rows)
 
@@ -386,10 +415,10 @@ class SparseTop2MoELayerNode(MoELayerNode):
         ):
             routed_x = routed_x + torch.randn_like(routed_x) * float(self.input_jitter_eps)
 
-        # Router probabilities and top-2 selection
-        weights = self.gating_node(routed_x)[0]
+        # Router probabilities and top-k selection
+        weights, logits = self.gating_node.probs_and_logits(routed_x)
         num_experts = weights.shape[-1]
-        k = min(2, num_experts)
+        k = min(self.top_k, num_experts)
         top_values, top_indices = torch.topk(weights, k=k, dim=-1)
         top_values = top_values / top_values.sum(dim=-1, keepdim=True).clamp_min(1e-12)
 
@@ -428,11 +457,55 @@ class SparseTop2MoELayerNode(MoELayerNode):
                 0, token_rows, expert_output * row_weights.to(expert_output.dtype).unsqueeze(-1)
             )
 
+        # Assemble router auxiliary statistics over the valid tokens
+        stats: tuple[Tensor, ...] = ()
+        if return_router_stats:
+            stats = self._router_stats(
+                scores=weights, logits=logits, top_indices=top_indices
+            )
+
         if valid_rows is None:
-            return (routed_output.reshape(*lead_shape, x.shape[-1]),)
-        zero_output = torch.zeros_like(flat_x) + flat_x.reshape(-1)[:0].sum()
-        output = zero_output.index_copy(0, valid_rows, routed_output)
-        return (output.reshape(*lead_shape, x.shape[-1]),)
+            output = routed_output.reshape(*lead_shape, x.shape[-1])
+        else:
+            zero_output = torch.zeros_like(flat_x) + flat_x.reshape(-1)[:0].sum()
+            filled = zero_output.index_copy(0, valid_rows, routed_output)
+            output = filled.reshape(*lead_shape, x.shape[-1])
+        if return_router_stats:
+            return (output, *stats)
+        return (output,)
+
+    def _router_stats(
+        self, *, scores: Tensor, logits: Tensor, top_indices: Tensor
+    ) -> tuple[Tensor, Tensor, Tensor, Tensor]:
+        """Compute (importance, selected, z_loss, entropy) over routed tokens.
+
+        ``scores`` are the full softmax probabilities ``[num_tokens, num_experts]``
+        and ``logits`` the matching raw router logits.
+        """
+
+        device = scores.device
+        importance = scores.sum(dim=0).to(dtype=torch.float32)
+        selected = torch.zeros(
+            self.num_experts, dtype=torch.float32, device=device
+        ).scatter_add_(
+            0,
+            top_indices.reshape(-1),
+            torch.ones(top_indices.numel(), dtype=torch.float32, device=device),
+        )
+        z_loss = torch.square(torch.logsumexp(logits.float(), dim=-1)).mean()
+        entropy = -(scores * scores.clamp(min=1e-20).log()).sum(dim=-1).mean()
+        return importance, selected, z_loss, entropy
+
+    def _zero_router_stats(
+        self, x: Tensor
+    ) -> tuple[Tensor, Tensor, Tensor, Tensor]:
+        """Return zero router statistics that preserve an autograd edge."""
+
+        zero_scalar = x.reshape(-1)[:0].sum().float()
+        zero_experts = torch.zeros(
+            self.num_experts, dtype=torch.float32, device=x.device
+        )
+        return zero_experts, zero_experts.clone(), zero_scalar, zero_scalar.clone()
 
 
-__all__ = ["FFNExpertNode", "MoELayerNode", "SoftmaxGatingNode", "SparseTop2MoELayerNode"]
+__all__ = ["FFNExpertNode", "MoELayerNode", "SoftmaxGatingNode", "SparseTopKMoELayerNode"]

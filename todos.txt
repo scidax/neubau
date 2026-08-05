@@ -49,7 +49,7 @@
 
     Critical performance issues
 
-    4. Network.forward() retains every intermediate activation
+    DONE - 4. Network.forward() retains every intermediate activation
        Location: baukasten_core/network.py:652-677
 
        Every node output is stored in data_buffer, and consumed outputs are never
