@@ -3,6 +3,8 @@
     - NEUBAU -> Neuronaler Baukasten
     - Tessera - Mosaik tile
 - DONE - Fix critical review issues:
+    - DONE - Excessive weight-hashing during persistence
+    - DONE - Excessive content checks in validate_causal_mask
 
     Critical functional issues
 

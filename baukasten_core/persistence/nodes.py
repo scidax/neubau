@@ -73,9 +73,15 @@ def _sync_aggregate_model(node: Any) -> None:
         rebuild()
 
 
-def _child_owned_storage_ptrs(node: Any) -> set[int]:
+def _child_owned_storage_ptrs(
+    node: Any, *, save_context: SaveContext | None = None
+) -> set[int]:
     """Return storage pointers of tensors owned by child-node models."""
 
+    if save_context is not None:
+        cached = save_context.child_ptrs_cache.get(id(node))
+        if cached is not None:
+            return cached
     owned: set[int] = set()
     for visit in walk_child_nodes([node]):
         child_node = visit.node
@@ -87,10 +93,14 @@ def _child_owned_storage_ptrs(node: Any) -> set[int]:
         for tensor in child_model.state_dict().values():
             if isinstance(tensor, torch.Tensor):
                 owned.add(tensor.data_ptr())
+    if save_context is not None:
+        save_context.child_ptrs_cache[id(node)] = owned
     return owned
 
 
-def _weight_state(node: Any) -> dict[str, torch.Tensor]:
+def _weight_state(
+    node: Any, *, save_context: SaveContext | None = None
+) -> dict[str, torch.Tensor]:
     """Return the node-owned model state, excluding child-owned tensors."""
 
     model = getattr(node, "model", None)
@@ -100,12 +110,47 @@ def _weight_state(node: Any) -> dict[str, torch.Tensor]:
     model = getattr(node, "model", None)
     if model is None:
         return {}
-    excluded = _child_owned_storage_ptrs(node)
+    excluded = _child_owned_storage_ptrs(node, save_context=save_context)
     return {
         key: value
         for key, value in model.state_dict().items()
         if not (isinstance(value, torch.Tensor) and value.data_ptr() in excluded)
     }
+
+
+def _weight_version_key(weight_state: dict[str, torch.Tensor]) -> tuple[Any, ...]:
+    """Return a cheap version fingerprint of owned weights (no hashing/sync).
+
+    Uses each tensor's `_version`, which autograd and optimizers bump on
+    in-place mutation, so any training step invalidates a cached digest.
+    """
+
+    return tuple(
+        (
+            key,
+            tuple(weight_state[key].shape),
+            str(weight_state[key].dtype),
+            weight_state[key]._version,
+        )
+        for key in sorted(weight_state)
+    )
+
+
+def _cached_weight_digest(
+    node: Any, weight_state: dict[str, torch.Tensor]
+) -> str | None:
+    """Return the node-owned weight digest, reusing a version-keyed cache."""
+
+    version_key = _weight_version_key(weight_state)
+    if (
+        getattr(node, "_weight_digest_key", None) == version_key
+        and getattr(node, "_weight_digest_cache", None) is not None
+    ):
+        return node._weight_digest_cache
+    digest = state_dict_digest(weight_state)
+    node._weight_digest_key = version_key
+    node._weight_digest_cache = digest
+    return digest
 
 
 def _tensor_alias_groups(
@@ -215,8 +260,13 @@ def _child_node_refs(node: Any) -> list[dict[str, str]]:
     return refs
 
 
-def build_node_spec(node: Any, *, metadata: dict[str, Any] | None = None) -> dict[str, Any]:
-    """Build the persisted node manifest."""
+def _build_node_spec(
+    node: Any,
+    *,
+    metadata: dict[str, Any] | None = None,
+    save_context: SaveContext | None = None,
+) -> tuple[dict[str, Any], dict[str, torch.Tensor]]:
+    """Build the persisted node manifest and return it with its weight state."""
 
     callable_id = None
     if getattr(node, "func", None) is not None:
@@ -228,8 +278,8 @@ def build_node_spec(node: Any, *, metadata: dict[str, Any] | None = None) -> dic
     config = _clean_config(node.to_persisted_config())
     if _uses_child_storage(node):
         config["child_node_refs"] = _child_node_refs(node)
-    weight_state = _weight_state(node)
-    weights_digest = state_dict_digest(weight_state)
+    weight_state = _weight_state(node, save_context=save_context)
+    weights_digest = _cached_weight_digest(node, weight_state)
     interfaces = _interfaces(node)
     state_payload = {
         "format": NODE_STATE_PAYLOAD_FORMAT,
@@ -246,7 +296,7 @@ def build_node_spec(node: Any, *, metadata: dict[str, Any] | None = None) -> dic
     state_id = content_state_id(state_payload)
     parameter_count = sum(int(value.numel()) for value in weight_state.values())
     has_weights = weights_digest is not None
-    return {
+    spec = {
         "format": NODE_PART_FORMAT,
         "object_id": str(node.object_id),
         "state_id": state_id,
@@ -267,6 +317,14 @@ def build_node_spec(node: Any, *, metadata: dict[str, Any] | None = None) -> dic
         "metadata": dict(metadata or getattr(node, "metadata", {}) or {}),
         "written_at": datetime.now(UTC).isoformat(),
     }
+    return spec, weight_state
+
+
+def build_node_spec(node: Any, *, metadata: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Build the persisted node manifest."""
+
+    spec, _ = _build_node_spec(node, metadata=metadata)
+    return spec
 
 
 def compute_node_state_id(node: Any) -> str:
@@ -282,7 +340,13 @@ def _saved_state_complete(
     state_id: str,
     expects_weights: bool,
 ) -> bool:
-    """Return whether a node state is already fully written to disk."""
+    """Return whether a node state is already fully written to disk.
+
+    The on-disk weight file is re-read and re-hashed so out-of-band corruption
+    (truncated or wrong-content ``weights.pt``) is detected and repaired by the
+    caller. This validation only runs when the content-addressed state directory
+    already exists, i.e. on re-saves, not on the first write of a state.
+    """
 
     state_path = node_state_part_dir(parts_dir, object_id, state_id)
     try:
@@ -296,10 +360,10 @@ def _saved_state_complete(
         )
     except (json.JSONDecodeError, OSError, ValueError):
         return False
+    path, expected_digest = node_weights_identity(
+        spec, context=f"Node state {object_id}:{state_id}"
+    )
     if expects_weights:
-        path, expected_digest = node_weights_identity(
-            spec, context=f"Node state {object_id}:{state_id}"
-        )
         if path is None or expected_digest is None:
             return False
         weights_path = resolve_contained_path(state_path, path)
@@ -315,9 +379,6 @@ def _saved_state_complete(
         except Exception:
             return False
     else:
-        path, expected_digest = node_weights_identity(
-            spec, context=f"Node state {object_id}:{state_id}"
-        )
         if path is not None or expected_digest is not None:
             return False
     return True
@@ -394,14 +455,18 @@ def _save_node(
                 _save_context=save_context,
             )
 
-    spec = build_node_spec(node, metadata=metadata)
+    spec, weight_state = _build_node_spec(
+        node, metadata=metadata, save_context=save_context
+    )
     object_id = str(spec["object_id"])
     state_id = str(spec["state_id"])
-    weight_state = _weight_state(node)
     expects_weights = bool(weight_state)
 
     state_is_complete = _saved_state_complete(
-        parts_dir, object_id=object_id, state_id=state_id, expects_weights=expects_weights
+        parts_dir,
+        object_id=object_id,
+        state_id=state_id,
+        expects_weights=expects_weights,
     )
     if not state_is_complete:
         final_state_path = node_state_part_dir(parts_dir, object_id, state_id)
