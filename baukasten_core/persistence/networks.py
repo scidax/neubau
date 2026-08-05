@@ -7,7 +7,7 @@ from typing import Any
 
 import torch
 
-from baukasten_core.constants import NETWORK_PART_FORMAT
+from baukasten_core.constants import NETWORK_PART_FORMAT, NETWORK_STATE_PAYLOAD_FORMAT
 from baukasten_core.network import Connection, Network
 from baukasten_core.persistence.backend import (
     DEFAULT_BACKEND,
@@ -15,6 +15,7 @@ from baukasten_core.persistence.backend import (
     object_dir,
     persistence_transaction,
     read_current_state_id,
+    resolve_contained_path,
     state_dir,
     store_dir,
     validate_keep_n_previous_states,
@@ -26,6 +27,7 @@ from baukasten_core.persistence.nodes import (
     load_node,
     save_node,
 )
+from baukasten_core.persistence.validation import validate_network_manifest
 
 
 def networks_dir(parts_dir: Path) -> Path:
@@ -125,7 +127,7 @@ def build_network_spec(
                 }
             )
     state_payload = {
-        "format": "baukasten_core.network_state_payload.v1",
+        "format": NETWORK_STATE_PAYLOAD_FORMAT,
         "name": str(network.name),
         "nodes": node_refs,
         "edges": edges,
@@ -157,12 +159,17 @@ def _saved_state_complete(parts_dir: Path, *, object_id: str, state_id: str) -> 
 
     state_path = network_state_part_dir(parts_dir, object_id, state_id)
     try:
-        spec = DEFAULT_BACKEND.read_manifest(path=state_path / "network.json")
-    except (json.JSONDecodeError, OSError):
+        spec = DEFAULT_BACKEND.read_manifest(
+            path=resolve_contained_path(state_path, "network.json")
+        )
+        validate_network_manifest(
+            spec,
+            expected_object_id=object_id,
+            expected_state_id=state_id,
+        )
+    except (json.JSONDecodeError, OSError, ValueError):
         return False
-    if not isinstance(spec, dict) or spec.get("format") != NETWORK_PART_FORMAT:
-        return False
-    return spec.get("object_id") == object_id and spec.get("state_id") == state_id
+    return True
 
 
 def save_network(
@@ -226,7 +233,8 @@ def _save_network(
     if not _saved_state_complete(parts_dir, object_id=object_id, state_id=state_id):
         final_state_path = network_state_part_dir(parts_dir, object_id, state_id)
         DEFAULT_BACKEND.write_atomic_manifest(
-            path=final_state_path / "network.json", payload=spec
+            path=resolve_contained_path(final_state_path, "network.json"),
+            payload=spec,
         )
     write_current_pointer(
         network_part_dir(parts_dir, object_id),
@@ -290,10 +298,15 @@ def _load_network(
     resolved_state_id = state_id or read_current_state_id(
         network_part_dir(parts_dir, object_id), object_id=object_id
     )
-    state_dir = network_state_part_dir(parts_dir, object_id, resolved_state_id)
-    spec = DEFAULT_BACKEND.read_manifest(path=state_dir / "network.json")
-    if spec.get("format") != NETWORK_PART_FORMAT:
-        raise ValueError(f"Unsupported network format: {spec.get('format')!r}")
+    state_path = network_state_part_dir(parts_dir, object_id, resolved_state_id)
+    spec = DEFAULT_BACKEND.read_manifest(
+        path=resolve_contained_path(state_path, "network.json")
+    )
+    validate_network_manifest(
+        spec,
+        expected_object_id=object_id,
+        expected_state_id=resolved_state_id,
+    )
     nodes: dict[str, Any] = {}
     node_refs = spec.get("nodes")
     if not isinstance(node_refs, dict):
@@ -311,7 +324,7 @@ def _load_network(
         )
 
     network = Network(name=str(spec["name"]), nodes=nodes)
-    network.object_id = str(spec["object_id"])
+    network.object_id = object_id
     network.metadata = dict(spec.get("metadata") or {})
     network.connections = {}
     edges = spec.get("edges")
@@ -330,5 +343,5 @@ def _load_network(
             )
         )
     network._update_graph_state()
-    network.last_saved_state_id = str(spec["state_id"])
+    network.last_saved_state_id = resolved_state_id
     return network

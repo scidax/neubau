@@ -237,6 +237,10 @@ or composite references.
 Saves flush state files before atomically replacing `current.json`. A persistence lock
 prevents save, load, and pruning operations from racing each other.
 
+Object IDs are validated portable path components, while state IDs are canonical
+lowercase SHA-256 hashes. Every derived storage path is resolved and required to remain
+inside its persistence root, including when symlinks are present.
+
 Given a `parts_dir`, storage is divided into:
 
 ```text
@@ -288,6 +292,8 @@ sharing rather than duplicating parameters.
 Checkpoint manifests can include metadata and a phase of `final` or `in_progress`.
 Checkpoints remain lightweight because network and node state stays in the corresponding
 ownership layers.
+
+Garbage collection validates manifests preventing partial pruning from corrupted storage.
 
 ## Builders and factories
 

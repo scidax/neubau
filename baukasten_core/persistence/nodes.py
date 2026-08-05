@@ -1,9 +1,7 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime
-import hashlib
 import importlib
-import io
 import json
 from pathlib import Path
 import shutil
@@ -12,19 +10,30 @@ from typing import Any
 import torch
 
 from baukasten_core.callables import callable_id_for, resolve_callable
-from baukasten_core.constants import NODE_PART_FORMAT, NODE_WEIGHTS_BACKEND_FORMAT
+from baukasten_core.constants import (
+    NODE_PART_FORMAT,
+    NODE_STATE_PAYLOAD_FORMAT,
+    NODE_WEIGHTS_BACKEND_FORMAT,
+)
 from baukasten_core.persistence.backend import (
     DEFAULT_BACKEND,
     content_state_id,
     object_dir,
     persistence_transaction,
     read_current_state_id,
+    resolve_contained_path,
     state_dir,
     store_dir,
     validate_keep_n_previous_states,
     write_current_pointer,
 )
 from baukasten_core.persistence.gc import SaveContext
+from baukasten_core.persistence.validation import (
+    node_weights_identity,
+    state_dict_digest,
+    validate_node_manifest,
+    validate_state_dict_digest,
+)
 from baukasten_core.utils import walk_child_nodes
 
 
@@ -49,31 +58,6 @@ def _import_class(import_path: str) -> type[Any]:
             obj = getattr(obj, attr)
         return obj
     raise ValueError(f"Cannot import class from path: {import_path!r}")
-
-
-def _state_dict_digest(state: dict[str, Any]) -> str | None:
-    """Return a deterministic digest for tensor state."""
-
-    if not state:
-        return None
-    hasher = hashlib.sha256()
-    for key in sorted(state):
-        value = state[key]
-        hasher.update(str(key).encode("utf-8"))
-        hasher.update(b"|")
-        if isinstance(value, torch.Tensor):
-            tensor = value.detach().cpu()
-            hasher.update(str(tensor.dtype).encode("utf-8"))
-            hasher.update(str(tuple(tensor.shape)).encode("utf-8"))
-            hasher.update(str(tensor.layout).encode("utf-8"))
-            # Serialize via torch so dtype-exotic states (bfloat16, sparse,
-            # quantized, float8) hash without a NumPy round-trip.
-            buffer = io.BytesIO()
-            torch.save(tensor, buffer)
-            hasher.update(buffer.getvalue())
-        else:
-            hasher.update(repr(value).encode("utf-8"))
-    return hasher.hexdigest()
 
 
 def _sync_aggregate_model(node: Any) -> None:
@@ -245,10 +229,10 @@ def build_node_spec(node: Any, *, metadata: dict[str, Any] | None = None) -> dic
     if _uses_child_storage(node):
         config["child_node_refs"] = _child_node_refs(node)
     weight_state = _weight_state(node)
-    weights_digest = _state_dict_digest(weight_state)
+    weights_digest = state_dict_digest(weight_state)
     interfaces = _interfaces(node)
     state_payload = {
-        "format": "baukasten_core.node_state_payload.v1",
+        "format": NODE_STATE_PAYLOAD_FORMAT,
         "node_class": _class_path(node.__class__),
         "name": str(node.name),
         "type": getattr(node, "type", None),
@@ -261,6 +245,7 @@ def build_node_spec(node: Any, *, metadata: dict[str, Any] | None = None) -> dic
     }
     state_id = content_state_id(state_payload)
     parameter_count = sum(int(value.numel()) for value in weight_state.values())
+    has_weights = weights_digest is not None
     return {
         "format": NODE_PART_FORMAT,
         "object_id": str(node.object_id),
@@ -275,8 +260,8 @@ def build_node_spec(node: Any, *, metadata: dict[str, Any] | None = None) -> dic
         "callable_id": callable_id,
         "weights": {
             "num_params": parameter_count,
-            "format": NODE_WEIGHTS_BACKEND_FORMAT if parameter_count > 0 else None,
-            "path": "weights.pt" if parameter_count > 0 else None,
+            "format": NODE_WEIGHTS_BACKEND_FORMAT if has_weights else None,
+            "path": "weights.pt" if has_weights else None,
             "digest": weights_digest,
         },
         "metadata": dict(metadata or getattr(node, "metadata", {}) or {}),
@@ -301,30 +286,39 @@ def _saved_state_complete(
 
     state_path = node_state_part_dir(parts_dir, object_id, state_id)
     try:
-        spec = DEFAULT_BACKEND.read_manifest(path=state_path / "node.json")
-    except (json.JSONDecodeError, OSError):
-        return False
-    if not isinstance(spec, dict) or spec.get("format") != NODE_PART_FORMAT:
-        return False
-    if spec.get("object_id") != object_id or spec.get("state_id") != state_id:
+        spec = DEFAULT_BACKEND.read_manifest(
+            path=resolve_contained_path(state_path, "node.json")
+        )
+        validate_node_manifest(
+            spec,
+            expected_object_id=object_id,
+            expected_state_id=state_id,
+        )
+    except (json.JSONDecodeError, OSError, ValueError):
         return False
     if expects_weights:
-        weights_path = state_path / "weights.pt"
+        path, expected_digest = node_weights_identity(
+            spec, context=f"Node state {object_id}:{state_id}"
+        )
+        if path is None or expected_digest is None:
+            return False
+        weights_path = resolve_contained_path(state_path, path)
         if not weights_path.is_file():
             return False
         try:
             weight_state = DEFAULT_BACKEND.read_state_dict(path=weights_path)
-            if not isinstance(weight_state, dict):
-                return False
-            actual_digest = _state_dict_digest(weight_state)
+            validate_state_dict_digest(
+                weight_state,
+                expected_digest=expected_digest,
+                context=f"Node state {object_id}:{state_id}",
+            )
         except Exception:
             return False
-        raw_weights = spec.get("weights")
-        weights = raw_weights if isinstance(raw_weights, dict) else {}
-        expected_digest = weights.get("digest")
-        if not isinstance(expected_digest, str):
-            return False
-        if actual_digest != expected_digest:
+    else:
+        path, expected_digest = node_weights_identity(
+            spec, context=f"Node state {object_id}:{state_id}"
+        )
+        if path is not None or expected_digest is not None:
             return False
     return True
 
@@ -415,10 +409,12 @@ def _save_node(
         try:
             if weight_state:
                 DEFAULT_BACKEND.write_atomic_state_dict(
-                    path=final_state_path / "weights.pt", state_dict=weight_state
+                    path=resolve_contained_path(final_state_path, "weights.pt"),
+                    state_dict=weight_state,
                 )
             DEFAULT_BACKEND.write_atomic_manifest(
-                path=final_state_path / "node.json", payload=spec
+                path=resolve_contained_path(final_state_path, "node.json"),
+                payload=spec,
             )
         except BaseException:
             if not state_path_existed:
@@ -489,10 +485,30 @@ def _load_node(
     cache_key = f"{object_id}:{resolved_state_id}"
     if cache_key in node_cache:
         return node_cache[cache_key]
-    state_dir = node_state_part_dir(parts_dir, object_id, resolved_state_id)
-    spec = DEFAULT_BACKEND.read_manifest(path=state_dir / "node.json")
-    if spec.get("format") != NODE_PART_FORMAT:
-        raise ValueError(f"Unsupported node format: {spec.get('format')!r}")
+    state_path = node_state_part_dir(parts_dir, object_id, resolved_state_id)
+    spec = DEFAULT_BACKEND.read_manifest(
+        path=resolve_contained_path(state_path, "node.json")
+    )
+    validate_node_manifest(
+        spec,
+        expected_object_id=object_id,
+        expected_state_id=resolved_state_id,
+    )
+    weight_path, weight_digest = node_weights_identity(
+        spec, context=f"Node state {object_id}:{resolved_state_id}"
+    )
+    weight_state: dict[str, torch.Tensor] | None = None
+    if weight_path is not None and weight_digest is not None:
+        weight_state = DEFAULT_BACKEND.read_state_dict(
+            path=resolve_contained_path(state_path, weight_path),
+            map_location=map_location,
+        )
+        validate_state_dict_digest(
+            weight_state,
+            expected_digest=weight_digest,
+            context=f"Node state {object_id}:{resolved_state_id}",
+        )
+
     node_cls = _import_class(str(spec["node_class"]))
     config = dict(spec.get("config") or {})
     callable_id = spec.get("callable_id")
@@ -522,7 +538,6 @@ def _load_node(
                 _within_transaction=True,
             )
             for ref in child_ref_items
-            if isinstance(ref, dict)
         ]
         node = node_cls.from_persisted_storage(
             name=str(spec["name"]),
@@ -535,8 +550,8 @@ def _load_node(
         node = node_cls(name=str(spec["name"]), func=resolve_callable(str(callable_id)))
     else:
         node = node_cls.from_persisted_config(name=str(spec["name"]), payload=dict(config))
-    node.object_id = str(spec["object_id"])
-    node.last_saved_state_id = str(spec["state_id"])
+    node.object_id = object_id
+    node.last_saved_state_id = resolved_state_id
     node.metadata = dict(spec.get("metadata") or {})
     node.schema_reuse = str(spec.get("schema_reuse") or "strict")
     raw_interfaces = spec.get("interfaces")
@@ -547,22 +562,22 @@ def _load_node(
     node.output_schemas = interfaces.get("output_schemas")
     if node.input_schemas is not None or node.output_schemas is not None:
         node.initialized_in_network = True
-    raw_weights = spec.get("weights")
-    weights: dict[str, Any] = raw_weights if isinstance(raw_weights, dict) else {}
-    if weights.get("path") and getattr(node, "model", None) is not None:
+    if weight_state is not None and getattr(node, "model", None) is None:
+        raise ValueError(
+            f"Node state {object_id}:{resolved_state_id} has weights but reconstructed "
+            "node has no model"
+        )
+    if weight_state is not None:
         parameter_aliases = _tensor_alias_groups(
             list(node.model.named_parameters(remove_duplicate=False))
         )
         buffer_aliases = _tensor_alias_groups(
             list(node.model.named_buffers(remove_duplicate=False))
         )
-        state = DEFAULT_BACKEND.read_state_dict(
-            path=state_dir / str(weights["path"]), map_location=map_location
-        )
         # Child/internal modules are restored via their own refs, so parent
         # weight state is a partial (own-tensors-only) load.
         strict = not (is_composite or has_child_storage)
-        node.model.load_state_dict(state, strict=strict, assign=True)
+        node.model.load_state_dict(weight_state, strict=strict, assign=True)
         _restore_tensor_alias_groups(node.model, parameter_aliases)
         _restore_tensor_alias_groups(node.model, buffer_aliases)
     node_cache[cache_key] = node

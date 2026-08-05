@@ -9,7 +9,10 @@ import uuid
 
 import torch
 
-from baukasten_core.constants import CHECKPOINT_PART_FORMAT
+from baukasten_core.constants import (
+    CHECKPOINT_PART_FORMAT,
+    CHECKPOINT_STATE_PAYLOAD_FORMAT,
+)
 from baukasten_core.network import Network
 from baukasten_core.persistence.backend import (
     DEFAULT_BACKEND,
@@ -17,6 +20,7 @@ from baukasten_core.persistence.backend import (
     object_dir,
     persistence_transaction,
     read_current_state_id,
+    resolve_contained_path,
     state_dir,
     store_dir,
     validate_keep_n_previous_states,
@@ -24,6 +28,7 @@ from baukasten_core.persistence.backend import (
 )
 from baukasten_core.persistence.gc import SaveContext
 from baukasten_core.persistence.networks import load_network, save_network
+from baukasten_core.persistence.validation import validate_checkpoint_manifest
 
 
 CheckpointPhase = Literal["final", "in_progress"]
@@ -62,12 +67,17 @@ def _saved_state_complete(parts_dir: Path, *, object_id: str, state_id: str) -> 
 
     state_path = checkpoint_state_part_dir(parts_dir, object_id, state_id)
     try:
-        spec = DEFAULT_BACKEND.read_manifest(path=state_path / "checkpoint.json")
-    except (json.JSONDecodeError, OSError):
+        spec = DEFAULT_BACKEND.read_manifest(
+            path=resolve_contained_path(state_path, "checkpoint.json")
+        )
+        validate_checkpoint_manifest(
+            spec,
+            expected_object_id=object_id,
+            expected_state_id=state_id,
+        )
+    except (json.JSONDecodeError, OSError, ValueError):
         return False
-    if not isinstance(spec, dict) or spec.get("format") != CHECKPOINT_PART_FORMAT:
-        return False
-    return spec.get("object_id") == object_id and spec.get("state_id") == state_id
+    return True
 
 
 def save_checkpoint(
@@ -141,7 +151,7 @@ def _save_checkpoint(
         )
     object_id = checkpoint_object_id or uuid.uuid4().hex
     state_payload = {
-        "format": "baukasten_core.checkpoint_state_payload.v2",
+        "format": CHECKPOINT_STATE_PAYLOAD_FORMAT,
         "name": str(name),
         "phase": str(phase),
         "networks": network_refs,
@@ -161,7 +171,8 @@ def _save_checkpoint(
     if not _saved_state_complete(parts_dir, object_id=object_id, state_id=state_id):
         final_state_path = checkpoint_state_part_dir(parts_dir, object_id, state_id)
         DEFAULT_BACKEND.write_atomic_manifest(
-            path=final_state_path / "checkpoint.json", payload=spec
+            path=resolve_contained_path(final_state_path, "checkpoint.json"),
+            payload=spec,
         )
     write_current_pointer(
         checkpoint_part_dir(parts_dir, object_id),
@@ -210,10 +221,15 @@ def _load_checkpoint(
     resolved_state_id = state_id or read_current_state_id(
         checkpoint_part_dir(parts_dir, object_id), object_id=object_id
     )
-    state_dir = checkpoint_state_part_dir(parts_dir, object_id, resolved_state_id)
-    spec = DEFAULT_BACKEND.read_manifest(path=state_dir / "checkpoint.json")
-    if spec.get("format") != CHECKPOINT_PART_FORMAT:
-        raise ValueError(f"Unsupported checkpoint format: {spec.get('format')!r}")
+    state_path = checkpoint_state_part_dir(parts_dir, object_id, resolved_state_id)
+    spec = DEFAULT_BACKEND.read_manifest(
+        path=resolve_contained_path(state_path, "checkpoint.json")
+    )
+    validate_checkpoint_manifest(
+        spec,
+        expected_object_id=object_id,
+        expected_state_id=resolved_state_id,
+    )
     refs = spec.get("networks")
     if not isinstance(refs, list):
         raise ValueError("Checkpoint manifest is missing networks")
