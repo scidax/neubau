@@ -2,6 +2,4 @@
     - MONA -> MOdulare Neuronale Architekturen
     - NEUBAU -> Neuronaler Baukasten
     - Tessera - Mosaik tile
-- Fix critical review issues
-
 - Move project to new github account

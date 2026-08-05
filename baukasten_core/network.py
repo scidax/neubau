@@ -10,7 +10,7 @@ import torch
 
 from baukasten_core.node_types import BaseNode, InputNode, OutputNode, format_device_mismatch
 from baukasten_core.utils import (
-    clone_node_mapping,
+    reset_node_graph_state,
     set_modules_training_mode,
     walk_child_nodes,
 )
@@ -105,9 +105,13 @@ class Network(torch.nn.Module):
         """Return the single device used by model-bearing nodes, if any."""
 
         devices: dict[str, torch.device] = {}
-        root_keys = list(self.nodes)
+        # Sort roots so device labels match _refresh_modules key ordering and
+        # stay stable across insertion and persistence-reload order.
+        sorted_items = sorted(self.nodes.items())
+        root_keys = [key for key, _ in sorted_items]
+        sorted_nodes = [node for _, node in sorted_items]
         seen_tensors: set[int] = set()
-        for visit in walk_child_nodes(self.nodes.values()):
+        for visit in walk_child_nodes(sorted_nodes):
             path = "".join(f".child[{index}]" for index in visit.child_path)
             label = f"{root_keys[visit.root_index]}{path}"
             reported_device = visit.node.device
@@ -209,8 +213,13 @@ class Network(torch.nn.Module):
 
         modules = torch.nn.ModuleDict()
         seen_model_ids: set[int] = set()
-        root_keys = list(self.nodes)
-        for visit in walk_child_nodes(self.nodes.values()):
+        # Sort roots so module keys stay stable across node insertion and
+        # persistence-reload order. Shared child modules deduplicate against the
+        # first root in sorted order, keeping state_dict paths deterministic.
+        sorted_items = sorted(self.nodes.items())
+        root_keys = [key for key, _ in sorted_items]
+        sorted_nodes = [node for _, node in sorted_items]
+        for visit in walk_child_nodes(sorted_nodes):
             node = visit.node
             child_nodes = list(node.child_nodes())
             include_own = node.include_own_parameters_with_children()
@@ -346,8 +355,10 @@ class Network(torch.nn.Module):
         """Collapse a subgraph into a single `CompositeNode`, in place.
 
         Boundary input/output ports are auto-derived from the current
-        connections. The locked nodes are replaced by one composite node named
-        `name` wired into their former neighbours. Returns the new composite.
+        connections. The locked nodes are moved (not cloned) into the composite,
+        so any child module shared with unlocked outer nodes keeps its identity.
+        The locked nodes are replaced by one composite node named `name` wired
+        into their former neighbours. Returns the new composite.
         """
 
         from baukasten_core.node_types import CompositeNode, InputNode, OutputNode
@@ -370,6 +381,18 @@ class Network(torch.nn.Module):
                 f"Network '{self.name}': cannot lock input/output boundary nodes: "
                 f"{boundary_nodes}"
             )
+        # The composite is inserted with `.name == name`; reject collisions with
+        # surviving nodes' names so the rewired network stays reloadable.
+        colliding = sorted(
+            node_key
+            for node_key, node in self.nodes.items()
+            if node_key not in locked and str(node.name) == name
+        )
+        if colliding:
+            raise ValueError(
+                f"Network '{self.name}': composite name {name!r} duplicates existing "
+                f"node name(s): {colliding}"
+            )
 
         self._update_graph_state(strict=True)
         all_connections = [conn for conns in self.connections.values() for conn in conns]
@@ -383,13 +406,16 @@ class Network(torch.nn.Module):
         )
         internal = [c for c in all_connections if c.source in locked and c.target in locked]
 
-        # Build the internal network from cloned locked nodes plus boundary I/O.
-        locked_nodes = {
+        # Move (do not clone) the locked node objects into the composite's
+        # internal network so any parameter/expert shared with unlocked outer
+        # nodes keeps its identity across the whole graph.
+        internal_nodes: dict[str, BaseNode] = {
             node_key: self.nodes[node_key]
             for node_key in self.nodes
             if node_key in locked
         }
-        internal_nodes: dict[str, BaseNode] = clone_node_mapping(locked_nodes)
+        for moved_node in internal_nodes.values():
+            reset_node_graph_state(moved_node)
         input_node_names: list[str] = []
         output_node_names: list[str] = []
         for index, connection in enumerate(boundary_in):
@@ -439,6 +465,7 @@ class Network(torch.nn.Module):
         for node_key in locked:
             self.nodes.pop(node_key)
         self.nodes[name] = composite
+        self._validate_unique_node_names()
         rewired: dict[str, list[Connection]] = {}
         for source, connections in self.connections.items():
             for connection in connections:
@@ -649,6 +676,13 @@ class Network(torch.nn.Module):
                         )
                     )
 
+        # Count remaining consumers per source so activations can be freed
+        # once all downstream nodes have read them, bounding peak memory.
+        remaining_consumers: defaultdict[str, int] = defaultdict(int)
+        for parents in self.reverse_connections.values():
+            for connection in parents:
+                remaining_consumers[connection.source] += 1
+
         data_buffer: dict[str, tuple[Any, ...]] = {}
         outputs: dict[str, Any] = {}
         for node_key in self.execution_order:
@@ -672,6 +706,11 @@ class Network(torch.nn.Module):
                 args[connection.input_index] = parent_outputs[connection.output_index]
             if any(arg is None for arg in args):
                 raise ValueError(f"Network '{self.name}': unassigned inputs for {node_key!r}")
+            # Release consumed activations no longer needed by later nodes.
+            for connection in parents:
+                remaining_consumers[connection.source] -= 1
+                if remaining_consumers[connection.source] == 0:
+                    del data_buffer[connection.source]
             value = node(*args)
             value_tuple = value if isinstance(value, tuple) else (value,)
             data_buffer[node_key] = value_tuple

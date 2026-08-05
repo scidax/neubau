@@ -33,6 +33,10 @@ class SaveContext:
     """Track stores written by one top-level save operation."""
 
     touched_stores: set[StoreName] = field(default_factory=set)
+    # Per-save memo of child-owned tensor storage pointers, keyed by id(node).
+    # Avoids each ancestor re-walking the same descendant subtree during a
+    # single save transaction. Scoped to one save, so it cannot go stale.
+    child_ptrs_cache: dict[int, set[int]] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)

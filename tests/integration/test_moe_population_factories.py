@@ -17,7 +17,7 @@ from baukasten_core.node_types import (
     InputNode,
     OutputNode,
     SoftmaxGatingNode,
-    SparseTop2MoELayerNode,
+    SparseTopKMoELayerNode,
 )
 from baukasten_core.persistence.networks import load_network, save_network
 from baukasten_core.utils import make_causal_mask
@@ -160,7 +160,7 @@ def test_moe_networks_share_body_and_own_experts() -> None:
     ]
     assert moe_ffns
     for moe_ffn in moe_ffns:
-        assert isinstance(moe_ffn, SparseTop2MoELayerNode)
+        assert isinstance(moe_ffn, SparseTopKMoELayerNode)
         children = moe_ffn.child_nodes()
         assert any(isinstance(child, SoftmaxGatingNode) for child in children)
         expert_children = [child for child in children if isinstance(child, FFNExpertNode)]

@@ -11,7 +11,7 @@ from baukasten_core.node_types import (
     Node,
     PositionalEncodingNode,
     SoftmaxGatingNode,
-    SparseTop2MoELayerNode,
+    SparseTopKMoELayerNode,
     SparseTopKCausalEncoderPopulationLayerNode,
     SparseTopKEncoderPopulationLayerNode,
 )
@@ -139,16 +139,17 @@ def build_sparse_top2_moe_ffn_node(
     d_model: int,
     d_ff: int,
     num_experts: int,
+    top_k: int = 2,
     capacity_factor: float = 1.25,
     ffn_dropout_p: float = 0.0,
     activation: str = "gelu",
     router_dtype: str | None = "fp32",
     use_noisy_gating: bool = False,
     input_jitter_eps: float | None = None,
-) -> SparseTop2MoELayerNode:
-    """Create a node-centric sparse Top-2 MoE FFN layer.
+) -> SparseTopKMoELayerNode:
+    """Create a node-centric sparse top-k MoE FFN layer.
 
-    The returned `SparseTop2MoELayerNode` coordinates one child
+    The returned `SparseTopKMoELayerNode` coordinates one child
     `SoftmaxGatingNode` and `num_experts` child `FFNExpertNode` instances. The
     children remain accessible via `node.gating_node` and `node.expert_nodes`.
     """
@@ -174,10 +175,11 @@ def build_sparse_top2_moe_ffn_node(
         )
         for expert_index in range(int(num_experts))
     ]
-    return SparseTop2MoELayerNode(
+    return SparseTopKMoELayerNode(
         name=name,
         d_model=int(d_model),
         num_experts=int(num_experts),
+        top_k=int(top_k),
         capacity_factor=float(capacity_factor),
         input_jitter_eps=input_jitter_eps,
         gating_node=gating_node,
@@ -199,7 +201,7 @@ def build_sparse_top2_moe_ffn_nodes(
     use_noisy_gating: bool = False,
     input_jitter_eps: float | None = None,
 ) -> list[Node]:
-    """Build one `SparseTop2MoELayerNode` per encoder layer.
+    """Build one `SparseTopKMoELayerNode` per encoder layer.
 
     Produces ``num_layers`` independent MoE FFN nodes named
     ``f"{prefix}moe_ffn_{i}"`` for use with the ``ffn_nodes`` argument of the
@@ -295,24 +297,28 @@ def build_sparse_topk_causal_encoder_population_nodes(
     router_dtype: str | None = "fp32",
     use_noisy_gating: bool = False,
 ) -> tuple[list[Node], list[Node]]:
-    """Build causal population layers sharing one global expert pool."""
+    """Build causal population layers sharing one global FFN expert pool.
+
+    Self-attention is per layer; the sparse FFN mixture-of-experts (router and
+    experts) is shared across all layers.
+    """
 
     if num_layers <= 0:
         raise ValueError(f"num_layers must be > 0, got {num_layers}")
     if activation not in {"relu", "gelu"}:
         raise ValueError(f"activation must be 'relu' or 'gelu', got {activation!r}")
-    expert_nodes: list[CausalEncoderLayer] = [
-        CausalEncoderLayer(
-            name=f"{prefix}population_expert_{expert_index}",
-            d_model=int(d_model),
-            num_heads=int(num_heads),
-            d_ff=int(d_ff),
-            attention_dropout_p=float(attention_dropout_p),
-            ffn_dropout_p=float(ffn_dropout_p),
-            activation=activation,  # type: ignore[arg-type]
-        )
-        for expert_index in range(int(num_experts))
-    ]
+    shared_moe = SparseTopKCausalEncoderPopulationLayerNode._build_moe(
+        name=f"{prefix}population",
+        d_model=int(d_model),
+        d_ff=int(d_ff),
+        num_experts=int(num_experts),
+        top_k=int(top_k),
+        dropout_p=float(ffn_dropout_p),
+        activation=activation,  # type: ignore[arg-type]
+        router_dtype=router_dtype,  # type: ignore[arg-type]
+        use_noisy_gating=bool(use_noisy_gating),
+        capacity_factor=1.25,
+    )
     body_nodes: list[Node] = [
         SparseTopKCausalEncoderPopulationLayerNode(
             name=f"{prefix}population_layer_{layer_index}",
@@ -325,7 +331,7 @@ def build_sparse_topk_causal_encoder_population_nodes(
             activation=activation,  # type: ignore[arg-type]
             router_dtype=router_dtype,  # type: ignore[arg-type]
             use_noisy_gating=bool(use_noisy_gating),
-            expert_nodes=expert_nodes,
+            moe_node=shared_moe,
         )
         for layer_index in range(int(num_layers))
     ]

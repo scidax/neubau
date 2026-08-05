@@ -137,3 +137,38 @@ def test_population_rejects_invalid_config() -> None:
         SparseTopKEncoderPopulationLayerNode(
             name="bad", d_model=8, num_heads=2, d_ff=16, num_experts=3, top_k=5
         )
+
+
+def test_causal_population_ffn_compute_is_topk_sparse() -> None:
+    # With one token routed to top_k experts, at most top_k FFN experts should
+    # run regardless of how large the expert pool is.
+    num_experts, top_k = 8, 2
+    node = SparseTopKCausalEncoderPopulationLayerNode(
+        name="cpop",
+        d_model=8,
+        num_heads=2,
+        d_ff=16,
+        num_experts=num_experts,
+        top_k=top_k,
+    )
+
+    invoked: set[str] = set()
+    for expert in node.expert_nodes:
+        original = expert.model
+
+        def counting_forward(
+            x: torch.Tensor, _name: str = expert.name, _model=original
+        ) -> torch.Tensor:
+            invoked.add(_name)
+            return _model(x)
+
+        expert.model = counting_forward  # type: ignore[assignment]
+
+    batch, seq = 1, 1
+    no_pad = torch.zeros(batch, seq, dtype=torch.bool)
+    node(torch.randn(batch, seq, 8), no_pad, causal_mask(seq))
+
+    # A single token selects exactly top_k experts, independent of pool size.
+    assert 1 <= len(invoked) <= top_k
+    assert len(invoked) < num_experts
+

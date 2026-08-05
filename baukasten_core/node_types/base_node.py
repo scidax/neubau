@@ -60,9 +60,19 @@ def validate_batch_sequence_mask(
         )
 
 
+# Bounded cache of causal masks whose triangle-content check already passed.
+# Keyed by (id(mask), mask._version, tgt_len, device) so a mask reused across
+# an N-layer stack is content-validated once, avoiding a GPU->CPU sync per
+# layer per step. A mutated or newly-allocated mask misses the cache and is
+# re-validated. Bounded to prevent unbounded growth under changing masks.
+_CAUSAL_MASK_VALIDATED: set[tuple[int, int, int, str]] = set()
+_CAUSAL_MASK_CACHE_LIMIT = 1024
+
+
 def validate_causal_mask(causal_mask: torch.Tensor, *, tgt_len: int) -> None:
     """Validate `(T, T)` boolean causal attention masks."""
 
+    # Cheap structural checks always run; no allocation, no host sync.
     if not isinstance(causal_mask, torch.Tensor):
         raise ValueError(
             f"causal_mask must be a torch.Tensor, got {type(causal_mask)!r}"
@@ -79,11 +89,27 @@ def validate_causal_mask(causal_mask: torch.Tensor, *, tgt_len: int) -> None:
         raise ValueError(
             f"causal_mask must have shape ({tgt_len}, {tgt_len}), got {tuple(causal_mask.shape)}"
         )
+
+    # Skip the expensive triangle-content check (triu + gather + host sync)
+    # for masks already validated in their current version.
+    cache_key = (
+        id(causal_mask),
+        causal_mask._version,
+        int(tgt_len),
+        str(causal_mask.device),
+    )
+    if cache_key in _CAUSAL_MASK_VALIDATED:
+        return
+
     future_positions = torch.triu(
         torch.ones_like(causal_mask, dtype=torch.bool), diagonal=1
     )
     if not bool(causal_mask[future_positions].all()):
         raise ValueError("causal_mask must block every future sequence position")
+
+    if len(_CAUSAL_MASK_VALIDATED) >= _CAUSAL_MASK_CACHE_LIMIT:
+        _CAUSAL_MASK_VALIDATED.clear()
+    _CAUSAL_MASK_VALIDATED.add(cache_key)
 
 
 def format_device_mismatch(
@@ -127,6 +153,11 @@ class Node:
         self.used_in_networks: set[str] = set()
         self.configured_schema: tuple[Schemas, Schemas] | None = None
         self.last_saved_state_id: str | None = None
+        # Version-keyed cache of this node's own-weight digest. Invalidated when
+        # any owned parameter/buffer changes (tracked via tensor `_version`),
+        # so training steps transparently force a recompute on next save.
+        self._weight_digest_cache: str | None = None
+        self._weight_digest_key: tuple[Any, ...] | None = None
 
     @property
     def device(self) -> torch.device | None:
