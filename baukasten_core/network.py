@@ -105,9 +105,13 @@ class Network(torch.nn.Module):
         """Return the single device used by model-bearing nodes, if any."""
 
         devices: dict[str, torch.device] = {}
-        root_keys = list(self.nodes)
+        # Sort roots so device labels match _refresh_modules key ordering and
+        # stay stable across insertion and persistence-reload order.
+        sorted_items = sorted(self.nodes.items())
+        root_keys = [key for key, _ in sorted_items]
+        sorted_nodes = [node for _, node in sorted_items]
         seen_tensors: set[int] = set()
-        for visit in walk_child_nodes(self.nodes.values()):
+        for visit in walk_child_nodes(sorted_nodes):
             path = "".join(f".child[{index}]" for index in visit.child_path)
             label = f"{root_keys[visit.root_index]}{path}"
             reported_device = visit.node.device
@@ -209,8 +213,13 @@ class Network(torch.nn.Module):
 
         modules = torch.nn.ModuleDict()
         seen_model_ids: set[int] = set()
-        root_keys = list(self.nodes)
-        for visit in walk_child_nodes(self.nodes.values()):
+        # Sort roots so module keys stay stable across node insertion and
+        # persistence-reload order. Shared child modules deduplicate against the
+        # first root in sorted order, keeping state_dict paths deterministic.
+        sorted_items = sorted(self.nodes.items())
+        root_keys = [key for key, _ in sorted_items]
+        sorted_nodes = [node for _, node in sorted_items]
+        for visit in walk_child_nodes(sorted_nodes):
             node = visit.node
             child_nodes = list(node.child_nodes())
             include_own = node.include_own_parameters_with_children()
