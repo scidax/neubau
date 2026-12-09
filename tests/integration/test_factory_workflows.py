@@ -11,8 +11,11 @@ from neubau.factories import (
     build_default_networks,
     build_default_rl_policy,
 )
+from neubau.node_types import CausalEncoderLayer, EncoderLayer, LayerNormNode
 from neubau.persistence.networks import load_network, save_network
 from neubau.utils import make_causal_mask
+
+from helpers import assert_networks_behave_identically
 
 
 def test_default_factories_build_tiny_networks() -> None:
@@ -146,3 +149,38 @@ def test_default_network_persistence_round_trip(tmp_path) -> None:
     loaded = load_network(network.object_id, parts_dir=tmp_path)
     loaded.eval()
     assert torch.allclose(loaded(**inputs)["reconstruction"], expected)
+
+
+def test_default_factories_build_pre_norm_bodies_that_end_in_layer_norm(tmp_path) -> None:
+    spec = ModelFactorySpec(num_encoder_layers=2, norm_first=True)
+    networks = build_default_networks(spec)
+    encoder_layers = [
+        node for network in networks.values() for node in network.nodes.values() if isinstance(node, EncoderLayer)
+    ]
+    assert {type(layer) for layer in encoder_layers} == {CausalEncoderLayer, EncoderLayer}
+    assert all(layer.norm_first for layer in encoder_layers)
+
+    # The final norm a pre-norm stack needs feeds the LM head.
+    lm = networks["lm"]
+    assert isinstance(lm.nodes["text_encoder_ln"], LayerNormNode)
+    assert [connection.target for connection in lm.connections["text_encoder_1"]] == ["text_encoder_ln"]
+    assert [connection.target for connection in lm.connections["text_encoder_ln"]] == ["lm_head"]
+
+    save_network(lm, parts_dir=tmp_path)
+    loaded = load_network(lm.object_id, parts_dir=tmp_path)
+    assert all(loaded.nodes[f"text_encoder_{index}"].norm_first for index in range(2))
+    inputs = {
+        "input_ids": torch.randint(0, spec.vocab_size, (2, spec.max_seq_len)),
+        "pad_mask": torch.zeros(2, spec.max_seq_len, dtype=torch.bool),
+        "causal_mask": make_causal_mask(spec.max_seq_len),
+    }
+    assert_networks_behave_identically(lm, loaded, inputs, output_key="logits")
+
+
+def test_default_factories_keep_post_norm_by_default() -> None:
+    networks = build_default_networks(ModelFactorySpec())
+    encoder_layers = [
+        node for network in networks.values() for node in network.nodes.values() if isinstance(node, EncoderLayer)
+    ]
+    assert encoder_layers
+    assert not any(layer.norm_first for layer in encoder_layers)

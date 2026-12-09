@@ -14,6 +14,11 @@ version is below 1.0, minor versions may change the public API and the save form
   `EncoderLayer` docstring lists which dropout applies where.
 - Both options are saved with the layer. Layers saved by 0.1.0 have neither field and load as
   post-norm with residual dropout equal to `ffn_dropout_p`, so they compute what they did before.
+- `build_causal_body`, `build_encoder_body`, `build_causal_encoder_nodes`,
+  `build_shared_encoder_nodes` and the two population builders pass both options to their layers.
+  The bodies keep their trailing `LayerNormNode`, which is the final norm a pre-norm stack needs.
+- `ModelFactorySpec.norm_first` makes every encoder layer built by the default, MoE and population
+  factories pre-norm. `MoeFactorySpec` and `PopulationFactorySpec` take `residual_dropout_p`.
 
 ## 0.1.0 (2026-12-09)
 
