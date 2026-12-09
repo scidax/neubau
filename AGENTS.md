@@ -37,7 +37,7 @@ These defaults apply repo-wide unless a task explicitly says otherwise.
 - Avoid over-annotating trivial local variables when the value is obvious
 - Prefer explicit descriptive names over terse names
 - Avoid unclear names like `tmp`, `data`, `obj`, and `thing` unless scope is extremely small and meaning is obvious
-- Use this ordering: 1. Standard library imports, 2. Third-party imports, 3. Local `baukasten_core.*` imports
+- Use this ordering: 1. Standard library imports, 2. Third-party imports, 3. Local `neubau.*` imports
 - Use 4-space indentation
 - Keep line lengths reasonably short and wrap long expressions with parentheses
 - Use blank lines to separate logical sections

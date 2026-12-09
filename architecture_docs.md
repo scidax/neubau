@@ -1,6 +1,6 @@
-# baukasten_core architecture
+# NEUBAU architecture
 
-This document describes the internal architecture of `baukasten_core`. It is intended
+This document describes the internal architecture of `neubau`. It is intended
 for repository developers and coding agents extending or reviewing the framework.
 
 The core abstraction stack is:
@@ -20,7 +20,7 @@ Builders assemble repeatable node groups and graph templates. Factories apply us
 
 ### Foundational building block
 
-`Node` in `baukasten_core.node_types.base_node` is the foundational computation unit ; every core node type extends this contract.
+`Node` in `neubau.node_types.base_node` is the foundational computation unit ; every core node type extends this contract.
 
 A node has:
 

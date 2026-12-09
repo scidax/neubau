@@ -1,6 +1,6 @@
-# baukasten_core
+# NEUBAU
 
-`baukasten_core` is a PyTorch-native framework for building neural networks as explicit
+NEUBAU (package `neubau`) is a PyTorch-native framework for building neural networks as explicit
 graphs of reusable computational nodes. It provides the graph runtime, a growing set
 of node types, standardized builders and model factories, node-centric persistence,
 checkpointing, and terminal-friendly architecture visualization.
@@ -21,8 +21,8 @@ releases. Nodes, networks and checkpoints saved with one version may not load wi
 
 ## Inspiration and design principles
 
-The name *Baukasten* refers to a modular construction kit. The framework applies that
-idea to model architecture: small, understandable components should combine into larger
+NEUBAU stands for *Neuronaler Baukasten*, German for "neural construction kit". The
+framework applies the idea of a construction kit to model architecture: small, understandable components should combine into larger
 systems without losing their identity.
 
 The main design principles are:
@@ -48,13 +48,13 @@ Requires Python `>=3.12,<3.15`. The package is installed from GitHub; pin a rele
 for reproducible installs:
 
 ```bash
-pip install "git+https://github.com/scidax/baukasten_core.git@v0.1.0"
+pip install "git+https://github.com/scidax/neubau.git@v0.1.0"
 ```
 
 With Poetry, add it as a dependency of your project:
 
 ```bash
-poetry add "git+https://github.com/scidax/baukasten_core.git#v0.1.0"
+poetry add "git+https://github.com/scidax/neubau.git#v0.1.0"
 ```
 
 ## Development
@@ -91,7 +91,7 @@ one sample and omit the batch dimension.
 ```python
 import torch
 
-from baukasten_core import FullyConnectedNode, InputNode, Network, OutputNode, ReLUNode
+from neubau import FullyConnectedNode, InputNode, Network, OutputNode, ReLUNode
 
 network = Network(
     name="classifier",
@@ -156,7 +156,7 @@ factory families are:
 - Sparse Top-K population networks
 
 ```python
-from baukasten_core.factories import (
+from neubau.factories import (
     ModelFactorySpec,
     MoeFactorySpec,
     build_moe_image_classifier,
@@ -189,7 +189,7 @@ and state IDs instead of embedding all weights in one network file.
 ```python
 from pathlib import Path
 
-from baukasten_core import Network
+from neubau import Network
 
 parts_dir = Path(".parts/my_model")
 object_id = network.save(parts_dir=parts_dir)
@@ -199,7 +199,7 @@ loaded_network = Network.load(object_id, parts_dir=parts_dir, map_location="cpu"
 For collections of networks, use 'checkpoints':
 
 ```python
-from baukasten_core import load_checkpoint, save_checkpoint
+from neubau import load_checkpoint, save_checkpoint
 
 checkpoint_id = save_checkpoint(
     name="training_result",
@@ -215,7 +215,7 @@ checkpoint phase, and bounded state history.
 All node, network, and checkpoint load APIs accept `map_location`; persisted tensor dtypes
 are preserved while tensors default to CPU placement.
 
-As a PyTorch-native architecture framework baukasten only persists networks & nodes, not training tooling such as optimizer state. These are typically handled by the training framework.
+As a PyTorch-native architecture framework NEUBAU only persists networks & nodes, not training tooling such as optimizer state. These are typically handled by the training framework.
 
 ## Custom node types
 
@@ -230,7 +230,7 @@ from typing import Any
 
 from torch import Tensor
 
-from baukasten_core import Node
+from neubau import Node
 
 
 class ScaleNode(Node):
@@ -266,6 +266,11 @@ their callable with `register_callable` when they must survive persistence and r
 
 ## History
 
-`baukasten_core` was developed from early 2026 inside a private research repository and
-extracted as a standalone package in July 2026. The commit history of this repository
-starts with that extraction, so its first commit already contains most of the code.
+NEUBAU was developed from early 2026 inside a private research repository and extracted
+as a standalone package, then named `baukasten_core`, in July 2026. The commit history of
+this repository starts with that extraction, so its first commit already contains most of
+the code, and earlier commits use the old package name.
+
+## License
+
+NEUBAU is released under the [MIT License](LICENSE).

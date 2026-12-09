@@ -4,8 +4,8 @@ from typing import Any
 
 import torch
 
-from baukasten_core import Network
-from baukasten_core.node_types import (
+from neubau import Network
+from neubau.node_types import (
     FullyConnectedNode,
     InputNode,
     OutputNode,

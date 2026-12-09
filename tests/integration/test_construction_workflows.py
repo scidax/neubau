@@ -5,21 +5,21 @@ from typing import cast
 import pytest
 import torch
 
-from baukasten_core import Network
-from baukasten_core.builders import (
+from neubau import Network
+from neubau.builders import (
     build_multitask_seq2seq_transformer_networks,
     build_seq2seq_transformer_network,
     build_shared_encoder_nodes,
     build_sparse_top2_moe_ffn_node,
     MultitaskTrainingTask,
 )
-from baukasten_core.factories import (
+from neubau.factories import (
     ModelFactorySpec,
     build_default_image_classifier,
     build_default_multi_token_lm,
     build_default_rl_policy,
 )
-from baukasten_core.node_types import (
+from neubau.node_types import (
     CausalEncoderLayer,
     CrossAttentionNode,
     DecoderLayer,
@@ -35,7 +35,7 @@ from baukasten_core.node_types import (
     ReLUNode,
     SelfAttentionNode,
 )
-from baukasten_core.utils import make_causal_mask
+from neubau.utils import make_causal_mask
 
 from helpers import causal_mask, pad_mask
 
@@ -140,7 +140,7 @@ def test_decoder_attention_dropout_passed_to_mha() -> None:
 
 
 def test_mtp_head_keeps_hidden_positions_fixed_across_offsets() -> None:
-    from baukasten_core.node_types.transformer_heads import MultiTokenPredictionHeadNode
+    from neubau.node_types.transformer_heads import MultiTokenPredictionHeadNode
 
     embedding = EmbeddingNode(name="emb", vocab_size=6, d_model=8, padding_idx=0)
     head_off1 = MultiTokenPredictionHeadNode(
@@ -184,7 +184,7 @@ def test_preprocessing_node_multi_step_forward() -> None:
 
 
 def test_composite_node_wraps_subnetwork_forward() -> None:
-    from baukasten_core.node_types import CompositeNode
+    from neubau.node_types import CompositeNode
 
     inner_nodes = {
         "input_key": InputNode(name="inner_in", schema=[3]),
@@ -212,7 +212,7 @@ def test_composite_node_wraps_subnetwork_forward() -> None:
 
 
 def test_manual_tied_embedding_lm_forward() -> None:
-    from baukasten_core.node_types import TiedTokenProjectionNode
+    from neubau.node_types import TiedTokenProjectionNode
 
     embed = EmbeddingNode(name="embed", vocab_size=20, d_model=8)
     nodes = {
@@ -347,7 +347,7 @@ def test_network_lock_collapses_subgraph_in_place() -> None:
 
 
 def test_encoder_layer_clone_keeps_module_aliasing() -> None:
-    from baukasten_core.node_types import EncoderLayer
+    from neubau.node_types import EncoderLayer
 
     layer = EncoderLayer(name="enc", d_model=8, num_heads=2, d_ff=16)
     clone = cast(EncoderLayer, layer.clone())
@@ -377,8 +377,8 @@ def test_encoder_layer_clone_keeps_module_aliasing() -> None:
 
 
 def test_encoder_layer_clone_shares_ffn_child() -> None:
-    from baukasten_core.builders import build_sparse_top2_moe_ffn_node
-    from baukasten_core.node_types import EncoderLayer
+    from neubau.builders import build_sparse_top2_moe_ffn_node
+    from neubau.node_types import EncoderLayer
 
     ffn_node = build_sparse_top2_moe_ffn_node(name="moe", d_model=8, d_ff=16, num_experts=2)
     layer = EncoderLayer(name="enc", d_model=8, num_heads=2, d_ff=16, ffn_node=ffn_node)
@@ -387,7 +387,7 @@ def test_encoder_layer_clone_shares_ffn_child() -> None:
 
 
 def test_locked_encoder_layer_forward_matches_after_update() -> None:
-    from baukasten_core.node_types import EncoderLayer
+    from neubau.node_types import EncoderLayer
 
     nodes = {
         "x": InputNode(name="x", schema=[5, 8]),
@@ -408,7 +408,7 @@ def test_locked_encoder_layer_forward_matches_after_update() -> None:
 
 
 def test_lock_preserves_tie_between_locked_embedding_and_head() -> None:
-    from baukasten_core.node_types import EmbeddingNode, TiedTokenProjectionNode
+    from neubau.node_types import EmbeddingNode, TiedTokenProjectionNode
 
     embedding = EmbeddingNode(name="embedding", vocab_size=16, d_model=4)
     head = TiedTokenProjectionNode(
@@ -441,7 +441,7 @@ def test_lock_preserves_tie_between_locked_embedding_and_head() -> None:
 
 
 def test_lock_preserves_expert_shared_with_unlocked_node() -> None:
-    from baukasten_core.node_types import EncoderLayer
+    from neubau.node_types import EncoderLayer
 
     ffn_node = build_sparse_top2_moe_ffn_node(name="moe", d_model=8, d_ff=16, num_experts=2)
     layer_a = EncoderLayer(name="enc_a", d_model=8, num_heads=2, d_ff=16, ffn_node=ffn_node)

@@ -1420,5 +1420,5 @@ markers = {examples = "python_full_version != \"3.14.1\""}
 
 [metadata]
 lock-version = "2.1"
-python-versions = ">=3.12, <3.15"
-content-hash = "a5f09af24dfa54bc89209c41d733ffed6855c625b6f47cef52237507238a4a5d"
+python-versions = ">=3.12,<3.15"
+content-hash = "71b8aa7f74618af2cfaa0c6b1401bff0742d0c069b0ee8fed1285e2a2a819795"

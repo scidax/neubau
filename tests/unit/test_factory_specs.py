@@ -4,8 +4,8 @@ from collections.abc import Callable
 
 import pytest
 
-from baukasten_core.builders import build_vision_input_group, build_vision_input_nodes
-from baukasten_core.factories import ModelFactorySpec, MoeFactorySpec, PopulationFactorySpec
+from neubau.builders import build_vision_input_group, build_vision_input_nodes
+from neubau.factories import ModelFactorySpec, MoeFactorySpec, PopulationFactorySpec
 
 
 @pytest.mark.parametrize(

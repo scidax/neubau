@@ -3,7 +3,7 @@ from __future__ import annotations
 import pytest
 import torch
 
-from baukasten_core.node_types import (
+from neubau.node_types import (
     SparseTopKCausalEncoderPopulationLayerNode,
     SparseTopKEncoderPopulationLayerNode,
 )

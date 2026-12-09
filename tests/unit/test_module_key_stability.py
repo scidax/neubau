@@ -1,7 +1,7 @@
 from __future__ import annotations
 
-from baukasten_core import Network
-from baukasten_core.node_types import (
+from neubau import Network
+from neubau.node_types import (
     CompositeNode,
     FFNExpertNode,
     FullyConnectedNode,

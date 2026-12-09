@@ -1,0 +1,770 @@
+from __future__ import annotations
+
+from collections import defaultdict, deque
+from dataclasses import dataclass
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+import uuid
+
+import torch
+
+from neubau.node_types import BaseNode, InputNode, OutputNode, format_device_mismatch
+from neubau.utils import (
+    reset_node_graph_state,
+    set_modules_training_mode,
+    walk_child_nodes,
+)
+
+if TYPE_CHECKING:
+    from neubau.node_types import CompositeNode
+
+
+@dataclass(frozen=True, slots=True)
+class Connection:
+    """Directed edge between two named nodes and their ports."""
+
+    source: str
+    target: str
+    output_index: int = 0
+    input_index: int = 0
+
+
+class Network(torch.nn.Module):
+    """Explicit graph of named nodes, exposed as a PyTorch module."""
+
+    def __init__(self, name: str, nodes: dict[str, BaseNode] | None = None) -> None:
+        """Create a network over a plain node mapping."""
+
+        super().__init__()
+        self.name = str(name)
+        self.object_id = uuid.uuid4().hex
+        self.nodes: dict[str, BaseNode] = dict(nodes or {})
+        self.connections: dict[str, list[Connection]] = {}
+        self.reverse_connections: defaultdict[str, list[Connection]] | None = None
+        self.execution_order: list[str] | None = None
+        self.last_saved_state_id: str | None = None
+        self.metadata: dict[str, Any] = {}
+        # Set when the node/edge topology changes so forward() can lazily rebuild.
+        self._structure_dirty = True
+        self._node_modules = torch.nn.ModuleDict()
+        self._validate_unique_node_names()
+        self._refresh_modules()
+
+    def _validate_unique_node_names(
+        self, nodes: dict[str, BaseNode] | None = None
+    ) -> None:
+        """Raise if two nodes share a `name`, which would alias inputs/outputs."""
+
+        names_by_key: dict[str, list[str]] = defaultdict(list)
+        for node_key, node in (self.nodes if nodes is None else nodes).items():
+            names_by_key[str(node.name)].append(str(node_key))
+        duplicates = {name: keys for name, keys in names_by_key.items() if len(keys) > 1}
+        if duplicates:
+            detail = ", ".join(f"{name!r} -> {sorted(keys)}" for name, keys in sorted(duplicates.items()))
+            raise ValueError(
+                f"Network '{self.name}': duplicate node names alias inputs/outputs: {detail}"
+            )
+
+    def add_node(self, key: str, node: BaseNode) -> None:
+        """Add one node under `key` and refresh module registration."""
+
+        normalized_key = str(key)
+        if normalized_key in self.nodes:
+            raise ValueError(f"Network '{self.name}' already has node {normalized_key!r}")
+        prospective_nodes = {**self.nodes, normalized_key: node}
+        self._validate_unique_node_names(prospective_nodes)
+        self.nodes[normalized_key] = node
+        self._structure_dirty = True
+        self._refresh_modules()
+
+    def add_nodes(self, nodes: dict[str, BaseNode]) -> None:
+        """Add multiple nodes."""
+
+        normalized_nodes: dict[str, BaseNode] = {}
+        for key, node in nodes.items():
+            normalized_key = str(key)
+            if normalized_key in self.nodes or normalized_key in normalized_nodes:
+                raise ValueError(
+                    f"Network '{self.name}' already has node {normalized_key!r}"
+                )
+            normalized_nodes[normalized_key] = node
+        prospective_nodes = {**self.nodes, **normalized_nodes}
+        self._validate_unique_node_names(prospective_nodes)
+        self.nodes.update(normalized_nodes)
+        self._structure_dirty = True
+        self._refresh_modules()
+
+    @property
+    def board(self) -> None:
+        """Compatibility guard: the new core does not expose Board."""
+
+        return None
+
+    @property
+    def device(self) -> torch.device | None:
+        """Return the single device used by model-bearing nodes, if any."""
+
+        devices: dict[str, torch.device] = {}
+        # Sort roots so device labels match _refresh_modules key ordering and
+        # stay stable across insertion and persistence-reload order.
+        sorted_items = sorted(self.nodes.items())
+        root_keys = [key for key, _ in sorted_items]
+        sorted_nodes = [node for _, node in sorted_items]
+        seen_tensors: set[int] = set()
+        for visit in walk_child_nodes(sorted_nodes):
+            path = "".join(f".child[{index}]" for index in visit.child_path)
+            label = f"{root_keys[visit.root_index]}{path}"
+            reported_device = visit.node.device
+            if reported_device is not None:
+                devices[f"{label}:reported"] = reported_device
+            model = getattr(visit.node, "model", None)
+            if model is None:
+                continue
+            for tensor in (*model.parameters(), *model.buffers()):
+                if id(tensor) in seen_tensors:
+                    continue
+                seen_tensors.add(id(tensor))
+                devices[f"{label}:{len(devices)}"] = tensor.device
+        if not devices:
+            return None
+        unique_devices = set(devices.values())
+        if len(unique_devices) > 1:
+            detail = "\n".join(f"  {key}: {device}" for key, device in sorted(devices.items()))
+            raise ValueError(f"Network '{self.name}' has nodes on multiple devices:\n{detail}")
+        return next(iter(unique_devices))
+
+    @property
+    def state_id(self) -> str:
+        """Return the current persisted network state id."""
+
+        from neubau.persistence.networks import compute_network_state_id
+
+        return compute_network_state_id(self)
+
+    def validate_runtime_ready(self) -> None:
+        """Validate that this network is ready for execution.
+
+        Checks that nodes exist, an execution order has been computed, and that
+        all model-bearing nodes share a single device. Raises ``ValueError``
+        otherwise. This is runtime readiness, independent of any trainer.
+        """
+
+        if not self.nodes:
+            raise ValueError(f"Network '{self.name}' has no nodes")
+        if self.execution_order is None:
+            raise ValueError(
+                f"Network '{self.name}' has no execution order. Link nodes before running."
+            )
+        # Reuse the device property, which raises on multi-device networks.
+        _ = self.device
+
+    def structural_signature(self) -> dict[str, Any]:
+        """Return a weight-independent structural signature of this network.
+
+        Includes the network name, per-node class path / name / trainable flag /
+        parameter shapes over the execution order, and sorted edges. Useful for
+        validation, reproducibility, and compatibility checks. Excludes weights
+        and any task/criteria/adapter information.
+        """
+
+        if self.execution_order is None:
+            raise ValueError(
+                f"Network '{self.name}' has no execution order. Link nodes before "
+                "computing a structural signature."
+            )
+
+        node_signatures: dict[str, Any] = {}
+        for node_key in self.execution_order:
+            node = self.nodes[node_key]
+            parameter_shapes: dict[str, list[int]] = {}
+            model = getattr(node, "model", None)
+            if model is not None:
+                parameter_shapes = {
+                    name: list(parameter.shape)
+                    for name, parameter in model.named_parameters()
+                }
+            node_signatures[str(node_key)] = {
+                "class": f"{type(node).__module__}.{type(node).__qualname__}",
+                "name": str(node.name),
+                "trainable": bool(getattr(node, "trainable", False)),
+                "parameter_shapes": parameter_shapes,
+            }
+
+        edges: list[dict[str, Any]] = []
+        for source, connections in sorted(self.connections.items()):
+            for connection in connections:
+                edges.append(
+                    {
+                        "source": source,
+                        "target": connection.target,
+                        "output_index": int(connection.output_index),
+                        "input_index": int(connection.input_index),
+                    }
+                )
+
+        return {
+            "network_name": str(self.name),
+            "nodes": node_signatures,
+            "edges": edges,
+        }
+
+    def _refresh_modules(self) -> None:
+        """Register unique node modules so PyTorch sees network parameters."""
+
+        modules = torch.nn.ModuleDict()
+        seen_model_ids: set[int] = set()
+        # Sort roots so module keys stay stable across node insertion and
+        # persistence-reload order. Shared child modules deduplicate against the
+        # first root in sorted order, keeping state_dict paths deterministic.
+        sorted_items = sorted(self.nodes.items())
+        root_keys = [key for key, _ in sorted_items]
+        sorted_nodes = [node for _, node in sorted_items]
+        for visit in walk_child_nodes(sorted_nodes):
+            node = visit.node
+            child_nodes = list(node.child_nodes())
+            include_own = node.include_own_parameters_with_children()
+            model = getattr(node, "model", None)
+            if model is not None and (include_own or not child_nodes):
+                if id(model) not in seen_model_ids:
+                    seen_model_ids.add(id(model))
+                    path = "".join(f"__child_{index}" for index in visit.child_path)
+                    safe_key = f"{root_keys[visit.root_index]}{path}".replace(".", "_")
+                    if safe_key in modules:
+                        safe_key = f"{safe_key}_{len(modules)}"
+                    modules[safe_key] = model
+        self._node_modules = modules
+
+    def to(self, *args: Any, **kwargs: Any) -> "Network":
+        """Move all node modules through PyTorch's module machinery."""
+
+        super().to(*args, **kwargs)
+        return self
+
+    def train(self, mode: bool = True) -> "Network":
+        """Set all root and child node modules to train/eval mode."""
+
+        super().train(mode)
+        set_modules_training_mode(self.nodes.values(), train=mode)
+        for visit in walk_child_nodes(self.nodes.values()):
+            nested_network = getattr(visit.node, "network", None)
+            if isinstance(nested_network, Network):
+                torch.nn.Module.train(nested_network, mode)
+        return self
+
+    def link(
+        self,
+        source: str,
+        target: str,
+        *,
+        output_index: int = 0,
+        input_index: int = 0,
+    ) -> None:
+        """Create one directed graph edge and refresh graph state."""
+
+        if source not in self.nodes:
+            raise ValueError(
+                f"Network '{self.name}': source node {source!r} is not available. "
+                f"Available nodes: {sorted(self.nodes)}"
+            )
+        if target not in self.nodes:
+            raise ValueError(
+                f"Network '{self.name}': target node {target!r} is not available. "
+                f"Available nodes: {sorted(self.nodes)}"
+            )
+        if int(output_index) < 0 or int(input_index) < 0:
+            raise ValueError("output_index and input_index must be >= 0")
+        source_output_schemas = self.nodes[source].output_schemas
+        if source_output_schemas is not None and int(output_index) >= len(
+            source_output_schemas
+        ):
+            raise ValueError(
+                f"Network '{self.name}': source {source!r} does not have output port "
+                f"{int(output_index)}; available ports: 0..{len(source_output_schemas) - 1}"
+            )
+
+        connection = Connection(
+            source=str(source),
+            target=str(target),
+            output_index=int(output_index),
+            input_index=int(input_index),
+        )
+        if connection in self.connections.get(str(source), []):
+            raise ValueError(f"Network '{self.name}': duplicate connection {connection}")
+        updated_connections = {
+            source_key: list(connections)
+            for source_key, connections in self.connections.items()
+        }
+        updated_connections.setdefault(str(source), []).append(connection)
+        self._replace_connections(updated_connections)
+
+    def unlink(
+        self,
+        source: str,
+        target: str,
+        *,
+        output_index: int = 0,
+        input_index: int = 0,
+    ) -> None:
+        """Remove one directed graph edge and refresh graph state."""
+
+        connection = Connection(str(source), str(target), int(output_index), int(input_index))
+        current = self.connections.get(str(source), [])
+        if connection not in current:
+            raise ValueError(f"Network '{self.name}': connection does not exist: {connection}")
+        updated_connections = {
+            source_key: list(connections)
+            for source_key, connections in self.connections.items()
+        }
+        updated = [item for item in current if item != connection]
+        if updated:
+            updated_connections[str(source)] = updated
+        else:
+            updated_connections.pop(str(source))
+        self._replace_connections(updated_connections)
+
+    def _replace_connections(
+        self, connections: dict[str, list[Connection]]
+    ) -> None:
+        """Apply candidate connections atomically and refresh graph state."""
+
+        previous_connections = self.connections
+        previous_reverse_connections = self.reverse_connections
+        previous_execution_order = self.execution_order
+        previous_structure_dirty = self._structure_dirty
+        previous_node_modules = self._node_modules
+        schema_states = {
+            id(visit.node): (visit.node, visit.node._capture_schema_state())
+            for visit in walk_child_nodes(self.nodes.values())
+        }
+
+        self.connections = connections
+        self._structure_dirty = True
+        try:
+            self._update_graph_state(strict=False)
+        except BaseException:
+            self.connections = previous_connections
+            self.reverse_connections = previous_reverse_connections
+            self.execution_order = previous_execution_order
+            self._structure_dirty = previous_structure_dirty
+            self._node_modules = previous_node_modules
+            for schema_node, state in schema_states.values():
+                schema_node._restore_schema_state(state)
+            raise
+
+    def lock(self, name: str, nodes: list[str]) -> "CompositeNode":
+        """Collapse a subgraph into a single `CompositeNode`, in place.
+
+        Boundary input/output ports are auto-derived from the current
+        connections. The locked nodes are moved (not cloned) into the composite,
+        so any child module shared with unlocked outer nodes keeps its identity.
+        The locked nodes are replaced by one composite node named `name` wired
+        into their former neighbours. Returns the new composite.
+        """
+
+        from neubau.node_types import CompositeNode, InputNode, OutputNode
+
+        if name in self.nodes:
+            raise ValueError(f"Network '{self.name}': node name {name!r} already exists")
+        locked = set(nodes)
+        if not locked:
+            raise ValueError(f"Network '{self.name}': cannot lock an empty node selection")
+        missing = sorted(node_key for node_key in locked if node_key not in self.nodes)
+        if missing:
+            raise ValueError(f"Network '{self.name}': cannot lock missing nodes: {missing}")
+        boundary_nodes = sorted(
+            node_key
+            for node_key in locked
+            if isinstance(self.nodes[node_key], (InputNode, OutputNode))
+        )
+        if boundary_nodes:
+            raise ValueError(
+                f"Network '{self.name}': cannot lock input/output boundary nodes: "
+                f"{boundary_nodes}"
+            )
+        # The composite is inserted with `.name == name`; reject collisions with
+        # surviving nodes' names so the rewired network stays reloadable.
+        colliding = sorted(
+            node_key
+            for node_key, node in self.nodes.items()
+            if node_key not in locked and str(node.name) == name
+        )
+        if colliding:
+            raise ValueError(
+                f"Network '{self.name}': composite name {name!r} duplicates existing "
+                f"node name(s): {colliding}"
+            )
+
+        self._update_graph_state(strict=True)
+        all_connections = [conn for conns in self.connections.values() for conn in conns]
+        boundary_in = sorted(
+            (c for c in all_connections if c.target in locked and c.source not in locked),
+            key=lambda c: (c.target, c.input_index),
+        )
+        boundary_out = sorted(
+            (c for c in all_connections if c.source in locked and c.target not in locked),
+            key=lambda c: (c.source, c.output_index),
+        )
+        internal = [c for c in all_connections if c.source in locked and c.target in locked]
+
+        # Move (do not clone) the locked node objects into the composite's
+        # internal network so any parameter/expert shared with unlocked outer
+        # nodes keeps its identity across the whole graph.
+        internal_nodes: dict[str, BaseNode] = {
+            node_key: self.nodes[node_key]
+            for node_key in self.nodes
+            if node_key in locked
+        }
+        for moved_node in internal_nodes.values():
+            reset_node_graph_state(moved_node)
+        input_node_names: list[str] = []
+        output_node_names: list[str] = []
+        for index, connection in enumerate(boundary_in):
+            in_name = f"__in_{index}"
+            input_node_names.append(in_name)
+            parent = self.nodes[connection.source]
+            parent_schemas = parent.output_schemas or []
+            if connection.output_index >= len(parent_schemas):
+                raise ValueError(
+                    f"Network '{self.name}': cannot infer schema for locked input from "
+                    f"{connection.source!r}[{connection.output_index}]"
+                )
+            internal_nodes[in_name] = InputNode(
+                name=in_name, schema=list(parent_schemas[connection.output_index])
+            )
+        for index, _connection in enumerate(boundary_out):
+            out_name = f"__out_{index}"
+            output_node_names.append(out_name)
+            internal_nodes[out_name] = OutputNode(name=out_name)
+
+        internal_network = Network(name=f"{self.name}::{name}", nodes=internal_nodes)
+        for index, connection in enumerate(boundary_in):
+            internal_network.link(
+                input_node_names[index], connection.target, input_index=connection.input_index
+            )
+        for connection in internal:
+            internal_network.link(
+                connection.source,
+                connection.target,
+                output_index=connection.output_index,
+                input_index=connection.input_index,
+            )
+        for index, connection in enumerate(boundary_out):
+            internal_network.link(
+                connection.source, output_node_names[index], output_index=connection.output_index
+            )
+        internal_network._update_graph_state(strict=True)
+
+        composite = CompositeNode(
+            name=name,
+            network=internal_network,
+            input_node_names=input_node_names,
+            output_node_names=output_node_names,
+        )
+
+        # Rewire the outer graph: drop locked nodes/edges, insert the composite.
+        for node_key in locked:
+            self.nodes.pop(node_key)
+        self.nodes[name] = composite
+        self._validate_unique_node_names()
+        rewired: dict[str, list[Connection]] = {}
+        for source, connections in self.connections.items():
+            for connection in connections:
+                if connection.source in locked and connection.target in locked:
+                    continue
+                new_source = connection.source
+                new_output = connection.output_index
+                new_target = connection.target
+                new_input = connection.input_index
+                if connection.source in locked:
+                    new_source = name
+                    new_output = boundary_out.index(connection)
+                if connection.target in locked:
+                    new_target = name
+                    new_input = boundary_in.index(connection)
+                rewired.setdefault(new_source, []).append(
+                    Connection(new_source, new_target, new_output, new_input)
+                )
+        self.connections = rewired
+        self._structure_dirty = True
+        self._update_graph_state(strict=False)
+        return composite
+
+    def export_graph_json(self, *, indent: int = 2) -> str:
+        """Return the graph representation as a JSON string."""
+
+        from neubau.visualization import network_to_json
+
+        return network_to_json(self, indent=indent)
+
+    def export_graph_to_file(self, path: str | Path, *, indent: int = 2) -> None:
+        """Write the graph representation as JSON to `path`."""
+
+        Path(path).write_text(self.export_graph_json(indent=indent), encoding="utf-8")
+
+    def _create_reverse_connections(self) -> defaultdict[str, list[Connection]]:
+        reverse: defaultdict[str, list[Connection]] = defaultdict(list)
+        for source, connections in self.connections.items():
+            for connection in connections:
+                if connection.source != source:
+                    raise ValueError(
+                        f"Network '{self.name}': invalid connection store for source {source!r}"
+                    )
+                reverse[connection.target].append(connection)
+        return reverse
+
+    def _update_graph_state(self, *, strict: bool = True, refresh_modules: bool = True) -> None:
+        """Validate graph, compute execution order, configure schemas, and register modules."""
+
+        self.reverse_connections = self._create_reverse_connections()
+        self.execution_order = self._topological_order()
+        self._validate_input_ports()
+        schemas_configured = self._configure_schemas(strict=strict)
+        if refresh_modules:
+            self._refresh_modules()
+        self._structure_dirty = not schemas_configured
+
+    def _topological_order(self) -> list[str]:
+        all_nodes = set(self.nodes)
+        indegree = {node_key: 0 for node_key in all_nodes}
+        adjacency: dict[str, list[str]] = {node_key: [] for node_key in all_nodes}
+        connected_nodes: set[str] = set()
+        for source, connections in self.connections.items():
+            connected_nodes.add(source)
+            for connection in connections:
+                connected_nodes.add(connection.target)
+                adjacency[source].append(connection.target)
+                indegree[connection.target] += 1
+
+        queue = deque(sorted(node for node in all_nodes if indegree[node] == 0))
+        order: list[str] = []
+        while queue:
+            node_key = queue.popleft()
+            order.append(node_key)
+            for target in adjacency[node_key]:
+                indegree[target] -= 1
+                if indegree[target] == 0:
+                    queue.append(target)
+
+        if len(order) != len(all_nodes):
+            raise ValueError(f"Network '{self.name}': graph contains a cycle")
+
+        return [node_key for node_key in order if node_key in connected_nodes]
+
+    def _validate_input_ports(self) -> None:
+        if self.reverse_connections is None:
+            return
+        for target, incoming in self.reverse_connections.items():
+            indices = [connection.input_index for connection in incoming]
+            if len(indices) != len(set(indices)):
+                raise ValueError(
+                    f"Network '{self.name}': duplicate input_index values for {target!r}: {indices}"
+                )
+            expected = set(range(len(indices)))
+            if set(indices) != expected:
+                raise ValueError(
+                    f"Network '{self.name}': input indices for {target!r} must be contiguous "
+                    f"0..{len(indices) - 1}, got {sorted(indices)}"
+                )
+
+    def _configure_schemas(self, *, strict: bool = True) -> bool:
+        if self.execution_order is None or self.reverse_connections is None:
+            return False
+
+        schema_states = {
+            id(visit.node): (visit.node, visit.node._capture_schema_state())
+            for visit in walk_child_nodes(self.nodes.values())
+        }
+
+        try:
+            output_schemas_by_node: dict[str, list[list[int]]] = {}
+            for node_key in self.execution_order:
+                node = self.nodes[node_key]
+                parents = self.reverse_connections.get(node_key, [])
+                if isinstance(node, InputNode):
+                    if node.output_schemas is None:
+                        node.configure_from_schema(node.schema)
+                    schemas = node.output_schemas or (
+                        [node.output_schema] if node.output_schema else []
+                    )
+                    if not schemas:
+                        raise ValueError(f"Input node {node_key!r} has no output schema")
+                    output_schemas_by_node[node_key] = [list(schema) for schema in schemas]
+                    continue
+                if not parents:
+                    continue
+                input_schemas: list[list[int] | None] = [None] * len(parents)
+                for connection in sorted(parents, key=lambda item: item.input_index):
+                    parent_schemas = output_schemas_by_node[connection.source]
+                    if connection.output_index >= len(parent_schemas):
+                        raise ValueError(
+                            f"Network '{self.name}': source {connection.source!r} does not have "
+                            f"output port {connection.output_index}"
+                        )
+                    input_schemas[connection.input_index] = parent_schemas[
+                        connection.output_index
+                    ]
+                concrete_input_schemas = [
+                    list(schema) for schema in input_schemas if schema is not None
+                ]
+                output_schemas = node.configure_from_schemas(concrete_input_schemas)
+                output_schemas_by_node[node_key] = [
+                    list(schema) for schema in output_schemas
+                ]
+                configured = (
+                    concrete_input_schemas,
+                    [list(schema) for schema in output_schemas],
+                )
+                previous = schema_states[id(node)][1]["configured_schema"]
+                if getattr(node, "schema_reuse", "strict") == "strict":
+                    if previous is None:
+                        node.configured_schema = configured
+                    elif previous != configured:
+                        raise ValueError(
+                            f"Node {node.name!r} was reused with incompatible schemas: "
+                            f"previous={previous}, current={configured}"
+                        )
+                node.used_in_networks.add(self.name)
+        except ValueError:
+            for schema_node, state in schema_states.values():
+                schema_node._restore_schema_state(state)
+            if strict:
+                raise
+            return False
+        except BaseException:
+            for schema_node, state in schema_states.values():
+                schema_node._restore_schema_state(state)
+            raise
+        return True
+
+    def _required_input_names(self) -> set[str]:
+        if self.execution_order is None:
+            return set()
+        return {
+            self.nodes[node_key].name
+            for node_key in self.execution_order
+            if isinstance(self.nodes[node_key], InputNode)
+        }
+
+    def forward(self, **kwargs: Any) -> dict[str, Any]:
+        """Execute the graph with keyword tensors keyed by input node name."""
+
+        if self.execution_order is None or self.reverse_connections is None:
+            raise ValueError(f"Network '{self.name}': link nodes before calling")
+        # Rebuild graph state only when topology changed; module registration
+        # stays stable across forwards so compile/DDP/hooks are not invalidated.
+        if self._structure_dirty:
+            self._update_graph_state(strict=True)
+
+        required_inputs = self._required_input_names()
+        missing = sorted(name for name in required_inputs if name not in kwargs)
+        if missing:
+            raise ValueError(
+                f"Network '{self.name}': missing required inputs {missing}; provided={sorted(kwargs)}"
+            )
+
+        network_device = self.device
+        if network_device is not None:
+            for input_name, input_value in kwargs.items():
+                if isinstance(input_value, torch.Tensor) and input_value.device != network_device:
+                    raise ValueError(
+                        format_device_mismatch(
+                            context="Network.forward",
+                            entity=f"input {input_name!r}",
+                            actual=input_value.device,
+                            expected=network_device,
+                            network_name=self.name,
+                        )
+                    )
+
+        # Count remaining consumers per source so activations can be freed
+        # once all downstream nodes have read them, bounding peak memory.
+        remaining_consumers: defaultdict[str, int] = defaultdict(int)
+        for parents in self.reverse_connections.values():
+            for connection in parents:
+                remaining_consumers[connection.source] += 1
+
+        data_buffer: dict[str, tuple[Any, ...]] = {}
+        outputs: dict[str, Any] = {}
+        for node_key in self.execution_order:
+            node = self.nodes[node_key]
+            parents = self.reverse_connections.get(node_key, [])
+            if isinstance(node, InputNode):
+                if node.name not in required_inputs:
+                    continue
+                value = node(kwargs[node.name])
+                data_buffer[node_key] = value if isinstance(value, tuple) else (value,)
+                continue
+
+            args: list[Any] = [None] * len(parents)
+            for connection in sorted(parents, key=lambda item: item.input_index):
+                parent_outputs = data_buffer[connection.source]
+                if connection.output_index >= len(parent_outputs):
+                    raise ValueError(
+                        f"Network '{self.name}': {connection.source}[{connection.output_index}] "
+                        f"is out of range"
+                    )
+                args[connection.input_index] = parent_outputs[connection.output_index]
+            if any(arg is None for arg in args):
+                raise ValueError(f"Network '{self.name}': unassigned inputs for {node_key!r}")
+            # Release consumed activations no longer needed by later nodes.
+            for connection in parents:
+                remaining_consumers[connection.source] -= 1
+                if remaining_consumers[connection.source] == 0:
+                    del data_buffer[connection.source]
+            value = node(*args)
+            value_tuple = value if isinstance(value, tuple) else (value,)
+            data_buffer[node_key] = value_tuple
+            if isinstance(node, OutputNode):
+                outputs[node.name] = value_tuple[0]
+
+        if not outputs:
+            raise ValueError(f"Network '{self.name}': produced no outputs")
+        return outputs
+
+    def export_graph_repr(self) -> dict[str, Any]:
+        """Return a JSON-friendly graph representation."""
+
+        from neubau.visualization import network_to_dict
+
+        return network_to_dict(self)
+
+    def save(
+        self,
+        *,
+        parts_dir: Path | None = None,
+        overwrite: bool = True,
+        metadata: dict[str, Any] | None = None,
+    ) -> str:
+        """Save this network and return its object id."""
+
+        from neubau.persistence.networks import save_network
+
+        state_id = save_network(
+            self,
+            parts_dir=Path(".parts") if parts_dir is None else parts_dir,
+            overwrite=overwrite,
+            metadata=metadata,
+        )
+        self.last_saved_state_id = state_id
+        return self.object_id
+
+    @classmethod
+    def load(
+        cls,
+        object_id: str,
+        *,
+        parts_dir: Path | None = None,
+        map_location: torch.device | str | None = "cpu",
+    ) -> "Network":
+        """Load a saved network."""
+
+        from neubau.persistence.networks import load_network
+
+        return load_network(
+            object_id,
+            parts_dir=Path(".parts") if parts_dir is None else parts_dir,
+            map_location=map_location,
+        )
+
+
+__all__ = ["Connection", "Network"]

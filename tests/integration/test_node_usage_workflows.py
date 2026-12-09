@@ -3,9 +3,9 @@ from __future__ import annotations
 import pytest
 import torch
 
-from baukasten_core import Network
-from baukasten_core.builders import build_causal_encoder_nodes, build_vision_input_nodes
-from baukasten_core.node_types import (
+from neubau import Network
+from neubau.builders import build_causal_encoder_nodes, build_vision_input_nodes
+from neubau.node_types import (
     Conv2dNode,
     FlattenNode,
     FullyConnectedNode,
@@ -150,8 +150,8 @@ def test_transformer_encoder_network_forward_with_masks() -> None:
 
 
 def test_callable_node_forward_and_persistence(tmp_path) -> None:
-    from baukasten_core.callables import register_callable
-    from baukasten_core.persistence import load_network, save_network
+    from neubau.callables import register_callable
+    from neubau.persistence import load_network, save_network
 
     def double(x: torch.Tensor) -> tuple[torch.Tensor, ...]:
         return (x * 2,)

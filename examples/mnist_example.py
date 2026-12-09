@@ -18,13 +18,13 @@ import torch
 from torch.utils.data import DataLoader
 from torchvision import datasets, transforms
 
-from baukasten_core import Network
-from baukasten_core.factories import (
+from neubau import Network
+from neubau.factories import (
     ModelFactorySpec,
     MoeFactorySpec,
     build_moe_image_classifier,
 )
-from baukasten_core.visualization import (
+from neubau.visualization import (
     list_saved_nodes,
     render_graph_tree,
     render_network_summary,

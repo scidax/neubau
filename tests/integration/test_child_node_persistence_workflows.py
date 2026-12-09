@@ -6,9 +6,9 @@ from typing import cast
 
 import torch
 
-from baukasten_core import Network
-from baukasten_core.builders import build_sparse_top2_moe_ffn_node
-from baukasten_core.node_types import (
+from neubau import Network
+from neubau.builders import build_sparse_top2_moe_ffn_node
+from neubau.node_types import (
     CompositeNode,
     FFNExpertNode,
     InputNode,
@@ -18,24 +18,24 @@ from baukasten_core.node_types import (
     SparseTopKEncoderPopulationLayerNode,
     SparseTopKCausalEncoderPopulationLayerNode,
 )
-from baukasten_core.persistence import (
+from neubau.persistence import (
     load_network,
     load_node,
     save_checkpoint,
     save_network,
     save_node,
 )
-from baukasten_core.persistence.backend import read_current_state_id
-from baukasten_core.persistence.checkpoints import (
+from neubau.persistence.backend import read_current_state_id
+from neubau.persistence.checkpoints import (
     checkpoint_part_dir,
     checkpoint_state_part_dir,
     checkpoints_dir,
 )
-import baukasten_core.persistence.gc as persistence_gc
-from baukasten_core.persistence.gc import SaveContext
-from baukasten_core.persistence.networks import network_part_dir
-from baukasten_core.persistence.nodes import build_node_spec, node_part_dir
-from baukasten_core.utils import prepare_for_inference
+import neubau.persistence.gc as persistence_gc
+from neubau.persistence.gc import SaveContext
+from neubau.persistence.networks import network_part_dir
+from neubau.persistence.nodes import build_node_spec, node_part_dir
+from neubau.utils import prepare_for_inference
 
 from helpers import assert_networks_behave_identically, causal_mask, pad_mask
 
@@ -194,7 +194,7 @@ def test_child_node_shared_across_networks_after_load(tmp_path) -> None:
     checkpoint_id = save_checkpoint(
         name="shared", networks={"a": net_a, "b": net_b}, parts_dir=tmp_path
     )
-    from baukasten_core.persistence import load_checkpoint
+    from neubau.persistence import load_checkpoint
 
     loaded = load_checkpoint(checkpoint_id, parts_dir=tmp_path)
     expert_a = cast(SparseTopKMoELayerNode, loaded.networks["a"].nodes["moe"]).expert_nodes[0]

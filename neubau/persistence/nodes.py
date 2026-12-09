@@ -1,0 +1,649 @@
+from __future__ import annotations
+
+from datetime import UTC, datetime
+import importlib
+import json
+from pathlib import Path
+import shutil
+from typing import Any
+
+import torch
+
+from neubau.callables import callable_id_for, resolve_callable
+from neubau.constants import (
+    NODE_PART_FORMAT,
+    NODE_STATE_PAYLOAD_FORMAT,
+    NODE_WEIGHTS_BACKEND_FORMAT,
+)
+from neubau.persistence.backend import (
+    DEFAULT_BACKEND,
+    content_state_id,
+    object_dir,
+    persistence_transaction,
+    read_current_state_id,
+    resolve_contained_path,
+    state_dir,
+    store_dir,
+    validate_keep_n_previous_states,
+    write_current_pointer,
+)
+from neubau.persistence.gc import SaveContext
+from neubau.persistence.validation import (
+    node_weights_identity,
+    state_dict_digest,
+    validate_node_manifest,
+    validate_state_dict_digest,
+)
+from neubau.utils import walk_child_nodes
+
+
+def _class_path(cls: type[Any]) -> str:
+    """Return an import path for a class."""
+
+    return f"{cls.__module__}.{cls.__qualname__}"
+
+
+def _import_class(import_path: str) -> type[Any]:
+    """Import a class from a fully qualified path."""
+
+    parts = import_path.split(".")
+    for index in range(len(parts) - 1, 0, -1):
+        module_name = ".".join(parts[:index])
+        try:
+            module = importlib.import_module(module_name)
+        except ModuleNotFoundError:
+            continue
+        obj: Any = module
+        for attr in parts[index:]:
+            obj = getattr(obj, attr)
+        return obj
+    raise ValueError(f"Cannot import class from path: {import_path!r}")
+
+
+def _sync_aggregate_model(node: Any) -> None:
+    """Rebuild a node's aggregate model from live children when supported.
+
+    Nodes such as MoE layers hold an aggregate `ModuleDict` that can drift from
+    their live child modules after expert/gating swaps. Rebuilding before reading
+    weight state keeps parent/child tensor ownership classification correct.
+    """
+
+    rebuild = getattr(node, "rebuild_model", None)
+    if callable(rebuild):
+        rebuild()
+
+
+def _child_owned_storage_ptrs(
+    node: Any, *, save_context: SaveContext | None = None
+) -> set[int]:
+    """Return storage pointers of tensors owned by child-node models."""
+
+    if save_context is not None:
+        cached = save_context.child_ptrs_cache.get(id(node))
+        if cached is not None:
+            return cached
+    owned: set[int] = set()
+    for visit in walk_child_nodes([node]):
+        child_node = visit.node
+        if child_node is node:
+            continue
+        child_model = getattr(child_node, "model", None)
+        if child_model is None:
+            continue
+        for tensor in child_model.state_dict().values():
+            if isinstance(tensor, torch.Tensor):
+                owned.add(tensor.data_ptr())
+    if save_context is not None:
+        save_context.child_ptrs_cache[id(node)] = owned
+    return owned
+
+
+def _weight_state(
+    node: Any, *, save_context: SaveContext | None = None
+) -> dict[str, torch.Tensor]:
+    """Return the node-owned model state, excluding child-owned tensors."""
+
+    model = getattr(node, "model", None)
+    if model is None:
+        return {}
+    _sync_aggregate_model(node)
+    model = getattr(node, "model", None)
+    if model is None:
+        return {}
+    excluded = _child_owned_storage_ptrs(node, save_context=save_context)
+    return {
+        key: value
+        for key, value in model.state_dict().items()
+        if not (isinstance(value, torch.Tensor) and value.data_ptr() in excluded)
+    }
+
+
+def _weight_version_key(weight_state: dict[str, torch.Tensor]) -> tuple[Any, ...]:
+    """Return a cheap version fingerprint of owned weights (no hashing/sync).
+
+    Uses each tensor's `_version`, which autograd and optimizers bump on
+    in-place mutation, so any training step invalidates a cached digest.
+    """
+
+    return tuple(
+        (
+            key,
+            tuple(weight_state[key].shape),
+            str(weight_state[key].dtype),
+            weight_state[key]._version,
+        )
+        for key in sorted(weight_state)
+    )
+
+
+def _cached_weight_digest(
+    node: Any, weight_state: dict[str, torch.Tensor]
+) -> str | None:
+    """Return the node-owned weight digest, reusing a version-keyed cache."""
+
+    version_key = _weight_version_key(weight_state)
+    if (
+        getattr(node, "_weight_digest_key", None) == version_key
+        and getattr(node, "_weight_digest_cache", None) is not None
+    ):
+        return node._weight_digest_cache
+    digest = state_dict_digest(weight_state)
+    node._weight_digest_key = version_key
+    node._weight_digest_cache = digest
+    return digest
+
+
+def _tensor_alias_groups(
+    named_tensors: list[tuple[str, torch.Tensor]],
+) -> list[list[str]]:
+    """Return names sharing one Parameter or buffer object."""
+
+    names_by_id: dict[int, list[str]] = {}
+    for name, tensor in named_tensors:
+        names_by_id.setdefault(id(tensor), []).append(name)
+    return [names for names in names_by_id.values() if len(names) > 1]
+
+
+def _restore_tensor_alias_groups(
+    model: torch.nn.Module,
+    alias_groups: list[list[str]],
+) -> None:
+    """Restore module attribute identity for aliases split by assigned loading."""
+
+    for names in alias_groups:
+        canonical_name = names[0]
+        canonical_parent_name, _, canonical_attribute = canonical_name.rpartition(".")
+        canonical_parent = (
+            model.get_submodule(canonical_parent_name)
+            if canonical_parent_name
+            else model
+        )
+        canonical_tensor = getattr(canonical_parent, canonical_attribute)
+        for alias_name in names[1:]:
+            parent_name, _, attribute = alias_name.rpartition(".")
+            parent = model.get_submodule(parent_name) if parent_name else model
+            setattr(parent, attribute, canonical_tensor)
+
+
+
+def _clean_config(config: dict[str, Any]) -> dict[str, Any]:
+    """Remove training-era fields from node config."""
+
+    cleaned = dict(config)
+    cleaned.pop("training_options", None)
+    return cleaned
+
+
+def _interfaces(node: Any) -> dict[str, Any]:
+    """Serialize node interfaces."""
+
+    persisted = getattr(node, "schema_reuse", "strict") == "strict"
+    return {
+        "persisted": persisted,
+        "input_schema": None if node.input_schema is None else list(node.input_schema),
+        "input_schemas": None if node.input_schemas is None else [list(schema) for schema in node.input_schemas],
+        "output_schema": None if node.output_schema is None else list(node.output_schema),
+        "output_schemas": None if node.output_schemas is None else [list(schema) for schema in node.output_schemas],
+    }
+
+
+def nodes_dir(parts_dir: Path) -> Path:
+    """Return node storage root."""
+
+    return store_dir(parts_dir, "nodes")
+
+
+def node_part_dir(parts_dir: Path, object_id: str) -> Path:
+    """Return node object directory."""
+
+    return object_dir(nodes_dir(parts_dir), object_id)
+
+
+def node_state_part_dir(parts_dir: Path, object_id: str, state_id: str) -> Path:
+    """Return node state directory."""
+
+    return state_dir(node_part_dir(parts_dir, object_id), state_id)
+
+
+def _is_composite_node(node: Any) -> bool:
+    """Return whether a node is a composite (reference-based) node."""
+
+    return getattr(node, "type", None) == "composite_node"
+
+
+def _uses_child_storage(node: Any) -> bool:
+    """Return whether a node owns child nodes reconstructed via storage refs.
+
+    Composite nodes reference an internal network and are handled separately.
+    """
+
+    if _is_composite_node(node):
+        return False
+    children = node.child_nodes() if hasattr(node, "child_nodes") else []
+    return bool(children) and hasattr(type(node), "from_persisted_storage")
+
+
+def _child_node_refs(node: Any) -> list[dict[str, str]]:
+    """Return persisted child-node references in child-node order."""
+
+    refs: list[dict[str, str]] = []
+    direct_children = node.child_nodes() if hasattr(node, "child_nodes") else []
+    for child_node in direct_children:
+        state_id = child_node.last_saved_state_id or compute_node_state_id(child_node)
+        refs.append(
+            {
+                "name": str(child_node.name),
+                "object_id": str(child_node.object_id),
+                "state_id": str(state_id),
+            }
+        )
+    return refs
+
+
+def _build_node_spec(
+    node: Any,
+    *,
+    metadata: dict[str, Any] | None = None,
+    save_context: SaveContext | None = None,
+) -> tuple[dict[str, Any], dict[str, torch.Tensor]]:
+    """Build the persisted node manifest and return it with its weight state."""
+
+    callable_id = None
+    if getattr(node, "func", None) is not None:
+        callable_id = callable_id_for(node.func)
+        if callable_id is None:
+            raise ValueError(
+                f"Node {node.name!r} uses an unregistered callable and cannot be saved"
+            )
+    config = _clean_config(node.to_persisted_config())
+    if _uses_child_storage(node):
+        config["child_node_refs"] = _child_node_refs(node)
+    weight_state = _weight_state(node, save_context=save_context)
+    weights_digest = _cached_weight_digest(node, weight_state)
+    interfaces = _interfaces(node)
+    state_payload = {
+        "format": NODE_STATE_PAYLOAD_FORMAT,
+        "node_class": _class_path(node.__class__),
+        "name": str(node.name),
+        "type": getattr(node, "type", None),
+        "schema_reuse": getattr(node, "schema_reuse", "strict"),
+        "interfaces": interfaces if interfaces["persisted"] else None,
+        "config": config,
+        "callable_id": callable_id,
+        "metadata": dict(metadata or getattr(node, "metadata", {}) or {}),
+        "weights_digest": weights_digest,
+    }
+    state_id = content_state_id(state_payload)
+    parameter_count = sum(int(value.numel()) for value in weight_state.values())
+    has_weights = weights_digest is not None
+    spec = {
+        "format": NODE_PART_FORMAT,
+        "object_id": str(node.object_id),
+        "state_id": state_id,
+        "name": str(node.name),
+        "node_type": getattr(node, "type", None),
+        "node_class": _class_path(node.__class__),
+        "trainable": bool(getattr(node, "trainable", False)),
+        "schema_reuse": getattr(node, "schema_reuse", "strict"),
+        "interfaces": interfaces,
+        "config": config,
+        "callable_id": callable_id,
+        "weights": {
+            "num_params": parameter_count,
+            "format": NODE_WEIGHTS_BACKEND_FORMAT if has_weights else None,
+            "path": "weights.pt" if has_weights else None,
+            "digest": weights_digest,
+        },
+        "metadata": dict(metadata or getattr(node, "metadata", {}) or {}),
+        "written_at": datetime.now(UTC).isoformat(),
+    }
+    return spec, weight_state
+
+
+def build_node_spec(node: Any, *, metadata: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Build the persisted node manifest."""
+
+    spec, _ = _build_node_spec(node, metadata=metadata)
+    return spec
+
+
+def compute_node_state_id(node: Any) -> str:
+    """Compute the deterministic node state id."""
+
+    return str(build_node_spec(node)["state_id"])
+
+
+def _saved_state_complete(
+    parts_dir: Path,
+    *,
+    object_id: str,
+    state_id: str,
+    expects_weights: bool,
+) -> bool:
+    """Return whether a node state is already fully written to disk.
+
+    The on-disk weight file is re-read and re-hashed so out-of-band corruption
+    (truncated or wrong-content ``weights.pt``) is detected and repaired by the
+    caller. This validation only runs when the content-addressed state directory
+    already exists, i.e. on re-saves, not on the first write of a state.
+    """
+
+    state_path = node_state_part_dir(parts_dir, object_id, state_id)
+    try:
+        spec = DEFAULT_BACKEND.read_manifest(
+            path=resolve_contained_path(state_path, "node.json")
+        )
+        validate_node_manifest(
+            spec,
+            expected_object_id=object_id,
+            expected_state_id=state_id,
+        )
+    except (json.JSONDecodeError, OSError, ValueError):
+        return False
+    path, expected_digest = node_weights_identity(
+        spec, context=f"Node state {object_id}:{state_id}"
+    )
+    if expects_weights:
+        if path is None or expected_digest is None:
+            return False
+        weights_path = resolve_contained_path(state_path, path)
+        if not weights_path.is_file():
+            return False
+        try:
+            weight_state = DEFAULT_BACKEND.read_state_dict(path=weights_path)
+            validate_state_dict_digest(
+                weight_state,
+                expected_digest=expected_digest,
+                context=f"Node state {object_id}:{state_id}",
+            )
+        except Exception:
+            return False
+    else:
+        if path is not None or expected_digest is not None:
+            return False
+    return True
+
+
+def save_node(
+    node: Any,
+    *,
+    parts_dir: Path = Path(".parts"),
+    overwrite: bool = True,
+    metadata: dict[str, Any] | None = None,
+    keep_n_previous_states: int = 2,
+    _save_context: SaveContext | None = None,
+) -> str:
+    """Save one node under a transaction spanning state, pointer, and pruning."""
+
+    if _save_context is not None:
+        return _save_node(
+            node,
+            parts_dir=parts_dir,
+            overwrite=overwrite,
+            metadata=metadata,
+            keep_n_previous_states=keep_n_previous_states,
+            _save_context=_save_context,
+        )
+    with persistence_transaction(parts_dir):
+        return _save_node(
+            node,
+            parts_dir=parts_dir,
+            overwrite=overwrite,
+            metadata=metadata,
+            keep_n_previous_states=keep_n_previous_states,
+        )
+
+
+def _save_node(
+    node: Any,
+    *,
+    parts_dir: Path = Path(".parts"),
+    overwrite: bool = True,
+    metadata: dict[str, Any] | None = None,
+    keep_n_previous_states: int = 2,
+    _save_context: SaveContext | None = None,
+) -> str:
+    """Save one node and return its state id.
+
+    Child nodes (MoE/population experts and gating) are saved first and referenced
+    by object/state id. Composite nodes save their internal network. Old state
+    history is pruned to the current state plus `keep_n_previous_states` backups.
+    """
+
+    is_top_level_save = _save_context is None
+    save_context = SaveContext() if _save_context is None else _save_context
+    retention = validate_keep_n_previous_states(keep_n_previous_states)
+
+    # Persist dependencies first so child/internal refs resolve on load.
+    if _is_composite_node(node):
+        from neubau.persistence.networks import save_network
+
+        save_network(
+            node.network,
+            parts_dir=parts_dir,
+            overwrite=overwrite,
+            keep_n_previous_states=retention,
+            _save_context=save_context,
+        )
+    else:
+        for child_node in node.child_nodes() if hasattr(node, "child_nodes") else []:
+            save_node(
+                child_node,
+                parts_dir=parts_dir,
+                overwrite=overwrite,
+                keep_n_previous_states=retention,
+                _save_context=save_context,
+            )
+
+    spec, weight_state = _build_node_spec(
+        node, metadata=metadata, save_context=save_context
+    )
+    object_id = str(spec["object_id"])
+    state_id = str(spec["state_id"])
+    expects_weights = bool(weight_state)
+
+    state_is_complete = _saved_state_complete(
+        parts_dir,
+        object_id=object_id,
+        state_id=state_id,
+        expects_weights=expects_weights,
+    )
+    if not state_is_complete:
+        final_state_path = node_state_part_dir(parts_dir, object_id, state_id)
+        state_path_existed = final_state_path.exists()
+        try:
+            if weight_state:
+                DEFAULT_BACKEND.write_atomic_state_dict(
+                    path=resolve_contained_path(final_state_path, "weights.pt"),
+                    state_dict=weight_state,
+                )
+            DEFAULT_BACKEND.write_atomic_manifest(
+                path=resolve_contained_path(final_state_path, "node.json"),
+                payload=spec,
+            )
+        except BaseException:
+            if not state_path_existed:
+                shutil.rmtree(final_state_path, ignore_errors=True)
+            raise
+    write_current_pointer(
+        node_part_dir(parts_dir, object_id),
+        object_id=object_id,
+        state_id=state_id,
+        keep_n_previous_states=retention,
+    )
+    node.last_saved_state_id = state_id
+    save_context.touched_stores.add("nodes")
+    if is_top_level_save:
+        from neubau.persistence.gc import prune_saved_state_history
+
+        prune_saved_state_history(
+            parts_dir,
+            context=save_context,
+            keep_n_previous_states=retention,
+        )
+    return state_id
+
+
+def load_node(
+    object_id: str,
+    *,
+    parts_dir: Path = Path(".parts"),
+    state_id: str | None = None,
+    map_location: torch.device | str | None = "cpu",
+    node_cache: dict[str, Any] | None = None,
+    _within_transaction: bool = False,
+) -> Any:
+    """Load one node while preventing concurrent pruning of referenced state."""
+
+    if _within_transaction:
+        return _load_node(
+            object_id,
+            parts_dir=parts_dir,
+            state_id=state_id,
+            map_location=map_location,
+            node_cache={} if node_cache is None else node_cache,
+        )
+    with persistence_transaction(parts_dir, read_only=True):
+        return _load_node(
+            object_id,
+            parts_dir=parts_dir,
+            state_id=state_id,
+            map_location=map_location,
+            node_cache={} if node_cache is None else node_cache,
+        )
+
+
+def _load_node(
+    object_id: str,
+    *,
+    parts_dir: Path = Path(".parts"),
+    state_id: str | None = None,
+    map_location: torch.device | str | None = "cpu",
+    node_cache: dict[str, Any] | None = None,
+) -> Any:
+    """Load one node by object id."""
+
+    node_cache = {} if node_cache is None else node_cache
+    resolved_state_id = state_id or read_current_state_id(
+        node_part_dir(parts_dir, object_id), object_id=object_id
+    )
+    cache_key = f"{object_id}:{resolved_state_id}"
+    if cache_key in node_cache:
+        return node_cache[cache_key]
+    state_path = node_state_part_dir(parts_dir, object_id, resolved_state_id)
+    spec = DEFAULT_BACKEND.read_manifest(
+        path=resolve_contained_path(state_path, "node.json")
+    )
+    validate_node_manifest(
+        spec,
+        expected_object_id=object_id,
+        expected_state_id=resolved_state_id,
+    )
+    weight_path, weight_digest = node_weights_identity(
+        spec, context=f"Node state {object_id}:{resolved_state_id}"
+    )
+    weight_state: dict[str, torch.Tensor] | None = None
+    if weight_path is not None and weight_digest is not None:
+        weight_state = DEFAULT_BACKEND.read_state_dict(
+            path=resolve_contained_path(state_path, weight_path),
+            map_location=map_location,
+        )
+        validate_state_dict_digest(
+            weight_state,
+            expected_digest=weight_digest,
+            context=f"Node state {object_id}:{resolved_state_id}",
+        )
+
+    node_cls = _import_class(str(spec["node_class"]))
+    config = dict(spec.get("config") or {})
+    callable_id = spec.get("callable_id")
+    class_name = str(spec["node_class"])
+    child_ref_list = config.get("child_node_refs")
+    has_child_storage = (
+        isinstance(child_ref_list, list) and hasattr(node_cls, "from_persisted_storage")
+    )
+    is_composite = class_name.endswith(".CompositeNode")
+    if is_composite:
+        node = node_cls.from_persisted_storage(
+            name=str(spec["name"]),
+            payload=dict(config),
+            parts_dir=parts_dir,
+            node_cache=node_cache,
+            map_location=map_location,
+        )
+    elif has_child_storage:
+        child_ref_items = child_ref_list if isinstance(child_ref_list, list) else []
+        child_nodes = [
+            load_node(
+                str(ref["object_id"]),
+                parts_dir=parts_dir,
+                state_id=str(ref["state_id"]),
+                map_location=map_location,
+                node_cache=node_cache,
+                _within_transaction=True,
+            )
+            for ref in child_ref_items
+        ]
+        node = node_cls.from_persisted_storage(
+            name=str(spec["name"]),
+            payload=dict(config),
+            parts_dir=parts_dir,
+            node_cache=node_cache,
+            child_nodes=child_nodes,
+        )
+    elif callable_id is not None:
+        node = node_cls(name=str(spec["name"]), func=resolve_callable(str(callable_id)))
+    else:
+        node = node_cls.from_persisted_config(name=str(spec["name"]), payload=dict(config))
+    node.object_id = object_id
+    node.last_saved_state_id = resolved_state_id
+    node.metadata = dict(spec.get("metadata") or {})
+    node.schema_reuse = str(spec.get("schema_reuse") or "strict")
+    raw_interfaces = spec.get("interfaces")
+    interfaces: dict[str, Any] = raw_interfaces if isinstance(raw_interfaces, dict) else {}
+    node.input_schema = interfaces.get("input_schema")
+    node.input_schemas = interfaces.get("input_schemas")
+    node.output_schema = interfaces.get("output_schema")
+    node.output_schemas = interfaces.get("output_schemas")
+    if node.input_schemas is not None or node.output_schemas is not None:
+        node.initialized_in_network = True
+    if weight_state is not None and getattr(node, "model", None) is None:
+        raise ValueError(
+            f"Node state {object_id}:{resolved_state_id} has weights but reconstructed "
+            "node has no model"
+        )
+    if weight_state is not None:
+        parameter_aliases = _tensor_alias_groups(
+            list(node.model.named_parameters(remove_duplicate=False))
+        )
+        buffer_aliases = _tensor_alias_groups(
+            list(node.model.named_buffers(remove_duplicate=False))
+        )
+        # Child/internal modules are restored via their own refs, so parent
+        # weight state is a partial (own-tensors-only) load.
+        strict = not (is_composite or has_child_storage)
+        node.model.load_state_dict(weight_state, strict=strict, assign=True)
+        _restore_tensor_alias_groups(node.model, parameter_aliases)
+        _restore_tensor_alias_groups(node.model, buffer_aliases)
+    node_cache[cache_key] = node
+    return node

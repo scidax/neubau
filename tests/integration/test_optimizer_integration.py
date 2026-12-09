@@ -2,12 +2,12 @@ from __future__ import annotations
 
 import pytest
 import torch
-from baukasten_core.node_types import EncoderLayer
+from neubau.node_types import EncoderLayer
 
-from baukasten_core import Network
-from baukasten_core.factories import MoeFactorySpec, build_moe_image_classifier
-from baukasten_core.node_types import FullyConnectedNode, InputNode, OutputNode
-from baukasten_core.utils import collect_parameter_sources, collect_unique_nodes
+from neubau import Network
+from neubau.factories import MoeFactorySpec, build_moe_image_classifier
+from neubau.node_types import FullyConnectedNode, InputNode, OutputNode
+from neubau.utils import collect_parameter_sources, collect_unique_nodes
 
 from helpers import dense_network
 

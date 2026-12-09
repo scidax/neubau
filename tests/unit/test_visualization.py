@@ -2,10 +2,10 @@ from __future__ import annotations
 
 import pytest
 
-from baukasten_core import Network
-from baukasten_core.factories import MoeFactorySpec, build_moe_image_classifier
-from baukasten_core.node_types import FullyConnectedNode, InputNode, OutputNode
-from baukasten_core.visualization import render_network_summary, summarize_network
+from neubau import Network
+from neubau.factories import MoeFactorySpec, build_moe_image_classifier
+from neubau.node_types import FullyConnectedNode, InputNode, OutputNode
+from neubau.visualization import render_network_summary, summarize_network
 
 
 def test_render_network_summary_formats_readable_sections() -> None:

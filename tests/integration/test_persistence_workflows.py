@@ -6,12 +6,12 @@ from typing import Any
 import pytest
 import torch
 
-from baukasten_core import Network
-from baukasten_core.builders import build_seq2seq_transformer_network
-from baukasten_core.callables import register_callable
-from baukasten_core.factories import build_default_lm
-from baukasten_core.factories.specs import ModelFactorySpec
-from baukasten_core.node_types import (
+from neubau import Network
+from neubau.builders import build_seq2seq_transformer_network
+from neubau.callables import register_callable
+from neubau.factories import build_default_lm
+from neubau.factories.specs import ModelFactorySpec
+from neubau.node_types import (
     EmbeddingNode,
     EncoderLayer,
     Dropout2dNode,
@@ -26,7 +26,7 @@ from baukasten_core.node_types import (
     TiedTokenProjectionNode,
     CompositeNode,
 )
-from baukasten_core.persistence import (
+from neubau.persistence import (
     load_checkpoint,
     load_network,
     load_node,
@@ -34,15 +34,15 @@ from baukasten_core.persistence import (
     save_network,
     save_node,
 )
-from baukasten_core.persistence.backend import DEFAULT_BACKEND, read_current_state_id
-from baukasten_core.persistence.checkpoints import checkpoint_part_dir
-from baukasten_core.persistence.networks import network_part_dir, network_state_part_dir
-from baukasten_core.persistence.nodes import (
+from neubau.persistence.backend import DEFAULT_BACKEND, read_current_state_id
+from neubau.persistence.checkpoints import checkpoint_part_dir
+from neubau.persistence.networks import network_part_dir, network_state_part_dir
+from neubau.persistence.nodes import (
     compute_node_state_id,
     node_part_dir,
     node_state_part_dir,
 )
-from baukasten_core.utils import duplicate_network_object_ids
+from neubau.utils import duplicate_network_object_ids
 
 from helpers import assert_networks_behave_identically, causal_mask, pad_mask
 
@@ -364,7 +364,7 @@ def test_masked_token_mean_pool_persistence_round_trip(tmp_path) -> None:
 
 
 def _tied_lm_network() -> Network:
-    from baukasten_core.node_types import (
+    from neubau.node_types import (
         EmbeddingNode,
         LayerNormNode,
         PositionalEncodingNode,

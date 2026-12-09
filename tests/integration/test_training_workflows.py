@@ -2,11 +2,11 @@ from __future__ import annotations
 
 import torch
 
-from baukasten_core import Network
-from baukasten_core.builders import build_sparse_top2_moe_ffn_node
-from baukasten_core.node_types import FullyConnectedNode, InputNode, OutputNode
-from baukasten_core.persistence import load_network, save_network
-from baukasten_core.utils import (
+from neubau import Network
+from neubau.builders import build_sparse_top2_moe_ffn_node
+from neubau.node_types import FullyConnectedNode, InputNode, OutputNode
+from neubau.persistence import load_network, save_network
+from neubau.utils import (
     collect_unique_parameters,
     freeze_network,
     load_network_model_state,
@@ -104,7 +104,7 @@ def test_training_before_and_after_persistence_reload(tmp_path) -> None:
 
 
 def test_train_eval_mode_switching_changes_dropout() -> None:
-    from baukasten_core.node_types import DropoutNode
+    from neubau.node_types import DropoutNode
 
     nodes = {
         "x": InputNode(name="x", schema=[4]),

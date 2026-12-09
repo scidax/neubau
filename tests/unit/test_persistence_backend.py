@@ -6,8 +6,8 @@ from typing import Any
 import pytest
 import torch
 
-import baukasten_core.persistence.backend as persistence_backend
-from baukasten_core.persistence.backend import (
+import neubau.persistence.backend as persistence_backend
+from neubau.persistence.backend import (
     DEFAULT_BACKEND,
     object_dir,
     read_current_state_id,

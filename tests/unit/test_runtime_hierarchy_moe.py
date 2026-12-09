@@ -3,8 +3,8 @@ from __future__ import annotations
 import pytest
 import torch
 
-from baukasten_core import Network
-from baukasten_core.node_types import (
+from neubau import Network
+from neubau.node_types import (
     CompositeNode,
     FFNExpertNode,
     FullyConnectedNode,
@@ -14,7 +14,7 @@ from baukasten_core.node_types import (
     SoftmaxGatingNode,
     SparseTopKMoELayerNode,
 )
-from baukasten_core.utils import resolve_router_dtype
+from neubau.utils import resolve_router_dtype
 
 
 def test_resolve_router_dtype() -> None:

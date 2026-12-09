@@ -3,7 +3,7 @@ from __future__ import annotations
 import pytest
 import torch
 
-from baukasten_core.factories import (
+from neubau.factories import (
     FactoryState,
     ModelFactorySpec,
     build_default_image_classifier,
@@ -11,8 +11,8 @@ from baukasten_core.factories import (
     build_default_networks,
     build_default_rl_policy,
 )
-from baukasten_core.persistence.networks import load_network, save_network
-from baukasten_core.utils import make_causal_mask
+from neubau.persistence.networks import load_network, save_network
+from neubau.utils import make_causal_mask
 
 
 def test_default_factories_build_tiny_networks() -> None:

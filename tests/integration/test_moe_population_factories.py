@@ -2,16 +2,16 @@ from __future__ import annotations
 
 import torch
 
-from baukasten_core import Network
-from baukasten_core.builders import build_sparse_top2_moe_ffn_node
-from baukasten_core.factories import (
+from neubau import Network
+from neubau.builders import build_sparse_top2_moe_ffn_node
+from neubau.factories import (
     FactoryState,
     MoeFactorySpec,
     PopulationFactorySpec,
     build_moe_networks,
     build_population_networks,
 )
-from baukasten_core.node_types import (
+from neubau.node_types import (
     FFNExpertNode,
     EncoderLayer,
     InputNode,
@@ -19,8 +19,8 @@ from baukasten_core.node_types import (
     SoftmaxGatingNode,
     SparseTopKMoELayerNode,
 )
-from baukasten_core.persistence.networks import load_network, save_network
-from baukasten_core.utils import make_causal_mask
+from neubau.persistence.networks import load_network, save_network
+from neubau.utils import make_causal_mask
 
 
 def _round_trip_cases(spec_base, networks: dict) -> list[tuple[str, dict, str]]:

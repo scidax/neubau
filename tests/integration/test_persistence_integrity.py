@@ -6,9 +6,9 @@ from typing import Any, Literal
 import pytest
 import torch
 
-from baukasten_core import Network
-from baukasten_core.node_types import FullyConnectedNode, InputNode, OutputNode
-from baukasten_core.persistence import (
+from neubau import Network
+from neubau.node_types import FullyConnectedNode, InputNode, OutputNode
+from neubau.persistence import (
     load_checkpoint,
     load_network,
     load_node,
@@ -16,20 +16,20 @@ from baukasten_core.persistence import (
     save_network,
     save_node,
 )
-from baukasten_core.persistence.backend import (
+from neubau.persistence.backend import (
     DEFAULT_BACKEND,
     read_current_state_id,
 )
-from baukasten_core.persistence.checkpoints import (
+from neubau.persistence.checkpoints import (
     checkpoint_part_dir,
     checkpoint_state_part_dir,
 )
-import baukasten_core.persistence.checkpoints as persistence_checkpoints
-from baukasten_core.persistence.gc import collect_unreachable_states
-from baukasten_core.persistence.networks import network_state_part_dir
-import baukasten_core.persistence.networks as persistence_networks
-from baukasten_core.persistence.nodes import node_part_dir, node_state_part_dir
-import baukasten_core.persistence.nodes as persistence_nodes
+import neubau.persistence.checkpoints as persistence_checkpoints
+from neubau.persistence.gc import collect_unreachable_states
+from neubau.persistence.networks import network_state_part_dir
+import neubau.persistence.networks as persistence_networks
+from neubau.persistence.nodes import node_part_dir, node_state_part_dir
+import neubau.persistence.nodes as persistence_nodes
 
 
 StoreName = Literal["nodes", "networks", "checkpoints"]

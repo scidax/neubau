@@ -3,8 +3,8 @@ from __future__ import annotations
 import pytest
 import torch
 
-from baukasten_core import Network
-from baukasten_core.node_types import FullyConnectedNode, InputNode, Node, OutputNode, ReLUNode
+from neubau import Network
+from neubau.node_types import FullyConnectedNode, InputNode, Node, OutputNode, ReLUNode
 
 
 def _linear_network(name: str = "g") -> Network:
@@ -202,7 +202,7 @@ def test_input_node_exact_length_one_dim_rejects_mismatch() -> None:
 
 
 def test_input_node_wildcard_dim_matches_any_size() -> None:
-    from baukasten_core.node_types import WILDCARD_DIM
+    from neubau.node_types import WILDCARD_DIM
 
     node = InputNode(name="x", schema=[WILDCARD_DIM])
     assert node(torch.randn(4, 7))[0].shape == (4, 7)
@@ -210,7 +210,7 @@ def test_input_node_wildcard_dim_matches_any_size() -> None:
 
 
 def test_causal_mask_schema_matches_square_mask() -> None:
-    from baukasten_core.utils import make_causal_mask
+    from neubau.utils import make_causal_mask
 
     node = InputNode(name="causal_mask", schema=[5, 5])
     output = OutputNode(name="output", schema=[5, 5])

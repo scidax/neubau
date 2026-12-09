@@ -3,9 +3,9 @@ from __future__ import annotations
 import pytest
 import torch
 
-from baukasten_core import Network
-from baukasten_core.builders import build_sparse_top2_moe_ffn_node
-from baukasten_core.node_types import (
+from neubau import Network
+from neubau.builders import build_sparse_top2_moe_ffn_node
+from neubau.node_types import (
     FFNExpertNode,
     FullyConnectedNode,
     InputNode,
@@ -17,8 +17,8 @@ from baukasten_core.node_types import (
     SparseTopKMoELayerNode,
     TiedTokenProjectionNode,
 )
-from baukasten_core.node_types.embeddings import EmbeddingNode
-from baukasten_core.utils import (
+from neubau.node_types.embeddings import EmbeddingNode
+from neubau.utils import (
     collect_parameter_sources,
     collect_unique_nodes,
     collect_unique_parameters,
