@@ -3,7 +3,7 @@
 Notable changes to NEUBAU. Versions follow [semantic versioning](https://semver.org/); while the
 version is below 1.0, minor versions may change the public API and the save format.
 
-## 0.1.0 (unreleased)
+## 0.1.0 (2026-12-09)
 
 First public release.
 

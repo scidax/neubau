@@ -1,5 +1,7 @@
 # NEUBAU
 
+[![CI](https://github.com/scidax/neubau/actions/workflows/ci.yml/badge.svg)](https://github.com/scidax/neubau/actions/workflows/ci.yml)
+
 NEUBAU (package `neubau`) is a PyTorch-native framework for building neural networks as explicit
 graphs of reusable computational nodes. It provides the graph runtime, a growing set
 of node types, standardized builders and model factories, node-centric persistence,
