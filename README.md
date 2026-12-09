@@ -245,3 +245,9 @@ A trainable custom node should assign its module to `self.model` and set
 
 Function-based nodes can be created directly with `Node(name=..., func=...)`. Register
 their callable with `register_callable` when they must survive persistence and reload.
+
+## History
+
+`baukasten_core` was developed from early 2026 inside a private research repository and
+extracted as a standalone package in July 2026. The commit history of this repository
+starts with that extraction, so its first commit already contains most of the code.
