@@ -106,6 +106,8 @@ def _build_encoder_block(
             prefix=prefix,
             ffn_nodes=ffn_nodes,
             include_trailing_layer_norm=False,
+            norm_first=spec.base.norm_first,
+            residual_dropout_p=spec.residual_dropout_p,
         )
     elif encoder_kind == "encoder":
         nodes = build_shared_encoder_nodes(
@@ -119,6 +121,8 @@ def _build_encoder_block(
             prefix=prefix,
             ffn_nodes=ffn_nodes,
             include_trailing_layer_norm=False,
+            norm_first=spec.base.norm_first,
+            residual_dropout_p=spec.residual_dropout_p,
         )
     else:
         raise ValueError(f"encoder_kind must be 'causal' or 'encoder', got {encoder_kind!r}")

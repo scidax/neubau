@@ -6,6 +6,7 @@ from neubau import Network
 from neubau.builders import build_sparse_top2_moe_ffn_node
 from neubau.factories import (
     FactoryState,
+    ModelFactorySpec,
     MoeFactorySpec,
     PopulationFactorySpec,
     build_moe_networks,
@@ -17,6 +18,8 @@ from neubau.node_types import (
     InputNode,
     OutputNode,
     SoftmaxGatingNode,
+    SparseTopKCausalEncoderPopulationLayerNode,
+    SparseTopKEncoderPopulationLayerNode,
     SparseTopKMoELayerNode,
 )
 from neubau.persistence.networks import load_network, save_network
@@ -355,3 +358,45 @@ def test_population_network_persistence_round_trip(tmp_path) -> None:
         loaded = load_network(network.object_id, parts_dir=tmp_path)
         loaded.eval()
         assert torch.allclose(loaded(**inputs)[output_key], expected), name
+
+
+def _encoder_layers(networks: dict[str, Network]) -> list[EncoderLayer]:
+    """Return every encoder layer in the networks, including population experts."""
+
+    layers: list[EncoderLayer] = []
+    for network in networks.values():
+        for node in network.nodes.values():
+            if isinstance(node, SparseTopKEncoderPopulationLayerNode):
+                layers.extend(node.expert_nodes)
+            elif isinstance(node, EncoderLayer):
+                layers.append(node)
+    return layers
+
+
+def test_moe_and_population_factories_pass_norm_and_residual_dropout_options() -> None:
+    base = ModelFactorySpec(norm_first=True)
+    moe_networks = build_moe_networks(MoeFactorySpec(base=base, ffn_dropout_p=0.1, residual_dropout_p=0.05))
+    population_networks = build_population_networks(
+        PopulationFactorySpec(base=base, ffn_dropout_p=0.1, residual_dropout_p=0.05)
+    )
+
+    for networks in (moe_networks, population_networks):
+        layers = _encoder_layers(networks)
+        assert layers
+        assert all(layer.norm_first for layer in layers)
+        assert all(layer.dropout.p == 0.05 for layer in layers)
+        _forward_all(networks, base)
+    population_lm_layers = [
+        node
+        for node in population_networks["lm"].nodes.values()
+        if isinstance(node, SparseTopKCausalEncoderPopulationLayerNode)
+    ]
+    assert population_lm_layers
+
+
+def test_moe_and_population_factories_keep_post_norm_by_default() -> None:
+    for networks in (build_moe_networks(MoeFactorySpec()), build_population_networks(PopulationFactorySpec())):
+        layers = _encoder_layers(networks)
+        assert layers
+        assert not any(layer.norm_first for layer in layers)
+        assert all(layer.residual_dropout_p is None for layer in layers)

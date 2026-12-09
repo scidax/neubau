@@ -73,7 +73,11 @@ def _validate_layer_overrides(spec_name: str, field_name: str, overrides: Any) -
 
 @dataclass(frozen=True, slots=True)
 class ModelFactorySpec:
-    """Configuration needed by core network factories."""
+    """Configuration needed by core network factories.
+
+    ``norm_first`` makes every Transformer encoder layer the factories build pre-norm
+    (GPT-2 style) instead of post-norm; each encoder body keeps its trailing layer norm.
+    """
 
     vocab_size: int = 32
     d_model: int = 8
@@ -90,6 +94,7 @@ class ModelFactorySpec:
     mtp_head_offsets: tuple[int, ...] = (1, 2)
     mtp_adapter_type: str = "residual_linear"
     mtp_adapter_hidden_dim: int = 8
+    norm_first: bool = False
 
     def __post_init__(self) -> None:
         """Validate shared model dimensions and task configuration."""
@@ -146,6 +151,8 @@ class ModelFactorySpec:
             self.mtp_adapter_type,
             {"linear", "residual_linear"},
         )
+        if not isinstance(self.norm_first, bool):
+            raise ValueError(f"{spec_name}.norm_first must be bool; got {self.norm_first!r}")
 
 
 @dataclass(frozen=True, slots=True)
@@ -157,6 +164,8 @@ class MoeFactorySpec:
     encoder sections; ``core`` sections wrap one globally shared MoE FFN pool. Section
     depths default to :attr:`num_input_layers` / :attr:`num_shared_encoder_layers` /
     :attr:`num_output_layers`, with optional per-processing-name overrides.
+    ``residual_dropout_p`` is the encoder layers' dropout on attention and FFN outputs
+    before the residual addition; None uses ``ffn_dropout_p``.
     """
 
     base: ModelFactorySpec = field(default_factory=ModelFactorySpec)
@@ -173,6 +182,7 @@ class MoeFactorySpec:
     num_output_layers: int = 1
     input_layers: dict[str, int] = field(default_factory=dict)
     output_layers: dict[str, int] = field(default_factory=dict)
+    residual_dropout_p: float | None = None
 
     def __post_init__(self) -> None:
         """Validate Top-2 MoE factory configuration."""
@@ -211,6 +221,8 @@ class MoeFactorySpec:
             )
         _validate_layer_overrides(spec_name, "input_layers", self.input_layers)
         _validate_layer_overrides(spec_name, "output_layers", self.output_layers)
+        if self.residual_dropout_p is not None:
+            _validate_probability(spec_name, "residual_dropout_p", self.residual_dropout_p)
 
     def input_layers_for(self, processing_name: str) -> int:
         """Return the input-section layer count for a processing name."""
@@ -230,6 +242,8 @@ class PopulationFactorySpec:
     Wraps a :class:`ModelFactorySpec` for the shared transformer/vision/rl knobs and
     adds population-specific settings. Each pathway is one fixed-template body whose
     layers route over a shared pool of full encoder-layer experts.
+    ``residual_dropout_p`` is the layers' dropout on attention and FFN outputs before
+    the residual addition; None uses ``ffn_dropout_p``.
     """
 
     base: ModelFactorySpec = field(default_factory=ModelFactorySpec)
@@ -240,6 +254,7 @@ class PopulationFactorySpec:
     activation: str = "gelu"
     router_dtype: str | None = "fp32"
     use_noisy_gating: bool = False
+    residual_dropout_p: float | None = None
 
     def __post_init__(self) -> None:
         """Validate sparse Top-K population factory configuration."""
@@ -259,6 +274,8 @@ class PopulationFactorySpec:
         _validate_choice(spec_name, "router_dtype", self.router_dtype, {None, "fp32", "fp64"})
         if not isinstance(self.use_noisy_gating, bool):
             raise ValueError(f"{spec_name}.use_noisy_gating must be bool; got {self.use_noisy_gating!r}")
+        if self.residual_dropout_p is not None:
+            _validate_probability(spec_name, "residual_dropout_p", self.residual_dropout_p)
 
     def effective_top_k(self) -> int:
         """Return the validated sequence-level top-k expert count."""

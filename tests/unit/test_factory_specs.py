@@ -17,13 +17,16 @@ from neubau.factories import ModelFactorySpec, MoeFactorySpec, PopulationFactory
         (lambda: ModelFactorySpec(num_encoder_layers=0), "num_encoder_layers"),
         (lambda: ModelFactorySpec(mtp_head_offsets=()), "mtp_head_offsets"),
         (lambda: ModelFactorySpec(mtp_adapter_type="mlp"), "mtp_adapter_type"),
+        (lambda: ModelFactorySpec(norm_first=1), "norm_first"),
         (lambda: MoeFactorySpec(num_experts=1), "num_experts"),
         (lambda: MoeFactorySpec(attention_dropout_p=1.1), "attention_dropout_p"),
         (lambda: MoeFactorySpec(input_layers={"text": 0}), "input_layers"),
         (lambda: MoeFactorySpec(router_dtype="bf16"), "router_dtype"),
+        (lambda: MoeFactorySpec(residual_dropout_p=1.5), "residual_dropout_p"),
         (lambda: PopulationFactorySpec(top_k=0), "top_k"),
         (lambda: PopulationFactorySpec(num_experts=2, top_k=3), "num_experts"),
         (lambda: PopulationFactorySpec(activation="silu"), "activation"),
+        (lambda: PopulationFactorySpec(residual_dropout_p=-0.1), "residual_dropout_p"),
     ],
 )
 def test_factory_specs_reject_invalid_values(build_spec: Callable[[], object], message: str) -> None:

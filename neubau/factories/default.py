@@ -48,6 +48,7 @@ def _shared_causal_body(spec: ModelFactorySpec, state: FactoryState) -> list[Nod
         d_ff=spec.d_ff,
         num_encoder_layers=spec.num_encoder_layers,
         prefix="text_",
+        norm_first=spec.norm_first,
     )
     state.shared_nodes[cache_key] = body
     return body
@@ -66,6 +67,7 @@ def _shared_vision_body(spec: ModelFactorySpec, state: FactoryState, *, processi
         d_ff=spec.d_ff,
         num_encoder_layers=spec.num_encoder_layers,
         prefix=f"{processing_name}_",
+        norm_first=spec.norm_first,
     )
     state.shared_nodes[cache_key] = body
     return body

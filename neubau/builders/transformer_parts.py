@@ -31,8 +31,14 @@ def build_shared_encoder_nodes(
     prefix: str = "",
     ffn_nodes: list[Node] | None = None,
     include_trailing_layer_norm: bool = True,
+    norm_first: bool = False,
+    residual_dropout_p: float | None = None,
 ) -> dict[str, Node]:
-    """Create a non-causal Transformer encoder stack and optional trailing norm."""
+    """Create a non-causal Transformer encoder stack and optional trailing norm.
+
+    ``norm_first`` and ``residual_dropout_p`` are passed to every :class:`EncoderLayer`.
+    A pre-norm stack needs the trailing norm unless the caller appends its own.
+    """
 
     # Validate inputs
     if num_encoder_layers <= 0:
@@ -65,6 +71,8 @@ def build_shared_encoder_nodes(
             ffn_dropout_p=float(ffn_dropout_p),
             activation=activation,  # type: ignore[arg-type]
             ffn_node=None if ffn_nodes is None else ffn_nodes[layer_index],
+            norm_first=norm_first,
+            residual_dropout_p=residual_dropout_p,
         )
 
     # Assemble outputs
@@ -86,8 +94,14 @@ def build_causal_encoder_nodes(
     prefix: str = "",
     ffn_nodes: list[Node] | None = None,
     include_trailing_layer_norm: bool = True,
+    norm_first: bool = False,
+    residual_dropout_p: float | None = None,
 ) -> dict[str, Node]:
-    """Create a causal Transformer encoder stack and optional trailing norm."""
+    """Create a causal Transformer encoder stack and optional trailing norm.
+
+    ``norm_first`` and ``residual_dropout_p`` are passed to every :class:`CausalEncoderLayer`.
+    A pre-norm stack needs the trailing norm unless the caller appends its own.
+    """
 
     # Validate inputs
     if num_encoder_layers <= 0:
@@ -120,6 +134,8 @@ def build_causal_encoder_nodes(
             ffn_dropout_p=float(ffn_dropout_p),
             activation=activation,  # type: ignore[arg-type]
             ffn_node=None if ffn_nodes is None else ffn_nodes[layer_index],
+            norm_first=norm_first,
+            residual_dropout_p=residual_dropout_p,
         )
 
     # Assemble outputs
@@ -237,8 +253,13 @@ def build_sparse_topk_encoder_population_nodes(
     activation: str = "gelu",
     router_dtype: str | None = "fp32",
     use_noisy_gating: bool = False,
+    norm_first: bool = False,
+    residual_dropout_p: float | None = None,
 ) -> tuple[list[Node], list[Node]]:
-    """Build non-causal population layers sharing one global expert pool."""
+    """Build non-causal population layers sharing one global expert pool.
+
+    ``norm_first`` and ``residual_dropout_p`` configure the encoder-layer experts.
+    """
 
     if num_layers <= 0:
         raise ValueError(f"num_layers must be > 0, got {num_layers}")
@@ -253,6 +274,8 @@ def build_sparse_topk_encoder_population_nodes(
             attention_dropout_p=float(attention_dropout_p),
             ffn_dropout_p=float(ffn_dropout_p),
             activation=activation,  # type: ignore[arg-type]
+            norm_first=norm_first,
+            residual_dropout_p=residual_dropout_p,
         )
         for expert_index in range(int(num_experts))
     ]
@@ -290,11 +313,14 @@ def build_sparse_topk_causal_encoder_population_nodes(
     activation: str = "gelu",
     router_dtype: str | None = "fp32",
     use_noisy_gating: bool = False,
+    norm_first: bool = False,
+    residual_dropout_p: float | None = None,
 ) -> tuple[list[Node], list[Node]]:
     """Build causal population layers sharing one global FFN expert pool.
 
     Self-attention is per layer; the sparse FFN mixture-of-experts (router and
-    experts) is shared across all layers.
+    experts) is shared across all layers. ``norm_first`` and ``residual_dropout_p``
+    are passed to every layer.
     """
 
     if num_layers <= 0:
@@ -326,6 +352,8 @@ def build_sparse_topk_causal_encoder_population_nodes(
             router_dtype=router_dtype,  # type: ignore[arg-type]
             use_noisy_gating=bool(use_noisy_gating),
             moe_node=shared_moe,
+            norm_first=norm_first,
+            residual_dropout_p=residual_dropout_p,
         )
         for layer_index in range(int(num_layers))
     ]
@@ -447,8 +475,14 @@ def build_causal_body(
     ffn_dropout_p: float = 0.1,
     activation: str = "gelu",
     prefix: str = "text_",
+    norm_first: bool = False,
+    residual_dropout_p: float | None = None,
 ) -> list[Node]:
-    """Build an ordered list of causal-encoder body nodes with trailing norm."""
+    """Build an ordered list of causal-encoder body nodes with trailing norm.
+
+    The trailing ``{prefix}encoder_ln`` is kept for both norm placements; with
+    ``norm_first=True`` it is the final norm a pre-norm stack needs.
+    """
 
     return list(
         build_causal_encoder_nodes(
@@ -460,6 +494,8 @@ def build_causal_body(
             ffn_dropout_p=ffn_dropout_p,
             activation=activation,
             prefix=prefix,
+            norm_first=norm_first,
+            residual_dropout_p=residual_dropout_p,
         ).values()
     )
 
@@ -474,8 +510,13 @@ def build_encoder_body(
     ffn_dropout_p: float = 0.1,
     activation: str = "gelu",
     prefix: str = "image_",
+    norm_first: bool = False,
+    residual_dropout_p: float | None = None,
 ) -> list[Node]:
-    """Build an ordered list of non-causal encoder body nodes with trailing norm."""
+    """Build an ordered list of non-causal encoder body nodes with trailing norm.
+
+    The trailing ``{prefix}encoder_ln`` is kept for both norm placements.
+    """
 
     return list(
         build_shared_encoder_nodes(
@@ -487,6 +528,8 @@ def build_encoder_body(
             ffn_dropout_p=ffn_dropout_p,
             activation=activation,
             prefix=prefix,
+            norm_first=norm_first,
+            residual_dropout_p=residual_dropout_p,
         ).values()
     )
 

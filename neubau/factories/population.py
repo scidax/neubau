@@ -88,6 +88,8 @@ def get_or_build_population_body(
             activation=spec.activation,
             router_dtype=spec.router_dtype,
             use_noisy_gating=spec.use_noisy_gating,
+            norm_first=spec.base.norm_first,
+            residual_dropout_p=spec.residual_dropout_p,
         )
     elif encoder_kind == "encoder":
         body_nodes, child_nodes = build_sparse_topk_encoder_population_nodes(
@@ -103,6 +105,8 @@ def get_or_build_population_body(
             activation=spec.activation,
             router_dtype=spec.router_dtype,
             use_noisy_gating=spec.use_noisy_gating,
+            norm_first=spec.base.norm_first,
+            residual_dropout_p=spec.residual_dropout_p,
         )
     else:
         raise ValueError(f"encoder_kind must be 'causal' or 'encoder', got {encoder_kind!r}")

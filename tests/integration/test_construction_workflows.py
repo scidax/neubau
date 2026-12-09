@@ -7,6 +7,8 @@ import torch
 
 from neubau import Network
 from neubau.builders import (
+    build_causal_body,
+    build_encoder_body,
     build_multitask_seq2seq_transformer_networks,
     build_seq2seq_transformer_network,
     build_shared_encoder_nodes,
@@ -74,6 +76,32 @@ def test_transformer_encoder_stack_with_masks_forward() -> None:
     network.link(previous, "output")
     out = network(x=torch.randn(2, 5, 8), pad_mask=pad_mask(2, 5))["output"]
     assert out.shape == (2, 5, 8)
+
+
+@pytest.mark.parametrize("norm_first", [False, True])
+def test_encoder_bodies_pass_layer_options_and_keep_trailing_norm(norm_first: bool) -> None:
+    for build_body, layer_cls, prefix in (
+        (build_causal_body, CausalEncoderLayer, "text_"),
+        (build_encoder_body, EncoderLayer, "image_"),
+    ):
+        body = build_body(
+            d_model=8,
+            num_heads=2,
+            d_ff=16,
+            num_encoder_layers=2,
+            ffn_dropout_p=0.1,
+            norm_first=norm_first,
+            residual_dropout_p=0.2,
+        )
+        *layers, final_norm = body
+        assert [type(layer) for layer in layers] == [layer_cls, layer_cls]
+        for layer in layers:
+            assert isinstance(layer, EncoderLayer)
+            assert layer.norm_first is norm_first
+            assert layer.dropout.p == pytest.approx(0.2)
+            assert layer.ffn[2].p == pytest.approx(0.1)
+        assert isinstance(final_norm, LayerNormNode)
+        assert final_norm.name == f"{prefix}encoder_ln"
 
 
 def test_multi_head_attention_variants_forward() -> None:
