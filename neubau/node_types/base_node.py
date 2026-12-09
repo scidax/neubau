@@ -16,23 +16,17 @@ Schema = list[int]
 Schemas = list[Schema]
 
 
-def validate_batch_sequence_hidden(
-    x: torch.Tensor, *, name: str, d_model: int | None = None
-) -> tuple[int, int, int]:
+def validate_batch_sequence_hidden(x: torch.Tensor, *, name: str, d_model: int | None = None) -> tuple[int, int, int]:
     """Validate `(B, S, D)` tensors and optionally enforce `D == d_model`."""
 
     if not isinstance(x, torch.Tensor):
         raise ValueError(f"{name} must be a torch.Tensor, got {type(x)!r}")
     if x.ndim != 3:
-        raise ValueError(
-            f"{name} must have shape (batch, seq_len, d_model), got shape {tuple(x.shape)}"
-        )
+        raise ValueError(f"{name} must have shape (batch, seq_len, d_model), got shape {tuple(x.shape)}")
 
     batch_size, seq_len, hidden_size = map(int, x.shape)
     if d_model is not None and int(hidden_size) != int(d_model):
-        raise ValueError(
-            f"{name} last dim must be d_model={int(d_model)}, got {int(hidden_size)}"
-        )
+        raise ValueError(f"{name} last dim must be d_model={int(d_model)}, got {int(hidden_size)}")
 
     return batch_size, seq_len, hidden_size
 
@@ -49,15 +43,11 @@ def validate_batch_sequence_mask(
     if not isinstance(mask, torch.Tensor):
         raise ValueError(f"{name} must be a torch.Tensor, got {type(mask)!r}")
     if mask.ndim != 2:
-        raise ValueError(
-            f"{name} must have shape (batch, seq_len), got {tuple(mask.shape)}"
-        )
+        raise ValueError(f"{name} must have shape (batch, seq_len), got {tuple(mask.shape)}")
     if mask.dtype != torch.bool:
         raise ValueError(f"{name} must be dtype=bool, got {mask.dtype}")
     if int(mask.shape[0]) != int(batch_size) or int(mask.shape[1]) != int(seq_len):
-        raise ValueError(
-            f"{name} must have shape ({batch_size}, {seq_len}), got {tuple(mask.shape)}"
-        )
+        raise ValueError(f"{name} must have shape ({batch_size}, {seq_len}), got {tuple(mask.shape)}")
 
 
 # Bounded cache of causal masks whose triangle-content check already passed.
@@ -74,21 +64,13 @@ def validate_causal_mask(causal_mask: torch.Tensor, *, tgt_len: int) -> None:
 
     # Cheap structural checks always run; no allocation, no host sync.
     if not isinstance(causal_mask, torch.Tensor):
-        raise ValueError(
-            f"causal_mask must be a torch.Tensor, got {type(causal_mask)!r}"
-        )
+        raise ValueError(f"causal_mask must be a torch.Tensor, got {type(causal_mask)!r}")
     if causal_mask.ndim != 2:
-        raise ValueError(
-            f"causal_mask must have shape (tgt_len, tgt_len), got {tuple(causal_mask.shape)}"
-        )
+        raise ValueError(f"causal_mask must have shape (tgt_len, tgt_len), got {tuple(causal_mask.shape)}")
     if causal_mask.dtype != torch.bool:
         raise ValueError(f"causal_mask must be dtype=bool, got {causal_mask.dtype}")
-    if int(causal_mask.shape[0]) != int(tgt_len) or int(causal_mask.shape[1]) != int(
-        tgt_len
-    ):
-        raise ValueError(
-            f"causal_mask must have shape ({tgt_len}, {tgt_len}), got {tuple(causal_mask.shape)}"
-        )
+    if int(causal_mask.shape[0]) != int(tgt_len) or int(causal_mask.shape[1]) != int(tgt_len):
+        raise ValueError(f"causal_mask must have shape ({tgt_len}, {tgt_len}), got {tuple(causal_mask.shape)}")
 
     # Skip the expensive triangle-content check (triu + gather + host sync)
     # for masks already validated in their current version.
@@ -101,9 +83,7 @@ def validate_causal_mask(causal_mask: torch.Tensor, *, tgt_len: int) -> None:
     if cache_key in _CAUSAL_MASK_VALIDATED:
         return
 
-    future_positions = torch.triu(
-        torch.ones_like(causal_mask, dtype=torch.bool), diagonal=1
-    )
+    future_positions = torch.triu(torch.ones_like(causal_mask, dtype=torch.bool), diagonal=1)
     if not bool(causal_mask[future_positions].all()):
         raise ValueError("causal_mask must block every future sequence position")
 
@@ -208,8 +188,7 @@ class Node:
 
         if payload:
             raise ValueError(
-                f"{cls.__module__}.{cls.__qualname__} does not support payload keys: "
-                f"{sorted(payload)}"
+                f"{cls.__module__}.{cls.__qualname__} does not support payload keys: " f"{sorted(payload)}"
             )
         return cls(name=name)
 
@@ -252,9 +231,7 @@ class Node:
             map_location=map_location,
         )
         if not isinstance(node, cls):
-            raise TypeError(
-                f"Loaded node is {type(node).__name__}, cannot return as {cls.__name__}"
-            )
+            raise TypeError(f"Loaded node is {type(node).__name__}, cannot return as {cls.__name__}")
         return node
 
     def set_id(self) -> int:
@@ -287,9 +264,7 @@ class Node:
         first = ensure_int_list(input_schemas[0])
         for schema in input_schemas[1:]:
             if ensure_int_list(schema) != first:
-                raise ValueError(
-                    f"Node {self.name!r} received mismatched input schemas: {input_schemas}"
-                )
+                raise ValueError(f"Node {self.name!r} received mismatched input schemas: {input_schemas}")
         return [self.configure_from_schema(first)]
 
     def _capture_schema_state(self) -> dict[str, Any]:

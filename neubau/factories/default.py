@@ -53,9 +53,7 @@ def _shared_causal_body(spec: ModelFactorySpec, state: FactoryState) -> list[Nod
     return body
 
 
-def _shared_vision_body(
-    spec: ModelFactorySpec, state: FactoryState, *, processing_name: str
-) -> list[Node]:
+def _shared_vision_body(spec: ModelFactorySpec, state: FactoryState, *, processing_name: str) -> list[Node]:
     """Return cached non-causal encoder body nodes for a named vision pathway."""
 
     cache_key = state.cache_key("vision_body", processing_name)
@@ -88,9 +86,7 @@ def build_default_lm(spec: ModelFactorySpec, state: FactoryState | None = None) 
     )
 
 
-def build_default_multi_token_lm(
-    spec: ModelFactorySpec, state: FactoryState | None = None
-) -> Network:
+def build_default_multi_token_lm(spec: ModelFactorySpec, state: FactoryState | None = None) -> Network:
     """Build a tiny multi-token LM network."""
 
     factory_state = _state(state, spec)
@@ -105,9 +101,7 @@ def build_default_multi_token_lm(
     )
 
 
-def build_default_image_classifier(
-    spec: ModelFactorySpec, state: FactoryState | None = None
-) -> Network:
+def build_default_image_classifier(spec: ModelFactorySpec, state: FactoryState | None = None) -> Network:
     """Build a tiny default image classifier."""
 
     factory_state = _state(state, spec)
@@ -122,9 +116,7 @@ def build_default_image_classifier(
     )
 
 
-def build_default_image_reconstruction(
-    spec: ModelFactorySpec, state: FactoryState | None = None
-) -> Network:
+def build_default_image_reconstruction(spec: ModelFactorySpec, state: FactoryState | None = None) -> Network:
     """Build a tiny default image-reconstruction autoencoder."""
 
     factory_state = _state(state, spec)
@@ -139,9 +131,7 @@ def build_default_image_reconstruction(
     )
 
 
-def build_default_image_text_contrastive(
-    spec: ModelFactorySpec, state: FactoryState | None = None
-) -> Network:
+def build_default_image_text_contrastive(spec: ModelFactorySpec, state: FactoryState | None = None) -> Network:
     """Build a tiny default dual-encoder image/text contrastive network."""
 
     factory_state = _state(state, spec)
@@ -174,9 +164,7 @@ def build_default_rl_policy(spec: ModelFactorySpec, state: FactoryState | None =
     )
 
 
-def build_default_networks(
-    spec: ModelFactorySpec, state: FactoryState | None = None
-) -> dict[str, Network]:
+def build_default_networks(spec: ModelFactorySpec, state: FactoryState | None = None) -> dict[str, Network]:
     """Build the full default network collection sharing one factory state.
 
     Networks share text inputs and the causal text body. The LM is built before

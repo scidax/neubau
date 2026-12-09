@@ -20,9 +20,7 @@ def _validate_vision_input_config(
     image_height, image_width = (int(image_size[0]), int(image_size[1]))
     normalized_patch_size = int(patch_size)
     if image_height <= 0 or image_width <= 0:
-        raise ValueError(
-            f"image_size dimensions must be > 0, got {(image_height, image_width)}"
-        )
+        raise ValueError(f"image_size dimensions must be > 0, got {(image_height, image_width)}")
     if normalized_patch_size <= 0:
         raise ValueError(f"patch_size must be > 0, got {patch_size!r}")
     if image_height % normalized_patch_size or image_width % normalized_patch_size:
@@ -36,9 +34,7 @@ def _validate_vision_input_config(
         raise ValueError(f"d_model must be > 0, got {d_model!r}")
     if not math.isfinite(float(dropout_p)) or not 0.0 <= float(dropout_p) <= 1.0:
         raise ValueError(f"dropout_p must be finite and in [0.0, 1.0], got {dropout_p!r}")
-    patch_count = (image_height // normalized_patch_size) * (
-        image_width // normalized_patch_size
-    )
+    patch_count = (image_height // normalized_patch_size) * (image_width // normalized_patch_size)
     return image_height, image_width, patch_count
 
 

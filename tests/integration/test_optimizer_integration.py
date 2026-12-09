@@ -18,9 +18,7 @@ def test_torch_optimizers_step_network_parameters() -> None:
         network = dense_network()
         optimizer = optimizer_ctor(network.parameters(), lr=0.1)
         before = [p.detach().clone() for p in network.parameters()]
-        loss = torch.nn.functional.mse_loss(
-            network(features=torch.randn(8, 4))["output"], torch.randn(8, 2)
-        )
+        loss = torch.nn.functional.mse_loss(network(features=torch.randn(8, 4))["output"], torch.randn(8, 2))
         loss.backward()
         optimizer.step()
         after = list(network.parameters())
@@ -32,10 +30,7 @@ def test_per_node_parameter_groups_with_distinct_lrs() -> None:
     sources = collect_parameter_sources(collect_unique_nodes([network]))
     # One trainable source per FullyConnectedNode (hidden, head).
     assert len(sources) == 2
-    param_groups = [
-        {"params": source.params, "lr": 0.1 * (index + 1)}
-        for index, source in enumerate(sources)
-    ]
+    param_groups = [{"params": source.params, "lr": 0.1 * (index + 1)} for index, source in enumerate(sources)]
     optimizer = torch.optim.SGD(param_groups)
     assert [group["lr"] for group in optimizer.param_groups] == [0.1, 0.2]
     # Each parameter belongs to exactly one group.
@@ -100,18 +95,14 @@ def test_network_registers_nested_moe_parameters() -> None:
     network = build_moe_image_classifier(MoeFactorySpec())
     network_parameter_ids = {id(parameter) for parameter in network.parameters()}
     moe_nodes = [
-        node.ffn_node
-        for node in network.nodes.values()
-        if isinstance(node, EncoderLayer) and node.ffn_node is not None
+        node.ffn_node for node in network.nodes.values() if isinstance(node, EncoderLayer) and node.ffn_node is not None
     ]
 
     assert moe_nodes
     for moe_node in moe_nodes:
         for child_node in moe_node.child_nodes():
             assert child_node.model is not None
-            assert {
-                id(parameter) for parameter in child_node.model.parameters()
-            } <= network_parameter_ids
+            assert {id(parameter) for parameter in child_node.model.parameters()} <= network_parameter_ids
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")

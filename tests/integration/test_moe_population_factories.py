@@ -28,9 +28,7 @@ def _round_trip_cases(spec_base, networks: dict) -> list[tuple[str, dict, str]]:
 
     batch = 2
     seq_len = spec_base.max_seq_len
-    patch_count = (spec_base.image_size[0] // spec_base.patch_size) * (
-        spec_base.image_size[1] // spec_base.patch_size
-    )
+    patch_count = (spec_base.image_size[0] // spec_base.patch_size) * (spec_base.image_size[1] // spec_base.patch_size)
     lm_inputs = {
         "input_ids": torch.randint(0, spec_base.vocab_size, (batch, seq_len)),
         "pad_mask": torch.zeros(batch, seq_len, dtype=torch.bool),
@@ -53,9 +51,7 @@ def _forward_all(networks: dict, spec_base) -> None:
     batch = 2
     seq_len = spec_base.max_seq_len
     text_seq_len = seq_len - 1
-    patch_count = (spec_base.image_size[0] // spec_base.patch_size) * (
-        spec_base.image_size[1] // spec_base.patch_size
-    )
+    patch_count = (spec_base.image_size[0] // spec_base.patch_size) * (spec_base.image_size[1] // spec_base.patch_size)
 
     lm_out = networks["lm"](
         input_ids=torch.randint(0, spec_base.vocab_size, (batch, seq_len)),
@@ -154,9 +150,7 @@ def test_moe_networks_share_body_and_own_experts() -> None:
     # MoE FFN layers are owned by encoder layers via ``ffn_node`` (not orphan
     # graph nodes); each owns a gate and expert pool as nested children.
     moe_ffns = [
-        node.ffn_node
-        for node in lm.nodes.values()
-        if isinstance(node, EncoderLayer) and node.ffn_node is not None
+        node.ffn_node for node in lm.nodes.values() if isinstance(node, EncoderLayer) and node.ffn_node is not None
     ]
     assert moe_ffns
     for moe_ffn in moe_ffns:
@@ -170,9 +164,7 @@ def test_moe_networks_share_body_and_own_experts() -> None:
     shared_core = state.shared_nodes[state.cache_key("shared_core_moe_ffn")]
     assert shared_core
     lm_ffn_ids = {
-        id(node.ffn_node)
-        for node in lm.nodes.values()
-        if isinstance(node, EncoderLayer) and node.ffn_node is not None
+        id(node.ffn_node) for node in lm.nodes.values() if isinstance(node, EncoderLayer) and node.ffn_node is not None
     }
     cls_ffn_ids = {
         id(node.ffn_node)
@@ -226,9 +218,7 @@ def test_sparse_top2_moe_dispatches_sparsely() -> None:
 
 
 def test_sparse_top2_moe_jitter_only_in_training() -> None:
-    moe = build_sparse_top2_moe_ffn_node(
-        name="moe", d_model=8, d_ff=16, num_experts=2, input_jitter_eps=0.5
-    )
+    moe = build_sparse_top2_moe_ffn_node(name="moe", d_model=8, d_ff=16, num_experts=2, input_jitter_eps=0.5)
     network = Network(
         name="moe_network",
         nodes={
@@ -251,9 +241,7 @@ def test_sparse_top2_moe_jitter_only_in_training() -> None:
 
 
 def test_sparse_top2_moe_capacity_drops_tokens() -> None:
-    moe = build_sparse_top2_moe_ffn_node(
-        name="moe", d_model=4, d_ff=8, num_experts=2, capacity_factor=0.5
-    )
+    moe = build_sparse_top2_moe_ffn_node(name="moe", d_model=4, d_ff=8, num_experts=2, capacity_factor=0.5)
     moe.configure_from_schema([8, 4])
     # Force all tokens toward expert 0 via router bias.
     with torch.no_grad():
@@ -280,9 +268,7 @@ def test_sparse_top2_moe_capacity_drops_tokens() -> None:
 
 
 def test_gating_node_router_dtype_affects_precision() -> None:
-    moe = build_sparse_top2_moe_ffn_node(
-        name="moe", d_model=8, d_ff=16, num_experts=2, router_dtype="fp64"
-    )
+    moe = build_sparse_top2_moe_ffn_node(name="moe", d_model=8, d_ff=16, num_experts=2, router_dtype="fp64")
     moe.configure_from_schema([3, 8])
     probs = moe.gating_node(torch.randn(3, 8))[0]
     # Probabilities cast back to input dtype but computed in fp64 internally.
@@ -304,9 +290,7 @@ def test_population_networks_share_expert_pool() -> None:
         node for node in lm.nodes.values() if node.type == "sparse_topk_causal_encoder_population_layer"
     ]
     assert population_layers
-    shared_children = state.shared_nodes[
-        state.cache_key("population_children", "causal", "text")
-    ]
+    shared_children = state.shared_nodes[state.cache_key("population_children", "causal", "text")]
     assert shared_children
     shared_child_ids = {id(node) for node in shared_children}
     graph_child_ids = {id(child) for layer in population_layers for child in layer.child_nodes()}
@@ -347,9 +331,7 @@ def test_moe_shared_ffn_persisted_once_and_restored_shared(tmp_path) -> None:
     lm = load_network(networks["lm"].object_id, parts_dir=tmp_path, node_cache=node_cache)
     cls = load_network(networks["image_cls"].object_id, parts_dir=tmp_path, node_cache=node_cache)
     lm_ffn = {
-        n.ffn_node.name: n.ffn_node
-        for n in lm.nodes.values()
-        if isinstance(n, EncoderLayer) and n.ffn_node is not None
+        n.ffn_node.name: n.ffn_node for n in lm.nodes.values() if isinstance(n, EncoderLayer) and n.ffn_node is not None
     }
     cls_ffn = {
         n.ffn_node.name: n.ffn_node

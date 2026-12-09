@@ -59,9 +59,7 @@ class MultiHeadAttentionNode(Node):
         }
 
     @classmethod
-    def from_persisted_config(
-        cls, *, name: str, payload: dict[str, Any]
-    ) -> MultiHeadAttentionNode:
+    def from_persisted_config(cls, *, name: str, payload: dict[str, Any]) -> MultiHeadAttentionNode:
         """Create attention from persisted configuration."""
 
         for key in ("d_model", "num_heads", "dropout_p", "bias"):
@@ -146,12 +144,8 @@ class MultiHeadAttentionNode(Node):
         if self.model is None:
             raise ValueError("MultiHeadAttentionNode has no model")
 
-        batch_size, query_len, _hidden = validate_batch_sequence_hidden(
-            query, name="query", d_model=self.d_model
-        )
-        key_batch, key_len, _key_hidden = validate_batch_sequence_hidden(
-            key, name="key", d_model=self.d_model
-        )
+        batch_size, query_len, _hidden = validate_batch_sequence_hidden(query, name="query", d_model=self.d_model)
+        key_batch, key_len, _key_hidden = validate_batch_sequence_hidden(key, name="key", d_model=self.d_model)
         value_batch, value_len, _value_hidden = validate_batch_sequence_hidden(
             value, name="value", d_model=self.d_model
         )
@@ -161,9 +155,7 @@ class MultiHeadAttentionNode(Node):
                 f"Got query={batch_size}, key={key_batch}, value={value_batch}"
             )
         if value_len != key_len:
-            raise ValueError(
-                f"value seq_len must match key seq_len. Got {value_len} vs {key_len}"
-            )
+            raise ValueError(f"value seq_len must match key seq_len. Got {value_len} vs {key_len}")
 
         validate_batch_sequence_mask(
             key_padding_mask,
@@ -175,15 +167,11 @@ class MultiHeadAttentionNode(Node):
         if not isinstance(attn_mask, torch.Tensor):
             raise ValueError(f"attn_mask must be a torch.Tensor, got {type(attn_mask)!r}")
         if attn_mask.ndim != 2:
-            raise ValueError(
-                f"attn_mask must have shape (tgt_len, src_len), got {tuple(attn_mask.shape)}"
-            )
+            raise ValueError(f"attn_mask must have shape (tgt_len, src_len), got {tuple(attn_mask.shape)}")
         if attn_mask.dtype != torch.bool:
             raise ValueError(f"attn_mask must be dtype=bool, got {attn_mask.dtype}")
         if int(attn_mask.shape[0]) != int(query_len) or int(attn_mask.shape[1]) != int(key_len):
-            raise ValueError(
-                f"attn_mask must have shape ({query_len}, {key_len}), got {tuple(attn_mask.shape)}"
-            )
+            raise ValueError(f"attn_mask must have shape ({query_len}, {key_len}), got {tuple(attn_mask.shape)}")
 
         out, _weights = self.model(
             query=query,
@@ -255,21 +243,14 @@ class SelfAttentionNode(Node):
 
         schemas = [ensure_int_list(s) for s in input_schemas]
         if len(schemas) != 2:
-            raise ValueError(
-                f"SelfAttentionNode '{self.name}' expects 2 inputs: x, pad_mask. "
-                f"Got {len(schemas)}"
-            )
+            raise ValueError(f"SelfAttentionNode '{self.name}' expects 2 inputs: x, pad_mask. " f"Got {len(schemas)}")
 
         x_schema, mask_schema = schemas
         if len(x_schema) != 2:
-            raise ValueError(
-                f"SelfAttentionNode '{self.name}' expects x schema [seq_len, d_model], "
-                f"got {x_schema}"
-            )
+            raise ValueError(f"SelfAttentionNode '{self.name}' expects x schema [seq_len, d_model], " f"got {x_schema}")
         if int(x_schema[1]) != int(self.d_model):
             raise ValueError(
-                f"SelfAttentionNode '{self.name}' expected d_model={self.d_model} "
-                f"but got {x_schema[1]}"
+                f"SelfAttentionNode '{self.name}' expected d_model={self.d_model} " f"but got {x_schema[1]}"
             )
         if mask_schema != [int(x_schema[0])]:
             raise ValueError(
@@ -287,9 +268,7 @@ class SelfAttentionNode(Node):
     def __call__(self, x: Tensor, pad_mask: Tensor) -> tuple[Tensor, ...]:
         """Apply self-attention."""
 
-        batch_size, seq_len, _hidden = validate_batch_sequence_hidden(
-            x, name="x", d_model=self.d_model
-        )
+        batch_size, seq_len, _hidden = validate_batch_sequence_hidden(x, name="x", d_model=self.d_model)
         validate_batch_sequence_mask(
             pad_mask,
             name="pad_mask",
@@ -370,30 +349,25 @@ class CrossAttentionNode(Node):
         schemas = [ensure_int_list(s) for s in input_schemas]
         if len(schemas) != 3:
             raise ValueError(
-                f"CrossAttentionNode '{self.name}' expects 3 inputs: x, memory, "
-                f"memory_pad_mask. Got {len(schemas)}"
+                f"CrossAttentionNode '{self.name}' expects 3 inputs: x, memory, " f"memory_pad_mask. Got {len(schemas)}"
             )
 
         x_schema, memory_schema, mask_schema = schemas
         if len(x_schema) != 2:
             raise ValueError(
-                f"CrossAttentionNode '{self.name}' expects x schema [tgt_len, d_model], "
-                f"got {x_schema}"
+                f"CrossAttentionNode '{self.name}' expects x schema [tgt_len, d_model], " f"got {x_schema}"
             )
         if int(x_schema[1]) != int(self.d_model):
             raise ValueError(
-                f"CrossAttentionNode '{self.name}' expected d_model={self.d_model} "
-                f"but got {x_schema[1]}"
+                f"CrossAttentionNode '{self.name}' expected d_model={self.d_model} " f"but got {x_schema[1]}"
             )
         if len(memory_schema) != 2:
             raise ValueError(
-                f"CrossAttentionNode '{self.name}' expects memory schema [src_len, d_model], "
-                f"got {memory_schema}"
+                f"CrossAttentionNode '{self.name}' expects memory schema [src_len, d_model], " f"got {memory_schema}"
             )
         if int(memory_schema[1]) != int(self.d_model):
             raise ValueError(
-                f"CrossAttentionNode '{self.name}' expected d_model={self.d_model} "
-                f"but got {memory_schema[1]}"
+                f"CrossAttentionNode '{self.name}' expected d_model={self.d_model} " f"but got {memory_schema[1]}"
             )
         if mask_schema != [int(memory_schema[0])]:
             raise ValueError(
@@ -408,21 +382,13 @@ class CrossAttentionNode(Node):
         self.initialized_in_network = True
         return [list(x_schema)]
 
-    def __call__(
-        self, x: Tensor, memory: Tensor, memory_pad_mask: Tensor
-    ) -> tuple[Tensor, ...]:
+    def __call__(self, x: Tensor, memory: Tensor, memory_pad_mask: Tensor) -> tuple[Tensor, ...]:
         """Apply cross-attention."""
 
-        batch_size, _tgt_len, _hidden = validate_batch_sequence_hidden(
-            x, name="x", d_model=self.d_model
-        )
-        mem_batch, src_len, _mem_hidden = validate_batch_sequence_hidden(
-            memory, name="memory", d_model=self.d_model
-        )
+        batch_size, _tgt_len, _hidden = validate_batch_sequence_hidden(x, name="x", d_model=self.d_model)
+        mem_batch, src_len, _mem_hidden = validate_batch_sequence_hidden(memory, name="memory", d_model=self.d_model)
         if mem_batch != batch_size:
-            raise ValueError(
-                f"memory batch size must match x batch size. Got {mem_batch} vs {batch_size}"
-            )
+            raise ValueError(f"memory batch size must match x batch size. Got {mem_batch} vs {batch_size}")
 
         validate_batch_sequence_mask(
             memory_pad_mask,

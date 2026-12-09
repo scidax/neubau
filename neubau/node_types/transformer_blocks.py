@@ -216,21 +216,15 @@ class EncoderLayer(Node):
         """Configure from hidden states and an optional padding-mask schema."""
 
         if len(input_schemas) not in {1, 2}:
-            raise ValueError(
-                f"EncoderLayer {self.name!r} expected 1 or 2 input schemas, "
-                f"got {len(input_schemas)}"
-            )
+            raise ValueError(f"EncoderLayer {self.name!r} expected 1 or 2 input schemas, " f"got {len(input_schemas)}")
         hidden_schema = ensure_int_list(input_schemas[0])
         seq_len = hidden_schema[0] if len(hidden_schema) == 2 else None
         # Optional pad_mask [T] must agree with the sequence length.
         if len(input_schemas) >= 2:
             pad_schema = ensure_int_list(input_schemas[1])
-            if len(pad_schema) != 1 or (
-                -1 not in pad_schema and seq_len is not None and pad_schema[0] != seq_len
-            ):
+            if len(pad_schema) != 1 or (-1 not in pad_schema and seq_len is not None and pad_schema[0] != seq_len):
                 raise ValueError(
-                    f"EncoderLayer {self.name!r} expected pad_mask schema [{seq_len}], "
-                    f"got {pad_schema}"
+                    f"EncoderLayer {self.name!r} expected pad_mask schema [{seq_len}], " f"got {pad_schema}"
                 )
         return [self.configure_from_schema(hidden_schema)]
 
@@ -268,18 +262,13 @@ class CausalEncoderLayer(EncoderLayer):
         """Configure from hidden states, padding mask, and causal mask."""
 
         if len(input_schemas) != 3:
-            raise ValueError(
-                f"CausalEncoderLayer {self.name!r} expected 3 input schemas, "
-                f"got {len(input_schemas)}"
-            )
+            raise ValueError(f"CausalEncoderLayer {self.name!r} expected 3 input schemas, " f"got {len(input_schemas)}")
         schemas = [ensure_int_list(schema) for schema in input_schemas]
         hidden_schema = schemas[0]
         seq_len = hidden_schema[0] if len(hidden_schema) == 2 else None
         causal_schema = schemas[2]
         if len(causal_schema) != 2 or (
-            -1 not in causal_schema
-            and seq_len is not None
-            and causal_schema != [seq_len, seq_len]
+            -1 not in causal_schema and seq_len is not None and causal_schema != [seq_len, seq_len]
         ):
             raise ValueError(
                 f"CausalEncoderLayer {self.name!r} expected causal_mask schema "
@@ -411,10 +400,7 @@ class DecoderLayer(Node):
         """
 
         if len(input_schemas) != 5:
-            raise ValueError(
-                f"DecoderLayer {self.name!r} expected 5 input schemas, "
-                f"got {len(input_schemas)}"
-            )
+            raise ValueError(f"DecoderLayer {self.name!r} expected 5 input schemas, " f"got {len(input_schemas)}")
         target_schema = ensure_int_list(input_schemas[0])
         tgt_len = target_schema[0] if len(target_schema) == 2 else None
         # tgt_pad_mask [T]
@@ -424,24 +410,20 @@ class DecoderLayer(Node):
                 -1 not in tgt_pad_schema and tgt_len is not None and tgt_pad_schema[0] != tgt_len
             ):
                 raise ValueError(
-                    f"DecoderLayer {self.name!r} expected tgt_pad_mask schema [{tgt_len}], "
-                    f"got {tgt_pad_schema}"
+                    f"DecoderLayer {self.name!r} expected tgt_pad_mask schema [{tgt_len}], " f"got {tgt_pad_schema}"
                 )
         # memory [S, d_model]
         if len(input_schemas) >= 3:
             memory_schema = ensure_int_list(input_schemas[2])
             if len(memory_schema) != 2 or memory_schema[1] != self.d_model:
                 raise ValueError(
-                    f"DecoderLayer {self.name!r} expected memory schema [S, {self.d_model}], "
-                    f"got {memory_schema}"
+                    f"DecoderLayer {self.name!r} expected memory schema [S, {self.d_model}], " f"got {memory_schema}"
                 )
             src_len = memory_schema[0]
             # memory_pad_mask [S]
             if len(input_schemas) >= 4:
                 mem_pad_schema = ensure_int_list(input_schemas[3])
-                if len(mem_pad_schema) != 1 or (
-                    -1 not in mem_pad_schema and mem_pad_schema[0] != src_len
-                ):
+                if len(mem_pad_schema) != 1 or (-1 not in mem_pad_schema and mem_pad_schema[0] != src_len):
                     raise ValueError(
                         f"DecoderLayer {self.name!r} expected memory_pad_mask schema "
                         f"[{src_len}], got {mem_pad_schema}"

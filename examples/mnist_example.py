@@ -44,11 +44,7 @@ def main() -> None:
     patch_count = (image_size[0] // patch_size) * (image_size[1] // patch_size)
 
     device = torch.device(
-        "cuda"
-        if torch.cuda.is_available()
-        else "mps"
-        if torch.backends.mps.is_available()
-        else "cpu"
+        "cuda" if torch.cuda.is_available() else "mps" if torch.backends.mps.is_available() else "cpu"
     )
     print(f"Using device: {device}")
 
@@ -84,9 +80,7 @@ def main() -> None:
         num_heads=4,
         d_ff=64,
     )
-    network = build_moe_image_classifier(
-        MoeFactorySpec(base=model_spec, num_experts=2)
-    ).to(device)
+    network = build_moe_image_classifier(MoeFactorySpec(base=model_spec, num_experts=2)).to(device)
     print(render_network_summary(summarize_network(network)))
 
     optimizer = torch.optim.Adam(network.parameters(), lr=1e-3)
@@ -141,18 +135,12 @@ def main() -> None:
             correct_predictions += (logits.argmax(dim=1) == labels).sum().item()
             sample_count += labels.shape[0]
 
-    print(
-        "Original network test accuracy: "
-        f"{100 * correct_predictions / sample_count:.2f}%"
-    )
+    print("Original network test accuracy: " f"{100 * correct_predictions / sample_count:.2f}%")
     print(render_graph_tree(network.export_graph_repr()))
 
     parts_dir = project_root / ".parts" / "mnist_example"
     saved_object_id = network.save(parts_dir=parts_dir)
-    print(
-        f"Saved network object_id={saved_object_id} "
-        f"state_id={network.last_saved_state_id}"
-    )
+    print(f"Saved network object_id={saved_object_id} " f"state_id={network.last_saved_state_id}")
     print(render_saved_nodes_table(list_saved_nodes(parts_dir=parts_dir)))
 
     loaded_network = Network.load(saved_object_id, parts_dir=parts_dir).to(device)
@@ -173,10 +161,7 @@ def main() -> None:
             correct_predictions += (logits.argmax(dim=1) == labels).sum().item()
             sample_count += labels.shape[0]
 
-    print(
-        "Reloaded network test accuracy: "
-        f"{100 * correct_predictions / sample_count:.2f}%"
-    )
+    print("Reloaded network test accuracy: " f"{100 * correct_predictions / sample_count:.2f}%")
 
 
 if __name__ == "__main__":

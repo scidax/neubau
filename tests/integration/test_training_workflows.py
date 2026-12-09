@@ -22,9 +22,7 @@ def test_single_network_training_reduces_loss() -> None:
     network = dense_network()
     features = torch.randn(16, 4)
     target = torch.randn(16, 2)
-    initial, final = train_until_loss_drops(
-        network, inputs={"features": features}, target=target, output_key="output"
-    )
+    initial, final = train_until_loss_drops(network, inputs={"features": features}, target=target, output_key="output")
     assert final < initial
 
 
@@ -82,14 +80,12 @@ def test_training_before_and_after_persistence_reload(tmp_path) -> None:
     network = dense_network()
     features = torch.randn(16, 4)
     target = torch.randn(16, 2)
-    initial, final = train_until_loss_drops(
-        network, inputs={"features": features}, target=target, output_key="output"
-    )
+    initial, final = train_until_loss_drops(network, inputs={"features": features}, target=target, output_key="output")
     assert final < initial
     # Get test output to compare with output after loading
     set_modules_training_mode(network.nodes.values(), train=False)
     test_output_org = network(features=features)["output"]
-    
+
     save_network(network, parts_dir=tmp_path)
     loaded = load_network(network.object_id, parts_dir=tmp_path)
     set_modules_training_mode(loaded.nodes.values(), train=False)
@@ -97,9 +93,7 @@ def test_training_before_and_after_persistence_reload(tmp_path) -> None:
     assert torch.equal(test_output_org, test_output_loaded)
 
     # Check training still works
-    initial, final = train_until_loss_drops(
-        loaded, inputs={"features": features}, target=target, output_key="output"
-    )
+    initial, final = train_until_loss_drops(loaded, inputs={"features": features}, target=target, output_key="output")
     assert final < initial
 
 
@@ -155,9 +149,7 @@ def test_snapshot_and_load_network_model_state_restores_weights() -> None:
 
 
 def test_snapshot_restores_nested_moe_children() -> None:
-    moe = build_sparse_top2_moe_ffn_node(
-        name="moe", d_model=8, d_ff=16, num_experts=2
-    )
+    moe = build_sparse_top2_moe_ffn_node(name="moe", d_model=8, d_ff=16, num_experts=2)
     network = Network(
         name="nested",
         nodes={

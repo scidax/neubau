@@ -73,9 +73,7 @@ def _sync_aggregate_model(node: Any) -> None:
         rebuild()
 
 
-def _child_owned_storage_ptrs(
-    node: Any, *, save_context: SaveContext | None = None
-) -> set[int]:
+def _child_owned_storage_ptrs(node: Any, *, save_context: SaveContext | None = None) -> set[int]:
     """Return storage pointers of tensors owned by child-node models."""
 
     if save_context is not None:
@@ -98,9 +96,7 @@ def _child_owned_storage_ptrs(
     return owned
 
 
-def _weight_state(
-    node: Any, *, save_context: SaveContext | None = None
-) -> dict[str, torch.Tensor]:
+def _weight_state(node: Any, *, save_context: SaveContext | None = None) -> dict[str, torch.Tensor]:
     """Return the node-owned model state, excluding child-owned tensors."""
 
     model = getattr(node, "model", None)
@@ -136,9 +132,7 @@ def _weight_version_key(weight_state: dict[str, torch.Tensor]) -> tuple[Any, ...
     )
 
 
-def _cached_weight_digest(
-    node: Any, weight_state: dict[str, torch.Tensor]
-) -> str | None:
+def _cached_weight_digest(node: Any, weight_state: dict[str, torch.Tensor]) -> str | None:
     """Return the node-owned weight digest, reusing a version-keyed cache."""
 
     version_key = _weight_version_key(weight_state)
@@ -173,17 +167,12 @@ def _restore_tensor_alias_groups(
     for names in alias_groups:
         canonical_name = names[0]
         canonical_parent_name, _, canonical_attribute = canonical_name.rpartition(".")
-        canonical_parent = (
-            model.get_submodule(canonical_parent_name)
-            if canonical_parent_name
-            else model
-        )
+        canonical_parent = model.get_submodule(canonical_parent_name) if canonical_parent_name else model
         canonical_tensor = getattr(canonical_parent, canonical_attribute)
         for alias_name in names[1:]:
             parent_name, _, attribute = alias_name.rpartition(".")
             parent = model.get_submodule(parent_name) if parent_name else model
             setattr(parent, attribute, canonical_tensor)
-
 
 
 def _clean_config(config: dict[str, Any]) -> dict[str, Any]:
@@ -272,9 +261,7 @@ def _build_node_spec(
     if getattr(node, "func", None) is not None:
         callable_id = callable_id_for(node.func)
         if callable_id is None:
-            raise ValueError(
-                f"Node {node.name!r} uses an unregistered callable and cannot be saved"
-            )
+            raise ValueError(f"Node {node.name!r} uses an unregistered callable and cannot be saved")
     config = _clean_config(node.to_persisted_config())
     if _uses_child_storage(node):
         config["child_node_refs"] = _child_node_refs(node)
@@ -350,9 +337,7 @@ def _saved_state_complete(
 
     state_path = node_state_part_dir(parts_dir, object_id, state_id)
     try:
-        spec = DEFAULT_BACKEND.read_manifest(
-            path=resolve_contained_path(state_path, "node.json")
-        )
+        spec = DEFAULT_BACKEND.read_manifest(path=resolve_contained_path(state_path, "node.json"))
         validate_node_manifest(
             spec,
             expected_object_id=object_id,
@@ -360,9 +345,7 @@ def _saved_state_complete(
         )
     except (json.JSONDecodeError, OSError, ValueError):
         return False
-    path, expected_digest = node_weights_identity(
-        spec, context=f"Node state {object_id}:{state_id}"
-    )
+    path, expected_digest = node_weights_identity(spec, context=f"Node state {object_id}:{state_id}")
     if expects_weights:
         if path is None or expected_digest is None:
             return False
@@ -455,9 +438,7 @@ def _save_node(
                 _save_context=save_context,
             )
 
-    spec, weight_state = _build_node_spec(
-        node, metadata=metadata, save_context=save_context
-    )
+    spec, weight_state = _build_node_spec(node, metadata=metadata, save_context=save_context)
     object_id = str(spec["object_id"])
     state_id = str(spec["state_id"])
     expects_weights = bool(weight_state)
@@ -544,24 +525,18 @@ def _load_node(
     """Load one node by object id."""
 
     node_cache = {} if node_cache is None else node_cache
-    resolved_state_id = state_id or read_current_state_id(
-        node_part_dir(parts_dir, object_id), object_id=object_id
-    )
+    resolved_state_id = state_id or read_current_state_id(node_part_dir(parts_dir, object_id), object_id=object_id)
     cache_key = f"{object_id}:{resolved_state_id}"
     if cache_key in node_cache:
         return node_cache[cache_key]
     state_path = node_state_part_dir(parts_dir, object_id, resolved_state_id)
-    spec = DEFAULT_BACKEND.read_manifest(
-        path=resolve_contained_path(state_path, "node.json")
-    )
+    spec = DEFAULT_BACKEND.read_manifest(path=resolve_contained_path(state_path, "node.json"))
     validate_node_manifest(
         spec,
         expected_object_id=object_id,
         expected_state_id=resolved_state_id,
     )
-    weight_path, weight_digest = node_weights_identity(
-        spec, context=f"Node state {object_id}:{resolved_state_id}"
-    )
+    weight_path, weight_digest = node_weights_identity(spec, context=f"Node state {object_id}:{resolved_state_id}")
     weight_state: dict[str, torch.Tensor] | None = None
     if weight_path is not None and weight_digest is not None:
         weight_state = DEFAULT_BACKEND.read_state_dict(
@@ -579,9 +554,7 @@ def _load_node(
     callable_id = spec.get("callable_id")
     class_name = str(spec["node_class"])
     child_ref_list = config.get("child_node_refs")
-    has_child_storage = (
-        isinstance(child_ref_list, list) and hasattr(node_cls, "from_persisted_storage")
-    )
+    has_child_storage = isinstance(child_ref_list, list) and hasattr(node_cls, "from_persisted_storage")
     is_composite = class_name.endswith(".CompositeNode")
     if is_composite:
         node = node_cls.from_persisted_storage(
@@ -629,16 +602,11 @@ def _load_node(
         node.initialized_in_network = True
     if weight_state is not None and getattr(node, "model", None) is None:
         raise ValueError(
-            f"Node state {object_id}:{resolved_state_id} has weights but reconstructed "
-            "node has no model"
+            f"Node state {object_id}:{resolved_state_id} has weights but reconstructed " "node has no model"
         )
     if weight_state is not None:
-        parameter_aliases = _tensor_alias_groups(
-            list(node.model.named_parameters(remove_duplicate=False))
-        )
-        buffer_aliases = _tensor_alias_groups(
-            list(node.model.named_buffers(remove_duplicate=False))
-        )
+        parameter_aliases = _tensor_alias_groups(list(node.model.named_parameters(remove_duplicate=False)))
+        buffer_aliases = _tensor_alias_groups(list(node.model.named_buffers(remove_duplicate=False)))
         # Child/internal modules are restored via their own refs, so parent
         # weight state is a partial (own-tensors-only) load.
         strict = not (is_composite or has_child_storage)

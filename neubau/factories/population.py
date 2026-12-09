@@ -43,9 +43,7 @@ def _state(state: FactoryState | None, spec: PopulationFactorySpec) -> FactorySt
     return factory_state
 
 
-def build_population_text_inputs(
-    spec: PopulationFactorySpec, state: FactoryState
-) -> dict[str, Node]:
+def build_population_text_inputs(spec: PopulationFactorySpec, state: FactoryState) -> dict[str, Node]:
     """Return cached shared text input nodes, building them on first use."""
 
     state.bind_spec(spec)
@@ -69,9 +67,7 @@ def get_or_build_population_body(
 
     state.bind_spec(spec)
     body_key = state.cache_key("population_body", encoder_kind, processing_name)
-    children_key = state.cache_key(
-        "population_children", encoder_kind, processing_name
-    )
+    children_key = state.cache_key("population_children", encoder_kind, processing_name)
     cached_body = state.shared_nodes.get(body_key)
     cached_children = state.shared_nodes.get(children_key)
     if cached_body is not None and cached_children is not None:
@@ -111,9 +107,7 @@ def get_or_build_population_body(
     else:
         raise ValueError(f"encoder_kind must be 'causal' or 'encoder', got {encoder_kind!r}")
 
-    body_nodes = list(body_nodes) + [
-        LayerNormNode(name=f"{prefix}ln", normalized_shape=spec.base.d_model)
-    ]
+    body_nodes = list(body_nodes) + [LayerNormNode(name=f"{prefix}ln", normalized_shape=spec.base.d_model)]
     state.shared_nodes[body_key] = body_nodes
     state.shared_nodes[children_key] = child_nodes
     return body_nodes, child_nodes
@@ -124,9 +118,7 @@ def get_or_build_population_body(
 # ---------------------------------------------------------------------------
 
 
-def build_population_lm(
-    spec: PopulationFactorySpec, state: FactoryState | None = None
-) -> Network:
+def build_population_lm(spec: PopulationFactorySpec, state: FactoryState | None = None) -> Network:
     """Build the population-network language-model backbone."""
 
     factory_state = _state(state, spec)
@@ -145,9 +137,7 @@ def build_population_lm(
     )
 
 
-def build_population_image_classifier(
-    spec: PopulationFactorySpec, state: FactoryState | None = None
-) -> Network:
+def build_population_image_classifier(spec: PopulationFactorySpec, state: FactoryState | None = None) -> Network:
     """Build the population-network image-classification network."""
 
     factory_state = _state(state, spec)
@@ -164,9 +154,7 @@ def build_population_image_classifier(
     )
 
 
-def build_population_image_reconstruction(
-    spec: PopulationFactorySpec, state: FactoryState | None = None
-) -> Network:
+def build_population_image_reconstruction(spec: PopulationFactorySpec, state: FactoryState | None = None) -> Network:
     """Build the population-network image-reconstruction autoencoder."""
 
     factory_state = _state(state, spec)
@@ -183,9 +171,7 @@ def build_population_image_reconstruction(
     )
 
 
-def build_population_rl_policy(
-    spec: PopulationFactorySpec, state: FactoryState | None = None
-) -> Network:
+def build_population_rl_policy(spec: PopulationFactorySpec, state: FactoryState | None = None) -> Network:
     """Build the tiny MLP RL policy (unchanged from the default architecture)."""
 
     _ = state
@@ -198,18 +184,14 @@ def build_population_rl_policy(
     )
 
 
-def build_population_image_text_contrastive(
-    spec: PopulationFactorySpec, state: FactoryState | None = None
-) -> Network:
+def build_population_image_text_contrastive(spec: PopulationFactorySpec, state: FactoryState | None = None) -> Network:
     """Build the population-network dual-encoder contrastive network."""
 
     factory_state = _state(state, spec)
     text_nodes = build_contrastive_text_inputs(spec.base)
     vision_nodes = build_contrastive_vision_inputs(spec.base)
 
-    text_body, _ = get_or_build_population_body(
-        spec, factory_state, encoder_kind="causal", processing_name="text"
-    )
+    text_body, _ = get_or_build_population_body(spec, factory_state, encoder_kind="causal", processing_name="text")
     vision_body, _ = get_or_build_population_body(
         spec, factory_state, encoder_kind="encoder", processing_name="itc_vision"
     )
@@ -224,9 +206,7 @@ def build_population_image_text_contrastive(
     )
 
 
-def build_population_multi_token_lm(
-    spec: PopulationFactorySpec, state: FactoryState | None = None
-) -> Network:
+def build_population_multi_token_lm(spec: PopulationFactorySpec, state: FactoryState | None = None) -> Network:
     """Build the population-network multi-token-prediction LM, reusing the LM body."""
 
     factory_state = _state(state, spec)
@@ -252,9 +232,7 @@ def build_population_multi_token_lm(
     )
 
 
-def build_population_networks(
-    spec: PopulationFactorySpec, state: FactoryState | None = None
-) -> dict[str, Network]:
+def build_population_networks(spec: PopulationFactorySpec, state: FactoryState | None = None) -> dict[str, Network]:
     """Build the full population-network collection sharing one factory state.
 
     Networks share text inputs and the LM body/expert pool. The LM is built before

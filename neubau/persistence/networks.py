@@ -159,9 +159,7 @@ def _saved_state_complete(parts_dir: Path, *, object_id: str, state_id: str) -> 
 
     state_path = network_state_part_dir(parts_dir, object_id, state_id)
     try:
-        spec = DEFAULT_BACKEND.read_manifest(
-            path=resolve_contained_path(state_path, "network.json")
-        )
+        spec = DEFAULT_BACKEND.read_manifest(path=resolve_contained_path(state_path, "network.json"))
         validate_network_manifest(
             spec,
             expected_object_id=object_id,
@@ -295,13 +293,9 @@ def _load_network(
     """Load a network by object id."""
 
     node_cache = {} if node_cache is None else node_cache
-    resolved_state_id = state_id or read_current_state_id(
-        network_part_dir(parts_dir, object_id), object_id=object_id
-    )
+    resolved_state_id = state_id or read_current_state_id(network_part_dir(parts_dir, object_id), object_id=object_id)
     state_path = network_state_part_dir(parts_dir, object_id, resolved_state_id)
-    spec = DEFAULT_BACKEND.read_manifest(
-        path=resolve_contained_path(state_path, "network.json")
-    )
+    spec = DEFAULT_BACKEND.read_manifest(path=resolve_contained_path(state_path, "network.json"))
     validate_network_manifest(
         spec,
         expected_object_id=object_id,

@@ -130,13 +130,9 @@ def test_causal_population_fully_padded_batch_is_finite_zero() -> None:
 
 def test_population_rejects_invalid_config() -> None:
     with pytest.raises(ValueError):
-        SparseTopKEncoderPopulationLayerNode(
-            name="bad", d_model=8, num_heads=2, d_ff=16, num_experts=1
-        )
+        SparseTopKEncoderPopulationLayerNode(name="bad", d_model=8, num_heads=2, d_ff=16, num_experts=1)
     with pytest.raises(ValueError):
-        SparseTopKEncoderPopulationLayerNode(
-            name="bad", d_model=8, num_heads=2, d_ff=16, num_experts=3, top_k=5
-        )
+        SparseTopKEncoderPopulationLayerNode(name="bad", d_model=8, num_heads=2, d_ff=16, num_experts=3, top_k=5)
 
 
 def test_causal_population_ffn_compute_is_topk_sparse() -> None:
@@ -156,9 +152,7 @@ def test_causal_population_ffn_compute_is_topk_sparse() -> None:
     for expert in node.expert_nodes:
         original = expert.model
 
-        def counting_forward(
-            x: torch.Tensor, _name: str = expert.name, _model=original
-        ) -> torch.Tensor:
+        def counting_forward(x: torch.Tensor, _name: str = expert.name, _model=original) -> torch.Tensor:
             invoked.add(_name)
             return _model(x)
 
@@ -171,4 +165,3 @@ def test_causal_population_ffn_compute_is_topk_sparse() -> None:
     # A single token selects exactly top_k experts, independent of pool size.
     assert 1 <= len(invoked) <= top_k
     assert len(invoked) < num_experts
-

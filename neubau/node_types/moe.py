@@ -190,26 +190,17 @@ class MoELayerNode(Node):
         """Validate router and expert topology against expected dimensions."""
 
         if self.gating_node.d_model != int(d_model):
-            raise ValueError(
-                f"gating_node d_model {self.gating_node.d_model} does not match "
-                f"{int(d_model)}"
-            )
+            raise ValueError(f"gating_node d_model {self.gating_node.d_model} does not match " f"{int(d_model)}")
         if self.gating_node.num_experts != int(num_experts):
             raise ValueError(
-                f"gating_node num_experts {self.gating_node.num_experts} does not match "
-                f"{int(num_experts)}"
+                f"gating_node num_experts {self.gating_node.num_experts} does not match " f"{int(num_experts)}"
             )
         if len(self.expert_nodes) != int(num_experts):
-            raise ValueError(
-                f"expected {int(num_experts)} expert nodes, got {len(self.expert_nodes)}"
-            )
+            raise ValueError(f"expected {int(num_experts)} expert nodes, got {len(self.expert_nodes)}")
         for expert_index, expert in enumerate(self.expert_nodes):
             expert_d_model = getattr(expert, "d_model", None)
             if expert_d_model != int(d_model):
-                raise ValueError(
-                    f"expert {expert_index} d_model {expert_d_model!r} does not match "
-                    f"{int(d_model)}"
-                )
+                raise ValueError(f"expert {expert_index} d_model {expert_d_model!r} does not match " f"{int(d_model)}")
 
     def rebuild_model(self) -> None:
         """Rebuild the aggregate `ModuleDict` from live child modules."""
@@ -296,13 +287,9 @@ class SparseTopKMoELayerNode(MoELayerNode):
             raise ValueError(f"num_experts must be >= 2, got {self.num_experts}")
         self.top_k = int(top_k)
         if self.top_k <= 0 or self.top_k > self.num_experts:
-            raise ValueError(
-                f"top_k must be in [1, {self.num_experts}], got {self.top_k}"
-            )
+            raise ValueError(f"top_k must be in [1, {self.num_experts}], got {self.top_k}")
         super().__init__(name=name, gating_node=gating_node, expert_nodes=expert_nodes)
-        self._validate_moe_children(
-            d_model=self.d_model, num_experts=self.num_experts
-        )
+        self._validate_moe_children(d_model=self.d_model, num_experts=self.num_experts)
         self.type = "sparse_topk_moe_layer"
         self.capacity_factor = float(capacity_factor)
         self.input_jitter_eps = input_jitter_eps
@@ -372,13 +359,11 @@ class SparseTopKMoELayerNode(MoELayerNode):
         if pad_mask is not None:
             if not isinstance(pad_mask, Tensor):
                 raise ValueError(
-                    f"SparseTopKMoELayerNode {self.name!r} pad_mask must be a "
-                    f"torch.Tensor, got {type(pad_mask)!r}"
+                    f"SparseTopKMoELayerNode {self.name!r} pad_mask must be a " f"torch.Tensor, got {type(pad_mask)!r}"
                 )
             if pad_mask.dtype != torch.bool:
                 raise ValueError(
-                    f"SparseTopKMoELayerNode {self.name!r} pad_mask must have "
-                    f"dtype=bool, got {pad_mask.dtype}"
+                    f"SparseTopKMoELayerNode {self.name!r} pad_mask must have " f"dtype=bool, got {pad_mask.dtype}"
                 )
             expected_shape = tuple(x.shape[:-1])
             if tuple(pad_mask.shape) != expected_shape:
@@ -388,8 +373,7 @@ class SparseTopKMoELayerNode(MoELayerNode):
                 )
             if pad_mask.device != x.device:
                 raise ValueError(
-                    f"SparseTopKMoELayerNode {self.name!r} pad_mask is on "
-                    f"{pad_mask.device}, expected {x.device}"
+                    f"SparseTopKMoELayerNode {self.name!r} pad_mask is on " f"{pad_mask.device}, expected {x.device}"
                 )
 
         # Gather first so padding cannot consume random jitter or expert capacity.
@@ -453,16 +437,12 @@ class SparseTopKMoELayerNode(MoELayerNode):
                 row_weights = row_weights.index_select(0, keep)
             expert_input = routed_x.index_select(0, token_rows)
             expert_output = expert(expert_input)[0]
-            routed_output.index_add_(
-                0, token_rows, expert_output * row_weights.to(expert_output.dtype).unsqueeze(-1)
-            )
+            routed_output.index_add_(0, token_rows, expert_output * row_weights.to(expert_output.dtype).unsqueeze(-1))
 
         # Assemble router auxiliary statistics over the valid tokens
         stats: tuple[Tensor, ...] = ()
         if return_router_stats:
-            stats = self._router_stats(
-                scores=weights, logits=logits, top_indices=top_indices
-            )
+            stats = self._router_stats(scores=weights, logits=logits, top_indices=top_indices)
 
         if valid_rows is None:
             output = routed_output.reshape(*lead_shape, x.shape[-1])
@@ -485,9 +465,7 @@ class SparseTopKMoELayerNode(MoELayerNode):
 
         device = scores.device
         importance = scores.sum(dim=0).to(dtype=torch.float32)
-        selected = torch.zeros(
-            self.num_experts, dtype=torch.float32, device=device
-        ).scatter_add_(
+        selected = torch.zeros(self.num_experts, dtype=torch.float32, device=device).scatter_add_(
             0,
             top_indices.reshape(-1),
             torch.ones(top_indices.numel(), dtype=torch.float32, device=device),
@@ -496,15 +474,11 @@ class SparseTopKMoELayerNode(MoELayerNode):
         entropy = -(scores * scores.clamp(min=1e-20).log()).sum(dim=-1).mean()
         return importance, selected, z_loss, entropy
 
-    def _zero_router_stats(
-        self, x: Tensor
-    ) -> tuple[Tensor, Tensor, Tensor, Tensor]:
+    def _zero_router_stats(self, x: Tensor) -> tuple[Tensor, Tensor, Tensor, Tensor]:
         """Return zero router statistics that preserve an autograd edge."""
 
         zero_scalar = x.reshape(-1)[:0].sum().float()
-        zero_experts = torch.zeros(
-            self.num_experts, dtype=torch.float32, device=x.device
-        )
+        zero_experts = torch.zeros(self.num_experts, dtype=torch.float32, device=x.device)
         return zero_experts, zero_experts.clone(), zero_scalar, zero_scalar.clone()
 
 

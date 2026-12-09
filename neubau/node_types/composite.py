@@ -166,10 +166,7 @@ class CompositeNode(Node):
             for input_key, value in zip(self.input_node_names, inputs, strict=True)
         }
         outputs = self.network(**kwargs)
-        return tuple(
-            outputs[self.network.nodes[output_key].name]
-            for output_key in self.output_node_names
-        )
+        return tuple(outputs[self.network.nodes[output_key].name] for output_key in self.output_node_names)
 
 
 __all__ = ["CompositeNode"]

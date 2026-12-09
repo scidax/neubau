@@ -97,8 +97,7 @@ class PositionalEncodingNode(Node):
         self.dropout_p = float(dropout_p)
         position = torch.arange(self.max_len, dtype=torch.float32).unsqueeze(1)
         div_term = torch.exp(
-            torch.arange(0, self.d_model, 2, dtype=torch.float32)
-            * (-math.log(10000.0) / self.d_model)
+            torch.arange(0, self.d_model, 2, dtype=torch.float32) * (-math.log(10000.0) / self.d_model)
         )
         encoding = torch.zeros(self.max_len, self.d_model)
         encoding[:, 0::2] = torch.sin(position * div_term)
@@ -132,13 +131,10 @@ class PositionalEncodingNode(Node):
         schema = ensure_int_list(input_schema)
         if len(schema) != 2 or schema[1] != self.d_model:
             raise ValueError(
-                f"PositionalEncodingNode {self.name!r} expected [seq_len, {self.d_model}], "
-                f"got {schema}"
+                f"PositionalEncodingNode {self.name!r} expected [seq_len, {self.d_model}], " f"got {schema}"
             )
         if schema[0] > self.max_len:
-            raise ValueError(
-                f"PositionalEncodingNode {self.name!r} max_len {self.max_len} < {schema[0]}"
-            )
+            raise ValueError(f"PositionalEncodingNode {self.name!r} max_len {self.max_len} < {schema[0]}")
         return super().configure_from_schema(schema)
 
     def __call__(self, x: Tensor) -> tuple[Tensor, ...]:
@@ -221,9 +217,7 @@ class TiedTokenProjectionNode(Node):
             raise ValueError(f"TiedTokenProjectionNode {self.name!r} has no embedding_node")
         schema = ensure_int_list(input_schema)
         if len(schema) != 2 or schema[1] != self.embedding_node.d_model:
-            raise ValueError(
-                f"TiedTokenProjectionNode {self.name!r} expected [seq_len, d_model], got {schema}"
-            )
+            raise ValueError(f"TiedTokenProjectionNode {self.name!r} expected [seq_len, d_model], got {schema}")
         output_schema = [schema[0], self.embedding_node.vocab_size]
         self.input_schema = schema
         self.input_schemas = [list(schema)]

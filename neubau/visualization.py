@@ -179,9 +179,7 @@ def summarize_network(network: Any) -> dict[str, Any]:
     network_parameters = {id(parameter): parameter for parameter in network.parameters()}
     total_parameters = sum(int(parameter.numel()) for parameter in network_parameters.values())
     trainable_parameters = sum(
-        int(parameter.numel())
-        for parameter in network_parameters.values()
-        if parameter.requires_grad
+        int(parameter.numel()) for parameter in network_parameters.values() if parameter.requires_grad
     )
 
     return {
@@ -211,10 +209,7 @@ def render_network_summary(summary: dict[str, Any]) -> str:
     lines = [
         f"Network Architecture: {network_name}",
         f"Nodes: {node_count}",
-        (
-            f"Parameters: {total_parameters:,} total, "
-            f"{trainable_parameters:,} trainable"
-        ),
+        (f"Parameters: {total_parameters:,} total, " f"{trainable_parameters:,} trainable"),
     ]
 
     for heading, dimensions_key in (
@@ -357,8 +352,10 @@ def render_saved_nodes_table(nodes: list[SavedNodeInfo]) -> str:
     for row in values:
         for index, value in enumerate(row):
             widths[index] = max(widths[index], len(value))
+
     def render_row(row: list[str]) -> str:
         return " | ".join(value.ljust(widths[index]) for index, value in enumerate(row))
+
     lines = [render_row(columns), "-+-".join("-" * width for width in widths)]
     lines.extend(render_row(row) for row in values)
     return "\n".join(lines) + "\n"

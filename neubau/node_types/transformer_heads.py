@@ -43,9 +43,7 @@ class MultiTokenPredictionHeadNode(Node):
         if self.offset < 1:
             raise ValueError(f"offset must be >= 1, got {self.offset}")
         if self.adapter_type not in {"linear", "residual_linear"}:
-            raise ValueError(
-                f"adapter_type must be 'linear' or 'residual_linear', got {adapter_type!r}"
-            )
+            raise ValueError(f"adapter_type must be 'linear' or 'residual_linear', got {adapter_type!r}")
         self.model = torch.nn.Sequential(
             torch.nn.Linear(self.d_model, self.adapter_hidden_dim),
             torch.nn.GELU(),
@@ -111,8 +109,7 @@ class MultiTokenPredictionHeadNode(Node):
         schema = ensure_int_list(input_schema)
         if len(schema) != 2 or schema[1] != self.d_model:
             raise ValueError(
-                f"MultiTokenPredictionHeadNode {self.name!r} expected [T, {self.d_model}], "
-                f"got {schema}"
+                f"MultiTokenPredictionHeadNode {self.name!r} expected [T, {self.d_model}], " f"got {schema}"
             )
         output_schema = [schema[0], self.embedding_node.vocab_size]
         self.input_schema = schema

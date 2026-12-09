@@ -48,9 +48,7 @@ def _moe_with_first_expert(name: str, expert: FFNExpertNode) -> SparseTopKMoELay
         name=name,
         d_model=8,
         num_experts=2,
-        gating_node=SoftmaxGatingNode(
-            name=f"{name}_gate", d_model=8, num_experts=2
-        ),
+        gating_node=SoftmaxGatingNode(name=f"{name}_gate", d_model=8, num_experts=2),
         expert_nodes=[
             expert,
             FFNExpertNode(name=f"{name}_expert_1", d_model=8, d_ff=16),
@@ -76,9 +74,7 @@ def test_standalone_node_to_moves_child_modules() -> None:
         adapter_hidden_dim=16,
     )
     tied_embedding = EmbeddingNode(name="tied_embedding", vocab_size=16, d_model=8)
-    tied_head = TiedTokenProjectionNode(
-        name="tied_head", embedding_node=tied_embedding, d_model=8
-    )
+    tied_head = TiedTokenProjectionNode(name="tied_head", embedding_node=tied_embedding, d_model=8)
 
     mtp_head.to(torch.device("meta"))
     tied_head.to(torch.device("meta"))
@@ -231,9 +227,7 @@ def test_walk_child_nodes_is_cycle_safe_and_deduplicates_identity() -> None:
 
 def test_freeze_network_reaches_standalone_tied_embedding_child() -> None:
     embedding = EmbeddingNode(name="embedding", vocab_size=8, d_model=4)
-    head = TiedTokenProjectionNode(
-        name="head", embedding_node=embedding, d_model=4
-    )
+    head = TiedTokenProjectionNode(name="head", embedding_node=embedding, d_model=4)
     network = Network(
         name="standalone_tie",
         nodes={

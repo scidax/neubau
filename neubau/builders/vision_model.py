@@ -6,6 +6,7 @@ from neubau.callables import register_callable
 from neubau.network import Network
 from neubau.node_types import EncoderLayer, LayerNormNode, Node
 
+
 def mean_pool_tokens(x: Tensor) -> tuple[Tensor, ...]:
     """Mean-pool sequence embeddings across token dimension."""
 

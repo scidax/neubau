@@ -24,17 +24,13 @@ def test_resolve_router_dtype() -> None:
 
 
 def test_composite_reaches_disconnected_parameters_and_training_mode() -> None:
-    disconnected = FullyConnectedNode(
-        name="disconnected", in_features=3, out_features=3
-    )
+    disconnected = FullyConnectedNode(name="disconnected", in_features=3, out_features=3)
     inner = Network(
         name="inner",
         nodes={
             "disconnected": disconnected,
             "inner_in": InputNode(name="inner_in", schema=[3]),
-            "connected": FullyConnectedNode(
-                name="connected", in_features=3, out_features=3
-            ),
+            "connected": FullyConnectedNode(name="connected", in_features=3, out_features=3),
             "inner_out": OutputNode(name="inner_out"),
         },
     )
@@ -62,16 +58,10 @@ def test_composite_reaches_disconnected_parameters_and_training_mode() -> None:
     disconnected_parameter_ids = {id(parameter) for parameter in disconnected.model.parameters()}
     outer_parameter_ids = [id(parameter) for parameter in outer.parameters()]
     assert disconnected_parameter_ids <= set(outer_parameter_ids)
-    assert all(
-        outer_parameter_ids.count(parameter_id) == 1
-        for parameter_id in disconnected_parameter_ids
-    )
+    assert all(outer_parameter_ids.count(parameter_id) == 1 for parameter_id in disconnected_parameter_ids)
 
     outer.to(dtype=torch.float64)
-    assert all(
-        parameter.dtype == torch.float64
-        for parameter in disconnected.model.parameters()
-    )
+    assert all(parameter.dtype == torch.float64 for parameter in disconnected.model.parameters())
 
     outer.eval()
     assert not composite.model.training
@@ -93,10 +83,7 @@ def test_moe_rejects_router_expert_count_mismatch() -> None:
 
 def test_sparse_moe_rejects_declared_router_dimension_mismatch() -> None:
     gate = SoftmaxGatingNode(name="gate", d_model=4, num_experts=2)
-    experts = [
-        FFNExpertNode(name=f"expert_{index}", d_model=4, d_ff=16)
-        for index in range(2)
-    ]
+    experts = [FFNExpertNode(name=f"expert_{index}", d_model=4, d_ff=16) for index in range(2)]
 
     with pytest.raises(ValueError, match="gating_node d_model 4 does not match 8"):
         SparseTopKMoELayerNode(
@@ -141,10 +128,7 @@ def test_sparse_top2_moe_requires_two_experts() -> None:
 
 def _sparse_moe(num_experts: int, top_k: int) -> SparseTopKMoELayerNode:
     gate = SoftmaxGatingNode(name="gate", d_model=8, num_experts=num_experts)
-    experts = [
-        FFNExpertNode(name=f"expert_{index}", d_model=8, d_ff=16)
-        for index in range(num_experts)
-    ]
+    experts = [FFNExpertNode(name=f"expert_{index}", d_model=8, d_ff=16) for index in range(num_experts)]
     return SparseTopKMoELayerNode(
         name="moe",
         d_model=8,
@@ -169,9 +153,7 @@ def test_sparse_moe_router_stats_shapes_and_topk_counts() -> None:
     x = torch.randn(batch, seq, 8)
     pad = torch.zeros(batch, seq, dtype=torch.bool)
 
-    output, importance, selected, z_loss, entropy = moe(
-        x, pad, return_router_stats=True
-    )
+    output, importance, selected, z_loss, entropy = moe(x, pad, return_router_stats=True)
 
     assert output.shape == (batch, seq, 8)
     assert importance.shape == (num_experts,)
@@ -200,4 +182,3 @@ def test_sparse_moe_topk_dispatch_runs_at_most_topk_experts() -> None:
     moe(torch.randn(1, 1, 8), torch.zeros(1, 1, dtype=torch.bool))
     assert 1 <= len(invoked) <= top_k
     assert len(invoked) < num_experts
-

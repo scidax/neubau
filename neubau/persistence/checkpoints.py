@@ -67,9 +67,7 @@ def _saved_state_complete(parts_dir: Path, *, object_id: str, state_id: str) -> 
 
     state_path = checkpoint_state_part_dir(parts_dir, object_id, state_id)
     try:
-        spec = DEFAULT_BACKEND.read_manifest(
-            path=resolve_contained_path(state_path, "checkpoint.json")
-        )
+        spec = DEFAULT_BACKEND.read_manifest(path=resolve_contained_path(state_path, "checkpoint.json"))
         validate_checkpoint_manifest(
             spec,
             expected_object_id=object_id,
@@ -222,9 +220,7 @@ def _load_checkpoint(
         checkpoint_part_dir(parts_dir, object_id), object_id=object_id
     )
     state_path = checkpoint_state_part_dir(parts_dir, object_id, resolved_state_id)
-    spec = DEFAULT_BACKEND.read_manifest(
-        path=resolve_contained_path(state_path, "checkpoint.json")
-    )
+    spec = DEFAULT_BACKEND.read_manifest(path=resolve_contained_path(state_path, "checkpoint.json"))
     validate_checkpoint_manifest(
         spec,
         expected_object_id=object_id,

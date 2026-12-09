@@ -44,6 +44,9 @@ markers = [
     "slow: slower integration tests >10sec",
 ]
 
+[tool.ruff]
+line-length = 120
+
 [tool.mypy]
 files = ["neubau"]
 ignore_missing_imports = true

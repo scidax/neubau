@@ -31,9 +31,7 @@ class PersistenceBackend:
             manifest_file.flush()
             os.fsync(manifest_file.fileno())
 
-    def write_atomic_manifest(
-        self, *, path: Path, payload: dict[str, Any]
-    ) -> None:
+    def write_atomic_manifest(self, *, path: Path, payload: dict[str, Any]) -> None:
         """Atomically replace one flushed JSON manifest."""
 
         parent_existed = path.parent.exists()
@@ -41,14 +39,10 @@ class PersistenceBackend:
         temporary_path: Path | None = None
         published = False
         try:
-            descriptor, temporary_name = tempfile.mkstemp(
-                prefix=f".{path.name}.tmp-", dir=path.parent
-            )
+            descriptor, temporary_name = tempfile.mkstemp(prefix=f".{path.name}.tmp-", dir=path.parent)
             temporary_path = Path(temporary_name)
             with os.fdopen(descriptor, "w", encoding="utf-8") as manifest_file:
-                manifest_file.write(
-                    json.dumps(payload, indent=2, sort_keys=True) + "\n"
-                )
+                manifest_file.write(json.dumps(payload, indent=2, sort_keys=True) + "\n")
                 manifest_file.flush()
                 os.fsync(manifest_file.fileno())
             os.replace(temporary_path, path)
@@ -67,10 +61,7 @@ class PersistenceBackend:
 
         payload = json.loads(path.read_text(encoding="utf-8"))
         if not isinstance(payload, dict):
-            raise ValueError(
-                f"Manifest at {path} must contain a JSON object, "
-                f"got {type(payload).__name__}"
-            )
+            raise ValueError(f"Manifest at {path} must contain a JSON object, " f"got {type(payload).__name__}")
         return payload
 
     def write_state_dict(self, *, path: Path, state_dict: dict[str, Any]) -> None:
@@ -82,9 +73,7 @@ class PersistenceBackend:
             state_file.flush()
             os.fsync(state_file.fileno())
 
-    def write_atomic_state_dict(
-        self, *, path: Path, state_dict: dict[str, Any]
-    ) -> None:
+    def write_atomic_state_dict(self, *, path: Path, state_dict: dict[str, Any]) -> None:
         """Atomically replace one flushed tensor state dict."""
 
         parent_existed = path.parent.exists()
@@ -92,9 +81,7 @@ class PersistenceBackend:
         temporary_path: Path | None = None
         published = False
         try:
-            descriptor, temporary_name = tempfile.mkstemp(
-                prefix=f".{path.name}.tmp-", dir=path.parent
-            )
+            descriptor, temporary_name = tempfile.mkstemp(prefix=f".{path.name}.tmp-", dir=path.parent)
             temporary_path = Path(temporary_name)
             with os.fdopen(descriptor, "wb") as state_file:
                 torch.save(state_dict, state_file)
@@ -121,19 +108,12 @@ class PersistenceBackend:
 
         payload = torch.load(path, map_location=map_location, weights_only=True)
         if not isinstance(payload, dict):
-            raise ValueError(
-                f"State dict at {path} must be a dict, got {type(payload).__name__}"
-            )
+            raise ValueError(f"State dict at {path} must be a dict, got {type(payload).__name__}")
         for key, value in payload.items():
             if not isinstance(key, str):
-                raise ValueError(
-                    f"State dict at {path} has non-string key: {key!r}"
-                )
+                raise ValueError(f"State dict at {path} has non-string key: {key!r}")
             if not isinstance(value, torch.Tensor):
-                raise ValueError(
-                    f"State dict entry {key!r} at {path} must be a Tensor, "
-                    f"got {type(value).__name__}"
-                )
+                raise ValueError(f"State dict entry {key!r} at {path} must be a Tensor, " f"got {type(value).__name__}")
         return payload
 
 
@@ -169,9 +149,7 @@ def _unlock_file(lock_file: Any) -> None:
 
 
 @contextmanager
-def persistence_transaction(
-    parts_dir: Path, *, read_only: bool = False
-) -> Iterator[None]:
+def persistence_transaction(parts_dir: Path, *, read_only: bool = False) -> Iterator[None]:
     """Serialize persistence saves and loads against pruning."""
 
     if not read_only:
@@ -221,10 +199,7 @@ def validate_object_id(object_id: str) -> str:
     """Validate an object ID as one safe portable path component."""
 
     if not isinstance(object_id, str) or _OBJECT_ID_PATTERN.fullmatch(object_id) is None:
-        raise ValueError(
-            "object_id must match [A-Za-z0-9][A-Za-z0-9._-]*, "
-            f"got {object_id!r}"
-        )
+        raise ValueError("object_id must match [A-Za-z0-9][A-Za-z0-9._-]*, " f"got {object_id!r}")
     return object_id
 
 
@@ -232,9 +207,7 @@ def validate_state_id(state_id: str) -> str:
     """Validate a canonical lowercase SHA-256 state ID."""
 
     if not isinstance(state_id, str) or _STATE_ID_PATTERN.fullmatch(state_id) is None:
-        raise ValueError(
-            f"state_id must be 64 lowercase hexadecimal characters, got {state_id!r}"
-        )
+        raise ValueError(f"state_id must be 64 lowercase hexadecimal characters, got {state_id!r}")
     return state_id
 
 
@@ -244,9 +217,7 @@ def resolve_contained_path(root: Path, *components: str) -> Path:
     resolved_root = root.resolve(strict=False)
     resolved_path = resolved_root.joinpath(*components).resolve(strict=False)
     if resolved_path == resolved_root or not resolved_path.is_relative_to(resolved_root):
-        raise ValueError(
-            f"Resolved persistence path {resolved_path} escapes root {resolved_root}"
-        )
+        raise ValueError(f"Resolved persistence path {resolved_path} escapes root {resolved_root}")
     return resolved_path
 
 
@@ -279,9 +250,7 @@ def validate_keep_n_previous_states(keep_n_previous_states: int) -> int:
 
     value = int(keep_n_previous_states)
     if value < 0:
-        raise ValueError(
-            f"keep_n_previous_states must be >= 0, got {keep_n_previous_states}"
-        )
+        raise ValueError(f"keep_n_previous_states must be >= 0, got {keep_n_previous_states}")
     return value
 
 
@@ -307,15 +276,11 @@ def write_current_pointer(
     )
 
 
-def read_current_pointer(
-    object_path: Path, *, object_id: str
-) -> tuple[str, int | None]:
+def read_current_pointer(object_path: Path, *, object_id: str) -> tuple[str, int | None]:
     """Read current state and optional object-local retention policy."""
 
     validate_object_id(object_id)
-    payload = DEFAULT_BACKEND.read_manifest(
-        path=resolve_contained_path(object_path, "current.json")
-    )
+    payload = DEFAULT_BACKEND.read_manifest(path=resolve_contained_path(object_path, "current.json"))
     if payload.get("object_id") != object_id:
         raise ValueError(f"Current pointer object_id mismatch for {object_id!r}")
     state_id = payload.get("state_id")
@@ -326,10 +291,7 @@ def read_current_pointer(
     if raw_retention is None:
         return state_id, None
     if not isinstance(raw_retention, int) or isinstance(raw_retention, bool):
-        raise ValueError(
-            f"Current pointer for {object_id!r} has invalid keep_n_previous_states: "
-            f"{raw_retention!r}"
-        )
+        raise ValueError(f"Current pointer for {object_id!r} has invalid keep_n_previous_states: " f"{raw_retention!r}")
     return state_id, validate_keep_n_previous_states(raw_retention)
 
 
@@ -373,9 +335,7 @@ def retained_state_ids(object_path: Path, *, manifest_name: str) -> set[str]:
     current_path = resolve_contained_path(object_path, "current.json")
     if not current_path.exists():
         return all_state_ids
-    current_state_id, keep_n_previous_states = read_current_pointer(
-        object_path, object_id=object_path.name
-    )
+    current_state_id, keep_n_previous_states = read_current_pointer(object_path, object_id=object_path.name)
     if keep_n_previous_states is None:
         return all_state_ids
     ordered = sorted(
@@ -383,9 +343,7 @@ def retained_state_ids(object_path: Path, *, manifest_name: str) -> set[str]:
         key=lambda path: _state_sort_key(path, manifest_name=manifest_name),
     )
 
-    retained = {
-        path.name for path in ordered[-(keep_n_previous_states + 1) :]
-    }
+    retained = {path.name for path in ordered[-(keep_n_previous_states + 1) :]}
     retained.add(current_state_id)
     return retained
 
@@ -410,11 +368,7 @@ def prune_object_state_history(
         if not object_path.is_dir() or not states_path.exists():
             continue
         object_protected = protected.get(object_path.name, set())
-        state_paths = [
-            path
-            for path in states_path.iterdir()
-            if path.is_dir() and not path.name.startswith(".")
-        ]
+        state_paths = [path for path in states_path.iterdir() if path.is_dir() and not path.name.startswith(".")]
         if len(state_paths) <= max_states and not object_protected:
             continue
 

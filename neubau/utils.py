@@ -91,9 +91,7 @@ def make_causal_mask(tgt_len: int, *, device: torch.device | str | None = None) 
     length = int(tgt_len)
     if length <= 0:
         raise ValueError(f"tgt_len must be > 0, got {tgt_len}")
-    return torch.triu(
-        torch.ones((length, length), dtype=torch.bool, device=device), diagonal=1
-    )
+    return torch.triu(torch.ones((length, length), dtype=torch.bool, device=device), diagonal=1)
 
 
 @dataclass(frozen=True, slots=True)
@@ -125,8 +123,7 @@ def walk_child_nodes(nodes: Iterable[Any]) -> Iterator[NodeVisit]:
 
     roots = list(nodes)
     stack: list[tuple[Any, Any | None, int, tuple[int, ...]]] = [
-        (node, None, root_index, ())
-        for root_index, node in reversed(list(enumerate(roots)))
+        (node, None, root_index, ()) for root_index, node in reversed(list(enumerate(roots)))
     ]
     seen_node_ids: set[int] = set()
     while stack:
@@ -163,9 +160,7 @@ def collect_unique_nodes(networks: Iterable[Any]) -> list[Any]:
     unique_nodes: list[Any] = []
     for network in network_list:
         if getattr(network, "execution_order", None) is None:
-            raise ValueError(
-                f"Network '{getattr(network, 'name', '<unnamed>')}' has no execution order"
-            )
+            raise ValueError(f"Network '{getattr(network, 'name', '<unnamed>')}' has no execution order")
         for node_key in network.execution_order:
             node = network.nodes[node_key]
             if id(node) in seen_ids:
@@ -273,10 +268,7 @@ def freeze_network(network: Any) -> Any:
 def snapshot_network_model_state(network: Any) -> dict[str, Tensor]:
     """Clone the complete registered PyTorch state of a network."""
 
-    return {
-        key: value.detach().clone()
-        for key, value in network.state_dict().items()
-    }
+    return {key: value.detach().clone() for key, value in network.state_dict().items()}
 
 
 def load_network_model_state(network: Any, state: dict[str, Tensor]) -> None:
@@ -313,10 +305,7 @@ def duplicate_node_object_ids(node: Any, node_cache: dict[str, Any]) -> Any:
         current_node = visit.node
         if callable(getattr(current_node, "rebuild_model", None)):
             current_node.rebuild_model()
-        if (
-            getattr(current_node, "type", None) == "composite_node"
-            and hasattr(current_node, "network")
-        ):
+        if getattr(current_node, "type", None) == "composite_node" and hasattr(current_node, "network"):
             duplicate_network_object_ids(current_node.network, node_cache)
     return node
 

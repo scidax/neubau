@@ -304,10 +304,7 @@ def test_lock_rejects_empty_and_boundary_selections_atomically(
 ) -> None:
     network = _linear_network()
     original_nodes = dict(network.nodes)
-    original_connections = {
-        source: list(connections)
-        for source, connections in network.connections.items()
-    }
+    original_connections = {source: list(connections) for source, connections in network.connections.items()}
     original_modules = network._node_modules
     original_order = list(network.execution_order or [])
 

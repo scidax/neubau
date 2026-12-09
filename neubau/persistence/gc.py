@@ -63,14 +63,10 @@ def _read_manifest(state_path: Path, manifest_name: str) -> dict[str, Any]:
         resolved_manifest_path = resolve_contained_path(state_path, manifest_name)
         return DEFAULT_BACKEND.read_manifest(path=resolved_manifest_path)
     except (json.JSONDecodeError, OSError, ValueError) as error:
-        raise ValueError(
-            f"Cannot validate retained manifest at {manifest_path}: {error}"
-        ) from error
+        raise ValueError(f"Cannot validate retained manifest at {manifest_path}: {error}") from error
 
 
-def _all_state_dirs(
-    parts_dir: Path, store_name: StoreName
-) -> list[tuple[str, str, Path]]:
+def _all_state_dirs(parts_dir: Path, store_name: StoreName) -> list[tuple[str, str, Path]]:
     """Return `(object_id, state_id, state_path)` for every stored state."""
 
     store_path = persistence_store_dir(parts_dir, store_name)
@@ -84,19 +80,13 @@ def _all_state_dirs(
         object_id = validate_object_id(object_path.name)
         expected_object_path = persistence_object_dir(store_path, object_id)
         if object_path.resolve(strict=False) != expected_object_path:
-            raise ValueError(
-                f"Persistence object path {object_path} does not resolve canonically"
-            )
+            raise ValueError(f"Persistence object path {object_path} does not resolve canonically")
         for state_path in states_path.iterdir():
             if state_path.is_dir() and not state_path.name.startswith("."):
                 state_id = validate_state_id(state_path.name)
-                expected_state_path = persistence_state_dir(
-                    expected_object_path, state_id
-                )
+                expected_state_path = persistence_state_dir(expected_object_path, state_id)
                 if state_path.resolve(strict=False) != expected_state_path:
-                    raise ValueError(
-                        f"Persistence state path {state_path} does not resolve canonically"
-                    )
+                    raise ValueError(f"Persistence state path {state_path} does not resolve canonically")
                 result.append((object_id, state_id, expected_state_path))
     return result
 
@@ -115,12 +105,8 @@ def _locally_retained_refs(parts_dir: Path, store_name: StoreName) -> set[StateR
         validate_object_id(object_path.name)
         expected_object_path = persistence_object_dir(store_path, object_path.name)
         if object_path.resolve(strict=False) != expected_object_path:
-            raise ValueError(
-                f"Persistence object path {object_path} does not resolve canonically"
-            )
-        for state_id in retained_state_ids(
-            expected_object_path, manifest_name=manifest_name
-        ):
+            raise ValueError(f"Persistence object path {object_path} does not resolve canonically")
+        for state_id in retained_state_ids(expected_object_path, manifest_name=manifest_name):
             retained.add((object_path.name, state_id))
     return retained
 
@@ -130,9 +116,7 @@ def _state_path(parts_dir: Path, store_name: StoreName, ref: StateRef) -> Path:
 
     object_id, state_id = ref
     return persistence_state_dir(
-        persistence_object_dir(
-            persistence_store_dir(parts_dir, store_name), object_id
-        ),
+        persistence_object_dir(persistence_store_dir(parts_dir, store_name), object_id),
         state_id,
     )
 
@@ -211,9 +195,7 @@ def reachable_state_refs(parts_dir: Path) -> tuple[set[StateRef], set[StateRef]]
     return retained.networks, retained.nodes
 
 
-def _prune_store(
-    state_dirs: list[tuple[str, str, Path]], retained_refs: set[StateRef]
-) -> None:
+def _prune_store(state_dirs: list[tuple[str, str, Path]], retained_refs: set[StateRef]) -> None:
     """Delete states outside one store's local and transitive retention closure."""
 
     for object_id, state_id, state_path in state_dirs:
@@ -228,8 +210,7 @@ def collect_unreachable_states(parts_dir: Path) -> None:
         return
     retained = _retained_state_closure(parts_dir)
     state_dirs = {
-        store_name: _all_state_dirs(parts_dir, store_name)
-        for store_name in ("checkpoints", "networks", "nodes")
+        store_name: _all_state_dirs(parts_dir, store_name) for store_name in ("checkpoints", "networks", "nodes")
     }
     _prune_store(state_dirs["checkpoints"], retained.checkpoints)
     _prune_store(state_dirs["networks"], retained.networks)

@@ -28,15 +28,11 @@ def spec_fingerprint(spec: Any) -> str:
     return hashlib.sha256(serialized.encode("utf-8")).hexdigest()
 
 
-def _validate_int_at_least(
-    spec_name: str, field_name: str, value: Any, minimum: int
-) -> None:
+def _validate_int_at_least(spec_name: str, field_name: str, value: Any, minimum: int) -> None:
     """Validate one integer factory field against an inclusive minimum."""
 
     if isinstance(value, bool) or not isinstance(value, Integral) or int(value) < minimum:
-        raise ValueError(
-            f"{spec_name}.{field_name} must be an integer >= {minimum}; got {value!r}"
-        )
+        raise ValueError(f"{spec_name}.{field_name} must be an integer >= {minimum}; got {value!r}")
 
 
 def _validate_probability(spec_name: str, field_name: str, value: Any) -> None:
@@ -48,36 +44,25 @@ def _validate_probability(spec_name: str, field_name: str, value: Any) -> None:
         or not math.isfinite(float(value))
         or not 0.0 <= float(value) <= 1.0
     ):
-        raise ValueError(
-            f"{spec_name}.{field_name} must be finite and in [0.0, 1.0]; got {value!r}"
-        )
+        raise ValueError(f"{spec_name}.{field_name} must be finite and in [0.0, 1.0]; got {value!r}")
 
 
-def _validate_choice(
-    spec_name: str, field_name: str, value: Any, choices: set[Any]
-) -> None:
+def _validate_choice(spec_name: str, field_name: str, value: Any, choices: set[Any]) -> None:
     """Validate one factory field against a finite set of choices."""
 
     if value not in choices:
         allowed = sorted(repr(choice) for choice in choices)
-        raise ValueError(
-            f"{spec_name}.{field_name} must be one of {allowed}; got {value!r}"
-        )
+        raise ValueError(f"{spec_name}.{field_name} must be one of {allowed}; got {value!r}")
 
 
-def _validate_layer_overrides(
-    spec_name: str, field_name: str, overrides: Any
-) -> None:
+def _validate_layer_overrides(spec_name: str, field_name: str, overrides: Any) -> None:
     """Validate processing-name to positive-layer-count overrides."""
 
     if not isinstance(overrides, dict):
         raise ValueError(f"{spec_name}.{field_name} must be a dict; got {overrides!r}")
     for processing_name, layer_count in overrides.items():
         if not isinstance(processing_name, str) or not processing_name:
-            raise ValueError(
-                f"{spec_name}.{field_name} keys must be non-empty strings; "
-                f"got {processing_name!r}"
-            )
+            raise ValueError(f"{spec_name}.{field_name} keys must be non-empty strings; " f"got {processing_name!r}")
         _validate_int_at_least(
             spec_name,
             f"{field_name}[{processing_name!r}]",
@@ -134,8 +119,7 @@ class ModelFactorySpec:
 
         if not isinstance(self.image_size, tuple) or len(self.image_size) != 2:
             raise ValueError(
-                f"{spec_name}.image_size must be a 2-tuple of positive integers; "
-                f"got {self.image_size!r}"
+                f"{spec_name}.image_size must be a 2-tuple of positive integers; " f"got {self.image_size!r}"
             )
         for index, dimension in enumerate(self.image_size):
             _validate_int_at_least(spec_name, f"image_size[{index}]", dimension, 1)
@@ -147,8 +131,7 @@ class ModelFactorySpec:
 
         if not isinstance(self.mtp_head_offsets, tuple) or not self.mtp_head_offsets:
             raise ValueError(
-                f"{spec_name}.mtp_head_offsets must be a non-empty tuple; "
-                f"got {self.mtp_head_offsets!r}"
+                f"{spec_name}.mtp_head_offsets must be a non-empty tuple; " f"got {self.mtp_head_offsets!r}"
             )
         for offset in self.mtp_head_offsets:
             _validate_int_at_least(spec_name, "mtp_head_offsets value", offset, 1)
@@ -196,9 +179,7 @@ class MoeFactorySpec:
 
         spec_name = type(self).__name__
         if not isinstance(self.base, ModelFactorySpec):
-            raise ValueError(
-                f"{spec_name}.base must be a ModelFactorySpec; got {type(self.base)!r}"
-            )
+            raise ValueError(f"{spec_name}.base must be a ModelFactorySpec; got {type(self.base)!r}")
         _validate_int_at_least(spec_name, "num_experts", self.num_experts, 2)
         for field_name in (
             "num_input_layers",
@@ -209,23 +190,16 @@ class MoeFactorySpec:
         for field_name in ("ffn_dropout_p", "attention_dropout_p"):
             _validate_probability(spec_name, field_name, getattr(self, field_name))
         _validate_choice(spec_name, "activation", self.activation, {"relu", "gelu"})
-        _validate_choice(
-            spec_name, "router_dtype", self.router_dtype, {None, "fp32", "fp64"}
-        )
+        _validate_choice(spec_name, "router_dtype", self.router_dtype, {None, "fp32", "fp64"})
         if not isinstance(self.use_noisy_gating, bool):
-            raise ValueError(
-                f"{spec_name}.use_noisy_gating must be bool; got {self.use_noisy_gating!r}"
-            )
+            raise ValueError(f"{spec_name}.use_noisy_gating must be bool; got {self.use_noisy_gating!r}")
         if (
             isinstance(self.capacity_factor, bool)
             or not isinstance(self.capacity_factor, Real)
             or not math.isfinite(float(self.capacity_factor))
             or self.capacity_factor <= 0
         ):
-            raise ValueError(
-                f"{spec_name}.capacity_factor must be finite and > 0; "
-                f"got {self.capacity_factor!r}"
-            )
+            raise ValueError(f"{spec_name}.capacity_factor must be finite and > 0; " f"got {self.capacity_factor!r}")
         if self.input_jitter_eps is not None and (
             isinstance(self.input_jitter_eps, bool)
             or not isinstance(self.input_jitter_eps, Real)
@@ -233,8 +207,7 @@ class MoeFactorySpec:
             or self.input_jitter_eps < 0
         ):
             raise ValueError(
-                f"{spec_name}.input_jitter_eps must be None or finite and >= 0; "
-                f"got {self.input_jitter_eps!r}"
+                f"{spec_name}.input_jitter_eps must be None or finite and >= 0; " f"got {self.input_jitter_eps!r}"
             )
         _validate_layer_overrides(spec_name, "input_layers", self.input_layers)
         _validate_layer_overrides(spec_name, "output_layers", self.output_layers)
@@ -273,26 +246,19 @@ class PopulationFactorySpec:
 
         spec_name = type(self).__name__
         if not isinstance(self.base, ModelFactorySpec):
-            raise ValueError(
-                f"{spec_name}.base must be a ModelFactorySpec; got {type(self.base)!r}"
-            )
+            raise ValueError(f"{spec_name}.base must be a ModelFactorySpec; got {type(self.base)!r}")
         _validate_int_at_least(spec_name, "num_experts", self.num_experts, 2)
         _validate_int_at_least(spec_name, "top_k", self.top_k, 1)
         if self.top_k > self.num_experts:
             raise ValueError(
-                f"{spec_name}.top_k must be <= num_experts; "
-                f"got top_k={self.top_k}, num_experts={self.num_experts}"
+                f"{spec_name}.top_k must be <= num_experts; " f"got top_k={self.top_k}, num_experts={self.num_experts}"
             )
         for field_name in ("ffn_dropout_p", "attention_dropout_p"):
             _validate_probability(spec_name, field_name, getattr(self, field_name))
         _validate_choice(spec_name, "activation", self.activation, {"relu", "gelu"})
-        _validate_choice(
-            spec_name, "router_dtype", self.router_dtype, {None, "fp32", "fp64"}
-        )
+        _validate_choice(spec_name, "router_dtype", self.router_dtype, {None, "fp32", "fp64"})
         if not isinstance(self.use_noisy_gating, bool):
-            raise ValueError(
-                f"{spec_name}.use_noisy_gating must be bool; got {self.use_noisy_gating!r}"
-            )
+            raise ValueError(f"{spec_name}.use_noisy_gating must be bool; got {self.use_noisy_gating!r}")
 
     def effective_top_k(self) -> int:
         """Return the validated sequence-level top-k expert count."""

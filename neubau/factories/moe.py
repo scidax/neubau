@@ -133,9 +133,7 @@ def _get_or_build_shared_core_moe_ffn_nodes(spec: MoeFactorySpec, state: Factory
     shared_core_ffn = state.shared_nodes.get(cache_key)
     if shared_core_ffn is not None:
         return shared_core_ffn
-    shared_core_ffn = _build_moe_ffn_nodes(
-        spec, prefix="shared_core_ffn_", num_layers=spec.num_shared_encoder_layers
-    )
+    shared_core_ffn = _build_moe_ffn_nodes(spec, prefix="shared_core_ffn_", num_layers=spec.num_shared_encoder_layers)
     state.shared_nodes[cache_key] = shared_core_ffn
     return shared_core_ffn
 
@@ -152,12 +150,8 @@ def _get_or_build_processing_block(
 ) -> tuple[list[Node], list[Node]]:
     """Build or reuse one named MoE processing section."""
 
-    body_key = state.cache_key(
-        "moe_body", encoder_kind, section, processing_name
-    )
-    children_key = state.cache_key(
-        "moe_children", encoder_kind, section, processing_name
-    )
+    body_key = state.cache_key("moe_body", encoder_kind, section, processing_name)
+    children_key = state.cache_key("moe_children", encoder_kind, section, processing_name)
     body_nodes = state.shared_nodes.get(body_key)
     child_nodes = state.shared_nodes.get(children_key)
     if body_nodes is not None and child_nodes is not None:
@@ -175,9 +169,7 @@ def _get_or_build_processing_block(
         num_layers=num_layers,
         ffn_nodes=list(child_nodes),
     )
-    body_nodes = body_nodes + [
-        LayerNormNode(name=f"{prefix}ln", normalized_shape=spec.base.d_model)
-    ]
+    body_nodes = body_nodes + [LayerNormNode(name=f"{prefix}ln", normalized_shape=spec.base.d_model)]
     state.shared_nodes[body_key] = body_nodes
     state.shared_nodes[children_key] = child_nodes
     return body_nodes, child_nodes
@@ -281,9 +273,7 @@ def build_moe_image_classifier(spec: MoeFactorySpec, state: FactoryState | None 
     )
 
 
-def build_moe_image_reconstruction(
-    spec: MoeFactorySpec, state: FactoryState | None = None
-) -> Network:
+def build_moe_image_reconstruction(spec: MoeFactorySpec, state: FactoryState | None = None) -> Network:
     """Build the MoE image-reconstruction autoencoder."""
 
     factory_state = _state(state, spec)
@@ -347,9 +337,7 @@ def build_moe_rl_policy(spec: MoeFactorySpec, state: FactoryState | None = None)
     )
 
 
-def build_moe_image_text_contrastive(
-    spec: MoeFactorySpec, state: FactoryState | None = None
-) -> Network:
+def build_moe_image_text_contrastive(spec: MoeFactorySpec, state: FactoryState | None = None) -> Network:
     """Build the MoE dual-encoder image/text contrastive network."""
 
     factory_state = _state(state, spec)
@@ -414,9 +402,7 @@ def build_moe_multi_token_lm(spec: MoeFactorySpec, state: FactoryState | None = 
     )
 
 
-def build_moe_networks(
-    spec: MoeFactorySpec, state: FactoryState | None = None
-) -> dict[str, Network]:
+def build_moe_networks(spec: MoeFactorySpec, state: FactoryState | None = None) -> dict[str, Network]:
     """Build the full MoE network collection sharing one factory state.
 
     Networks share text inputs, the LM body, and the global core MoE FFN pool. The

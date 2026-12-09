@@ -38,7 +38,14 @@ def test_cnn_node_stack_image_classification_forward() -> None:
         "output": OutputNode(name="output"),
     }
     network = Network(name="cnn", nodes=nodes)
-    for source, target in [("image", "conv"), ("conv", "relu"), ("relu", "pool"), ("pool", "flat"), ("flat", "head"), ("head", "output")]:
+    for source, target in [
+        ("image", "conv"),
+        ("conv", "relu"),
+        ("relu", "pool"),
+        ("pool", "flat"),
+        ("flat", "head"),
+        ("head", "output"),
+    ]:
         network.link(source, target)
     assert network(image=torch.randn(2, 1, 8, 8))["output"].shape == (2, 4)
 

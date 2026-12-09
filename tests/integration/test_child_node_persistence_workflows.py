@@ -56,9 +56,7 @@ def _moe_with_first_expert(name: str, expert: FFNExpertNode) -> SparseTopKMoELay
         name=name,
         d_model=8,
         num_experts=2,
-        gating_node=SoftmaxGatingNode(
-            name=f"{name}_gate", d_model=8, num_experts=2
-        ),
+        gating_node=SoftmaxGatingNode(name=f"{name}_gate", d_model=8, num_experts=2),
         expert_nodes=[
             expert,
             FFNExpertNode(name=f"{name}_expert_1", d_model=8, d_ff=16),
@@ -67,9 +65,7 @@ def _moe_with_first_expert(name: str, expert: FFNExpertNode) -> SparseTopKMoELay
 
 
 def _population_network() -> Network:
-    pop = SparseTopKEncoderPopulationLayerNode(
-        name="pop", d_model=8, num_heads=2, d_ff=16, num_experts=2, top_k=2
-    )
+    pop = SparseTopKEncoderPopulationLayerNode(name="pop", d_model=8, num_heads=2, d_ff=16, num_experts=2, top_k=2)
     network = Network(
         name="pop_net",
         nodes={
@@ -191,9 +187,7 @@ def test_child_node_shared_across_networks_after_load(tmp_path) -> None:
     net_b.link("x", "moe_b")
     net_b.link("moe_b", "out")
 
-    checkpoint_id = save_checkpoint(
-        name="shared", networks={"a": net_a, "b": net_b}, parts_dir=tmp_path
-    )
+    checkpoint_id = save_checkpoint(name="shared", networks={"a": net_a, "b": net_b}, parts_dir=tmp_path)
     from neubau.persistence import load_checkpoint
 
     loaded = load_checkpoint(checkpoint_id, parts_dir=tmp_path)
@@ -232,9 +226,7 @@ def test_standalone_node_preserves_duplicate_positional_child_refs(tmp_path) -> 
         name="moe",
         d_model=8,
         num_experts=2,
-        gating_node=SoftmaxGatingNode(
-            name="moe_gate", d_model=8, num_experts=2
-        ),
+        gating_node=SoftmaxGatingNode(name="moe_gate", d_model=8, num_experts=2),
         expert_nodes=[shared_expert, shared_expert],
     )
 
@@ -283,9 +275,7 @@ def test_standalone_node_prunes_once_after_hierarchy_is_saved(tmp_path, monkeypa
     assert calls == [{"nodes"}]
 
 
-def test_standalone_network_prunes_once_after_composite_hierarchy_is_saved(
-    tmp_path, monkeypatch
-) -> None:
+def test_standalone_network_prunes_once_after_composite_hierarchy_is_saved(tmp_path, monkeypatch) -> None:
     network = _composite_network()
     composite = cast(CompositeNode, network.nodes["composite"])
     calls: list[set[str]] = []
@@ -298,9 +288,7 @@ def test_standalone_network_prunes_once_after_composite_hierarchy_is_saved(
         keep_n_previous_states: int,
     ) -> None:
         assert (network_part_dir(parts_dir, network.object_id) / "current.json").exists()
-        assert (
-            network_part_dir(parts_dir, composite.network.object_id) / "current.json"
-        ).exists()
+        assert (network_part_dir(parts_dir, composite.network.object_id) / "current.json").exists()
         assert (node_part_dir(parts_dir, composite.object_id) / "current.json").exists()
         calls.append(set(context.touched_stores))
         original_prune(
@@ -380,12 +368,8 @@ def test_pruning_keeps_current_state(tmp_path) -> None:
 
 def test_checkpoint_records_phase_and_written_at(tmp_path) -> None:
     network = _moe_network()
-    checkpoint_id = save_checkpoint(
-        name="ck", networks={"m": network}, parts_dir=tmp_path, phase="in_progress"
-    )
-    state_id = read_current_state_id(
-        checkpoint_part_dir(tmp_path, checkpoint_id), object_id=checkpoint_id
-    )
+    checkpoint_id = save_checkpoint(name="ck", networks={"m": network}, parts_dir=tmp_path, phase="in_progress")
+    state_id = read_current_state_id(checkpoint_part_dir(tmp_path, checkpoint_id), object_id=checkpoint_id)
     spec = json.loads((checkpoint_state_part_dir(tmp_path, checkpoint_id, state_id) / "checkpoint.json").read_text())
     assert spec["phase"] == "in_progress"
     assert isinstance(spec["written_at"], str) and spec["written_at"]

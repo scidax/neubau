@@ -84,9 +84,7 @@ def test_state_path_requires_canonical_hash(tmp_path: Path) -> None:
         state_dir(tmp_path / "object", "not-a-hash")
 
 
-def test_read_state_dict_uses_weights_only(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_read_state_dict_uses_weights_only(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     calls: list[bool] = []
 
     def fake_load(
@@ -115,9 +113,7 @@ def test_read_state_dict_uses_weights_only(
         ({"weight": "not-a-tensor"}, "must be a Tensor"),
     ],
 )
-def test_read_state_dict_rejects_non_tensor_dicts(
-    tmp_path: Path, payload: Any, message: str
-) -> None:
+def test_read_state_dict_rejects_non_tensor_dicts(tmp_path: Path, payload: Any, message: str) -> None:
     path = tmp_path / "weights.pt"
     torch.save(payload, path)
 

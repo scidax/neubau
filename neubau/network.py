@@ -50,9 +50,7 @@ class Network(torch.nn.Module):
         self._validate_unique_node_names()
         self._refresh_modules()
 
-    def _validate_unique_node_names(
-        self, nodes: dict[str, BaseNode] | None = None
-    ) -> None:
+    def _validate_unique_node_names(self, nodes: dict[str, BaseNode] | None = None) -> None:
         """Raise if two nodes share a `name`, which would alias inputs/outputs."""
 
         names_by_key: dict[str, list[str]] = defaultdict(list)
@@ -61,9 +59,7 @@ class Network(torch.nn.Module):
         duplicates = {name: keys for name, keys in names_by_key.items() if len(keys) > 1}
         if duplicates:
             detail = ", ".join(f"{name!r} -> {sorted(keys)}" for name, keys in sorted(duplicates.items()))
-            raise ValueError(
-                f"Network '{self.name}': duplicate node names alias inputs/outputs: {detail}"
-            )
+            raise ValueError(f"Network '{self.name}': duplicate node names alias inputs/outputs: {detail}")
 
     def add_node(self, key: str, node: BaseNode) -> None:
         """Add one node under `key` and refresh module registration."""
@@ -84,9 +80,7 @@ class Network(torch.nn.Module):
         for key, node in nodes.items():
             normalized_key = str(key)
             if normalized_key in self.nodes or normalized_key in normalized_nodes:
-                raise ValueError(
-                    f"Network '{self.name}' already has node {normalized_key!r}"
-                )
+                raise ValueError(f"Network '{self.name}' already has node {normalized_key!r}")
             normalized_nodes[normalized_key] = node
         prospective_nodes = {**self.nodes, **normalized_nodes}
         self._validate_unique_node_names(prospective_nodes)
@@ -152,9 +146,7 @@ class Network(torch.nn.Module):
         if not self.nodes:
             raise ValueError(f"Network '{self.name}' has no nodes")
         if self.execution_order is None:
-            raise ValueError(
-                f"Network '{self.name}' has no execution order. Link nodes before running."
-            )
+            raise ValueError(f"Network '{self.name}' has no execution order. Link nodes before running.")
         # Reuse the device property, which raises on multi-device networks.
         _ = self.device
 
@@ -169,8 +161,7 @@ class Network(torch.nn.Module):
 
         if self.execution_order is None:
             raise ValueError(
-                f"Network '{self.name}' has no execution order. Link nodes before "
-                "computing a structural signature."
+                f"Network '{self.name}' has no execution order. Link nodes before " "computing a structural signature."
             )
 
         node_signatures: dict[str, Any] = {}
@@ -179,10 +170,7 @@ class Network(torch.nn.Module):
             parameter_shapes: dict[str, list[int]] = {}
             model = getattr(node, "model", None)
             if model is not None:
-                parameter_shapes = {
-                    name: list(parameter.shape)
-                    for name, parameter in model.named_parameters()
-                }
+                parameter_shapes = {name: list(parameter.shape) for name, parameter in model.named_parameters()}
             node_signatures[str(node_key)] = {
                 "class": f"{type(node).__module__}.{type(node).__qualname__}",
                 "name": str(node.name),
@@ -274,9 +262,7 @@ class Network(torch.nn.Module):
         if int(output_index) < 0 or int(input_index) < 0:
             raise ValueError("output_index and input_index must be >= 0")
         source_output_schemas = self.nodes[source].output_schemas
-        if source_output_schemas is not None and int(output_index) >= len(
-            source_output_schemas
-        ):
+        if source_output_schemas is not None and int(output_index) >= len(source_output_schemas):
             raise ValueError(
                 f"Network '{self.name}': source {source!r} does not have output port "
                 f"{int(output_index)}; available ports: 0..{len(source_output_schemas) - 1}"
@@ -290,10 +276,7 @@ class Network(torch.nn.Module):
         )
         if connection in self.connections.get(str(source), []):
             raise ValueError(f"Network '{self.name}': duplicate connection {connection}")
-        updated_connections = {
-            source_key: list(connections)
-            for source_key, connections in self.connections.items()
-        }
+        updated_connections = {source_key: list(connections) for source_key, connections in self.connections.items()}
         updated_connections.setdefault(str(source), []).append(connection)
         self._replace_connections(updated_connections)
 
@@ -311,10 +294,7 @@ class Network(torch.nn.Module):
         current = self.connections.get(str(source), [])
         if connection not in current:
             raise ValueError(f"Network '{self.name}': connection does not exist: {connection}")
-        updated_connections = {
-            source_key: list(connections)
-            for source_key, connections in self.connections.items()
-        }
+        updated_connections = {source_key: list(connections) for source_key, connections in self.connections.items()}
         updated = [item for item in current if item != connection]
         if updated:
             updated_connections[str(source)] = updated
@@ -322,9 +302,7 @@ class Network(torch.nn.Module):
             updated_connections.pop(str(source))
         self._replace_connections(updated_connections)
 
-    def _replace_connections(
-        self, connections: dict[str, list[Connection]]
-    ) -> None:
+    def _replace_connections(self, connections: dict[str, list[Connection]]) -> None:
         """Apply candidate connections atomically and refresh graph state."""
 
         previous_connections = self.connections
@@ -372,26 +350,18 @@ class Network(torch.nn.Module):
         if missing:
             raise ValueError(f"Network '{self.name}': cannot lock missing nodes: {missing}")
         boundary_nodes = sorted(
-            node_key
-            for node_key in locked
-            if isinstance(self.nodes[node_key], (InputNode, OutputNode))
+            node_key for node_key in locked if isinstance(self.nodes[node_key], (InputNode, OutputNode))
         )
         if boundary_nodes:
-            raise ValueError(
-                f"Network '{self.name}': cannot lock input/output boundary nodes: "
-                f"{boundary_nodes}"
-            )
+            raise ValueError(f"Network '{self.name}': cannot lock input/output boundary nodes: " f"{boundary_nodes}")
         # The composite is inserted with `.name == name`; reject collisions with
         # surviving nodes' names so the rewired network stays reloadable.
         colliding = sorted(
-            node_key
-            for node_key, node in self.nodes.items()
-            if node_key not in locked and str(node.name) == name
+            node_key for node_key, node in self.nodes.items() if node_key not in locked and str(node.name) == name
         )
         if colliding:
             raise ValueError(
-                f"Network '{self.name}': composite name {name!r} duplicates existing "
-                f"node name(s): {colliding}"
+                f"Network '{self.name}': composite name {name!r} duplicates existing " f"node name(s): {colliding}"
             )
 
         self._update_graph_state(strict=True)
@@ -410,9 +380,7 @@ class Network(torch.nn.Module):
         # internal network so any parameter/expert shared with unlocked outer
         # nodes keeps its identity across the whole graph.
         internal_nodes: dict[str, BaseNode] = {
-            node_key: self.nodes[node_key]
-            for node_key in self.nodes
-            if node_key in locked
+            node_key: self.nodes[node_key] for node_key in self.nodes if node_key in locked
         }
         for moved_node in internal_nodes.values():
             reset_node_graph_state(moved_node)
@@ -428,9 +396,7 @@ class Network(torch.nn.Module):
                     f"Network '{self.name}': cannot infer schema for locked input from "
                     f"{connection.source!r}[{connection.output_index}]"
                 )
-            internal_nodes[in_name] = InputNode(
-                name=in_name, schema=list(parent_schemas[connection.output_index])
-            )
+            internal_nodes[in_name] = InputNode(name=in_name, schema=list(parent_schemas[connection.output_index]))
         for index, _connection in enumerate(boundary_out):
             out_name = f"__out_{index}"
             output_node_names.append(out_name)
@@ -438,9 +404,7 @@ class Network(torch.nn.Module):
 
         internal_network = Network(name=f"{self.name}::{name}", nodes=internal_nodes)
         for index, connection in enumerate(boundary_in):
-            internal_network.link(
-                input_node_names[index], connection.target, input_index=connection.input_index
-            )
+            internal_network.link(input_node_names[index], connection.target, input_index=connection.input_index)
         for connection in internal:
             internal_network.link(
                 connection.source,
@@ -449,9 +413,7 @@ class Network(torch.nn.Module):
                 input_index=connection.input_index,
             )
         for index, connection in enumerate(boundary_out):
-            internal_network.link(
-                connection.source, output_node_names[index], output_index=connection.output_index
-            )
+            internal_network.link(connection.source, output_node_names[index], output_index=connection.output_index)
         internal_network._update_graph_state(strict=True)
 
         composite = CompositeNode(
@@ -481,9 +443,7 @@ class Network(torch.nn.Module):
                 if connection.target in locked:
                     new_target = name
                     new_input = boundary_in.index(connection)
-                rewired.setdefault(new_source, []).append(
-                    Connection(new_source, new_target, new_output, new_input)
-                )
+                rewired.setdefault(new_source, []).append(Connection(new_source, new_target, new_output, new_input))
         self.connections = rewired
         self._structure_dirty = True
         self._update_graph_state(strict=False)
@@ -506,9 +466,7 @@ class Network(torch.nn.Module):
         for source, connections in self.connections.items():
             for connection in connections:
                 if connection.source != source:
-                    raise ValueError(
-                        f"Network '{self.name}': invalid connection store for source {source!r}"
-                    )
+                    raise ValueError(f"Network '{self.name}': invalid connection store for source {source!r}")
                 reverse[connection.target].append(connection)
         return reverse
 
@@ -556,9 +514,7 @@ class Network(torch.nn.Module):
         for target, incoming in self.reverse_connections.items():
             indices = [connection.input_index for connection in incoming]
             if len(indices) != len(set(indices)):
-                raise ValueError(
-                    f"Network '{self.name}': duplicate input_index values for {target!r}: {indices}"
-                )
+                raise ValueError(f"Network '{self.name}': duplicate input_index values for {target!r}: {indices}")
             expected = set(range(len(indices)))
             if set(indices) != expected:
                 raise ValueError(
@@ -583,9 +539,7 @@ class Network(torch.nn.Module):
                 if isinstance(node, InputNode):
                     if node.output_schemas is None:
                         node.configure_from_schema(node.schema)
-                    schemas = node.output_schemas or (
-                        [node.output_schema] if node.output_schema else []
-                    )
+                    schemas = node.output_schemas or ([node.output_schema] if node.output_schema else [])
                     if not schemas:
                         raise ValueError(f"Input node {node_key!r} has no output schema")
                     output_schemas_by_node[node_key] = [list(schema) for schema in schemas]
@@ -600,16 +554,10 @@ class Network(torch.nn.Module):
                             f"Network '{self.name}': source {connection.source!r} does not have "
                             f"output port {connection.output_index}"
                         )
-                    input_schemas[connection.input_index] = parent_schemas[
-                        connection.output_index
-                    ]
-                concrete_input_schemas = [
-                    list(schema) for schema in input_schemas if schema is not None
-                ]
+                    input_schemas[connection.input_index] = parent_schemas[connection.output_index]
+                concrete_input_schemas = [list(schema) for schema in input_schemas if schema is not None]
                 output_schemas = node.configure_from_schemas(concrete_input_schemas)
-                output_schemas_by_node[node_key] = [
-                    list(schema) for schema in output_schemas
-                ]
+                output_schemas_by_node[node_key] = [list(schema) for schema in output_schemas]
                 configured = (
                     concrete_input_schemas,
                     [list(schema) for schema in output_schemas],
@@ -658,9 +606,7 @@ class Network(torch.nn.Module):
         required_inputs = self._required_input_names()
         missing = sorted(name for name in required_inputs if name not in kwargs)
         if missing:
-            raise ValueError(
-                f"Network '{self.name}': missing required inputs {missing}; provided={sorted(kwargs)}"
-            )
+            raise ValueError(f"Network '{self.name}': missing required inputs {missing}; provided={sorted(kwargs)}")
 
         network_device = self.device
         if network_device is not None:
@@ -700,8 +646,7 @@ class Network(torch.nn.Module):
                 parent_outputs = data_buffer[connection.source]
                 if connection.output_index >= len(parent_outputs):
                     raise ValueError(
-                        f"Network '{self.name}': {connection.source}[{connection.output_index}] "
-                        f"is out of range"
+                        f"Network '{self.name}': {connection.source}[{connection.output_index}] " f"is out of range"
                     )
                 args[connection.input_index] = parent_outputs[connection.output_index]
             if any(arg is None for arg in args):

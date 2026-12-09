@@ -31,9 +31,7 @@ class InputNode(Node):
         elif data_sample is not None and data_sample.numel() > 0:
             self.schema = infer_schema(data_sample)
         else:
-            raise ValueError(
-                f"InputNode {name!r}: provide either a schema or a data sample"
-            )
+            raise ValueError(f"InputNode {name!r}: provide either a schema or a data sample")
 
     def to_persisted_config(self) -> dict[str, Any]:
         """Return persisted input configuration."""
@@ -75,8 +73,7 @@ class InputNode(Node):
         for actual_dim, expected_dim in zip(actual, self.schema, strict=True):
             if int(expected_dim) != WILDCARD_DIM and int(actual_dim) != int(expected_dim):
                 raise ValueError(
-                    f"InputNode {self.name!r}: input shape {actual} does not match "
-                    f"schema {self.schema}"
+                    f"InputNode {self.name!r}: input shape {actual} does not match " f"schema {self.schema}"
                 )
         return (data,)
 
@@ -110,9 +107,7 @@ class OutputNode(Node):
 
         schema = ensure_int_list(input_schema)
         if self.schema is not None and self.schema != schema:
-            raise ValueError(
-                f"OutputNode {self.name!r} expected schema {self.schema}, got {schema}"
-            )
+            raise ValueError(f"OutputNode {self.name!r} expected schema {self.schema}, got {schema}")
         self.input_schema = schema
         self.input_schemas = [list(schema)]
         self.output_schema = list(schema)
@@ -132,8 +127,7 @@ class OutputNode(Node):
                 actual = list(data.shape)
             if actual != self.schema:
                 raise ValueError(
-                    f"OutputNode {self.name!r}: output shape {actual} does not match "
-                    f"schema {self.schema}"
+                    f"OutputNode {self.name!r}: output shape {actual} does not match " f"schema {self.schema}"
                 )
         return (data,)
 

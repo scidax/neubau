@@ -26,9 +26,7 @@ from neubau.factories import ModelFactorySpec, MoeFactorySpec, PopulationFactory
         (lambda: PopulationFactorySpec(activation="silu"), "activation"),
     ],
 )
-def test_factory_specs_reject_invalid_values(
-    build_spec: Callable[[], object], message: str
-) -> None:
+def test_factory_specs_reject_invalid_values(build_spec: Callable[[], object], message: str) -> None:
     with pytest.raises(ValueError, match=message):
         build_spec()
 

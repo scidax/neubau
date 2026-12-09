@@ -51,9 +51,7 @@ def build_shared_encoder_nodes(
         for ffn_node in ffn_nodes:
             ffn_d_model = getattr(ffn_node, "d_model", None)
             if ffn_d_model is not None and int(ffn_d_model) != int(d_model):
-                raise ValueError(
-                    f"ffn node {ffn_node.name!r} d_model {ffn_d_model} does not match {int(d_model)}"
-                )
+                raise ValueError(f"ffn node {ffn_node.name!r} d_model {ffn_d_model} does not match {int(d_model)}")
             nodes[ffn_node.name] = ffn_node
 
     for layer_index in range(int(num_encoder_layers)):
@@ -108,9 +106,7 @@ def build_causal_encoder_nodes(
         for ffn_node in ffn_nodes:
             ffn_d_model = getattr(ffn_node, "d_model", None)
             if ffn_d_model is not None and int(ffn_d_model) != int(d_model):
-                raise ValueError(
-                    f"ffn node {ffn_node.name!r} d_model {ffn_d_model} does not match {int(d_model)}"
-                )
+                raise ValueError(f"ffn node {ffn_node.name!r} d_model {ffn_d_model} does not match {int(d_model)}")
             nodes[ffn_node.name] = ffn_node
 
     for layer_index in range(int(num_encoder_layers)):
@@ -276,9 +272,7 @@ def build_sparse_topk_encoder_population_nodes(
         )
         for layer_index in range(int(num_layers))
     ]
-    child_nodes: list[Node] = [
-        child_node for body_node in body_nodes for child_node in body_node.child_nodes()
-    ]
+    child_nodes: list[Node] = [child_node for body_node in body_nodes for child_node in body_node.child_nodes()]
     return body_nodes, child_nodes
 
 
@@ -335,9 +329,7 @@ def build_sparse_topk_causal_encoder_population_nodes(
         )
         for layer_index in range(int(num_layers))
     ]
-    child_nodes: list[Node] = [
-        child_node for body_node in body_nodes for child_node in body_node.child_nodes()
-    ]
+    child_nodes: list[Node] = [child_node for body_node in body_nodes for child_node in body_node.child_nodes()]
     return body_nodes, child_nodes
 
 

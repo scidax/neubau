@@ -85,9 +85,7 @@ class UnsqueezeSeqDimNode(Node):
 
         schema = ensure_int_list(input_schema)
         if len(schema) != 1 or schema[0] != self.d_model:
-            raise ValueError(
-                f"UnsqueezeSeqDimNode {self.name!r} expected [{self.d_model}], got {schema}"
-            )
+            raise ValueError(f"UnsqueezeSeqDimNode {self.name!r} expected [{self.d_model}], got {schema}")
         output_schema = [1, self.d_model]
         self.input_schema = schema
         self.input_schemas = [list(schema)]
@@ -130,9 +128,7 @@ class SqueezeSeqDimNode(Node):
 
         schema = ensure_int_list(input_schema)
         if len(schema) != 2 or schema[0] != 1 or schema[1] != self.d_model:
-            raise ValueError(
-                f"SqueezeSeqDimNode {self.name!r} expected [1, {self.d_model}], got {schema}"
-            )
+            raise ValueError(f"SqueezeSeqDimNode {self.name!r} expected [1, {self.d_model}], got {schema}")
         output_schema = [self.d_model]
         self.input_schema = schema
         self.input_schemas = [list(schema)]

@@ -22,9 +22,7 @@ from neubau.node_types import (
 from neubau.node_types.embeddings import EmbeddingNode
 
 
-def get_or_build_text_inputs(
-    spec: ModelFactorySpec, state: FactoryState
-) -> dict[str, Node]:
+def get_or_build_text_inputs(spec: ModelFactorySpec, state: FactoryState) -> dict[str, Node]:
     """Return spec-scoped shared text inputs, building them on first use."""
 
     cache_key = state.cache_key("text_inputs")
@@ -50,9 +48,7 @@ def build_vision_inputs(spec: ModelFactorySpec) -> dict[str, Node]:
     )
 
 
-def build_lm_head(
-    spec: ModelFactorySpec, text_inputs: dict[str, Node]
-) -> dict[str, Node]:
+def build_lm_head(spec: ModelFactorySpec, text_inputs: dict[str, Node]) -> dict[str, Node]:
     """Build tied token projection and logits output nodes."""
 
     return {
@@ -65,9 +61,7 @@ def build_lm_head(
     }
 
 
-def build_mtp_heads(
-    spec: ModelFactorySpec, text_inputs: dict[str, Node]
-) -> dict[str, Node]:
+def build_mtp_heads(spec: ModelFactorySpec, text_inputs: dict[str, Node]) -> dict[str, Node]:
     """Build configured multi-token prediction heads and outputs."""
 
     output_head_nodes: dict[str, Node] = {}
@@ -147,9 +141,7 @@ def build_contrastive_text_inputs(spec: ModelFactorySpec) -> dict[str, Node]:
     )
     text_nodes.pop("pad_mask")
     text_nodes.pop("causal_mask")
-    text_nodes["text_pad_mask"] = InputNode(
-        name="text_pad_mask", schema=[text_seq_len]
-    )
+    text_nodes["text_pad_mask"] = InputNode(name="text_pad_mask", schema=[text_seq_len])
     text_nodes["text_causal_mask"] = InputNode(
         name="text_causal_mask",
         schema=[text_seq_len, text_seq_len],
@@ -163,12 +155,8 @@ def build_contrastive_vision_inputs(spec: ModelFactorySpec) -> dict[str, Node]:
     vision_nodes = build_vision_inputs(spec)
     vision_nodes.pop("pad_mask")
     image_height, image_width = spec.image_size
-    patch_count = (image_height // spec.patch_size) * (
-        image_width // spec.patch_size
-    )
-    vision_nodes["image_pad_mask"] = InputNode(
-        name="image_pad_mask", schema=[patch_count]
-    )
+    patch_count = (image_height // spec.patch_size) * (image_width // spec.patch_size)
+    vision_nodes["image_pad_mask"] = InputNode(name="image_pad_mask", schema=[patch_count])
     return vision_nodes
 
 

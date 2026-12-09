@@ -95,18 +95,14 @@ def test_multi_head_attention_variants_forward() -> None:
 
 def test_transformer_layers_enforce_runtime_port_counts() -> None:
     encoder = EncoderLayer(name="enc", d_model=8, num_heads=2, d_ff=16)
-    causal_encoder = CausalEncoderLayer(
-        name="causal", d_model=8, num_heads=2, d_ff=16
-    )
+    causal_encoder = CausalEncoderLayer(name="causal", d_model=8, num_heads=2, d_ff=16)
     decoder = DecoderLayer(name="dec", d_model=8, num_heads=2, d_ff=16)
 
     assert encoder.configure_from_schemas([[4, 8], [4]]) == [[4, 8]]
     with pytest.raises(ValueError, match="expected 1 or 2 input schemas"):
         encoder.configure_from_schemas([[4, 8], [4], [4, 4]])
 
-    assert causal_encoder.configure_from_schemas(
-        [[4, 8], [4], [4, 4]]
-    ) == [[4, 8]]
+    assert causal_encoder.configure_from_schemas([[4, 8], [4], [4, 4]]) == [[4, 8]]
     assert causal_encoder.input_schemas == [[4, 8], [4], [4, 4]]
     for incomplete in ([[4, 8]], [[4, 8], [4]]):
         with pytest.raises(ValueError, match="expected 3 input schemas"):
@@ -132,9 +128,7 @@ def test_transformer_layers_enforce_runtime_port_counts() -> None:
 
 
 def test_decoder_attention_dropout_passed_to_mha() -> None:
-    decoder = DecoderLayer(
-        name="dec", d_model=8, num_heads=2, d_ff=16, attention_dropout_p=0.3
-    )
+    decoder = DecoderLayer(name="dec", d_model=8, num_heads=2, d_ff=16, attention_dropout_p=0.3)
     assert decoder.self_attn.dropout == pytest.approx(0.3)
     assert decoder.cross_attn.dropout == pytest.approx(0.3)
 
@@ -144,12 +138,20 @@ def test_mtp_head_keeps_hidden_positions_fixed_across_offsets() -> None:
 
     embedding = EmbeddingNode(name="emb", vocab_size=6, d_model=8, padding_idx=0)
     head_off1 = MultiTokenPredictionHeadNode(
-        name="h1", embedding_node=embedding, d_model=8,
-        adapter_hidden_dim=8, adapter_type="linear", offset=1,
+        name="h1",
+        embedding_node=embedding,
+        d_model=8,
+        adapter_hidden_dim=8,
+        adapter_type="linear",
+        offset=1,
     )
     head_off2 = MultiTokenPredictionHeadNode(
-        name="h2", embedding_node=embedding, d_model=8,
-        adapter_hidden_dim=8, adapter_type="linear", offset=2,
+        name="h2",
+        embedding_node=embedding,
+        d_model=8,
+        adapter_hidden_dim=8,
+        adapter_type="linear",
+        offset=2,
     )
     # Share adapter weights so offset metadata is the only difference.
     assert head_off1.model is not None
@@ -411,9 +413,7 @@ def test_lock_preserves_tie_between_locked_embedding_and_head() -> None:
     from neubau.node_types import EmbeddingNode, TiedTokenProjectionNode
 
     embedding = EmbeddingNode(name="embedding", vocab_size=16, d_model=4)
-    head = TiedTokenProjectionNode(
-        name="head", embedding_node=embedding, d_model=4
-    )
+    head = TiedTokenProjectionNode(name="head", embedding_node=embedding, d_model=4)
     network = Network(
         name="tied_lock",
         nodes={

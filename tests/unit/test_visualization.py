@@ -44,18 +44,10 @@ def test_summarize_network_counts_nested_moe_parameters() -> None:
     network = build_moe_image_classifier(MoeFactorySpec())
     summary = summarize_network(network)
     expected_total = sum(int(parameter.numel()) for parameter in network.parameters())
-    encoder = next(
-        node for node in network.nodes.values() if getattr(node, "ffn_node", None) is not None
-    )
-    encoder_summary = next(
-        node_summary
-        for node_summary in summary["nodes"]
-        if node_summary["name"] == encoder.name
-    )
+    encoder = next(node for node in network.nodes.values() if getattr(node, "ffn_node", None) is not None)
+    encoder_summary = next(node_summary for node_summary in summary["nodes"] if node_summary["name"] == encoder.name)
     assert encoder.model is not None
-    encoder_model_parameters = sum(
-        int(parameter.numel()) for parameter in encoder.model.parameters()
-    )
+    encoder_model_parameters = sum(int(parameter.numel()) for parameter in encoder.model.parameters())
 
     assert summary["total_parameters"] == expected_total
     assert encoder_summary["parameters"] > encoder_model_parameters

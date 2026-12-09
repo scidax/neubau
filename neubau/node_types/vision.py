@@ -32,9 +32,7 @@ class PatchEmbeddingNode(Node):
         self.image_size = (int(image_size[0]), int(image_size[1]))
         image_height, image_width = self.image_size
         if image_height % self.patch_size != 0 or image_width % self.patch_size != 0:
-            raise ValueError(
-                f"image_size {self.image_size} must be divisible by patch_size {self.patch_size}"
-            )
+            raise ValueError(f"image_size {self.image_size} must be divisible by patch_size {self.patch_size}")
         self.num_patches = (image_height // self.patch_size) * (image_width // self.patch_size)
         self.model = torch.nn.Conv2d(
             self.in_channels,
@@ -139,10 +137,7 @@ class LayerNormNode(Node):
 
         schema = ensure_int_list(input_schema)
         if not schema or schema[-1] != self.normalized_shape:
-            raise ValueError(
-                f"LayerNormNode {self.name!r} expected last dim {self.normalized_shape}, "
-                f"got {schema}"
-            )
+            raise ValueError(f"LayerNormNode {self.name!r} expected last dim {self.normalized_shape}, " f"got {schema}")
         return super().configure_from_schema(schema)
 
     def __call__(self, x: Tensor) -> tuple[Tensor, ...]:
@@ -175,9 +170,7 @@ class ReshapePatchesToImageNode(Node):
         self.image_size = (int(image_size[0]), int(image_size[1]))
         image_height, image_width = self.image_size
         if image_height % self.patch_size != 0 or image_width % self.patch_size != 0:
-            raise ValueError(
-                f"image_size {self.image_size} must be divisible by patch_size {self.patch_size}"
-            )
+            raise ValueError(f"image_size {self.image_size} must be divisible by patch_size {self.patch_size}")
         self.patches_high = image_height // self.patch_size
         self.patches_wide = image_width // self.patch_size
         self.num_patches = self.patches_high * self.patches_wide

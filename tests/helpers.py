@@ -56,9 +56,9 @@ def assert_networks_behave_identically(
     right.eval()
     left_out = left(**inputs)[output_key]
     right_out = right(**inputs)[output_key]
-    assert torch.allclose(left_out, right_out, atol=1e-6), (
-        f"networks diverge: max abs diff {(left_out - right_out).abs().max().item()}"
-    )
+    assert torch.allclose(
+        left_out, right_out, atol=1e-6
+    ), f"networks diverge: max abs diff {(left_out - right_out).abs().max().item()}"
 
 
 def train_until_loss_drops(

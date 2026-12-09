@@ -74,9 +74,7 @@ class _TiedLinearNode(Node):
         return {"width": self.width}
 
     @classmethod
-    def from_persisted_config(
-        cls, *, name: str, payload: dict[str, Any]
-    ) -> _TiedLinearNode:
+    def from_persisted_config(cls, *, name: str, payload: dict[str, Any]) -> _TiedLinearNode:
         """Reconstruct tied test layers."""
 
         return cls(name=name, width=int(payload["width"]))
@@ -148,9 +146,7 @@ def test_assigned_load_preserves_parameter_alias_identity(tmp_path: Path) -> Non
 
 def test_checkpoint_load_propagates_dtype_and_map_location(tmp_path: Path) -> None:
     network = _network().to(dtype=torch.float64)
-    checkpoint_id = save_checkpoint(
-        name="dtype", networks={"model": network}, parts_dir=tmp_path
-    )
+    checkpoint_id = save_checkpoint(name="dtype", networks={"model": network}, parts_dir=tmp_path)
 
     loaded = load_checkpoint(
         checkpoint_id,
@@ -181,9 +177,7 @@ def test_dropout_persistence_preserves_inplace(tmp_path: Path, node_cls: type) -
     assert legacy.inplace is False
 
 
-def test_node_write_failure_preserves_pointer(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_node_write_failure_preserves_pointer(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     node = FullyConnectedNode(name="node", in_features=3, out_features=4)
     old_state_id = save_node(node, parts_dir=tmp_path)
     with torch.no_grad():
@@ -195,9 +189,7 @@ def test_node_write_failure_preserves_pointer(
         _ = path, payload
         raise OSError("injected manifest write failure")
 
-    monkeypatch.setattr(
-        DEFAULT_BACKEND, "write_atomic_manifest", fail_write_manifest
-    )
+    monkeypatch.setattr(DEFAULT_BACKEND, "write_atomic_manifest", fail_write_manifest)
 
     with pytest.raises(OSError, match="injected manifest write failure"):
         save_node(node, parts_dir=tmp_path)
@@ -230,13 +222,8 @@ def test_node_save_repairs_valid_but_wrong_weight_state(tmp_path: Path) -> None:
     state_id = save_node(node, parts_dir=tmp_path)
     state_path = node_state_part_dir(tmp_path, node.object_id, state_id)
     assert node.model is not None
-    wrong_state = {
-        key: torch.zeros_like(value)
-        for key, value in node.model.state_dict().items()
-    }
-    DEFAULT_BACKEND.write_state_dict(
-        path=state_path / "weights.pt", state_dict=wrong_state
-    )
+    wrong_state = {key: torch.zeros_like(value) for key, value in node.model.state_dict().items()}
+    DEFAULT_BACKEND.write_state_dict(path=state_path / "weights.pt", state_dict=wrong_state)
 
     assert save_node(node, parts_dir=tmp_path) == state_id
 
@@ -483,18 +470,14 @@ def test_old_checkpoint_states_pinned_against_pruning(tmp_path) -> None:
     network = _network()
     node = network.nodes["hidden"]
     # First checkpoint pins the current node/network states.
-    checkpoint_a = save_checkpoint(
-        name="a", networks={"main": network}, parts_dir=tmp_path, keep_n_previous_states=0
-    )
+    checkpoint_a = save_checkpoint(name="a", networks={"main": network}, parts_dir=tmp_path, keep_n_previous_states=0)
 
     # Train further and save several new checkpoints, exceeding retention windows.
     for _ in range(4):
         with torch.no_grad():
             assert node.model is not None
             next(node.model.parameters()).add_(0.5)
-        save_checkpoint(
-            name="b", networks={"main": network}, parts_dir=tmp_path, keep_n_previous_states=0
-        )
+        save_checkpoint(name="b", networks={"main": network}, parts_dir=tmp_path, keep_n_previous_states=0)
 
     # Checkpoint A's referenced states must still be loadable.
     loaded = load_checkpoint(checkpoint_a, parts_dir=tmp_path)
@@ -503,9 +486,7 @@ def test_old_checkpoint_states_pinned_against_pruning(tmp_path) -> None:
 
 def test_current_network_pins_referenced_non_current_node_state(tmp_path) -> None:
     network = _network()
-    network_state_id = save_network(
-        network, parts_dir=tmp_path, keep_n_previous_states=0
-    )
+    network_state_id = save_network(network, parts_dir=tmp_path, keep_n_previous_states=0)
     hidden = network.nodes["hidden"]
     referenced_node_state_id = hidden.last_saved_state_id
     assert referenced_node_state_id is not None
@@ -516,11 +497,7 @@ def test_current_network_pins_referenced_non_current_node_state(tmp_path) -> Non
             next(hidden.model.parameters()).add_(0.25)
         save_node(hidden, parts_dir=tmp_path, keep_n_previous_states=0)
 
-    assert (
-        node_part_dir(tmp_path, hidden.object_id)
-        / "states"
-        / referenced_node_state_id
-    ).exists()
+    assert (node_part_dir(tmp_path, hidden.object_id) / "states" / referenced_node_state_id).exists()
     loaded = load_network(
         network.object_id,
         parts_dir=tmp_path,
@@ -596,9 +573,7 @@ def test_nested_composite_internal_network_state_remains_reachable(tmp_path) -> 
         nodes={
             "inner_input": InputNode(name="inner_input", schema=[3, 4]),
             "inner_pad_mask": InputNode(name="inner_pad_mask", schema=[3]),
-            "inner_fc": FullyConnectedNode(
-                name="inner_fc", in_features=4, out_features=4
-            ),
+            "inner_fc": FullyConnectedNode(name="inner_fc", in_features=4, out_features=4),
             "inner_output": OutputNode(name="inner_output"),
         },
     )
@@ -643,9 +618,7 @@ def test_nested_composite_internal_network_state_remains_reachable(tmp_path) -> 
         next(inner_fc.model.parameters()).add_(1.0)
     save_network(inner, parts_dir=tmp_path, keep_n_previous_states=0)
 
-    assert network_state_part_dir(
-        tmp_path, inner.object_id, referenced_internal_state_id
-    ).exists()
+    assert network_state_part_dir(tmp_path, inner.object_id, referenced_internal_state_id).exists()
     loaded = load_checkpoint(checkpoint_id, parts_dir=tmp_path)
     output = loaded.networks["outer"](x=torch.randn(2, 3, 4))["out"]
     assert output.shape == (2, 3, 4)
@@ -662,9 +635,7 @@ def test_checkpoint_phase_changes_content_state_id(tmp_path) -> None:
         phase="in_progress",
         keep_n_previous_states=1,
     )
-    first_state_id = read_current_state_id(
-        checkpoint_part_dir(tmp_path, checkpoint_id), object_id=checkpoint_id
-    )
+    first_state_id = read_current_state_id(checkpoint_part_dir(tmp_path, checkpoint_id), object_id=checkpoint_id)
 
     save_checkpoint(
         name="phase",
@@ -674,20 +645,8 @@ def test_checkpoint_phase_changes_content_state_id(tmp_path) -> None:
         phase="final",
         keep_n_previous_states=1,
     )
-    second_state_id = read_current_state_id(
-        checkpoint_part_dir(tmp_path, checkpoint_id), object_id=checkpoint_id
-    )
+    second_state_id = read_current_state_id(checkpoint_part_dir(tmp_path, checkpoint_id), object_id=checkpoint_id)
 
     assert first_state_id != second_state_id
-    assert (
-        load_checkpoint(
-            checkpoint_id, parts_dir=tmp_path, state_id=first_state_id
-        ).phase
-        == "in_progress"
-    )
-    assert (
-        load_checkpoint(
-            checkpoint_id, parts_dir=tmp_path, state_id=second_state_id
-        ).phase
-        == "final"
-    )
+    assert load_checkpoint(checkpoint_id, parts_dir=tmp_path, state_id=first_state_id).phase == "in_progress"
+    assert load_checkpoint(checkpoint_id, parts_dir=tmp_path, state_id=second_state_id).phase == "final"

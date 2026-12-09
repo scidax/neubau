@@ -84,9 +84,7 @@ class Conv2dNode(Node):
             raise ValueError(f"Conv2dNode {self.name!r} expected CHW schema, got {schema}")
         channels, height, width = schema
         if channels != self.in_channels:
-            raise ValueError(
-                f"Conv2dNode {self.name!r} expected {self.in_channels} channels, got {channels}"
-            )
+            raise ValueError(f"Conv2dNode {self.name!r} expected {self.in_channels} channels, got {channels}")
         pad_h, pad_w = self.padding
         stride_h, stride_w = self.stride
         dil_h, dil_w = self.dilation

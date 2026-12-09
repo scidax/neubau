@@ -29,9 +29,7 @@ class FlattenNode(Node):
             channels, height, width = schema
             output_schema = [int(channels * height * width)]
         else:
-            raise ValueError(
-                f"FlattenNode {self.name!r} expected vector or CHW schema, got {schema}"
-            )
+            raise ValueError(f"FlattenNode {self.name!r} expected vector or CHW schema, got {schema}")
         self.input_schema = schema
         self.input_schemas = [list(schema)]
         self.output_schema = output_schema
@@ -95,9 +93,7 @@ class FullyConnectedNode(Node):
         }
 
     @classmethod
-    def from_persisted_config(
-        cls, *, name: str, payload: dict[str, Any]
-    ) -> FullyConnectedNode:
+    def from_persisted_config(cls, *, name: str, payload: dict[str, Any]) -> FullyConnectedNode:
         """Create a linear node from persisted configuration."""
 
         for key in ("in_features", "out_features", "bias"):
@@ -116,23 +112,17 @@ class FullyConnectedNode(Node):
         schema = ensure_int_list(input_schema)
         if len(schema) == 1:
             if schema[0] != self.in_features:
-                raise ValueError(
-                    f"FullyConnectedNode {self.name!r} expected [{self.in_features}], "
-                    f"got {schema}"
-                )
+                raise ValueError(f"FullyConnectedNode {self.name!r} expected [{self.in_features}], " f"got {schema}")
             output_schema = [self.out_features]
         elif len(schema) == 2:
             seq_len, in_features = schema
             if in_features != self.in_features:
                 raise ValueError(
-                    f"FullyConnectedNode {self.name!r} expected last dim "
-                    f"{self.in_features}, got {in_features}"
+                    f"FullyConnectedNode {self.name!r} expected last dim " f"{self.in_features}, got {in_features}"
                 )
             output_schema = [seq_len, self.out_features]
         else:
-            raise ValueError(
-                f"FullyConnectedNode {self.name!r} expected [F] or [T, F], got {schema}"
-            )
+            raise ValueError(f"FullyConnectedNode {self.name!r} expected [F] or [T, F], got {schema}")
         self.input_schema = schema
         self.input_schemas = [list(schema)]
         self.output_schema = list(output_schema)

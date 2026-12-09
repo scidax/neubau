@@ -44,28 +44,20 @@ def state_dict_digest(state: dict[str, torch.Tensor]) -> str | None:
     return hasher.hexdigest()
 
 
-def validate_state_dict_digest(
-    state: dict[str, torch.Tensor], *, expected_digest: str, context: str
-) -> None:
+def validate_state_dict_digest(state: dict[str, torch.Tensor], *, expected_digest: str, context: str) -> None:
     """Require tensor state to match its persisted digest."""
 
     validate_state_id(expected_digest)
     actual_digest = state_dict_digest(state)
     if actual_digest != expected_digest:
-        raise ValueError(
-            f"{context} weight digest mismatch: expected {expected_digest!r}, "
-            f"got {actual_digest!r}"
-        )
+        raise ValueError(f"{context} weight digest mismatch: expected {expected_digest!r}, " f"got {actual_digest!r}")
 
 
 def _require_dict(value: Any, *, field: str, context: str) -> dict[str, Any]:
     """Require one manifest field to be a JSON object."""
 
     if not isinstance(value, dict):
-        raise ValueError(
-            f"{context} field {field!r} must be an object, "
-            f"got {type(value).__name__}"
-        )
+        raise ValueError(f"{context} field {field!r} must be an object, " f"got {type(value).__name__}")
     return value
 
 
@@ -73,10 +65,7 @@ def _require_list(value: Any, *, field: str, context: str) -> list[Any]:
     """Require one manifest field to be a JSON array."""
 
     if not isinstance(value, list):
-        raise ValueError(
-            f"{context} field {field!r} must be an array, "
-            f"got {type(value).__name__}"
-        )
+        raise ValueError(f"{context} field {field!r} must be an array, " f"got {type(value).__name__}")
     return value
 
 
@@ -84,10 +73,7 @@ def _require_str(value: Any, *, field: str, context: str) -> str:
     """Require one manifest field to be a string."""
 
     if not isinstance(value, str):
-        raise ValueError(
-            f"{context} field {field!r} must be a string, "
-            f"got {type(value).__name__}"
-        )
+        raise ValueError(f"{context} field {field!r} must be a string, " f"got {type(value).__name__}")
     return value
 
 
@@ -104,40 +90,24 @@ def _validate_manifest_identity(
     validate_object_id(expected_object_id)
     validate_state_id(expected_state_id)
     if manifest.get("format") != expected_format:
-        raise ValueError(
-            f"{context} format mismatch: expected {expected_format!r}, "
-            f"got {manifest.get('format')!r}"
-        )
-    object_id = _require_str(
-        manifest.get("object_id"), field="object_id", context=context
-    )
-    state_id = _require_str(
-        manifest.get("state_id"), field="state_id", context=context
-    )
+        raise ValueError(f"{context} format mismatch: expected {expected_format!r}, " f"got {manifest.get('format')!r}")
+    object_id = _require_str(manifest.get("object_id"), field="object_id", context=context)
+    state_id = _require_str(manifest.get("state_id"), field="state_id", context=context)
     validate_object_id(object_id)
     validate_state_id(state_id)
     if object_id != expected_object_id:
-        raise ValueError(
-            f"{context} object_id mismatch: expected {expected_object_id!r}, "
-            f"got {object_id!r}"
-        )
+        raise ValueError(f"{context} object_id mismatch: expected {expected_object_id!r}, " f"got {object_id!r}")
     if state_id != expected_state_id:
-        raise ValueError(
-            f"{context} state_id mismatch: expected {expected_state_id!r}, "
-            f"got {state_id!r}"
-        )
+        raise ValueError(f"{context} state_id mismatch: expected {expected_state_id!r}, " f"got {state_id!r}")
 
 
-def _validate_content_identity(
-    payload: dict[str, Any], *, expected_state_id: str, context: str
-) -> None:
+def _validate_content_identity(payload: dict[str, Any], *, expected_state_id: str, context: str) -> None:
     """Require canonical manifest content to match its state identity."""
 
     actual_state_id = content_state_id(payload)
     if actual_state_id != expected_state_id:
         raise ValueError(
-            f"{context} content hash mismatch: expected {expected_state_id!r}, "
-            f"got {actual_state_id!r}"
+            f"{context} content hash mismatch: expected {expected_state_id!r}, " f"got {actual_state_id!r}"
         )
 
 
@@ -150,22 +120,13 @@ def validate_state_ref(value: Any, *, context: str) -> StateRef:
     return validate_object_id(object_id), validate_state_id(state_id)
 
 
-def node_weights_identity(
-    manifest: dict[str, Any], *, context: str
-) -> tuple[str | None, str | None]:
+def node_weights_identity(manifest: dict[str, Any], *, context: str) -> tuple[str | None, str | None]:
     """Validate and return canonical node weight path and digest."""
 
     weights = _require_dict(manifest.get("weights"), field="weights", context=context)
     num_params = weights.get("num_params")
-    if (
-        not isinstance(num_params, int)
-        or isinstance(num_params, bool)
-        or num_params < 0
-    ):
-        raise ValueError(
-            f"{context} field 'weights.num_params' must be a non-negative integer, "
-            f"got {num_params!r}"
-        )
+    if not isinstance(num_params, int) or isinstance(num_params, bool) or num_params < 0:
+        raise ValueError(f"{context} field 'weights.num_params' must be a non-negative integer, " f"got {num_params!r}")
     path = weights.get("path")
     digest = weights.get("digest")
     weight_format = weights.get("format")
@@ -177,13 +138,10 @@ def node_weights_identity(
         raise ValueError(f"{context} field 'weights.digest' must be a string or null")
     validate_state_id(digest)
     if path != "weights.pt":
-        raise ValueError(
-            f"{context} weight path must be 'weights.pt', got {path!r}"
-        )
+        raise ValueError(f"{context} weight path must be 'weights.pt', got {path!r}")
     if weight_format != NODE_WEIGHTS_BACKEND_FORMAT:
         raise ValueError(
-            f"{context} weight format mismatch: expected "
-            f"{NODE_WEIGHTS_BACKEND_FORMAT!r}, got {weight_format!r}"
+            f"{context} weight format mismatch: expected " f"{NODE_WEIGHTS_BACKEND_FORMAT!r}, got {weight_format!r}"
         )
     return path, digest
 
@@ -201,28 +159,20 @@ def validate_node_manifest(
         expected_state_id=expected_state_id,
         context=context,
     )
-    node_class = _require_str(
-        manifest.get("node_class"), field="node_class", context=context
-    )
+    node_class = _require_str(manifest.get("node_class"), field="node_class", context=context)
     name = _require_str(manifest.get("name"), field="name", context=context)
     node_type = manifest.get("node_type")
     if node_type is not None and not isinstance(node_type, str):
         raise ValueError(f"{context} field 'node_type' must be a string or null")
-    schema_reuse = _require_str(
-        manifest.get("schema_reuse"), field="schema_reuse", context=context
-    )
-    interfaces = _require_dict(
-        manifest.get("interfaces"), field="interfaces", context=context
-    )
+    schema_reuse = _require_str(manifest.get("schema_reuse"), field="schema_reuse", context=context)
+    interfaces = _require_dict(manifest.get("interfaces"), field="interfaces", context=context)
     if not isinstance(interfaces.get("persisted"), bool):
         raise ValueError(f"{context} field 'interfaces.persisted' must be boolean")
     config = _require_dict(manifest.get("config"), field="config", context=context)
     callable_id = manifest.get("callable_id")
     if callable_id is not None and not isinstance(callable_id, str):
         raise ValueError(f"{context} field 'callable_id' must be a string or null")
-    metadata = _require_dict(
-        manifest.get("metadata"), field="metadata", context=context
-    )
+    metadata = _require_dict(manifest.get("metadata"), field="metadata", context=context)
     _, weights_digest = node_weights_identity(manifest, context=context)
     state_payload = {
         "format": NODE_STATE_PAYLOAD_FORMAT,
@@ -236,18 +186,12 @@ def validate_node_manifest(
         "metadata": metadata,
         "weights_digest": weights_digest,
     }
-    _validate_content_identity(
-        state_payload, expected_state_id=expected_state_id, context=context
-    )
+    _validate_content_identity(state_payload, expected_state_id=expected_state_id, context=context)
 
     node_refs: list[StateRef] = []
     raw_child_refs = config.get("child_node_refs", [])
-    for index, raw_ref in enumerate(
-        _require_list(raw_child_refs, field="config.child_node_refs", context=context)
-    ):
-        node_refs.append(
-            validate_state_ref(raw_ref, context=f"{context} child ref {index}")
-        )
+    for index, raw_ref in enumerate(_require_list(raw_child_refs, field="config.child_node_refs", context=context)):
+        node_refs.append(validate_state_ref(raw_ref, context=f"{context} child ref {index}"))
 
     network_refs: list[StateRef] = []
     internal_object_id = config.get("internal_network_object_id")
@@ -281,14 +225,10 @@ def validate_network_manifest(
     name = _require_str(manifest.get("name"), field="name", context=context)
     nodes = _require_dict(manifest.get("nodes"), field="nodes", context=context)
     edges = _require_list(manifest.get("edges"), field="edges", context=context)
-    metadata = _require_dict(
-        manifest.get("metadata"), field="metadata", context=context
-    )
+    metadata = _require_dict(manifest.get("metadata"), field="metadata", context=context)
     refs: list[StateRef] = []
     for node_key, raw_ref in nodes.items():
-        refs.append(
-            validate_state_ref(raw_ref, context=f"{context} node ref {node_key!r}")
-        )
+        refs.append(validate_state_ref(raw_ref, context=f"{context} node ref {node_key!r}"))
     for index, raw_edge in enumerate(edges):
         edge = _require_dict(raw_edge, field=f"edges[{index}]", context=context)
         _require_str(edge.get("source"), field="source", context=context)
@@ -296,10 +236,7 @@ def validate_network_manifest(
         for field in ("output_index", "input_index"):
             value = edge.get(field)
             if not isinstance(value, int) or isinstance(value, bool) or value < 0:
-                raise ValueError(
-                    f"{context} edge field {field!r} must be a non-negative integer, "
-                    f"got {value!r}"
-                )
+                raise ValueError(f"{context} edge field {field!r} must be a non-negative integer, " f"got {value!r}")
     _validate_content_identity(
         {
             "format": NETWORK_STATE_PAYLOAD_FORMAT,
@@ -331,14 +268,10 @@ def validate_checkpoint_manifest(
     phase = _require_str(manifest.get("phase"), field="phase", context=context)
     if phase not in ("final", "in_progress"):
         raise ValueError(f"{context} has invalid phase: {phase!r}")
-    networks = _require_list(
-        manifest.get("networks"), field="networks", context=context
-    )
+    networks = _require_list(manifest.get("networks"), field="networks", context=context)
     if not networks:
         raise ValueError(f"{context} must include at least one network")
-    metadata = _require_dict(
-        manifest.get("metadata"), field="metadata", context=context
-    )
+    metadata = _require_dict(manifest.get("metadata"), field="metadata", context=context)
     refs: list[StateRef] = []
     slots: set[str] = set()
     for index, raw_ref in enumerate(networks):

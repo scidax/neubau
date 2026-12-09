@@ -27,9 +27,7 @@ def register_callable(callable_id: str, func: Callable[..., Any]) -> None:
 
     existing = _CALLABLES.get(callable_id)
     if existing is not None and existing.func is not func:
-        raise ValueError(
-            f"callable_id {callable_id!r} is already registered for {existing.func!r}"
-        )
+        raise ValueError(f"callable_id {callable_id!r} is already registered for {existing.func!r}")
 
     _CALLABLES[callable_id] = RegisteredCallable(callable_id=callable_id, func=func)
     _FUNC_TO_ID[id(func)] = callable_id

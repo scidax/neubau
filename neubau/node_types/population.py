@@ -87,9 +87,7 @@ class SparseTopKEncoderPopulationLayerNode(EncoderLayer):
             use_noisy_gating=self.use_noisy_gating,
         )
         self.gating_node.schema_reuse = "tolerant"
-        self.expert_nodes: list[EncoderLayer] = (
-            list(expert_nodes) if expert_nodes is not None else []
-        )
+        self.expert_nodes: list[EncoderLayer] = list(expert_nodes) if expert_nodes is not None else []
         if not self.expert_nodes:
             self.expert_nodes = [
                 EncoderLayer(
@@ -115,24 +113,17 @@ class SparseTopKEncoderPopulationLayerNode(EncoderLayer):
         """Validate router and expert dimensions against this coordinator."""
 
         if self.gating_node.d_model != self.d_model:
-            raise ValueError(
-                f"gating_node d_model {self.gating_node.d_model} does not match {self.d_model}"
-            )
+            raise ValueError(f"gating_node d_model {self.gating_node.d_model} does not match {self.d_model}")
         if self.gating_node.num_experts != self.num_experts:
             raise ValueError(
-                f"gating_node num_experts {self.gating_node.num_experts} does not match "
-                f"{self.num_experts}"
+                f"gating_node num_experts {self.gating_node.num_experts} does not match " f"{self.num_experts}"
             )
         if len(self.expert_nodes) != self.num_experts:
-            raise ValueError(
-                f"expected {self.num_experts} expert nodes, got {len(self.expert_nodes)}"
-        )
+            raise ValueError(f"expected {self.num_experts} expert nodes, got {len(self.expert_nodes)}")
         for expert_index, expert_node in enumerate(self.expert_nodes):
             expert_d_model = expert_node.d_model
             if expert_d_model != self.d_model:
-                raise ValueError(
-                    f"expert {expert_index} d_model {expert_d_model} does not match {self.d_model}"
-                )
+                raise ValueError(f"expert {expert_index} d_model {expert_d_model} does not match {self.d_model}")
 
     def rebuild_model(self) -> None:
         """Expose child trainables as an aggregate module for checkpoints."""
@@ -226,19 +217,16 @@ class SparseTopKEncoderPopulationLayerNode(EncoderLayer):
         schemas = [ensure_int_list(schema) for schema in input_schemas]
         if len(schemas) != 2:
             raise ValueError(
-                f"{self.__class__.__name__} '{self.name}' expects 2 inputs: x, src_pad_mask. "
-                f"Got {len(schemas)}"
+                f"{self.__class__.__name__} '{self.name}' expects 2 inputs: x, src_pad_mask. " f"Got {len(schemas)}"
             )
         x_schema, mask_schema = schemas
         if len(x_schema) != 2:
             raise ValueError(
-                f"{self.__class__.__name__} '{self.name}' expects x schema [seq_len, d_model], "
-                f"got {x_schema}"
+                f"{self.__class__.__name__} '{self.name}' expects x schema [seq_len, d_model], " f"got {x_schema}"
             )
         if int(x_schema[1]) != self.d_model:
             raise ValueError(
-                f"{self.__class__.__name__} '{self.name}' expected d_model={self.d_model} "
-                f"but got {x_schema[1]}"
+                f"{self.__class__.__name__} '{self.name}' expected d_model={self.d_model} " f"but got {x_schema[1]}"
             )
         if mask_schema != [int(x_schema[0])]:
             raise ValueError(
@@ -275,9 +263,7 @@ class SparseTopKEncoderPopulationLayerNode(EncoderLayer):
     ) -> tuple[Tensor, ...]:
         """Route sequence items to full encoder experts and mix their outputs."""
 
-        batch_size, _seq_len, _hidden = validate_batch_sequence_hidden(
-            x, name="x", d_model=self.d_model
-        )
+        batch_size, _seq_len, _hidden = validate_batch_sequence_hidden(x, name="x", d_model=self.d_model)
         validate_batch_sequence_mask(
             src_pad_mask,
             name="src_pad_mask",
@@ -304,14 +290,10 @@ class SparseTopKEncoderPopulationLayerNode(EncoderLayer):
                 topk_probs.index_select(0, rows),
                 torch.zeros_like(topk_probs.index_select(0, rows)),
             ).sum(dim=-1)
-            output.index_add_(
-                0, rows, expert_output * weights.to(expert_output.dtype).view(-1, 1, 1)
-            )
+            output.index_add_(0, rows, expert_output * weights.to(expert_output.dtype).view(-1, 1, 1))
 
         importance = scores.sum(dim=0).to(dtype=torch.float32)
-        selected = torch.zeros(
-            self.num_experts, dtype=torch.float32, device=x.device
-        ).scatter_add_(
+        selected = torch.zeros(self.num_experts, dtype=torch.float32, device=x.device).scatter_add_(
             0,
             topk_indices.reshape(-1),
             torch.ones(batch_size * self.top_k, dtype=torch.float32, device=x.device),
@@ -363,17 +345,21 @@ class SparseTopKCausalEncoderPopulationLayerNode(CausalEncoderLayer):
             raise ValueError(f"activation must be 'relu' or 'gelu', got {activation!r}")
 
         # Build or reuse the shared sparse FFN mixture-of-experts
-        moe = moe_node if moe_node is not None else self._build_moe(
-            name=name,
-            d_model=int(d_model),
-            d_ff=int(d_ff),
-            num_experts=num_experts,
-            top_k=top_k,
-            dropout_p=float(dropout_p),
-            activation=activation,
-            router_dtype=router_dtype,
-            use_noisy_gating=bool(use_noisy_gating),
-            capacity_factor=float(capacity_factor),
+        moe = (
+            moe_node
+            if moe_node is not None
+            else self._build_moe(
+                name=name,
+                d_model=int(d_model),
+                d_ff=int(d_ff),
+                num_experts=num_experts,
+                top_k=top_k,
+                dropout_p=float(dropout_p),
+                activation=activation,
+                router_dtype=router_dtype,
+                use_noisy_gating=bool(use_noisy_gating),
+                capacity_factor=float(capacity_factor),
+            )
         )
 
         # Attention/norm parameters live on this node; the MoE is the FFN child
@@ -477,9 +463,7 @@ class SparseTopKCausalEncoderPopulationLayerNode(CausalEncoderLayer):
         }
 
     @classmethod
-    def from_persisted_config(
-        cls, *, name: str, payload: dict[str, Any]
-    ) -> SparseTopKCausalEncoderPopulationLayerNode:
+    def from_persisted_config(cls, *, name: str, payload: dict[str, Any]) -> SparseTopKCausalEncoderPopulationLayerNode:
         """Create a causal population layer from persisted configuration."""
 
         return cls(
@@ -514,9 +498,7 @@ class SparseTopKCausalEncoderPopulationLayerNode(CausalEncoderLayer):
             raise ValueError("Population layer persisted payload missing children")
         moe = children[0]
         if not isinstance(moe, SparseTopKMoELayerNode):
-            raise ValueError(
-                "Causal population first child must be SparseTopKMoELayerNode"
-            )
+            raise ValueError("Causal population first child must be SparseTopKMoELayerNode")
         return cls(
             name=name,
             d_model=int(payload["d_model"]),
@@ -544,14 +526,12 @@ class SparseTopKCausalEncoderPopulationLayerNode(CausalEncoderLayer):
         x_schema, mask_schema, causal_schema = schemas
         if len(x_schema) != 2:
             raise ValueError(
-                f"{self.__class__.__name__} '{self.name}' expects x schema "
-                f"[seq_len, d_model], got {x_schema}"
+                f"{self.__class__.__name__} '{self.name}' expects x schema " f"[seq_len, d_model], got {x_schema}"
             )
         seq_len = int(x_schema[0])
         if int(x_schema[1]) != self.d_model:
             raise ValueError(
-                f"{self.__class__.__name__} '{self.name}' expected d_model="
-                f"{self.d_model} but got {x_schema[1]}"
+                f"{self.__class__.__name__} '{self.name}' expected d_model=" f"{self.d_model} but got {x_schema[1]}"
             )
         if mask_schema != [seq_len]:
             raise ValueError(
@@ -569,9 +549,7 @@ class SparseTopKCausalEncoderPopulationLayerNode(CausalEncoderLayer):
         for expert_node in self.expert_nodes:
             expert_node.configure_from_schema([seq_len, self.d_model])
 
-        output_schemas = [
-            list(x_schema), [self.num_experts], [self.num_experts], [], []
-        ]
+        output_schemas = [list(x_schema), [self.num_experts], [self.num_experts], [], []]
         self.input_schemas = schemas
         self.output_schemas = output_schemas
         self.input_schema = None
@@ -588,9 +566,7 @@ class SparseTopKCausalEncoderPopulationLayerNode(CausalEncoderLayer):
         """Run shared causal attention then route tokens through FFN experts."""
 
         # Validate inputs
-        batch_size, seq_len, _hidden = validate_batch_sequence_hidden(
-            x, name="x", d_model=self.d_model
-        )
+        batch_size, seq_len, _hidden = validate_batch_sequence_hidden(x, name="x", d_model=self.d_model)
         validate_batch_sequence_mask(
             src_pad_mask,
             name="src_pad_mask",
