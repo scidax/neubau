@@ -80,7 +80,28 @@ class FeedForwardBlock(Node):
 
 
 class EncoderLayer(Node):
-    """Transformer encoder layer with residual attention and FFN blocks."""
+    """Transformer encoder layer with residual attention and FFN blocks.
+
+    With ``norm_first=False`` (the default) the layer is post-norm, as in the original
+    Transformer: ``x = norm1(x + dropout(attn(x)))``, then ``x = norm2(x + dropout(ffn(x)))``.
+    With ``norm_first=True`` it is pre-norm, as in GPT-2 and later models:
+    ``x = x + dropout(attn(norm1(x)))``, then ``x = x + dropout(ffn(norm2(x)))``. A stack of
+    pre-norm layers needs one final layer norm after the last layer; the encoder builders
+    add it as a trailing ``LayerNormNode``.
+
+    Dropout sites (PyTorch's ``TransformerEncoderLayer`` uses one ``dropout`` for all three;
+    GPT-2 calls them ``attn_pdrop`` and ``resid_pdrop`` and has no dropout inside its MLP):
+
+    - ``attention_dropout_p``: on the attention weights inside self-attention (``attn_pdrop``).
+    - ``residual_dropout_p``: on the attention output and on the FFN output, before each is
+      added to the residual stream (``resid_pdrop``; PyTorch's ``dropout1``/``dropout2``).
+      ``None`` uses ``ffn_dropout_p``.
+    - ``ffn_dropout_p``: on the hidden activation inside the dense FFN, between its two
+      linear layers (PyTorch's ``dropout``). An attached ``ffn_node`` uses its own dropout.
+
+    Input (embedding) dropout is not part of the layer; text inputs apply it in
+    ``PositionalEncodingNode`` (GPT-2's ``embd_pdrop``).
+    """
 
     def __init__(
         self,
@@ -93,6 +114,8 @@ class EncoderLayer(Node):
         ffn_dropout_p: float = 0.0,
         activation: Literal["relu", "gelu"] = "relu",
         ffn_node: Node | None = None,
+        norm_first: bool = False,
+        residual_dropout_p: float | None = None,
     ) -> None:
         """Create an encoder layer."""
 
@@ -108,6 +131,8 @@ class EncoderLayer(Node):
         self.ffn_dropout_p = float(ffn_dropout_p)
         self.activation = str(activation)
         self.ffn_node = ffn_node
+        self.norm_first = bool(norm_first)
+        self.residual_dropout_p = None if residual_dropout_p is None else float(residual_dropout_p)
         self.self_attn = torch.nn.MultiheadAttention(
             self.d_model,
             self.num_heads,
@@ -116,7 +141,10 @@ class EncoderLayer(Node):
         )
         self.norm1 = torch.nn.LayerNorm(self.d_model)
         self.norm2 = torch.nn.LayerNorm(self.d_model)
-        self.dropout = torch.nn.Dropout(self.ffn_dropout_p)
+        # Residual dropout on both sub-layer outputs
+        self.dropout = torch.nn.Dropout(
+            self.ffn_dropout_p if self.residual_dropout_p is None else self.residual_dropout_p
+        )
         self.ffn = torch.nn.Sequential(
             torch.nn.Linear(self.d_model, self.d_ff),
             get_activation_module(self.activation),
@@ -184,6 +212,8 @@ class EncoderLayer(Node):
             ffn_dropout_p=float(payload.get("ffn_dropout_p", 0.0)),
             activation=validate_activation_name(payload.get("activation", "relu")),
             ffn_node=ffn_node,
+            norm_first=bool(payload.get("norm_first", False)),
+            residual_dropout_p=payload.get("residual_dropout_p"),
         )
 
     def to_persisted_config(self) -> dict[str, Any]:
@@ -196,6 +226,8 @@ class EncoderLayer(Node):
             "attention_dropout_p": self.attention_dropout_p,
             "ffn_dropout_p": self.ffn_dropout_p,
             "activation": self.activation,
+            "norm_first": self.norm_first,
+            "residual_dropout_p": self.residual_dropout_p,
         }
 
     @classmethod
@@ -210,6 +242,8 @@ class EncoderLayer(Node):
             attention_dropout_p=float(payload.get("attention_dropout_p", 0.0)),
             ffn_dropout_p=float(payload.get("ffn_dropout_p", 0.0)),
             activation=validate_activation_name(payload.get("activation", "relu")),
+            norm_first=bool(payload.get("norm_first", False)),
+            residual_dropout_p=payload.get("residual_dropout_p"),
         )
 
     def configure_from_schemas(self, input_schemas: Schemas) -> Schemas:
@@ -236,21 +270,48 @@ class EncoderLayer(Node):
             raise ValueError(f"EncoderLayer {self.name!r} expected [T, {self.d_model}], got {schema}")
         return super().configure_from_schema(schema)
 
+    def _self_attention(self, x: Tensor, pad_mask: Tensor | None, attn_mask: Tensor | None = None) -> Tensor:
+        """Apply self-attention with a boolean `(B, T)` pad mask and `(T, T)` attention mask."""
+
+        attn_out, _ = self.self_attn(
+            x,
+            x,
+            x,
+            key_padding_mask=pad_mask,
+            attn_mask=attn_mask,
+            need_weights=False,
+        )
+        return attn_out
+
+    def _feed_forward(self, x: Tensor, pad_mask: Tensor | None) -> Tensor:
+        """Apply the attached ``ffn_node`` or, without one, the dense FFN."""
+
+        if self.ffn_node is None:
+            return self.ffn(x)
+        ffn_value = self.ffn_node(x, pad_mask)
+        return ffn_value[0] if isinstance(ffn_value, tuple) else ffn_value
+
+    def _encode(self, x: Tensor, pad_mask: Tensor | None, attn_mask: Tensor | None = None) -> Tensor:
+        """Apply the attention and FFN sub-layers with the configured norm placement."""
+
+        if self.norm_first:
+            x = x + self.dropout(self._self_attention(self.norm1(x), pad_mask, attn_mask))
+            return x + self.dropout(self._feed_forward(self.norm2(x), pad_mask))
+        x = self.norm1(x + self.dropout(self._self_attention(x, pad_mask, attn_mask)))
+        return self.norm2(x + self.dropout(self._feed_forward(x, pad_mask)))
+
     def __call__(self, x: Tensor, pad_mask: Tensor | None = None) -> tuple[Tensor, ...]:
         """Apply encoder self-attention and FFN."""
 
-        attn_out, _ = self.self_attn(x, x, x, key_padding_mask=pad_mask, need_weights=False)
-        x = self.norm1(x + self.dropout(attn_out))
-        if self.ffn_node is None:
-            ffn_out = self.ffn(x)
-        else:
-            ffn_value = self.ffn_node(x, pad_mask)
-            ffn_out = ffn_value[0] if isinstance(ffn_value, tuple) else ffn_value
-        return (self.norm2(x + self.dropout(ffn_out)),)
+        return (self._encode(x, pad_mask),)
 
 
 class CausalEncoderLayer(EncoderLayer):
-    """Transformer encoder layer with causal self-attention masking."""
+    """Transformer encoder layer with causal self-attention masking.
+
+    Takes the same options as :class:`EncoderLayer`, including ``norm_first`` and
+    ``residual_dropout_p``, and adds a required ``(T, T)`` causal-mask input port.
+    """
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         """Create a causal encoder layer."""
@@ -288,21 +349,7 @@ class CausalEncoderLayer(EncoderLayer):
         """Apply causal self-attention and FFN."""
 
         validate_causal_mask(causal_mask, tgt_len=int(x.shape[1]))
-        attn_out, _ = self.self_attn(
-            x,
-            x,
-            x,
-            key_padding_mask=pad_mask,
-            attn_mask=causal_mask,
-            need_weights=False,
-        )
-        x = self.norm1(x + self.dropout(attn_out))
-        if self.ffn_node is None:
-            ffn_out = self.ffn(x)
-        else:
-            ffn_value = self.ffn_node(x, pad_mask)
-            ffn_out = ffn_value[0] if isinstance(ffn_value, tuple) else ffn_value
-        return (self.norm2(x + self.dropout(ffn_out)),)
+        return (self._encode(x, pad_mask, causal_mask),)
 
 
 class DecoderLayer(Node):
