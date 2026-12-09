@@ -275,10 +275,11 @@ their callable with `register_callable` when they must survive persistence and r
 
 ## History
 
-NEUBAU was developed from early 2026 inside a private research repository and extracted
-as a standalone package, then named `baukasten_core`, in July 2026. The commit history of
-this repository starts with that extraction, so its first commit already contains most of
-the code, and earlier commits use the old package name.
+NEUBAU was first written by hand in a private research repository and has been developed
+with the help of coding agents since early 2026. It was extracted as a standalone package,
+then named `baukasten_core`, in July 2026. The commit history of this repository starts with
+that extraction, so its first commit already contains most of the code, and earlier commits
+use the old package name.
 
 ## License
 
