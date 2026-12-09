@@ -314,6 +314,11 @@ class SparseTopKCausalEncoderPopulationLayerNode(CausalEncoderLayer):
 
     Returns ``(output, importance, selected, z_loss, entropy)`` where the last
     four are router auxiliary statistics computed over the valid tokens.
+
+    ``norm_first`` selects post-norm (default) or pre-norm residual blocks as in
+    :class:`EncoderLayer`. ``dropout_p`` is the attention-weight dropout, the dropout
+    inside newly built experts and, while ``residual_dropout_p`` is None, the residual
+    dropout on the attention and expert outputs.
     """
 
     def __init__(
@@ -331,6 +336,8 @@ class SparseTopKCausalEncoderPopulationLayerNode(CausalEncoderLayer):
         use_noisy_gating: bool = False,
         capacity_factor: float = 1.25,
         moe_node: SparseTopKMoELayerNode | None = None,
+        norm_first: bool = False,
+        residual_dropout_p: float | None = None,
     ) -> None:
         """Create a causal per-token routed FFN-expert population layer."""
 
@@ -372,6 +379,8 @@ class SparseTopKCausalEncoderPopulationLayerNode(CausalEncoderLayer):
             ffn_dropout_p=float(dropout_p),
             activation=activation,
             ffn_node=moe,
+            norm_first=norm_first,
+            residual_dropout_p=residual_dropout_p,
         )
         self.type = "sparse_topk_causal_encoder_population_layer"
         self.schema_reuse = "tolerant"
@@ -460,6 +469,8 @@ class SparseTopKCausalEncoderPopulationLayerNode(CausalEncoderLayer):
             "router_dtype": self.router_dtype,
             "use_noisy_gating": bool(self.use_noisy_gating),
             "capacity_factor": float(self.capacity_factor),
+            "norm_first": self.norm_first,
+            "residual_dropout_p": self.residual_dropout_p,
         }
 
     @classmethod
@@ -478,6 +489,8 @@ class SparseTopKCausalEncoderPopulationLayerNode(CausalEncoderLayer):
             router_dtype=payload.get("router_dtype"),
             use_noisy_gating=bool(payload.get("use_noisy_gating", False)),
             capacity_factor=float(payload.get("capacity_factor", 1.25)),
+            norm_first=bool(payload.get("norm_first", False)),
+            residual_dropout_p=payload.get("residual_dropout_p"),
         )
 
     @classmethod
@@ -511,6 +524,8 @@ class SparseTopKCausalEncoderPopulationLayerNode(CausalEncoderLayer):
             router_dtype=payload.get("router_dtype"),
             use_noisy_gating=bool(payload.get("use_noisy_gating", False)),
             capacity_factor=float(payload.get("capacity_factor", 1.25)),
+            norm_first=bool(payload.get("norm_first", False)),
+            residual_dropout_p=payload.get("residual_dropout_p"),
             moe_node=moe,
         )
 
@@ -576,21 +591,20 @@ class SparseTopKCausalEncoderPopulationLayerNode(CausalEncoderLayer):
         validate_causal_mask(causal_mask, tgt_len=seq_len)
 
         # Shared dense causal self-attention (run once over all tokens)
-        attn_out, _ = self.self_attn(
-            x,
-            x,
-            x,
-            key_padding_mask=src_pad_mask,
-            attn_mask=causal_mask,
-            need_weights=False,
-        )
-        hidden = self.norm1(x + self.dropout(attn_out))
+        if self.norm_first:
+            hidden = x + self.dropout(self._self_attention(self.norm1(x), src_pad_mask, causal_mask))
+            ffn_input = self.norm2(hidden)
+        else:
+            hidden = self.norm1(x + self.dropout(self._self_attention(x, src_pad_mask, causal_mask)))
+            ffn_input = hidden
 
         # Token-sparse FFN mixture-of-experts with router auxiliary statistics
         moe_output, importance, selected, z_loss, entropy = self.moe_node(
-            hidden, src_pad_mask, return_router_stats=True
+            ffn_input, src_pad_mask, return_router_stats=True
         )
-        output = self.norm2(hidden + self.dropout(moe_output))
+        output = hidden + self.dropout(moe_output)
+        if not self.norm_first:
+            output = self.norm2(output)
         # Zero padded positions so padding never contributes to downstream state
         output = output.masked_fill(src_pad_mask.unsqueeze(-1), 0.0)
         return output.to(dtype=x.dtype), importance, selected, z_loss, entropy

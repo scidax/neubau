@@ -9,20 +9,23 @@ import torch
 from neubau import Network
 from neubau.builders import build_seq2seq_transformer_network
 from neubau.callables import register_callable
-from neubau.factories import build_default_lm
-from neubau.factories.specs import ModelFactorySpec
+from neubau.factories import build_default_lm, build_population_lm
+from neubau.factories.specs import ModelFactorySpec, PopulationFactorySpec
 from neubau.node_types import (
+    CausalEncoderLayer,
     EmbeddingNode,
     EncoderLayer,
     Dropout2dNode,
     DropoutNode,
     FullyConnectedNode,
     InputNode,
+    LayerNormNode,
     MaskedTokenMeanPoolNode,
     Node,
     OutputNode,
     PreprocessingNode,
     ReLUNode,
+    SparseTopKCausalEncoderPopulationLayerNode,
     TiedTokenProjectionNode,
     CompositeNode,
 )
@@ -650,3 +653,108 @@ def test_checkpoint_phase_changes_content_state_id(tmp_path) -> None:
     assert first_state_id != second_state_id
     assert load_checkpoint(checkpoint_id, parts_dir=tmp_path, state_id=first_state_id).phase == "in_progress"
     assert load_checkpoint(checkpoint_id, parts_dir=tmp_path, state_id=second_state_id).phase == "final"
+
+
+def _causal_layer_network(layer: Node) -> Network:
+    """Wire one causal encoder layer and a final layer norm between masked inputs."""
+
+    network = Network(
+        name="causal_layer",
+        nodes={
+            "x": InputNode(name="x", schema=[5, 8]),
+            "pad_mask": InputNode(name="pad_mask", schema=[5]),
+            "causal_mask": InputNode(name="causal_mask", schema=[5, 5]),
+            "layer": layer,
+            "final_ln": LayerNormNode(name="final_ln", normalized_shape=8),
+            "out": OutputNode(name="out"),
+        },
+    )
+    network.link("x", "layer", input_index=0)
+    network.link("pad_mask", "layer", input_index=1)
+    network.link("causal_mask", "layer", input_index=2)
+    network.link("layer", "final_ln")
+    network.link("final_ln", "out")
+    return network
+
+
+@pytest.mark.parametrize(
+    "layer",
+    [
+        CausalEncoderLayer(name="layer", d_model=8, num_heads=2, d_ff=16, norm_first=True, residual_dropout_p=0.25),
+        SparseTopKCausalEncoderPopulationLayerNode(
+            name="layer", d_model=8, num_heads=2, d_ff=16, num_experts=3, norm_first=True, residual_dropout_p=0.25
+        ),
+    ],
+    ids=["causal_encoder_layer", "causal_population_layer"],
+)
+def test_norm_and_residual_dropout_options_survive_network_round_trip(tmp_path, layer: CausalEncoderLayer) -> None:
+    network = _causal_layer_network(layer)
+    save_network(network, parts_dir=tmp_path)
+    loaded = load_network(network.object_id, parts_dir=tmp_path)
+
+    loaded_layer = loaded.nodes["layer"]
+    assert isinstance(loaded_layer, type(layer))
+    assert loaded_layer.norm_first is True
+    assert loaded_layer.residual_dropout_p == pytest.approx(0.25)
+    assert loaded_layer.dropout.p == pytest.approx(0.25)
+    inputs = {"x": torch.randn(2, 5, 8), "pad_mask": pad_mask(2, 5), "causal_mask": causal_mask(5)}
+    assert_networks_behave_identically(network, loaded, inputs, output_key="out")
+
+
+# Layer configuration keys written by NEUBAU 0.1.0, before norm_first and residual_dropout_p.
+_V0_1_ENCODER_LAYER_KEYS = {"d_model", "num_heads", "d_ff", "attention_dropout_p", "ffn_dropout_p", "activation"}
+_V0_1_CAUSAL_POPULATION_KEYS = {
+    "d_model",
+    "num_heads",
+    "d_ff",
+    "num_experts",
+    "top_k",
+    "dropout_p",
+    "activation",
+    "router_dtype",
+    "use_noisy_gating",
+    "capacity_factor",
+}
+
+
+def test_layers_saved_without_norm_options_load_as_post_norm(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
+    networks = {
+        "default": build_default_lm(ModelFactorySpec()),
+        "population": build_population_lm(PopulationFactorySpec()),
+    }
+
+    # Save the way NEUBAU 0.1.0 did: the layer configuration lacks the new fields.
+    for layer_cls in (EncoderLayer, SparseTopKCausalEncoderPopulationLayerNode):
+        current_config = layer_cls.to_persisted_config
+
+        def old_config(self: Node, _current: Any = current_config) -> dict[str, Any]:
+            config = _current(self)
+            return {key: value for key, value in config.items() if key not in {"norm_first", "residual_dropout_p"}}
+
+        monkeypatch.setattr(layer_cls, "to_persisted_config", old_config)
+    for network in networks.values():
+        save_network(network, parts_dir=tmp_path)
+    monkeypatch.undo()
+
+    seq_len = ModelFactorySpec().max_seq_len
+    inputs = {
+        "input_ids": torch.randint(1, ModelFactorySpec().vocab_size, (2, seq_len)),
+        "pad_mask": pad_mask(2, seq_len),
+        "causal_mask": causal_mask(seq_len),
+    }
+    for network in networks.values():
+        layers = [node for node in network.nodes.values() if isinstance(node, CausalEncoderLayer)]
+        assert layers
+        for layer in layers:
+            manifest_path = node_state_part_dir(tmp_path, layer.object_id, str(layer.last_saved_state_id)) / "node.json"
+            saved_keys = set(DEFAULT_BACKEND.read_manifest(path=manifest_path)["config"]) - {"child_node_refs"}
+            assert saved_keys in (_V0_1_ENCODER_LAYER_KEYS, _V0_1_CAUSAL_POPULATION_KEYS)
+
+        loaded = load_network(network.object_id, parts_dir=tmp_path)
+        for layer in layers:
+            loaded_layer = loaded.nodes[layer.name]
+            assert isinstance(loaded_layer, CausalEncoderLayer)
+            assert loaded_layer.norm_first is False
+            assert loaded_layer.residual_dropout_p is None
+            assert loaded_layer.dropout.p == pytest.approx(layer.dropout.p)
+        assert_networks_behave_identically(network, loaded, inputs, output_key="logits")

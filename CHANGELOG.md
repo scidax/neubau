@@ -3,6 +3,18 @@
 Notable changes to NEUBAU. Versions follow [semantic versioning](https://semver.org/); while the
 version is below 1.0, minor versions may change the public API and the save format.
 
+## Unreleased
+
+- `EncoderLayer`, `CausalEncoderLayer` and `SparseTopKCausalEncoderPopulationLayerNode` take
+  `norm_first`. The default `False` keeps the post-norm layout of the original Transformer;
+  `True` gives pre-norm residual blocks as in GPT-2: `x + dropout(attn(norm1(x)))`, then
+  `x + dropout(ffn(norm2(x)))`.
+- The same layers take `residual_dropout_p`, the dropout on the attention and FFN outputs before
+  they are added to the residual stream. The default `None` uses `ffn_dropout_p`, as before. The
+  `EncoderLayer` docstring lists which dropout applies where.
+- Both options are saved with the layer. Layers saved by 0.1.0 have neither field and load as
+  post-norm with residual dropout equal to `ffn_dropout_p`, so they compute what they did before.
+
 ## 0.1.0 (2026-12-09)
 
 First public release.
