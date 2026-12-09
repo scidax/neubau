@@ -6,10 +6,14 @@ import torch
 from neubau.factories import (
     FactoryState,
     ModelFactorySpec,
+    MoeFactorySpec,
+    PopulationFactorySpec,
     build_default_image_classifier,
     build_default_lm,
     build_default_networks,
     build_default_rl_policy,
+    build_moe_lm,
+    build_population_lm,
 )
 from neubau.node_types import CausalEncoderLayer, EncoderLayer, LayerNormNode
 from neubau.persistence.networks import load_network, save_network
@@ -184,3 +188,24 @@ def test_default_factories_keep_post_norm_by_default() -> None:
     ]
     assert encoder_layers
     assert not any(layer.norm_first for layer in encoder_layers)
+
+
+@pytest.mark.parametrize("norm_first", [False, True])
+def test_language_models_give_finite_logits_for_left_padded_batches_in_eval_mode(norm_first: bool) -> None:
+    base = ModelFactorySpec(num_encoder_layers=2, norm_first=norm_first)
+    networks = {
+        "default": build_default_lm(base),
+        "moe": build_moe_lm(MoeFactorySpec(base=base)),
+        "population": build_population_lm(PopulationFactorySpec(base=base)),
+    }
+    seq_len = base.max_seq_len
+    pad_mask = torch.zeros(3, seq_len, dtype=torch.bool)
+    pad_mask[0, :3] = True  # left padding
+    pad_mask[1] = True  # a fully padded sequence
+    input_ids = torch.randint(1, base.vocab_size, (3, seq_len)).masked_fill(pad_mask, 0)
+
+    for name, network in networks.items():
+        network.eval()
+        with torch.no_grad():
+            logits = network(input_ids=input_ids, pad_mask=pad_mask, causal_mask=make_causal_mask(seq_len))["logits"]
+        assert torch.isfinite(logits).all(), name
