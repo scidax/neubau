@@ -8,6 +8,7 @@ from neubau.node_types.base_node import (
     Node,
     Schema,
     Schemas,
+    validate_batch_sequence_mask,
     validate_causal_mask,
 )
 from neubau.utils import ensure_int_list, get_activation_module, validate_activation_name
@@ -271,17 +272,55 @@ class EncoderLayer(Node):
         return super().configure_from_schema(schema)
 
     def _self_attention(self, x: Tensor, pad_mask: Tensor | None, attn_mask: Tensor | None = None) -> Tensor:
-        """Apply self-attention with a boolean `(B, T)` pad mask and `(T, T)` attention mask."""
+        """Apply self-attention; a query row with no visible key gets a zero output.
 
+        ``pad_mask`` is a boolean ``(B, T)`` mask (True marks padding) and ``attn_mask`` a
+        boolean ``(T, T)`` mask (True blocks a key). A query whose keys are all masked,
+        such as a padded position of a left-padded or fully padded sequence, would take
+        a softmax over only ``-inf``; the ``MultiheadAttention`` fast path (eval mode
+        without gradients) returns NaN for it.
+        Such rows attend to every key instead and their output is replaced by zeros, so
+        no path produces NaN and rows with a visible key get the same result as before.
+        """
+
+        # Validate inputs
+        if pad_mask is not None:
+            validate_batch_sequence_mask(
+                pad_mask,
+                name="pad_mask",
+                batch_size=int(x.shape[0]),
+                seq_len=int(x.shape[1]),
+            )
+
+        # Unmask every key for query rows that would otherwise see none
+        key_padding_mask: Tensor | None = None
+        merged_mask: Tensor | None = None
+        if attn_mask is None:
+            if pad_mask is None:
+                attn_out, _ = self.self_attn(x, x, x, need_weights=False)
+                return attn_out
+            empty_rows = pad_mask.all(dim=-1, keepdim=True)  # (B, 1): fully padded sequences
+            key_padding_mask = pad_mask & ~empty_rows
+        else:
+            blocked = attn_mask.unsqueeze(0)
+            if pad_mask is not None:
+                blocked = blocked | pad_mask.unsqueeze(1)  # (B, T, T)
+            empty_rows = blocked.all(dim=-1)  # (B, T), or (1, T) without a pad mask
+            blocked = blocked & ~empty_rows.unsqueeze(-1)
+            # MultiheadAttention takes a per-sample mask as (B * num_heads, T, T); it builds a
+            # mask of that size itself when it merges a pad mask with an attention mask.
+            merged_mask = blocked[0] if pad_mask is None else blocked.repeat_interleave(self.num_heads, dim=0)
+
+        # Core computation
         attn_out, _ = self.self_attn(
             x,
             x,
             x,
-            key_padding_mask=pad_mask,
-            attn_mask=attn_mask,
+            key_padding_mask=key_padding_mask,
+            attn_mask=merged_mask,
             need_weights=False,
         )
-        return attn_out
+        return attn_out.masked_fill(empty_rows.unsqueeze(-1), 0.0)
 
     def _feed_forward(self, x: Tensor, pad_mask: Tensor | None) -> Tensor:
         """Apply the attached ``ffn_node`` or, without one, the dense FFN."""

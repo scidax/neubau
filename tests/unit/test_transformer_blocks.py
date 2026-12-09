@@ -169,3 +169,139 @@ def test_norm_and_residual_options_are_persisted_config() -> None:
     default_config = _layer(True).to_persisted_config()
     assert default_config["norm_first"] is False
     assert default_config["residual_dropout_p"] is None
+
+
+def _set_mode(layer: EncoderLayer, training: bool) -> None:
+    if training:
+        prepare_for_training([layer])
+    else:
+        prepare_for_inference([layer])
+
+
+def _run_seeded(
+    layer: EncoderLayer, x: torch.Tensor, pad: torch.Tensor, attn_mask: torch.Tensor | None, grad_enabled: bool
+) -> torch.Tensor:
+    # The same seed gives both runs the same dropout masks in training mode.
+    torch.manual_seed(1)
+    with torch.set_grad_enabled(grad_enabled):
+        return _run(layer, x, pad, attn_mask)
+
+
+@pytest.mark.parametrize("norm_first", [False, True])
+@pytest.mark.parametrize("training", [False, True])
+@pytest.mark.parametrize("grad_enabled", [False, True])
+def test_query_row_without_visible_key_is_zero_attention_and_leaves_other_rows_unchanged(
+    norm_first: bool, training: bool, grad_enabled: bool
+) -> None:
+    layer = _layer(True, attention_dropout_p=0.2, ffn_dropout_p=0.2, norm_first=norm_first)
+    _set_mode(layer, training)
+    x = torch.randn(BATCH, SEQ_LEN, D_MODEL)
+    pad = _right_padded_mask()
+    causal = causal_mask(SEQ_LEN)
+    blocked_row = 2
+    fully_blocked = causal.clone()
+    fully_blocked[blocked_row] = True
+
+    expected = _run_seeded(layer, x, pad, causal, grad_enabled)
+    actual = _run_seeded(layer, x, pad, fully_blocked, grad_enabled)
+
+    other_rows = [row for row in range(SEQ_LEN) if row != blocked_row]
+    assert torch.isfinite(actual).all()
+    assert torch.equal(actual[:, other_rows], expected[:, other_rows])
+    if not training:
+        # Without dropout the blocked row only passes the residual stream (and the FFN).
+        residual = x[:, blocked_row]
+        if norm_first:
+            residual_only = residual + layer.ffn(layer.norm2(residual))
+        else:
+            hidden = layer.norm1(residual)
+            residual_only = layer.norm2(hidden + layer.ffn(hidden))
+        assert torch.allclose(actual[:, blocked_row], residual_only, atol=1e-6)
+
+
+@pytest.mark.parametrize("causal", [False, True])
+@pytest.mark.parametrize("norm_first", [False, True])
+@pytest.mark.parametrize("training", [False, True])
+@pytest.mark.parametrize("grad_enabled", [False, True])
+def test_fully_padded_sequence_is_finite_and_leaves_other_sequences_unchanged(
+    causal: bool, norm_first: bool, training: bool, grad_enabled: bool
+) -> None:
+    layer = _layer(causal, attention_dropout_p=0.2, ffn_dropout_p=0.2, norm_first=norm_first)
+    _set_mode(layer, training)
+    x = torch.randn(BATCH, SEQ_LEN, D_MODEL)
+    attn_mask = causal_mask(SEQ_LEN) if causal else None
+    unpadded = _right_padded_mask()
+    fully_padded = unpadded.clone()
+    fully_padded[0] = True
+
+    expected = _run_seeded(layer, x, unpadded, attn_mask, grad_enabled)
+    actual = _run_seeded(layer, x, fully_padded, attn_mask, grad_enabled)
+
+    assert torch.isfinite(actual).all()
+    assert torch.equal(actual[1:], expected[1:])
+
+
+@pytest.mark.parametrize("norm_first", [False, True])
+def test_left_padded_sequence_matches_unpadded_suffix_in_eval_mode(norm_first: bool) -> None:
+    layer = _layer(True, attention_dropout_p=0.2, ffn_dropout_p=0.2, norm_first=norm_first)
+    prepare_for_inference([layer])
+    num_padding = 2
+    x = torch.randn(BATCH, SEQ_LEN, D_MODEL)
+    pad = torch.zeros(BATCH, SEQ_LEN, dtype=torch.bool)
+    pad[0, :num_padding] = True
+
+    with torch.no_grad():
+        padded_out = layer(x, pad, causal_mask(SEQ_LEN))[0]
+        suffix = x[:1, num_padding:]
+        suffix_len = SEQ_LEN - num_padding
+        suffix_out = layer(suffix, torch.zeros(1, suffix_len, dtype=torch.bool), causal_mask(suffix_len))[0]
+
+    assert torch.isfinite(padded_out).all()
+    assert torch.allclose(padded_out[0, num_padding:], suffix_out[0], atol=1e-6)
+
+
+@pytest.mark.parametrize("norm_first", [False, True])
+def test_fully_masked_rows_give_finite_gradients(norm_first: bool) -> None:
+    layer = _layer(True, attention_dropout_p=0.2, ffn_dropout_p=0.2, norm_first=norm_first)
+    prepare_for_training([layer])
+    x = torch.randn(BATCH, SEQ_LEN, D_MODEL, requires_grad=True)
+    pad = torch.zeros(BATCH, SEQ_LEN, dtype=torch.bool)
+    pad[0] = True
+    pad[1, :2] = True
+
+    layer(x, pad, causal_mask(SEQ_LEN))[0].square().sum().backward()
+
+    assert layer.model is not None
+    assert x.grad is not None and torch.isfinite(x.grad).all()
+    for parameter in layer.model.parameters():
+        assert parameter.grad is not None and torch.isfinite(parameter.grad).all()
+
+
+@pytest.mark.parametrize("norm_first", [False, True])
+def test_causal_population_layer_query_row_without_visible_key_is_finite(norm_first: bool) -> None:
+    torch.manual_seed(0)
+    layer = SparseTopKCausalEncoderPopulationLayerNode(
+        name="pop", d_model=D_MODEL, num_heads=2, d_ff=16, num_experts=3, top_k=2, norm_first=norm_first
+    )
+    prepare_for_inference([layer])
+    x = torch.randn(BATCH, SEQ_LEN, D_MODEL)
+    pad = _right_padded_mask()
+    causal = causal_mask(SEQ_LEN)
+    fully_blocked = causal.clone()
+    fully_blocked[0] = True
+
+    with torch.no_grad():
+        expected = layer(x, pad, causal)[0]
+        actual = layer(x, pad, fully_blocked)[0]
+
+    assert torch.isfinite(actual).all()
+    assert torch.equal(actual[:, 1:], expected[:, 1:])
+
+
+def test_pad_mask_must_be_boolean_batch_by_sequence() -> None:
+    layer = _layer(True)
+    x = torch.randn(BATCH, SEQ_LEN, D_MODEL)
+    with pytest.raises(ValueError, match="pad_mask must be dtype=bool"):
+        layer(x, torch.zeros(BATCH, SEQ_LEN), causal_mask(SEQ_LEN))
+    with pytest.raises(ValueError, match="pad_mask must have shape"):
+        layer(x, torch.zeros(BATCH, SEQ_LEN + 1, dtype=torch.bool), causal_mask(SEQ_LEN))

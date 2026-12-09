@@ -19,6 +19,12 @@ version is below 1.0, minor versions may change the public API and the save form
   The bodies keep their trailing `LayerNormNode`, which is the final norm a pre-norm stack needs.
 - `ModelFactorySpec.norm_first` makes every encoder layer built by the default, MoE and population
   factories pre-norm. `MoeFactorySpec` and `PopulationFactorySpec` take `residual_dropout_p`.
+- Fixed: in encoder layers, a query position whose keys are all masked, such as padding in a
+  left-padded or fully padded sequence, now gets a zero attention output on every attention path.
+  The fast path of PyTorch's `MultiheadAttention` (eval mode without gradients) returned NaN
+  there, and the next layer spread it to every position of that sequence; in training mode such
+  positions got the attention output bias. Positions with at least one visible key compute exactly what they did
+  before. Encoder layers now also require `pad_mask` to be a boolean `(batch, seq_len)` tensor.
 
 ## 0.1.0 (2026-12-09)
 
