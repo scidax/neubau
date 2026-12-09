@@ -67,7 +67,6 @@ These defaults apply repo-wide unless a task explicitly says otherwise.
 
 ### Generated And Local Files
 
-- Do not change `todos.txt`
 - Preserve unrelated user changes in dirty worktrees
 
 ### Known Project Priorities

@@ -98,6 +98,20 @@ def test_node_load_rejects_tampered_weights_before_class_import(
         load_node(node.object_id, parts_dir=tmp_path)
 
 
+def test_node_class_import_accepts_node_subclasses() -> None:
+    import_path = f"{FullyConnectedNode.__module__}.{FullyConnectedNode.__qualname__}"
+    assert persistence_nodes._import_class(import_path) is FullyConnectedNode
+
+
+@pytest.mark.parametrize(
+    "import_path",
+    ["subprocess.Popen", "os.system", "neubau.network.Network", "neubau.node_types.dense.MissingNode"],
+)
+def test_node_class_import_rejects_paths_that_are_not_node_classes(import_path: str) -> None:
+    with pytest.raises(ValueError, match="Node subclass|Cannot import class"):
+        persistence_nodes._import_class(import_path)
+
+
 def test_node_load_rejects_noncanonical_weight_path(tmp_path: Path) -> None:
     node = FullyConnectedNode(name="node", in_features=3, out_features=2)
     state_id = save_node(node, parts_dir=tmp_path)

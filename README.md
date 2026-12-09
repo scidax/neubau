@@ -75,7 +75,8 @@ poetry run ruff format --check .
 poetry run mypy
 ```
 
-CI runs the same checks on Python 3.12, 3.13 and 3.14. Two tests need a CUDA device
+CI runs the same checks on Python 3.12, 3.13 and 3.14. Notable changes are listed in
+[CHANGELOG.md](CHANGELOG.md). Two tests need a CUDA device
 and are skipped without one.
 
 Formatting-only commits are listed in `.git-blame-ignore-revs`. GitHub skips them in its
@@ -220,6 +221,10 @@ All node, network, and checkpoint load APIs accept `map_location`; persisted ten
 are preserved while tensors default to CPU placement.
 
 As a PyTorch-native architecture framework NEUBAU only persists networks & nodes, not training tooling such as optimizer state. These are typically handled by the training framework.
+
+Only load saved parts you trust. Weights are read with `torch.load(..., weights_only=True)`
+and loading only accepts `Node` subclasses, but a saved node names the module its class
+lives in, and loading imports that module.
 
 ## Custom node types
 

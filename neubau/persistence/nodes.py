@@ -15,6 +15,7 @@ from neubau.constants import (
     NODE_STATE_PAYLOAD_FORMAT,
     NODE_WEIGHTS_BACKEND_FORMAT,
 )
+from neubau.node_types.base_node import Node
 from neubau.persistence.backend import (
     DEFAULT_BACKEND,
     content_state_id,
@@ -44,7 +45,11 @@ def _class_path(cls: type[Any]) -> str:
 
 
 def _import_class(import_path: str) -> type[Any]:
-    """Import a class from a fully qualified path."""
+    """Import a node class from a fully qualified path stored in a manifest.
+
+    Rejects anything that is not a `Node` subclass, so a manifest cannot make loading
+    call arbitrary importable classes or functions.
+    """
 
     parts = import_path.split(".")
     for index in range(len(parts) - 1, 0, -1):
@@ -54,8 +59,13 @@ def _import_class(import_path: str) -> type[Any]:
         except ModuleNotFoundError:
             continue
         obj: Any = module
-        for attr in parts[index:]:
-            obj = getattr(obj, attr)
+        try:
+            for attr in parts[index:]:
+                obj = getattr(obj, attr)
+        except AttributeError:
+            raise ValueError(f"Cannot import class from path: {import_path!r}") from None
+        if not (isinstance(obj, type) and issubclass(obj, Node)):
+            raise ValueError(f"Persisted node class must be a Node subclass, got {import_path!r}")
         return obj
     raise ValueError(f"Cannot import class from path: {import_path!r}")
 
