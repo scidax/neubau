@@ -71,11 +71,15 @@ Run the tests, linter and type checker inside the managed environment:
 ```bash
 poetry run pytest
 poetry run ruff check .
+poetry run ruff format --check .
 poetry run mypy
 ```
 
-CI runs the same three checks on Python 3.12, 3.13 and 3.14. Two tests need a CUDA device
+CI runs the same checks on Python 3.12, 3.13 and 3.14. Two tests need a CUDA device
 and are skipped without one.
+
+Formatting-only commits are listed in `.git-blame-ignore-revs`. GitHub skips them in its
+blame view; to do the same locally, run `git config blame.ignoreRevsFile .git-blame-ignore-revs`.
 
 MNIST tooling is optional because dataset loading is not required by the core package:
 

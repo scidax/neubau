@@ -7,7 +7,7 @@
 - Install dependencies: `poetry install`
 - Run commands through Poetry: `poetry run <command>`
 - Testing with `poetry run pytest`
-- Linting with `poetry run ruff check .` and type checking with `poetry run mypy`
+- Linting with `poetry run ruff check .`, formatting with `poetry run ruff format .` and type checking with `poetry run mypy`
 
 ## Agent Style Guide
 
