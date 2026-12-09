@@ -8,6 +8,9 @@ checkpointing, and terminal-friendly architecture visualization.
 The project is intended for users who want to assemble, share, inspect, train, and
 persist model components, with particular focus on sharability, modularity and reusability.
 
+**Status: pre-alpha.** The public API and the on-disk save format can still change between
+releases. Nodes, networks and checkpoints saved with one version may not load with the next.
+
 ## Key functionality
 
 - Build directed acyclic graphs called `Network`s from named nodes and explicit port connections.
@@ -41,23 +44,38 @@ details and invariants.
 
 ## Installation
 
-Requirements:
+Requires Python `>=3.12,<3.15`. The package is installed from GitHub; pin a release tag
+for reproducible installs:
 
-- Python `>=3.14,<3.15`
-- [Poetry](https://python-poetry.org/)
+```bash
+pip install "git+https://github.com/scidax/baukasten_core.git@v0.1.0"
+```
 
-Install the core package and development environment from the repository:
+With Poetry, add it as a dependency of your project:
+
+```bash
+poetry add "git+https://github.com/scidax/baukasten_core.git#v0.1.0"
+```
+
+## Development
+
+Clone the repository and install the package with its development tools using
+[Poetry](https://python-poetry.org/):
 
 ```bash
 poetry install
 ```
 
-Run commands inside the managed environment:
+Run the tests, linter and type checker inside the managed environment:
 
 ```bash
 poetry run pytest
-poetry run python your_script.py
+poetry run ruff check .
+poetry run mypy
 ```
+
+CI runs the same three checks on Python 3.12, 3.13 and 3.14. Two tests need a CUDA device
+and are skipped without one.
 
 MNIST tooling is optional because dataset loading is not required by the core package:
 

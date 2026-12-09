@@ -2,12 +2,12 @@
 
 ## Quick Start
 
-- Python: `>=3.14,<3.15`
+- Python: `>=3.12,<3.15`
 - Package manager: Poetry
 - Install dependencies: `poetry install`
 - Run commands through Poetry: `poetry run <command>`
 - Testing with `poetry run pytest`
-- Linting with `poetry` and `mypy`
+- Linting with `poetry run ruff check .` and type checking with `poetry run mypy`
 
 ## Agent Style Guide
 
@@ -33,7 +33,7 @@ These defaults apply repo-wide unless a task explicitly says otherwise.
 ### Code Style
 - Add type hints for all new function and method signatures, including return types
 - Handle imports consistently across the repository
-- Prefer Python 3.14-native type syntax such as `list[str]`, `dict[str, Tensor]`, and `Path | None`
+- Prefer built-in type syntax supported by Python 3.12, such as `list[str]`, `dict[str, Tensor]`, and `Path | None`
 - Avoid over-annotating trivial local variables when the value is obvious
 - Prefer explicit descriptive names over terse names
 - Avoid unclear names like `tmp`, `data`, `obj`, and `thing` unless scope is extremely small and meaning is obvious
@@ -67,7 +67,7 @@ These defaults apply repo-wide unless a task explicitly says otherwise.
 
 ### Generated And Local Files
 
-- Do not change `docs/todos.txt`
+- Do not change `todos.txt`
 - Preserve unrelated user changes in dirty worktrees
 
 ### Known Project Priorities
