@@ -187,6 +187,17 @@ def _run_seeded(
         return _run(layer, x, pad, attn_mask)
 
 
+def _assert_unchanged(actual: torch.Tensor, expected: torch.Tensor) -> None:
+    """Rows a mask change does not touch must keep their values up to rounding.
+
+    The two runs pass different masks, so PyTorch may pick a different
+    attention kernel for each, and summation order can then differ in the last
+    bits on some CPUs. Exact equality held on one machine and failed in CI.
+    """
+
+    torch.testing.assert_close(actual, expected, rtol=1e-6, atol=1e-6)
+
+
 @pytest.mark.parametrize("norm_first", [False, True])
 @pytest.mark.parametrize("training", [False, True])
 @pytest.mark.parametrize("grad_enabled", [False, True])
@@ -207,7 +218,7 @@ def test_query_row_without_visible_key_is_zero_attention_and_leaves_other_rows_u
 
     other_rows = [row for row in range(SEQ_LEN) if row != blocked_row]
     assert torch.isfinite(actual).all()
-    assert torch.equal(actual[:, other_rows], expected[:, other_rows])
+    _assert_unchanged(actual[:, other_rows], expected[:, other_rows])
     if not training:
         # Without dropout the blocked row only passes the residual stream (and the FFN).
         residual = x[:, blocked_row]
@@ -238,7 +249,7 @@ def test_fully_padded_sequence_is_finite_and_leaves_other_sequences_unchanged(
     actual = _run_seeded(layer, x, fully_padded, attn_mask, grad_enabled)
 
     assert torch.isfinite(actual).all()
-    assert torch.equal(actual[1:], expected[1:])
+    _assert_unchanged(actual[1:], expected[1:])
 
 
 @pytest.mark.parametrize("norm_first", [False, True])
@@ -295,7 +306,7 @@ def test_causal_population_layer_query_row_without_visible_key_is_finite(norm_fi
         actual = layer(x, pad, fully_blocked)[0]
 
     assert torch.isfinite(actual).all()
-    assert torch.equal(actual[:, 1:], expected[:, 1:])
+    _assert_unchanged(actual[:, 1:], expected[:, 1:])
 
 
 def test_pad_mask_must_be_boolean_batch_by_sequence() -> None:
