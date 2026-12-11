@@ -405,7 +405,9 @@ class CausalEncoderLayer(EncoderLayer):
       never sees a pad key then, so the layer leaves the pad mask out of attention and calls
       ``scaled_dot_product_attention`` with ``is_causal=True`` and no mask tensor, which
       lets PyTorch pick its flash and memory-efficient kernels. Real positions compute the
-      same values as with ``"any"``; padded positions get other, finite values. An attached
+      same values as with ``"any"``, up to rounding, in eval mode or without attention
+      dropout (with attention dropout in training, PyTorch's fused CUDA kernels draw other
+      dropout masks); padded positions get other, finite values. An attached
       ``ffn_node`` still receives the pad mask. The layer raises ``ValueError`` for a causal
       mask that blocks more than the future positions, since it attends with
       ``is_causal=True`` instead of that mask; the causal mask is usually the same tensor

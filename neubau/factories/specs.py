@@ -123,7 +123,10 @@ class ModelFactorySpec:
     With ``norm_first=True``, ``activation="gelu_tanh"``, ``positional_encoding="learned"``,
     ``embedding_scale=False`` and ``d_ff = 4 * d_model``, the default language model has
     GPT-2's layout and parameter count: tied token embedding, learned positions, pre-norm
-    layers and a final layer norm.
+    layers and a final layer norm. Its dropout differs from GPT-2's, and this spec has no
+    setting for it: 0.1 on the attention weights, on the residual branches and between the
+    feed-forward layers, none on the embeddings (GPT-2: 0.1 on the embeddings, none between
+    the feed-forward layers).
 
     ``padding_side`` is passed to the causal encoder layers (text pathways); ``"right"``
     requires right-padded batches and lets attention use fused kernels;

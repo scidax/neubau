@@ -116,9 +116,13 @@ Examples include:
 - `CompositeNode` exposing the nodes of an internal network as children.
 
 Causal encoder layers require explicit padding and causal-mask ports. Causal population
-layers route each valid token independently, then run selected full-sequence experts with
-the causal mask. Routing and expert execution therefore cannot use future token state for
-an earlier output.
+layers attend with the causal mask, then route each valid token on its own to feed-forward
+experts of their shared pool, which see one token at a time. Routing and expert execution
+therefore cannot use future token state for an earlier output, with one exception that
+all token-routed mixtures share: with a capacity limit, an expert that is offered more
+tokens than it takes drops those with the lowest combine weights in the whole batch, so a
+later token can decide whether an earlier one is dropped. The causal population builder
+uses a capacity factor of 1.25; a mixture built with `capacity_factor=0` has no limit.
 
 The child-node contract consists of two methods:
 
@@ -270,7 +274,7 @@ modules and disconnected nodes inside composites therefore stay synchronised wit
 Under `torch.compile` the executor and the nodes skip checks that read tensor contents
 or walk the node hierarchy: the network's input-device check, the causal-mask content
 check and the right-padding check of `padding_side="right"` layers. Structural checks of
-shapes and dtypes still run, and in eager mode all checks run. Without these host syncs
+shapes and dtypes still run, and in eager mode all checks run. Without these checks
 a dense network such as the one `build_default_lm` builds compiles to a single graph,
 forward and backward, with either padding side and with activation checkpointing. A
 caller that compiles a network can run `validate_causal_mask` and

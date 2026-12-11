@@ -118,6 +118,10 @@ class PositionalEncodingNode(Node):
     looked up by position like GPT-2's ``wpe`` and initialised as GPT-2 does, from a normal
     distribution with std 0.02; its weights are saved with the node. In both cases dropout
     with ``dropout_p`` follows the addition (GPT-2's ``embd_pdrop``).
+
+    An input longer than ``max_len`` raises a ``ValueError``. Under
+    ``torch.compile(..., fullgraph=True)`` PyTorch raises ``torch._dynamo.exc.Unsupported``
+    with that error inside instead.
     """
 
     def __init__(

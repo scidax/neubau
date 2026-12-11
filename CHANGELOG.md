@@ -41,7 +41,9 @@ version is below 1.0, minor versions may change the public API and the save form
   sequence is right-padded, as in language-model training: the layer leaves the pad mask out of
   attention and calls `scaled_dot_product_attention` with `is_causal=True` and no mask tensor, so
   PyTorch can use its flash and memory-efficient kernels. Real positions compute the same values as
-  with `"any"`; padded positions get other, finite values. In eager mode the layer raises
+  with `"any"`, up to rounding, in evaluation mode or without attention dropout; with attention
+  dropout in training, PyTorch's fused CUDA kernels draw other dropout masks. Padded positions get
+  other, finite values. In eager mode the layer raises
   `ValueError` for a causal mask that blocks more than the future positions, and for a pad mask with
   a real token after padding in the batches that `right_padding_check` names: `"first"` (default)
   the first batches of each network that runs the layer, in training and in evaluation mode, until
@@ -74,15 +76,17 @@ version is below 1.0, minor versions may change the public API and the save form
   left-padded or fully padded sequence, now gets a zero attention output on every attention path.
   The fast path of PyTorch's `MultiheadAttention` (eval mode without gradients) returned NaN
   there, and the next layer spread it to every position of that sequence; in training mode such
-  positions got the attention output bias. Positions with at least one visible key compute exactly what they did
-  before. Encoder layers now also require `pad_mask` to be a boolean `(batch, seq_len)` tensor.
+  positions got the attention output bias. Positions with at least one visible key compute what they
+  did before, up to rounding. Encoder layers now also require `pad_mask` to be a boolean `(batch, seq_len)` tensor.
 - New activation `"gelu_tanh"`, the tanh approximation of GELU that GPT-2 uses
   (`torch.nn.GELU(approximate="tanh")`), next to `"relu"` and `"gelu"`. Every node, builder and
   factory spec that takes an activation accepts it; `neubau.utils.ActivationName` names the choices.
 - Fixed: `PositionalEncodingNode` called with an input longer than its `max_len` now raises a
   `ValueError` naming the node, `max_len` and the input's length. It failed with a PyTorch
   broadcast error before, for example with a wildcard sequence length. Schema validation of a
-  too-long sequence gives the same message.
+  too-long sequence gives the same message. Under `torch.compile(..., fullgraph=True)` PyTorch
+  raises `torch._dynamo.exc.Unsupported` with this error inside, which `except ValueError` does not
+  catch.
 - `PositionalEncodingNode` takes `encoding`. The default `"sinusoidal"` is the fixed table as
   before, with no parameters and nothing in its state dict. `"learned"` adds a trainable
   `(max_len, d_model)` table looked up by position, like GPT-2's `wpe`, initialised from a normal
@@ -98,7 +102,10 @@ version is below 1.0, minor versions may change the public API and the save form
   `effective_activation()` returns the activation in use.
   The spec validates all three. With `norm_first=True`, `activation="gelu_tanh"`,
   `positional_encoding="learned"`, `embedding_scale=False` and `d_ff = 4 * d_model`,
-  `build_default_lm` builds a language model with GPT-2's layout and parameter count.
+  `build_default_lm` builds a language model with GPT-2's layout and parameter count. Its dropout
+  differs, and the spec has no setting for it: 0.1 on the attention weights, on the residual
+  branches and between the feed-forward layers, none on the embeddings, where GPT-2 has 0.1 on the
+  embeddings and none between the feed-forward layers.
 - A strict node can be reused where its schemas differ from its first configuration only by a
   wildcard dimension (`-1`), in either direction. A network with inputs of any length can now
   share the nodes of a fixed-length network, such as a language model's embedding, positions and

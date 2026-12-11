@@ -227,7 +227,8 @@ def build_seq2seq_transformer_network_from_body(
 
     Missing required non-trainable body nodes are recreated automatically;
     trainable encoder and decoder layers must already be present. ``padding_idx`` is
-    passed to the source and target embeddings (default: no padding token).
+    passed to the source and target embeddings this function creates (default: no padding
+    token); embeddings given in ``task_nodes`` keep their own.
     """
 
     resolved_node_names = _resolve_seq2seq_node_names(
