@@ -293,11 +293,13 @@ class SparseTopKMoELayerNode(MoELayerNode):
       work as before. That path computes the experts' ``Linear``, activation, ``Dropout``,
       ``Linear`` stack itself, so it is taken only while the experts' modules run their own
       class's ``forward`` with no module hooks, and their activation and dropout (including
-      train or eval mode) agree; otherwise the experts run block by block. Each call keeps its
-      stacked bfloat16 copy of the expert weights for the backward pass, so a mixture that
-      several layers share keeps one copy per layer; ``"loop"`` needs no such copy. The
-      grouped dispatch synchronises with the host once per call, to read how many pairs each
-      expert received.
+      train or eval mode) agree; otherwise the experts run block by block. Each call stacks
+      the expert weights and keeps the bfloat16 stack for the backward pass,
+      ``2 * num_experts * d_model * d_ff * 2`` bytes, so a mixture that several layers share
+      keeps one copy per layer; under autocast ``"loop"`` keeps one copy per forward pass,
+      from autocast's cast cache (see the architecture notes for measured sizes). The grouped
+      dispatch synchronises with the host once per call, to read how many pairs each expert
+      received.
     - ``"loop"``: each expert gathers and runs its own tokens in turn, as in NEUBAU 0.1.0,
       with one host synchronisation per expert.
 

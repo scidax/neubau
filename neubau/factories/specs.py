@@ -348,7 +348,9 @@ class PopulationFactorySpec:
     :meth:`effective_activation`). ``dispatch`` selects how the mixture shared by the causal
     (text) population layers sends tokens to its experts, and ``capacity_factor`` caps how many
     tokens each of its experts takes; 0 turns the limit off (see
-    :class:`~neubau.node_types.SparseTopKMoELayerNode`).
+    :class:`~neubau.node_types.SparseTopKMoELayerNode`). With ``"grouped"`` every layer keeps
+    its own bfloat16 copy of the whole pool's weights for backward; ``base.activation_checkpointing``
+    or ``dispatch="loop"`` keeps one.
     """
 
     base: ModelFactorySpec = field(default_factory=ModelFactorySpec)

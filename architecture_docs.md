@@ -168,6 +168,27 @@ hooks, instead run in two grouped matrix multiplications on their weights, stack
 call; the weights stay owned by the expert nodes, so the child-node contract above and per-node
 persistence are unchanged. `dispatch="loop"` runs the experts in turn, as 0.1.0 did.
 
+The grouped path stacks the expert weights in every call and casts the stack to bfloat16; with
+float32 weights that reads and writes about 14 bytes per expert parameter. Backward keeps the
+stack: 2 × experts × `d_model` × expert `d_ff` × 2 bytes per call. Under autocast the loop
+keeps one bfloat16 copy of each expert's weights per forward pass, from autocast's cast cache,
+however many layers call the mixture. A mixture per layer keeps as much either way; a mixture
+that several layers share keeps one copy per layer with the grouped path and one in all with
+the loop. Measured with float32 weights under bfloat16 autocast:
+
+| Mixture | Experts | `d_model` | Expert `d_ff` | Layers | One copy | Grouped keeps | Loop keeps |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| One per layer | 8 | 384 | 768 | 6 | 9.4 MB | 57 MB | 57 MB |
+| One per layer | 8 | 768 | 1536 | 12 | 37.7 MB | 453 MB | 453 MB |
+| Shared | 48 | 384 | 768 | 6 | 56.6 MB | 340 MB | 57 MB |
+| Shared | 96 | 768 | 1536 | 12 | 453 MB | 5.4 GB | 453 MB |
+
+The copies live through one forward and backward pass, so gradient accumulation does not add
+to them. For a shared mixture, `activation_checkpointing=True` on its layers keeps one layer's
+copy at a time, at the cost of one more forward pass of those layers, stacking included;
+`dispatch="loop"` avoids both the copies and the stacking, at the speed of one call per
+expert.
+
 By default (`padding_side="any"`) causal layers merge the pad mask into the causal mask,
 which allows padding anywhere but keeps PyTorch's fused flash attention kernel out of
 reach. With `padding_side="right"` they assume right-padded sequences, in which no real

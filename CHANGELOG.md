@@ -218,6 +218,8 @@ version is below 1.0, minor versions may change the public API and the save form
 - The test suite runs every python example in the README and compares its printed output with the
   README.
 - `llms.txt` indexes the documentation for language models and coding agents.
+- The architecture notes give the memory the grouped expert dispatch keeps for backward,
+  measured, and what keeps it down for a mixture that several layers share.
 
 ## 0.1.0 (2026-12-09)
 
