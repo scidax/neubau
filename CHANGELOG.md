@@ -28,6 +28,10 @@ version is below 1.0, minor versions may change the public API and the save form
 - New activation `"gelu_tanh"`, the tanh approximation of GELU that GPT-2 uses
   (`torch.nn.GELU(approximate="tanh")`), next to `"relu"` and `"gelu"`. Every node, builder and
   factory spec that takes an activation accepts it; `neubau.utils.ActivationName` names the choices.
+- Fixed: `PositionalEncodingNode` called with an input longer than its `max_len` now raises a
+  `ValueError` naming the node, `max_len` and the input's length. It failed with a PyTorch
+  broadcast error before, for example with a wildcard sequence length. Schema validation of a
+  too-long sequence gives the same message.
 
 ## 0.1.0 (2026-12-09)
 

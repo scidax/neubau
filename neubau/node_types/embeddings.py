@@ -133,15 +133,25 @@ class PositionalEncodingNode(Node):
             raise ValueError(
                 f"PositionalEncodingNode {self.name!r} expected [seq_len, {self.d_model}], " f"got {schema}"
             )
-        if schema[0] > self.max_len:
-            raise ValueError(f"PositionalEncodingNode {self.name!r} max_len {self.max_len} < {schema[0]}")
+        self._validate_length(schema[0])
         return super().configure_from_schema(schema)
 
+    def _validate_length(self, seq_len: int) -> None:
+        """Raise if an input has more positions than the encoding holds (``max_len``)."""
+
+        if seq_len > self.max_len:
+            raise ValueError(
+                f"PositionalEncodingNode {self.name!r} encodes at most max_len={self.max_len} positions, "
+                f"got an input of length {seq_len}"
+            )
+
     def __call__(self, x: Tensor) -> tuple[Tensor, ...]:
-        """Add positional encodings."""
+        """Add positional encodings to `x` shaped `(batch, seq_len, d_model)`."""
 
         if self.model is None:
             raise ValueError(f"PositionalEncodingNode {self.name!r} has no model")
+        # A plain comparison, so torch.compile guards on the length instead of specializing it
+        self._validate_length(x.shape[1])
         pe = getattr(self.model, "pe")
         return (self.model(x + pe[:, : x.shape[1], :].to(device=x.device, dtype=x.dtype)),)
 
