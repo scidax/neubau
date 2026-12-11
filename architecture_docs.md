@@ -229,9 +229,11 @@ of its nodes when they are set, when nodes are added, on loading, and whenever i
 outermost network. A node that several networks share therefore runs with the settings of the
 network that runs it, and keeps them until another network with other values runs it. A
 setting that the network does not set keeps the node's own value, which a node takes from its
-constructor or an assignment. A compiled network runs with the values its nodes had when it
-was compiled, since no Python code runs on its compiled calls; `apply_run_settings()` sets
-them again.
+constructor or an assignment. The network does this in `Network.__call__`, before
+PyTorch's module call, so a network compiled in place with `network.compile()` does it on
+every call. A network wrapped with `torch.compile(network)` runs with the values its nodes
+had when it was compiled, since no Python code runs on its compiled calls;
+`apply_run_settings()` sets them again.
 
 Saving writes the network-wide values and, keyed by node object ID, every node value that
 differs from what loading would give that node: the network-wide value, or the node type's

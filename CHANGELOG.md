@@ -69,9 +69,10 @@ version is below 1.0, minor versions may change the public API and the save form
   of their own where they differ from the defaults, and sets them on its nodes when they are set,
   when nodes are added, on loading and whenever it runs as the outermost network. Networks that
   share nodes can therefore run them with different settings, for example a training network with
-  activation checkpointing and an evaluation network without. A network compiled with
-  `torch.compile` runs with the settings its nodes had when it was compiled;
-  `Network.apply_run_settings()` sets them again. Node types list the settings they take, with their
+  activation checkpointing and an evaluation network without. A network compiled in place with
+  `network.compile()` sets them on every call too; one wrapped with `torch.compile(network)` runs with
+  the settings its nodes had when it was compiled, and `Network.apply_run_settings()` sets them
+  again. Node types list the settings they take, with their
   defaults, in `RUN_SETTINGS`, and `neubau.run_settings` validates them.
 - `EncoderLayer`, `CausalEncoderLayer` and `SparseTopKCausalEncoderPopulationLayerNode` take
   `norm_first`. The default `False` keeps the post-norm layout of the original Transformer; `True`

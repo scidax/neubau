@@ -62,6 +62,12 @@ def validate_batch_sequence_mask(
 # shared by several networks can keep per-network records such as the right-padding check's
 _RUNNING_NETWORK: contextvars.ContextVar[int | None] = contextvars.ContextVar("neubau_running_network", default=None)
 
+# Data that the calls of one forward pass of the outermost network share, keyed by the node code
+# that keeps it (None outside a forward pass); a shared mixture keeps its stacked expert weights here
+_FORWARD_PASS: contextvars.ContextVar[dict[Any, Any] | None] = contextvars.ContextVar(
+    "neubau_forward_pass", default=None
+)
+
 # Masks that passed a content check, keyed by mask tensor and version, with the check's result
 _CAUSAL_MASK_VALIDATED: dict[tuple[Any, ...], tuple[weakref.ref[torch.Tensor], bool]] = {}
 _RIGHT_PADDED_VALIDATED: dict[tuple[Any, ...], tuple[weakref.ref[torch.Tensor], bool]] = {}

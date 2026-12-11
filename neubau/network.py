@@ -12,7 +12,7 @@ import torch
 
 from neubau.constants import WILDCARD_DIM
 from neubau.node_types import BaseNode, InputNode, OutputNode, format_device_mismatch
-from neubau.node_types.base_node import _RUNNING_NETWORK
+from neubau.node_types.base_node import _FORWARD_PASS, _RUNNING_NETWORK
 from neubau.utils import (
     reset_node_graph_state,
     set_modules_training_mode,
@@ -674,6 +674,28 @@ class Network(torch.nn.Module):
             if isinstance(self.nodes[node_key], InputNode)
         }
 
+    def __call__(self, *args: Any, **kwargs: Any) -> Any:
+        """Run the network; the outermost running network first prepares the forward pass.
+
+        Outside a ``torch.compile`` trace the outermost network sets its run settings on its
+        nodes, records itself for nodes that keep per-network records, and opens a forward
+        pass, in which calls share data such as the stacked weights of a shared mixture. This
+        happens before PyTorch's module call, so a network compiled in place with
+        ``network.compile()`` does it on every call as well. A network run inside another one
+        keeps the outer network's.
+        """
+
+        if torch.compiler.is_compiling() or _RUNNING_NETWORK.get() is not None:
+            return super().__call__(*args, **kwargs)
+        network_token = _RUNNING_NETWORK.set(id(self))
+        pass_token = _FORWARD_PASS.set({})
+        try:
+            self.apply_run_settings()
+            return super().__call__(*args, **kwargs)
+        finally:
+            _FORWARD_PASS.reset(pass_token)
+            _RUNNING_NETWORK.reset(network_token)
+
     def forward(self, **kwargs: Any) -> dict[str, Any]:
         """Execute the graph with keyword tensors keyed by input node name.
 
@@ -682,16 +704,7 @@ class Network(torch.nn.Module):
         which keeps the whole forward pass in one graph.
         """
 
-        # Outside a trace, record the outermost running network for nodes that keep
-        # per-network records; a network run inside another one keeps the outer record.
-        if torch.compiler.is_compiling() or _RUNNING_NETWORK.get() is not None:
-            return self._run_graph(kwargs)
-        token = _RUNNING_NETWORK.set(id(self))
-        try:
-            self.apply_run_settings()
-            return self._run_graph(kwargs)
-        finally:
-            _RUNNING_NETWORK.reset(token)
+        return self._run_graph(kwargs)
 
     def _run_graph(self, kwargs: dict[str, Any]) -> dict[str, Any]:
         """Run the graph's nodes in execution order on the keyword inputs of ``forward``."""
@@ -795,10 +808,10 @@ class Network(torch.nn.Module):
         and whenever it runs as the outermost network, so a node that several networks share runs
         with the settings of the network that runs it. A node keeps the values a network last
         set; a node that no network sets a value on keeps its own, which the network saves
-        too. A network compiled with ``torch.compile`` runs with the settings its nodes had
-        when it was compiled, as Python code does not run on compiled calls; call
-        :meth:`apply_run_settings` before such a call if another network with other settings
-        has run shared nodes since.
+        too. A network compiled in place with ``network.compile()`` sets them on every call. One
+        wrapped with ``torch.compile(network)`` runs with the settings its nodes had when it was
+        compiled, as Python code does not run on compiled calls; call :meth:`apply_run_settings`
+        before such a call if another network with other settings has run shared nodes since.
         """
 
         from neubau.run_settings import validate_run_setting

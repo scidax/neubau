@@ -222,3 +222,20 @@ def test_factories_set_the_spec_run_settings_that_their_networks_take() -> None:
     ]
     assert moe_layers
     assert all(moe.dispatch == "loop" for moe in moe_layers)
+
+
+def test_a_network_compiled_in_place_sets_its_run_settings_on_every_call() -> None:
+    layer = _causal_layer("layer")
+    compiled = _network("compiled", {"layer": layer}, run_settings={"activation_checkpointing": True})
+    eager = _network("eager", {"layer": layer}, run_settings={"activation_checkpointing": False})
+    torch.compiler.reset()
+    try:
+        compiled.compile(backend="eager")
+        compiled(**_inputs())
+        assert layer.activation_checkpointing is True
+        eager(**_inputs())
+        assert layer.activation_checkpointing is False
+        compiled(**_inputs())
+        assert layer.activation_checkpointing is True
+    finally:
+        torch.compiler.reset()
