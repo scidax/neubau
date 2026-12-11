@@ -16,6 +16,26 @@ Node
 
 Builders assemble repeatable node groups and graph templates. Factories apply user-provided specifications to those builders and coordinate sharing across complete network families.
 
+## Design principles
+
+NEUBAU stands for *Neuronaler Baukasten*, German for "neural construction kit". It applies the
+idea of a construction kit to model architecture: small, understandable components should
+combine into larger systems without losing their identity. These principles shape the design,
+and the [architectural invariants](#architectural-invariants) at the end of this document keep
+changes in line with them:
+
+- **PyTorch-native:** parameters, devices, training mode, forward execution, and optimizers use
+  standard PyTorch behavior.
+- **Node-centric:** computation and parameter ownership live in self-contained nodes.
+- **Explicit graphs:** connections, input ports, output ports, and execution order are
+  inspectable rather than hidden in a monolithic forward method.
+- **Composition over duplication:** nodes and subgraphs can be shared or nested to build larger
+  architectures from existing parts.
+- **Persistence by ownership:** each node stores its own configuration and weights; networks
+  and checkpoints reference those persisted components.
+- **Small reusable construction tools:** builders standardize graph assembly, while factories
+  turn user-facing specifications into complete model families.
+
 ## Nodes
 
 ### Foundational building block
