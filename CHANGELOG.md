@@ -37,6 +37,11 @@ version is below 1.0, minor versions may change the public API and the save form
   `use_reentrant=False`), trading compute for activation memory. Outputs, dropout masks and
   gradients are unchanged, and no weights are added. The option is saved with the layer; layers
   saved without it load with it off.
+- `ModelFactorySpec` takes `padding_side` and `activation_checkpointing`, and the default, MoE and
+  population factories pass them to the encoder layers they build: `padding_side` to the causal
+  layers, `activation_checkpointing` to all. The encoder builders (`build_causal_encoder_nodes`,
+  `build_shared_encoder_nodes`, `build_causal_body`, `build_encoder_body` and the two population
+  builders) take the same options. Defaults are unchanged.
 - Fixed: in encoder layers, a query position whose keys are all masked, such as padding in a
   left-padded or fully padded sequence, now gets a zero attention output on every attention path.
   The fast path of PyTorch's `MultiheadAttention` (eval mode without gradients) returned NaN

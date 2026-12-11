@@ -1,0 +1,180 @@
+from __future__ import annotations
+
+from collections.abc import Callable
+from typing import Any
+
+import pytest
+import torch
+
+from neubau import Network
+from neubau.builders import (
+    build_causal_body,
+    build_encoder_body,
+    build_sparse_topk_causal_encoder_population_nodes,
+    build_sparse_topk_encoder_population_nodes,
+)
+from neubau.factories import (
+    ModelFactorySpec,
+    MoeFactorySpec,
+    PopulationFactorySpec,
+    build_default_lm,
+    build_default_networks,
+    build_moe_lm,
+    build_moe_networks,
+    build_population_lm,
+    build_population_networks,
+)
+from neubau.node_types import (
+    CausalEncoderLayer,
+    EncoderLayer,
+    SparseTopKCausalEncoderPopulationLayerNode,
+    SparseTopKEncoderPopulationLayerNode,
+)
+from neubau.utils import make_causal_mask
+
+LmBuilder = Callable[[dict[str, Any]], Network]
+LM_BUILDERS: dict[str, LmBuilder] = {
+    "default": lambda options: build_default_lm(ModelFactorySpec(num_encoder_layers=2, **options)),
+    "moe": lambda options: build_moe_lm(MoeFactorySpec(base=ModelFactorySpec(**options))),
+    "population": lambda options: build_population_lm(
+        PopulationFactorySpec(base=ModelFactorySpec(num_encoder_layers=2, **options))
+    ),
+}
+
+
+def _encoder_layers(networks: dict[str, Network]) -> list[EncoderLayer]:
+    """Return every encoder layer in the networks, including population experts."""
+
+    layers: list[EncoderLayer] = []
+    for network in networks.values():
+        for node in network.nodes.values():
+            if isinstance(node, SparseTopKEncoderPopulationLayerNode):
+                layers.extend(node.expert_nodes)
+            elif isinstance(node, EncoderLayer):
+                layers.append(node)
+    return layers
+
+
+def _lm_inputs(spec: ModelFactorySpec) -> dict[str, torch.Tensor]:
+    # Right-padded: the second sequence ends in three padding tokens.
+    pad_mask = torch.zeros(2, spec.max_seq_len, dtype=torch.bool)
+    pad_mask[1, -3:] = True
+    return {
+        "input_ids": torch.randint(0, spec.vocab_size, (2, spec.max_seq_len)),
+        "pad_mask": pad_mask,
+        "causal_mask": make_causal_mask(spec.max_seq_len),
+    }
+
+
+def _seeded_lm(factory: str, **options: Any) -> Network:
+    # The same seed gives networks of one factory the same weights, whatever the layer options.
+    torch.manual_seed(0)
+    return LM_BUILDERS[factory](options)
+
+
+def test_bodies_and_population_builders_pass_padding_side_and_activation_checkpointing() -> None:
+    sizes = {"d_model": 8, "num_heads": 2, "d_ff": 16}
+    causal_layers = build_causal_body(
+        num_encoder_layers=2, padding_side="right", activation_checkpointing=True, **sizes
+    )[:-1]
+    encoder_layers = build_encoder_body(num_encoder_layers=2, activation_checkpointing=True, **sizes)[:-1]
+    causal_population, _ = build_sparse_topk_causal_encoder_population_nodes(
+        prefix="text_",
+        num_layers=2,
+        num_experts=2,
+        padding_side="right",
+        activation_checkpointing=True,
+        **sizes,
+    )
+    encoder_population, _ = build_sparse_topk_encoder_population_nodes(
+        prefix="image_", num_layers=1, num_experts=2, activation_checkpointing=True, **sizes
+    )
+
+    for layer in causal_layers + causal_population:
+        assert isinstance(layer, CausalEncoderLayer)
+        assert layer.padding_side == "right" and layer.activation_checkpointing
+    assert all(isinstance(layer, SparseTopKCausalEncoderPopulationLayerNode) for layer in causal_population)
+    population_layer = encoder_population[0]
+    assert isinstance(population_layer, SparseTopKEncoderPopulationLayerNode)
+    for layer in [*encoder_layers, *population_layer.expert_nodes]:
+        assert isinstance(layer, EncoderLayer) and not isinstance(layer, CausalEncoderLayer)
+        assert layer.activation_checkpointing
+
+
+@pytest.mark.parametrize(
+    "build_networks",
+    [
+        lambda base: build_default_networks(base),
+        lambda base: build_moe_networks(MoeFactorySpec(base=base)),
+        lambda base: build_population_networks(PopulationFactorySpec(base=base)),
+    ],
+    ids=["default", "moe", "population"],
+)
+def test_factories_pass_padding_side_to_causal_layers_and_checkpointing_to_all(
+    build_networks: Callable[[ModelFactorySpec], dict[str, Network]],
+) -> None:
+    layers = _encoder_layers(build_networks(ModelFactorySpec(padding_side="right", activation_checkpointing=True)))
+    causal_layers = [layer for layer in layers if isinstance(layer, CausalEncoderLayer)]
+    assert causal_layers and len(causal_layers) < len(layers)
+    assert all(layer.padding_side == "right" for layer in causal_layers)
+    assert all(layer.activation_checkpointing for layer in layers)
+
+    default_layers = _encoder_layers(build_networks(ModelFactorySpec()))
+    assert all(layer.padding_side == "any" for layer in default_layers if isinstance(layer, CausalEncoderLayer))
+    assert not any(layer.activation_checkpointing for layer in default_layers)
+
+
+@pytest.mark.parametrize("factory", sorted(LM_BUILDERS))
+def test_right_padded_lms_match_default_lms_at_real_positions(factory: str) -> None:
+    default_lm = _seeded_lm(factory)
+    right_lm = _seeded_lm(factory, padding_side="right", activation_checkpointing=True)
+    default_state, right_state = default_lm.state_dict(), right_lm.state_dict()
+    assert default_state.keys() == right_state.keys()
+    assert all(torch.equal(default_state[key], right_state[key]) for key in default_state)
+    default_lm.eval()
+    right_lm.eval()
+    inputs = _lm_inputs(ModelFactorySpec())
+    real = ~inputs["pad_mask"]
+
+    with torch.no_grad():
+        expected = default_lm(**inputs)["logits"]
+        actual = right_lm(**inputs)["logits"]
+
+    assert torch.isfinite(actual).all()
+    torch.testing.assert_close(actual[real], expected[real], rtol=1e-5, atol=1e-5)
+
+
+@pytest.mark.parametrize("factory", sorted(LM_BUILDERS))
+def test_checkpointed_lms_train_exactly_like_plain_lms(factory: str) -> None:
+    inputs = _lm_inputs(ModelFactorySpec())
+    results = []
+    for activation_checkpointing in (False, True):
+        lm = _seeded_lm(factory, padding_side="right", activation_checkpointing=activation_checkpointing)
+        lm.train()
+        torch.manual_seed(1)
+        logits = lm(**inputs)["logits"]
+        logits[~inputs["pad_mask"]].square().mean().backward()
+        grads = {name: parameter.grad for name, parameter in lm.named_parameters()}
+        results.append((logits.detach(), grads))
+
+    (plain_logits, plain_grads), (checkpointed_logits, checkpointed_grads) = results
+    assert torch.equal(plain_logits, checkpointed_logits)
+    assert plain_grads.keys() == checkpointed_grads.keys()
+    for name, plain_grad in plain_grads.items():
+        checkpointed_grad = checkpointed_grads[name]
+        if plain_grad is None:
+            assert checkpointed_grad is None, name
+        else:
+            assert checkpointed_grad is not None and torch.equal(plain_grad, checkpointed_grad), name
+
+
+@pytest.mark.parametrize(
+    ("options", "message"),
+    [
+        ({"padding_side": "left"}, "ModelFactorySpec.padding_side must be one of"),
+        ({"activation_checkpointing": 1}, "ModelFactorySpec.activation_checkpointing must be bool; got 1"),
+    ],
+)
+def test_model_factory_spec_validates_attention_options(options: dict[str, Any], message: str) -> None:
+    with pytest.raises(ValueError, match=message):
+        ModelFactorySpec(**options)

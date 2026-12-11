@@ -5,7 +5,7 @@ import json
 import math
 from numbers import Integral, Real
 from dataclasses import asdict, dataclass, field, is_dataclass
-from typing import Any
+from typing import Any, Literal
 
 from neubau.node_types.embeddings import POSITIONAL_ENCODING_KINDS, PositionalEncodingKind
 from neubau.utils import ACTIVATION_NAMES, ActivationName
@@ -90,6 +90,10 @@ class ModelFactorySpec:
     ``embedding_scale=False`` and ``d_ff = 4 * d_model``, the default language model has
     GPT-2's layout and parameter count: tied token embedding, learned positions, pre-norm
     layers and a final layer norm.
+
+    ``padding_side`` is passed to the causal encoder layers (text pathways); ``"right"``
+    requires right-padded batches and lets attention use fused kernels.
+    ``activation_checkpointing`` is passed to every Transformer encoder layer.
     """
 
     vocab_size: int = 32
@@ -111,6 +115,8 @@ class ModelFactorySpec:
     activation: ActivationName = "gelu"
     positional_encoding: PositionalEncodingKind = "sinusoidal"
     embedding_scale: bool = True
+    padding_side: Literal["any", "right"] = "any"
+    activation_checkpointing: bool = False
 
     def __post_init__(self) -> None:
         """Validate shared model dimensions and task configuration."""
@@ -173,6 +179,11 @@ class ModelFactorySpec:
         _validate_choice(spec_name, "positional_encoding", self.positional_encoding, set(POSITIONAL_ENCODING_KINDS))
         if not isinstance(self.embedding_scale, bool):
             raise ValueError(f"{spec_name}.embedding_scale must be bool; got {self.embedding_scale!r}")
+        _validate_choice(spec_name, "padding_side", self.padding_side, {"any", "right"})
+        if not isinstance(self.activation_checkpointing, bool):
+            raise ValueError(
+                f"{spec_name}.activation_checkpointing must be bool; got {self.activation_checkpointing!r}"
+            )
 
 
 @dataclass(frozen=True, slots=True)

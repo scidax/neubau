@@ -50,6 +50,8 @@ def _shared_causal_body(spec: ModelFactorySpec, state: FactoryState) -> list[Nod
         activation=spec.activation,
         prefix="text_",
         norm_first=spec.norm_first,
+        padding_side=spec.padding_side,
+        activation_checkpointing=spec.activation_checkpointing,
     )
     state.shared_nodes[cache_key] = body
     return body
@@ -70,6 +72,7 @@ def _shared_vision_body(spec: ModelFactorySpec, state: FactoryState, *, processi
         activation=spec.activation,
         prefix=f"{processing_name}_",
         norm_first=spec.norm_first,
+        activation_checkpointing=spec.activation_checkpointing,
     )
     state.shared_nodes[cache_key] = body
     return body
