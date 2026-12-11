@@ -75,7 +75,7 @@ def _seeded_lm(factory: str, **options: Any) -> Network:
 def test_bodies_and_population_builders_pass_padding_side_and_activation_checkpointing() -> None:
     sizes = {"d_model": 8, "num_heads": 2, "d_ff": 16}
     causal_layers = build_causal_body(
-        num_encoder_layers=2, padding_side="right", activation_checkpointing=True, **sizes
+        num_encoder_layers=2, padding_side="right", right_padding_check="off", activation_checkpointing=True, **sizes
     )[:-1]
     encoder_layers = build_encoder_body(num_encoder_layers=2, activation_checkpointing=True, **sizes)[:-1]
     causal_population, _ = build_sparse_topk_causal_encoder_population_nodes(
@@ -83,6 +83,7 @@ def test_bodies_and_population_builders_pass_padding_side_and_activation_checkpo
         num_layers=2,
         num_experts=2,
         padding_side="right",
+        right_padding_check="off",
         activation_checkpointing=True,
         **sizes,
     )
@@ -93,6 +94,7 @@ def test_bodies_and_population_builders_pass_padding_side_and_activation_checkpo
     for layer in causal_layers + causal_population:
         assert isinstance(layer, CausalEncoderLayer)
         assert layer.padding_side == "right" and layer.activation_checkpointing
+        assert layer.right_padding_check == "off"
     assert all(isinstance(layer, SparseTopKCausalEncoderPopulationLayerNode) for layer in causal_population)
     population_layer = encoder_population[0]
     assert isinstance(population_layer, SparseTopKEncoderPopulationLayerNode)
@@ -113,14 +115,17 @@ def test_bodies_and_population_builders_pass_padding_side_and_activation_checkpo
 def test_factories_pass_padding_side_to_causal_layers_and_checkpointing_to_all(
     build_networks: Callable[[ModelFactorySpec], dict[str, Network]],
 ) -> None:
-    layers = _encoder_layers(build_networks(ModelFactorySpec(padding_side="right", activation_checkpointing=True)))
+    spec = ModelFactorySpec(padding_side="right", right_padding_check="always", activation_checkpointing=True)
+    layers = _encoder_layers(build_networks(spec))
     causal_layers = [layer for layer in layers if isinstance(layer, CausalEncoderLayer)]
     assert causal_layers and len(causal_layers) < len(layers)
     assert all(layer.padding_side == "right" for layer in causal_layers)
+    assert all(layer.right_padding_check == "always" for layer in causal_layers)
     assert all(layer.activation_checkpointing for layer in layers)
 
     default_layers = _encoder_layers(build_networks(ModelFactorySpec()))
-    assert all(layer.padding_side == "any" for layer in default_layers if isinstance(layer, CausalEncoderLayer))
+    default_causal = [layer for layer in default_layers if isinstance(layer, CausalEncoderLayer)]
+    assert all(layer.padding_side == "any" and layer.right_padding_check == "first" for layer in default_causal)
     assert not any(layer.activation_checkpointing for layer in default_layers)
 
 
@@ -172,6 +177,7 @@ def test_checkpointed_lms_train_exactly_like_plain_lms(factory: str) -> None:
     ("options", "message"),
     [
         ({"padding_side": "left"}, "ModelFactorySpec.padding_side must be one of"),
+        ({"right_padding_check": "never"}, "ModelFactorySpec.right_padding_check must be one of"),
         ({"activation_checkpointing": 1}, "ModelFactorySpec.activation_checkpointing must be bool; got 1"),
     ],
 )

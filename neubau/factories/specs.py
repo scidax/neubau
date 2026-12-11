@@ -94,7 +94,9 @@ class ModelFactorySpec:
     layers and a final layer norm.
 
     ``padding_side`` is passed to the causal encoder layers (text pathways); ``"right"``
-    requires right-padded batches and lets attention use fused kernels.
+    requires right-padded batches and lets attention use fused kernels;
+    ``right_padding_check`` (``"first"``, ``"always"`` or ``"off"``) says which batches those
+    layers check for right padding.
     ``activation_checkpointing`` is passed to every Transformer encoder layer.
     """
 
@@ -119,6 +121,7 @@ class ModelFactorySpec:
     embedding_scale: bool = True
     padding_idx: int | None = None
     padding_side: Literal["any", "right"] = "any"
+    right_padding_check: Literal["first", "always", "off"] = "first"
     activation_checkpointing: bool = False
 
     def __post_init__(self) -> None:
@@ -192,6 +195,7 @@ class ModelFactorySpec:
                 f"got {self.padding_idx!r}"
             )
         _validate_choice(spec_name, "padding_side", self.padding_side, {"any", "right"})
+        _validate_choice(spec_name, "right_padding_check", self.right_padding_check, {"first", "always", "off"})
         if not isinstance(self.activation_checkpointing, bool):
             raise ValueError(
                 f"{spec_name}.activation_checkpointing must be bool; got {self.activation_checkpointing!r}"

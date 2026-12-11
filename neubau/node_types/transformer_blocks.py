@@ -17,6 +17,8 @@ from neubau.node_types.base_node import (
 from neubau.utils import ActivationName, ensure_int_list, get_activation_module, validate_activation_name
 
 PaddingSide = Literal["any", "right"]
+RightPaddingCheck = Literal["first", "always", "off"]
+RIGHT_PADDING_CHECKS: tuple[RightPaddingCheck, ...] = ("first", "always", "off")
 
 
 class FeedForwardBlock(Node):
@@ -389,37 +391,64 @@ class CausalEncoderLayer(EncoderLayer):
       ``scaled_dot_product_attention`` with ``is_causal=True`` and no mask tensor, which
       lets PyTorch pick its flash and memory-efficient kernels. Real positions compute the
       same values as with ``"any"``; padded positions get other, finite values. An attached
-      ``ffn_node`` still receives the pad mask. In eager mode the layer raises
-      ``ValueError`` for a pad mask with a real token after padding
-      (:func:`~neubau.node_types.base_node.validate_right_padded`) and for a causal mask
-      that blocks more than the future positions, since it attends with ``is_causal=True``
-      instead of that mask. Both checks are skipped while ``torch.compile`` traces the
-      layer, so a caller that compiles the network should run ``validate_right_padded`` on
-      each batch and ``validate_causal_mask(..., exact=True)`` on its causal mask before
-      the compiled calls.
+      ``ffn_node`` still receives the pad mask. The layer raises ``ValueError`` for a causal
+      mask that blocks more than the future positions, since it attends with
+      ``is_causal=True`` instead of that mask; the causal mask is usually the same tensor
+      in every step, so this is checked once.
 
-    Both settings use the same weights, so a checkpoint loads with either.
+    ``right_padding_check`` says which batches a ``"right"`` layer checks for a real token
+    after padding (:func:`~neubau.node_types.base_node.validate_right_padded`), which costs
+    a host synchronisation: ``"first"`` (default) the first batch the layer sees,
+    ``"always"`` every batch, ``"off"`` none. The code that builds the batches decides
+    how they are padded, not the data, so one batch is a sanity check of that code; use
+    ``"always"`` while changing a data pipeline. Both checks are skipped while
+    ``torch.compile`` traces the layer, so a caller that compiles the network can run
+    ``validate_right_padded`` on a batch and ``validate_causal_mask(..., exact=True)`` on
+    its causal mask before the compiled calls.
+
+    Both padding sides use the same weights, so a checkpoint loads with either.
     """
 
-    def __init__(self, *args: Any, padding_side: PaddingSide = "any", **kwargs: Any) -> None:
+    def __init__(
+        self,
+        *args: Any,
+        padding_side: PaddingSide = "any",
+        right_padding_check: RightPaddingCheck = "first",
+        **kwargs: Any,
+    ) -> None:
         """Create a causal encoder layer."""
 
         if padding_side not in {"any", "right"}:
             raise ValueError(f"padding_side must be 'any' or 'right', got {padding_side!r}")
+        if right_padding_check not in RIGHT_PADDING_CHECKS:
+            raise ValueError(
+                f"right_padding_check must be one of {list(RIGHT_PADDING_CHECKS)}, got {right_padding_check!r}"
+            )
         super().__init__(*args, **kwargs)
         self.type = "causal_encoder_layer"
         self.padding_side: PaddingSide = padding_side
+        self.right_padding_check: RightPaddingCheck = right_padding_check
+        # Set once a batch has passed the right-padding check (for right_padding_check="first")
+        self._right_padding_checked = False
 
     def to_persisted_config(self) -> dict[str, Any]:
         """Return persisted causal encoder layer configuration."""
 
-        return {**super().to_persisted_config(), "padding_side": self.padding_side}
+        return {
+            **super().to_persisted_config(),
+            "padding_side": self.padding_side,
+            "right_padding_check": self.right_padding_check,
+        }
 
     @classmethod
     def _options_from_payload(cls, payload: dict[str, Any]) -> dict[str, Any]:
-        """Return constructor options; layers saved without ``padding_side`` load as ``"any"``."""
+        """Return constructor options; layers saved without the options load as ``"any"`` and ``"first"``."""
 
-        return {**super()._options_from_payload(payload), "padding_side": payload.get("padding_side", "any")}
+        return {
+            **super()._options_from_payload(payload),
+            "padding_side": payload.get("padding_side", "any"),
+            "right_padding_check": payload.get("right_padding_check", "first"),
+        }
 
     def _self_attention(self, x: Tensor, pad_mask: Tensor | None, attn_mask: Tensor | None = None) -> Tensor:
         """Apply self-attention as :class:`EncoderLayer` does, or causal-only for ``"right"``.
@@ -437,8 +466,18 @@ class CausalEncoderLayer(EncoderLayer):
                 batch_size=int(x.shape[0]),
                 seq_len=int(x.shape[1]),
             )
-            validate_right_padded(pad_mask)
+            self._check_right_padding(pad_mask)
         return self._causal_self_attention(x)
+
+    def _check_right_padding(self, pad_mask: Tensor) -> None:
+        """Check that ``pad_mask`` is right-padded, for the batches ``right_padding_check`` names."""
+
+        if self.right_padding_check == "off" or torch.compiler.is_compiling():
+            return
+        if self.right_padding_check == "first" and self._right_padding_checked:
+            return
+        validate_right_padded(pad_mask)
+        self._right_padding_checked = True
 
     def _causal_self_attention(self, x: Tensor) -> Tensor:
         """Attend with ``is_causal=True`` and no mask tensor, using the ``self_attn`` weights.

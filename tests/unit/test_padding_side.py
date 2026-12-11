@@ -12,6 +12,7 @@ from neubau.node_types import (
     Node,
     SparseTopKCausalEncoderPopulationLayerNode,
     base_node,
+    transformer_blocks,
 )
 from neubau.node_types.base_node import validate_right_padded
 from neubau.utils import prepare_for_inference, prepare_for_training, walk_child_nodes
@@ -194,6 +195,56 @@ def test_padding_side_is_persisted_and_defaults_to_any(kind: str) -> None:
     # Configuration saved by NEUBAU 0.1.0, which had no padding_side.
     del config["padding_side"]
     assert type(layer).from_persisted_config(name="layer", payload=config).padding_side == "any"
+
+
+def _left_padded_batch() -> torch.Tensor:
+    # The right-padded batch reversed: its partly padded row has real tokens after padding.
+    return _right_padded_batch().flip(-1)
+
+
+@pytest.mark.parametrize("kind", LAYER_KINDS)
+def test_right_padding_check_first_checks_only_the_first_batch(kind: str) -> None:
+    layer = _causal_layer(kind, padding_side="right")
+    assert layer.right_padding_check == "first"
+    x = torch.randn(3, SEQ_LEN, D_MODEL)
+    with mock.patch.object(transformer_blocks, "validate_right_padded", wraps=validate_right_padded) as check:
+        layer(x, _right_padded_batch(), causal_mask(SEQ_LEN))
+        # A sanity check of the code that builds the batches: later batches are not checked.
+        layer(x, _left_padded_batch(), causal_mask(SEQ_LEN))
+        layer(x, _right_padded_batch(), causal_mask(SEQ_LEN))
+    assert check.call_count == 1
+
+    with pytest.raises(ValueError, match="pad_mask must be right-padded"):
+        _causal_layer(kind, padding_side="right")(x, _left_padded_batch(), causal_mask(SEQ_LEN))
+
+
+@pytest.mark.parametrize("kind", LAYER_KINDS)
+def test_right_padding_check_always_checks_every_batch_and_off_none(kind: str) -> None:
+    x = torch.randn(3, SEQ_LEN, D_MODEL)
+    always = _causal_layer(kind, padding_side="right", right_padding_check="always")
+    always(x, _right_padded_batch(), causal_mask(SEQ_LEN))
+    with pytest.raises(ValueError, match="pad_mask must be right-padded"):
+        always(x, _left_padded_batch(), causal_mask(SEQ_LEN))
+
+    off = _causal_layer(kind, padding_side="right", right_padding_check="off")
+    with mock.patch.object(transformer_blocks, "validate_right_padded", wraps=validate_right_padded) as check:
+        off(x, _left_padded_batch(), causal_mask(SEQ_LEN))
+    assert check.call_count == 0
+
+
+@pytest.mark.parametrize("kind", LAYER_KINDS)
+def test_right_padding_check_is_validated_persisted_and_defaults_to_first(kind: str) -> None:
+    with pytest.raises(ValueError, match=r"right_padding_check must be one of \['first', 'always', 'off'\]"):
+        _causal_layer(kind, right_padding_check="sometimes")
+
+    layer = _causal_layer(kind, padding_side="right", right_padding_check="off")
+    config = layer.to_persisted_config()
+    assert config["right_padding_check"] == "off"
+    assert type(layer).from_persisted_config(name="layer", payload=config).right_padding_check == "off"
+
+    # Configuration saved before the option existed.
+    del config["right_padding_check"]
+    assert type(layer).from_persisted_config(name="layer", payload=config).right_padding_check == "first"
 
 
 def test_right_padding_check_accepts_right_padded_rows_and_names_the_others() -> None:

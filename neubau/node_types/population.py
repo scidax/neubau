@@ -17,7 +17,7 @@ from neubau.node_types.moe import (
     SoftmaxGatingNode,
     SparseTopKMoELayerNode,
 )
-from neubau.node_types.transformer_blocks import CausalEncoderLayer, EncoderLayer, PaddingSide
+from neubau.node_types.transformer_blocks import CausalEncoderLayer, EncoderLayer, PaddingSide, RightPaddingCheck
 from neubau.utils import ActivationName, ensure_int_list, resolve_router_dtype, validate_activation_name
 
 
@@ -317,7 +317,8 @@ class SparseTopKCausalEncoderPopulationLayerNode(CausalEncoderLayer):
     inside newly built experts and, while ``residual_dropout_p`` is None, the residual
     dropout on the attention and expert outputs. ``padding_side="right"`` lets the shared
     attention use fused kernels for right-padded batches, as in
-    :class:`CausalEncoderLayer`; routing still excludes padded tokens.
+    :class:`CausalEncoderLayer`; routing still excludes padded tokens. ``right_padding_check``
+    says which batches such a layer checks for right padding, as in :class:`CausalEncoderLayer`.
     ``activation_checkpointing`` recomputes attention, routing and experts in backward.
     """
 
@@ -339,6 +340,7 @@ class SparseTopKCausalEncoderPopulationLayerNode(CausalEncoderLayer):
         norm_first: bool = False,
         residual_dropout_p: float | None = None,
         padding_side: PaddingSide = "any",
+        right_padding_check: RightPaddingCheck = "first",
         activation_checkpointing: bool = False,
     ) -> None:
         """Create a causal per-token routed FFN-expert population layer."""
@@ -383,6 +385,7 @@ class SparseTopKCausalEncoderPopulationLayerNode(CausalEncoderLayer):
             norm_first=norm_first,
             residual_dropout_p=residual_dropout_p,
             padding_side=padding_side,
+            right_padding_check=right_padding_check,
             activation_checkpointing=activation_checkpointing,
         )
         self.type = "sparse_topk_causal_encoder_population_layer"
@@ -475,6 +478,7 @@ class SparseTopKCausalEncoderPopulationLayerNode(CausalEncoderLayer):
             "norm_first": self.norm_first,
             "residual_dropout_p": self.residual_dropout_p,
             "padding_side": self.padding_side,
+            "right_padding_check": self.right_padding_check,
             "activation_checkpointing": self.activation_checkpointing,
         }
 
@@ -497,6 +501,7 @@ class SparseTopKCausalEncoderPopulationLayerNode(CausalEncoderLayer):
             norm_first=bool(payload.get("norm_first", False)),
             residual_dropout_p=payload.get("residual_dropout_p"),
             padding_side=payload.get("padding_side", "any"),
+            right_padding_check=payload.get("right_padding_check", "first"),
             activation_checkpointing=bool(payload.get("activation_checkpointing", False)),
         )
 
@@ -534,6 +539,7 @@ class SparseTopKCausalEncoderPopulationLayerNode(CausalEncoderLayer):
             norm_first=bool(payload.get("norm_first", False)),
             residual_dropout_p=payload.get("residual_dropout_p"),
             padding_side=payload.get("padding_side", "any"),
+            right_padding_check=payload.get("right_padding_check", "first"),
             activation_checkpointing=bool(payload.get("activation_checkpointing", False)),
             moe_node=moe,
         )

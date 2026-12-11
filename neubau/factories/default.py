@@ -51,6 +51,7 @@ def _shared_causal_body(spec: ModelFactorySpec, state: FactoryState) -> list[Nod
         prefix="text_",
         norm_first=spec.norm_first,
         padding_side=spec.padding_side,
+        right_padding_check=spec.right_padding_check,
         activation_checkpointing=spec.activation_checkpointing,
     )
     state.shared_nodes[cache_key] = body

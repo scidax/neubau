@@ -25,9 +25,12 @@ version is below 1.0, minor versions may change the public API and the save form
   attention and calls `scaled_dot_product_attention` with `is_causal=True` and no mask tensor, so
   PyTorch can use its flash and memory-efficient kernels. Real positions compute the same values as
   with `"any"`; padded positions get other, finite values. In eager mode the layer raises
-  `ValueError` for a pad mask with a real token after padding and for a causal mask that blocks more
-  than the future positions. Both settings use the same weights. The option is saved with the
-  layer; layers saved without it load as `"any"`.
+  `ValueError` for a causal mask that blocks more than the future positions, and for a pad mask with
+  a real token after padding in the batches that `right_padding_check` names: `"first"` (default)
+  the first batch the layer sees, `"always"` every batch, `"off"` none. The code that builds the
+  batches decides how they are padded, so checking one batch catches a wrong collator without a
+  host synchronisation in every step. Both settings use the same weights. Both options are saved
+  with the layer; layers saved without them load as `"any"` and `"first"`.
 - `validate_right_padded` in `neubau.node_types.base_node` checks that a pad mask is right-padded,
   once per mask version. `validate_causal_mask(..., exact=True)` also requires that the mask blocks
   only future positions.
@@ -37,9 +40,9 @@ version is below 1.0, minor versions may change the public API and the save form
   `use_reentrant=False`), trading compute for activation memory. Outputs, dropout masks and
   gradients are unchanged, and no weights are added. The option is saved with the layer; layers
   saved without it load with it off.
-- `ModelFactorySpec` takes `padding_side` and `activation_checkpointing`, and the default, MoE and
-  population factories pass them to the encoder layers they build: `padding_side` to the causal
-  layers, `activation_checkpointing` to all. The encoder builders (`build_causal_encoder_nodes`,
+- `ModelFactorySpec` takes `padding_side`, `right_padding_check` and `activation_checkpointing`, and
+  the default, MoE and population factories pass them to the encoder layers they build:
+  `padding_side` and `right_padding_check` to the causal layers, `activation_checkpointing` to all. The encoder builders (`build_causal_encoder_nodes`,
   `build_shared_encoder_nodes`, `build_causal_body`, `build_encoder_body` and the two population
   builders) take the same options. Defaults are unchanged.
 - Dense networks such as `build_default_lm` compile with `torch.compile(..., fullgraph=True)` to a

@@ -98,12 +98,13 @@ def build_causal_encoder_nodes(
     norm_first: bool = False,
     residual_dropout_p: float | None = None,
     padding_side: Literal["any", "right"] = "any",
+    right_padding_check: Literal["first", "always", "off"] = "first",
     activation_checkpointing: bool = False,
 ) -> dict[str, Node]:
     """Create a causal Transformer encoder stack and optional trailing norm.
 
-    ``norm_first``, ``residual_dropout_p``, ``padding_side`` and
-    ``activation_checkpointing`` are passed to every :class:`CausalEncoderLayer`.
+    ``norm_first``, ``residual_dropout_p``, ``padding_side``,
+    ``right_padding_check`` and ``activation_checkpointing`` are passed to every :class:`CausalEncoderLayer`.
     A pre-norm stack needs the trailing norm unless the caller appends its own.
     """
 
@@ -140,6 +141,7 @@ def build_causal_encoder_nodes(
             norm_first=norm_first,
             residual_dropout_p=residual_dropout_p,
             padding_side=padding_side,
+            right_padding_check=right_padding_check,
             activation_checkpointing=activation_checkpointing,
         )
 
@@ -322,13 +324,14 @@ def build_sparse_topk_causal_encoder_population_nodes(
     norm_first: bool = False,
     residual_dropout_p: float | None = None,
     padding_side: Literal["any", "right"] = "any",
+    right_padding_check: Literal["first", "always", "off"] = "first",
     activation_checkpointing: bool = False,
 ) -> tuple[list[Node], list[Node]]:
     """Build causal population layers sharing one global FFN expert pool.
 
     Self-attention is per layer; the sparse FFN mixture-of-experts (router and
     experts) is shared across all layers. ``norm_first``, ``residual_dropout_p``,
-    ``padding_side`` and ``activation_checkpointing`` are passed to every layer.
+    ``padding_side``, ``right_padding_check`` and ``activation_checkpointing`` are passed to every layer.
     """
 
     if num_layers <= 0:
@@ -362,6 +365,7 @@ def build_sparse_topk_causal_encoder_population_nodes(
             norm_first=norm_first,
             residual_dropout_p=residual_dropout_p,
             padding_side=padding_side,
+            right_padding_check=right_padding_check,
             activation_checkpointing=activation_checkpointing,
         )
         for layer_index in range(int(num_layers))
@@ -487,6 +491,7 @@ def build_causal_body(
     norm_first: bool = False,
     residual_dropout_p: float | None = None,
     padding_side: Literal["any", "right"] = "any",
+    right_padding_check: Literal["first", "always", "off"] = "first",
     activation_checkpointing: bool = False,
 ) -> list[Node]:
     """Build an ordered list of causal-encoder body nodes with trailing norm.
@@ -509,6 +514,7 @@ def build_causal_body(
             norm_first=norm_first,
             residual_dropout_p=residual_dropout_p,
             padding_side=padding_side,
+            right_padding_check=right_padding_check,
             activation_checkpointing=activation_checkpointing,
         ).values()
     )

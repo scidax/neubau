@@ -130,8 +130,10 @@ which allows padding anywhere but keeps PyTorch's fused flash attention kernel o
 reach. With `padding_side="right"` they assume right-padded sequences, in which no real
 position can see a pad key under the causal mask, and attend with
 `scaled_dot_product_attention(..., is_causal=True)` and no mask tensor. Attached FFN
-children still receive the pad mask, and in eager mode the layers check the right padding
-and the causal mask once per mask version.
+children still receive the pad mask. In eager mode the layers check the causal mask once
+per mask version and, by default, the right padding of the first batch they see: the
+code that builds the batches decides the padding, so one batch tests that code without a
+host sync in every step. `right_padding_check="always"` checks every batch, `"off"` none.
 
 Encoder layers with `activation_checkpointing=True` run their sub-layers (attention, the
 FFN or MoE child, and for population layers the routing) under non-reentrant

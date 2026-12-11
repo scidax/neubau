@@ -109,6 +109,7 @@ def _build_encoder_block(
             norm_first=spec.base.norm_first,
             residual_dropout_p=spec.residual_dropout_p,
             padding_side=spec.base.padding_side,
+            right_padding_check=spec.base.right_padding_check,
             activation_checkpointing=spec.base.activation_checkpointing,
         )
     elif encoder_kind == "encoder":
