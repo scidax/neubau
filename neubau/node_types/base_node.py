@@ -7,6 +7,7 @@ import copy
 import hashlib
 import secrets
 import uuid
+import weakref
 
 import torch
 
@@ -50,13 +51,29 @@ def validate_batch_sequence_mask(
         raise ValueError(f"{name} must have shape ({batch_size}, {seq_len}), got {tuple(mask.shape)}")
 
 
-# Bounded cache of causal masks whose triangle-content check already passed.
-# Keyed by (id(mask), mask._version, tgt_len, device) so a mask reused across
-# an N-layer stack is content-validated once, avoiding a GPU->CPU sync per
-# layer per step. A mutated or newly-allocated mask misses the cache and is
-# re-validated. Bounded to prevent unbounded growth under changing masks.
-_CAUSAL_MASK_VALIDATED: set[tuple[int, int, int, str]] = set()
-_CAUSAL_MASK_CACHE_LIMIT = 1024
+# Bounded caches of masks whose content check already passed, keyed by
+# (id(mask), mask._version, ...) so a mask reused across an N-layer stack is
+# content-validated once, avoiding a GPU->CPU sync per layer per step. A
+# mutated mask misses the cache and is re-validated. Each entry keeps a weak
+# reference to its mask, so a new mask that reuses a freed mask's id misses
+# too. Bounded to prevent unbounded growth under changing masks.
+_CAUSAL_MASK_VALIDATED: dict[tuple[int, int, int, str], weakref.ref[torch.Tensor]] = {}
+_MASK_CACHE_LIMIT = 1024
+
+
+def _mask_check_cached(cache: dict[Any, weakref.ref[torch.Tensor]], key: Any, mask: torch.Tensor) -> bool:
+    """Return whether `mask` itself passed the content check cached under `key`."""
+
+    cached_ref = cache.get(key)
+    return cached_ref is not None and cached_ref() is mask
+
+
+def _cache_mask_check(cache: dict[Any, weakref.ref[torch.Tensor]], key: Any, mask: torch.Tensor) -> None:
+    """Remember that `mask` passed a content check in its current version."""
+
+    if len(cache) >= _MASK_CACHE_LIMIT:
+        cache.clear()
+    cache[key] = weakref.ref(mask)
 
 
 def validate_causal_mask(causal_mask: torch.Tensor, *, tgt_len: int) -> None:
@@ -80,16 +97,14 @@ def validate_causal_mask(causal_mask: torch.Tensor, *, tgt_len: int) -> None:
         int(tgt_len),
         str(causal_mask.device),
     )
-    if cache_key in _CAUSAL_MASK_VALIDATED:
+    if _mask_check_cached(_CAUSAL_MASK_VALIDATED, cache_key, causal_mask):
         return
 
     future_positions = torch.triu(torch.ones_like(causal_mask, dtype=torch.bool), diagonal=1)
     if not bool(causal_mask[future_positions].all()):
         raise ValueError("causal_mask must block every future sequence position")
 
-    if len(_CAUSAL_MASK_VALIDATED) >= _CAUSAL_MASK_CACHE_LIMIT:
-        _CAUSAL_MASK_VALIDATED.clear()
-    _CAUSAL_MASK_VALIDATED.add(cache_key)
+    _cache_mask_check(_CAUSAL_MASK_VALIDATED, cache_key, causal_mask)
 
 
 def format_device_mismatch(

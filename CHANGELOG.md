@@ -78,6 +78,9 @@ version is below 1.0, minor versions may change the public API and the save form
   and when to use something else, and uses absolute links so that it also works on PyPI. The development notes
   moved to `CONTRIBUTING.md`.
 - The test suite runs every python example in the README and compares its printed output with the README.
+- Fixed: `validate_causal_mask` caches which masks passed its content check by `id` and version. A new
+  mask that got the `id` of a freed, already checked mask skipped the check. Cache entries now hold a
+  weak reference, and only the same tensor object counts as checked.
 
 ## 0.1.0 (2026-12-09)
 

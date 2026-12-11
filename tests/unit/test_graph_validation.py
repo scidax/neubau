@@ -1,12 +1,15 @@
 from __future__ import annotations
 
 import re
+import weakref
 
 import pytest
 import torch
 
 from neubau import Network
-from neubau.node_types import WILDCARD_DIM, FullyConnectedNode, InputNode, Node, OutputNode, ReLUNode
+from neubau.node_types import WILDCARD_DIM, FullyConnectedNode, InputNode, Node, OutputNode, ReLUNode, base_node
+from neubau.node_types.base_node import validate_causal_mask
+from neubau.utils import make_causal_mask
 
 
 def _linear_network(name: str = "g") -> Network:
@@ -212,8 +215,6 @@ def test_input_node_wildcard_dim_matches_any_size() -> None:
 
 
 def test_causal_mask_schema_matches_square_mask() -> None:
-    from neubau.utils import make_causal_mask
-
     node = InputNode(name="causal_mask", schema=[5, 5])
     output = OutputNode(name="output", schema=[5, 5])
     mask = make_causal_mask(5)
@@ -221,6 +222,33 @@ def test_causal_mask_schema_matches_square_mask() -> None:
     assert output(mask)[0] is mask
     with pytest.raises(ValueError, match="does not match schema"):
         node(make_causal_mask(6))
+
+
+def test_causal_mask_content_check_runs_once_per_mask_version() -> None:
+    mask = make_causal_mask(5)
+    validate_causal_mask(mask, tgt_len=5)
+
+    # A write through .data keeps the version counter, so the cached result still applies.
+    mask.data[0, 4] = False
+    validate_causal_mask(mask, tgt_len=5)
+
+    # A tracked in-place write bumps the version, and the mask is checked again.
+    mask[0, 3] = False
+    with pytest.raises(ValueError, match="must block every future sequence position"):
+        validate_causal_mask(mask, tgt_len=5)
+
+
+def test_causal_mask_check_cache_ignores_entries_of_other_masks(monkeypatch: pytest.MonkeyPatch) -> None:
+    checked = make_causal_mask(4)
+    validate_causal_mask(checked, tgt_len=4)
+    unchecked = torch.zeros(4, 4, dtype=torch.bool)
+
+    # A mask allocated where a freed mask lived gets that mask's id and version 0; a cache
+    # entry under its key that refers to another tensor must not skip its check.
+    reused_key = (id(unchecked), unchecked._version, 4, str(unchecked.device))
+    monkeypatch.setitem(base_node._CAUSAL_MASK_VALIDATED, reused_key, weakref.ref(checked))
+    with pytest.raises(ValueError, match="must block every future sequence position"):
+        validate_causal_mask(unchecked, tgt_len=4)
 
 
 def test_duplicate_node_names_rejected() -> None:
