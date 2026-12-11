@@ -32,6 +32,11 @@ version is below 1.0, minor versions may change the public API and the save form
   `ValueError` naming the node, `max_len` and the input's length. It failed with a PyTorch
   broadcast error before, for example with a wildcard sequence length. Schema validation of a
   too-long sequence gives the same message.
+- `PositionalEncodingNode` takes `encoding`. The default `"sinusoidal"` is the fixed table as
+  before, with no parameters and nothing in its state dict. `"learned"` adds a trainable
+  `(max_len, d_model)` table looked up by position, like GPT-2's `wpe`, initialised from a normal
+  distribution with std 0.02 as in GPT-2; its weights are saved with the node. Dropout follows the
+  addition in both cases. Nodes saved by 0.1.0 have no `encoding` field and load as sinusoidal.
 
 ## 0.1.0 (2026-12-09)
 

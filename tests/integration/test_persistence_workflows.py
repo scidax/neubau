@@ -23,6 +23,7 @@ from neubau.node_types import (
     MaskedTokenMeanPoolNode,
     Node,
     OutputNode,
+    PositionalEncodingNode,
     PreprocessingNode,
     ReLUNode,
     SparseTopKCausalEncoderPopulationLayerNode,
@@ -780,3 +781,79 @@ def test_layers_saved_without_norm_options_load_as_post_norm(tmp_path, monkeypat
             assert loaded_layer.residual_dropout_p is None
             assert loaded_layer.dropout.p == pytest.approx(layer.dropout.p)
         assert_networks_behave_identically(network, loaded, inputs, output_key="logits")
+
+
+def _saved_node_manifest(parts_dir: Path, node: Node) -> dict[str, Any]:
+    """Read the manifest of a node's last saved state."""
+
+    return DEFAULT_BACKEND.read_manifest(
+        path=node_state_part_dir(parts_dir, node.object_id, str(node.last_saved_state_id)) / "node.json"
+    )
+
+
+def test_learned_positions_survive_network_round_trip(tmp_path) -> None:
+    positions = PositionalEncodingNode(name="pos", d_model=8, max_len=6, dropout_p=0.1, encoding="learned")
+    network = Network(
+        name="learned_positions",
+        nodes={"x": InputNode(name="x", schema=[5, 8]), "pos": positions, "out": OutputNode(name="out")},
+    )
+    network.link("x", "pos")
+    network.link("pos", "out")
+    with torch.no_grad():
+        assert isinstance(positions.model, torch.nn.ModuleDict)
+        positions.model["position_embedding"].weight.add_(torch.randn(6, 8))
+
+    save_network(network, parts_dir=tmp_path)
+    assert _saved_node_manifest(tmp_path, positions)["weights"]["num_params"] == 6 * 8
+    loaded = load_network(network.object_id, parts_dir=tmp_path)
+
+    loaded_positions = loaded.nodes["pos"]
+    assert isinstance(loaded_positions, PositionalEncodingNode)
+    assert loaded_positions.encoding == "learned"
+    assert isinstance(loaded_positions.model, torch.nn.ModuleDict)
+    assert torch.equal(
+        loaded_positions.model["position_embedding"].weight, positions.model["position_embedding"].weight
+    )
+    assert_networks_behave_identically(network, loaded, {"x": torch.randn(2, 5, 8)}, output_key="out")
+
+
+def test_positional_encodings_saved_without_encoding_load_as_sinusoidal(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    network = build_default_lm(ModelFactorySpec())
+    positions = network.nodes["text_pos"]
+    assert isinstance(positions, PositionalEncodingNode)
+
+    # Save the way NEUBAU 0.1.0 did: the configuration has no encoding field.
+    current_config = PositionalEncodingNode.to_persisted_config
+
+    def old_config(self: PositionalEncodingNode) -> dict[str, Any]:
+        config = current_config(self)
+        config.pop("encoding")
+        return config
+
+    monkeypatch.setattr(PositionalEncodingNode, "to_persisted_config", old_config)
+    save_network(network, parts_dir=tmp_path)
+    monkeypatch.undo()
+    old_manifest = _saved_node_manifest(tmp_path, positions)
+    assert set(old_manifest["config"]) == {"d_model", "max_len", "dropout_p"}
+    assert old_manifest["weights"]["num_params"] == 0
+
+    loaded = load_network(network.object_id, parts_dir=tmp_path)
+    loaded_positions = loaded.nodes["text_pos"]
+    assert isinstance(loaded_positions, PositionalEncodingNode)
+    assert loaded_positions.encoding == "sinusoidal"
+    assert loaded_positions.model is not None and loaded_positions.model.state_dict() == {}
+    seq_len = ModelFactorySpec().max_seq_len
+    inputs = {
+        "input_ids": torch.randint(1, ModelFactorySpec().vocab_size, (2, seq_len)),
+        "pad_mask": pad_mask(2, seq_len),
+        "causal_mask": causal_mask(seq_len),
+    }
+    assert_networks_behave_identically(network, loaded, inputs, output_key="logits")
+
+    # Saved again, the sinusoidal node records its encoding and still saves no weights.
+    save_network(loaded, parts_dir=tmp_path)
+    new_manifest = _saved_node_manifest(tmp_path, loaded_positions)
+    assert new_manifest["config"]["encoding"] == "sinusoidal"
+    assert new_manifest["weights"]["num_params"] == 0

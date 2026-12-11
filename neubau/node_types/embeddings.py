@@ -1,12 +1,15 @@
 from __future__ import annotations
 
-from typing import Any, cast
+from typing import Any, Literal, cast, get_args
 import math
 import torch
 from torch import Tensor
 
 from neubau.node_types.base_node import Node, Schema
 from neubau.utils import ensure_int_list
+
+PositionalEncodingKind = Literal["sinusoidal", "learned"]
+POSITIONAL_ENCODING_KINDS: tuple[PositionalEncodingKind, ...] = get_args(PositionalEncodingKind)
 
 
 class EmbeddingNode(Node):
@@ -85,9 +88,25 @@ class EmbeddingNode(Node):
 
 
 class PositionalEncodingNode(Node):
-    """Add sinusoidal positional encodings to token embeddings."""
+    """Add positional encodings to token embeddings shaped `(batch, seq_len, d_model)`.
 
-    def __init__(self, name: str, *, d_model: int, max_len: int = 5000, dropout_p: float = 0.0) -> None:
+    ``encoding="sinusoidal"`` (the default) adds the fixed sine/cosine table of the original
+    Transformer. It has no parameters, and its table is a non-persistent buffer, so the node
+    saves no weights. ``encoding="learned"`` adds a trainable ``(max_len, d_model)`` table,
+    looked up by position like GPT-2's ``wpe`` and initialised as GPT-2 does, from a normal
+    distribution with std 0.02; its weights are saved with the node. In both cases dropout
+    with ``dropout_p`` follows the addition (GPT-2's ``embd_pdrop``).
+    """
+
+    def __init__(
+        self,
+        name: str,
+        *,
+        d_model: int,
+        max_len: int = 5000,
+        dropout_p: float = 0.0,
+        encoding: PositionalEncodingKind = "sinusoidal",
+    ) -> None:
         """Create a positional encoding node."""
 
         super().__init__(name=name)
@@ -95,25 +114,49 @@ class PositionalEncodingNode(Node):
         self.d_model = int(d_model)
         self.max_len = int(max_len)
         self.dropout_p = float(dropout_p)
+        if encoding not in POSITIONAL_ENCODING_KINDS:
+            raise ValueError(
+                f"PositionalEncodingNode {self.name!r} encoding must be one of "
+                f"{list(POSITIONAL_ENCODING_KINDS)}, got {encoding!r}"
+            )
+        self.encoding: PositionalEncodingKind = encoding
+
+        if self.encoding == "learned":
+            position_embedding = torch.nn.Embedding(self.max_len, self.d_model)
+            torch.nn.init.normal_(position_embedding.weight, mean=0.0, std=0.02)
+            self.model = torch.nn.ModuleDict(
+                {"position_embedding": position_embedding, "dropout": torch.nn.Dropout(p=self.dropout_p)}
+            )
+            self.trainable = True
+            return
+
         position = torch.arange(self.max_len, dtype=torch.float32).unsqueeze(1)
         div_term = torch.exp(
             torch.arange(0, self.d_model, 2, dtype=torch.float32) * (-math.log(10000.0) / self.d_model)
         )
-        encoding = torch.zeros(self.max_len, self.d_model)
-        encoding[:, 0::2] = torch.sin(position * div_term)
+        encoding_table = torch.zeros(self.max_len, self.d_model)
+        encoding_table[:, 0::2] = torch.sin(position * div_term)
         if self.d_model > 1:
-            encoding[:, 1::2] = torch.cos(position * div_term[: encoding[:, 1::2].shape[1]])
+            encoding_table[:, 1::2] = torch.cos(position * div_term[: encoding_table[:, 1::2].shape[1]])
         self.model = torch.nn.Dropout(p=self.dropout_p)
-        self.model.register_buffer("pe", encoding.unsqueeze(0), persistent=False)
+        self.model.register_buffer("pe", encoding_table.unsqueeze(0), persistent=False)
 
     def to_persisted_config(self) -> dict[str, Any]:
         """Return persisted positional encoding configuration."""
 
-        return {"d_model": self.d_model, "max_len": self.max_len, "dropout_p": self.dropout_p}
+        return {
+            "d_model": self.d_model,
+            "max_len": self.max_len,
+            "dropout_p": self.dropout_p,
+            "encoding": self.encoding,
+        }
 
     @classmethod
     def from_persisted_config(cls, *, name: str, payload: dict[str, Any]) -> PositionalEncodingNode:
-        """Create positional encoding from persisted configuration."""
+        """Create positional encoding from persisted configuration.
+
+        Payloads saved by NEUBAU 0.1.0 have no ``encoding`` and load as sinusoidal.
+        """
 
         for key in ("d_model", "max_len", "dropout_p"):
             if key not in payload:
@@ -123,6 +166,7 @@ class PositionalEncodingNode(Node):
             d_model=int(payload["d_model"]),
             max_len=int(payload["max_len"]),
             dropout_p=float(payload["dropout_p"]),
+            encoding=payload.get("encoding", "sinusoidal"),
         )
 
     def configure_from_schema(self, input_schema: Schema) -> Schema:
@@ -152,6 +196,12 @@ class PositionalEncodingNode(Node):
             raise ValueError(f"PositionalEncodingNode {self.name!r} has no model")
         # A plain comparison, so torch.compile guards on the length instead of specializing it
         self._validate_length(x.shape[1])
+        if self.encoding == "learned":
+            # Look up one learned vector per position, as GPT-2 does with wpe(arange(seq_len))
+            layers = cast(torch.nn.ModuleDict, self.model)
+            positions = torch.arange(x.shape[1], device=x.device)
+            position_embeddings = layers["position_embedding"](positions).to(dtype=x.dtype)
+            return (layers["dropout"](x + position_embeddings),)
         pe = getattr(self.model, "pe")
         return (self.model(x + pe[:, : x.shape[1], :].to(device=x.device, dtype=x.dtype)),)
 
@@ -245,4 +295,10 @@ class TiedTokenProjectionNode(Node):
         return (torch.nn.functional.linear(x, embedding.weight),)
 
 
-__all__ = ["EmbeddingNode", "PositionalEncodingNode", "TiedTokenProjectionNode"]
+__all__ = [
+    "POSITIONAL_ENCODING_KINDS",
+    "EmbeddingNode",
+    "PositionalEncodingKind",
+    "PositionalEncodingNode",
+    "TiedTokenProjectionNode",
+]
