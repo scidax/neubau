@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import warnings
 from collections.abc import Callable
 from typing import Any, Literal
 import torch
@@ -454,6 +455,13 @@ class CausalEncoderLayer(EncoderLayer):
         self.type = "causal_encoder_layer"
         self.padding_side: PaddingSide = padding_side
         self.right_padding_check: RightPaddingCheck = right_padding_check
+        if padding_side == "any" and right_padding_check != "first":
+            warnings.warn(
+                f"{type(self).__name__}: right_padding_check={right_padding_check!r} has no "
+                "effect with padding_side='any', which runs no right-padding check",
+                UserWarning,
+                stacklevel=2,
+            )
         # For right_padding_check="first": checked batches without padding per (network, training);
         # RIGHT_PADDING_BATCHES_WITHOUT_PADDING once a batch with padding has passed
         self._right_padding_checks: dict[tuple[int | None, bool], int] = {}

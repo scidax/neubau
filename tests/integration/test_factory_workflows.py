@@ -356,3 +356,8 @@ def test_every_network_of_a_family_takes_the_activation_and_token_options(family
     assert contrastive["text_pos"].encoding == "learned"
     assert isinstance(contrastive["text_embed"], EmbeddingNode)
     assert contrastive["text_embed"].scale is False
+
+
+def test_factories_warn_when_right_padding_check_has_no_effect() -> None:
+    with pytest.warns(UserWarning, match="right_padding_check='always' has no effect"):
+        build_default_lm(ModelFactorySpec(right_padding_check="always"))

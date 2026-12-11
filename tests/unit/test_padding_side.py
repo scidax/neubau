@@ -3,6 +3,7 @@ from __future__ import annotations
 from typing import Any
 from unittest import mock
 import copy
+import warnings
 
 import pytest
 import torch
@@ -280,7 +281,8 @@ def test_copied_layer_checks_its_first_batches_again(kind: str) -> None:
 @pytest.mark.parametrize("padding_side", ["any", "right"])
 def test_layers_run_under_inference_mode(kind: str, padding_side: str) -> None:
     # Inference tensors have no version counter, so their mask checks are not cached.
-    layer = _causal_layer(kind, padding_side=padding_side, right_padding_check="always")
+    check = "always" if padding_side == "right" else "first"
+    layer = _causal_layer(kind, padding_side=padding_side, right_padding_check=check)
     prepare_for_inference([layer])
     x = torch.randn(3, SEQ_LEN, D_MODEL)
     with torch.no_grad():
@@ -438,3 +440,19 @@ def test_right_padding_runs_on_the_flash_attention_kernel() -> None:
 
     assert torch.isfinite(output).all()
     assert x.grad is not None and torch.isfinite(x.grad).all()
+
+
+@pytest.mark.parametrize("kind", LAYER_KINDS)
+@pytest.mark.parametrize("right_padding_check", ["always", "off"])
+def test_layers_warn_when_right_padding_check_has_no_effect(kind: str, right_padding_check: str) -> None:
+    with pytest.warns(UserWarning, match="has no effect with padding_side='any'"):
+        _causal_layer(kind, right_padding_check=right_padding_check)
+
+
+@pytest.mark.parametrize("kind", LAYER_KINDS)
+def test_layers_do_not_warn_about_right_padding_checks_that_run(kind: str) -> None:
+    with warnings.catch_warnings():
+        warnings.filterwarnings("error", message=".*right_padding_check")
+        _causal_layer(kind)
+        for check in ("first", "always", "off"):
+            _causal_layer(kind, padding_side="right", right_padding_check=check)

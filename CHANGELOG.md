@@ -149,6 +149,8 @@ version is below 1.0, minor versions may change the public API and the save form
   `padding_side` and `right_padding_check` as `PaddingSide` and `RightPaddingCheck`, as the node
   types do. `RouterDType` moved to `neubau.node_types.moe` and is still importable from
   `neubau.node_types.population`; `neubau.node_types.transformer_blocks` adds `PADDING_SIDES`.
+- A causal encoder layer, population layers included, warns when `right_padding_check` is
+  `"always"` or `"off"` while `padding_side` is `"any"`, since no right-padding check runs then.
 
 ### Fixed
 
