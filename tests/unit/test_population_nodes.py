@@ -202,6 +202,19 @@ def test_encoder_population_layer_gives_zero_statistics_for_an_empty_batch() -> 
     sum(value.sum() for value in result).backward()
 
 
+@pytest.mark.parametrize("seq", [0, 5])
+def test_causal_population_layer_gives_zero_statistics_without_tokens(seq: int) -> None:
+    node = SparseTopKCausalEncoderPopulationLayerNode(name="cpop", d_model=8, num_heads=2, d_ff=16, num_experts=3)
+    batch = 0 if seq else 2
+    x = torch.randn(batch, seq, 8)
+    result = node(x, torch.zeros(batch, seq, dtype=torch.bool), causal_mask(seq))
+
+    assert result[0].shape == x.shape
+    for value in result[1:]:
+        assert torch.isfinite(value).all()
+        assert torch.count_nonzero(value) == 0
+
+
 def test_causal_population_builder_passes_capacity_factor() -> None:
     body_nodes, _ = build_sparse_topk_causal_encoder_population_nodes(
         prefix="p_", num_layers=2, d_model=8, num_heads=2, d_ff=16, num_experts=3, capacity_factor=0.0

@@ -194,6 +194,11 @@ version is below 1.0, minor versions may change the public API and the save form
   an empty batch or sequence without a pad mask; it now returns zero output and statistics, as
   for a fully padded batch. `SparseTopKEncoderPopulationLayerNode` does the same for an empty
   batch.
+- Attention failed with a reshape error from PyTorch on an input without positions, an empty batch
+  or a zero-length sequence: encoder, causal encoder, population and decoder layers, and
+  `MultiHeadAttentionNode`, `SelfAttentionNode` and `CrossAttentionNode`. Such an input now gives
+  an empty output, and a query without any key, such as cross-attention to a memory without
+  positions, gives zeros, as a query whose keys are all masked does.
 
 ### Packaging, CI and documentation
 

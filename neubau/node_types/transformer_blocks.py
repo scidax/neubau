@@ -11,6 +11,7 @@ from neubau.node_types.base_node import (
     Node,
     Schema,
     Schemas,
+    _empty_attention_output,
     validate_batch_sequence_mask,
     validate_causal_mask,
     validate_right_padded,
@@ -309,6 +310,8 @@ class EncoderLayer(Node):
         without gradients) returns NaN for it.
         Such rows attend to every key instead and their output is replaced by zeros, so
         no path produces NaN and rows with a visible key get the same result as before.
+        An input without positions, an empty batch or a zero-length sequence, gets an empty
+        output, which ``MultiheadAttention`` itself cannot produce.
         """
 
         # Validate inputs
@@ -319,6 +322,9 @@ class EncoderLayer(Node):
                 batch_size=int(x.shape[0]),
                 seq_len=int(x.shape[1]),
             )
+        empty = _empty_attention_output(x, x)
+        if empty is not None:
+            return empty
 
         # Unmask every key for query rows that would otherwise see none
         key_padding_mask: Tensor | None = None
@@ -509,6 +515,9 @@ class CausalEncoderLayer(EncoderLayer):
                 seq_len=int(x.shape[1]),
             )
             self._check_right_padding(pad_mask)
+        empty = _empty_attention_output(x, x)
+        if empty is not None:
+            return empty
         return self._causal_self_attention(x)
 
     def _check_right_padding(self, pad_mask: Tensor) -> None:
@@ -738,24 +747,32 @@ class DecoderLayer(Node):
         memory_pad_mask: Tensor | None,
         causal_mask: Tensor | None,
     ) -> tuple[Tensor, ...]:
-        """Apply decoder attention and FFN."""
+        """Apply decoder attention and FFN.
 
-        attn_out, _ = self.self_attn(
-            x,
-            x,
-            x,
-            key_padding_mask=tgt_pad_mask,
-            attn_mask=causal_mask,
-            need_weights=False,
-        )
+        Attention without a query or without a key, an empty batch or a zero-length target
+        or memory, gives zeros, which ``MultiheadAttention`` itself cannot produce.
+        """
+
+        attn_out = _empty_attention_output(x, x)
+        if attn_out is None:
+            attn_out, _ = self.self_attn(
+                x,
+                x,
+                x,
+                key_padding_mask=tgt_pad_mask,
+                attn_mask=causal_mask,
+                need_weights=False,
+            )
         x = self.norm1(x + self.dropout(attn_out))
-        cross_out, _ = self.cross_attn(
-            x,
-            memory,
-            memory,
-            key_padding_mask=memory_pad_mask,
-            need_weights=False,
-        )
+        cross_out = _empty_attention_output(x, memory)
+        if cross_out is None:
+            cross_out, _ = self.cross_attn(
+                x,
+                memory,
+                memory,
+                key_padding_mask=memory_pad_mask,
+                need_weights=False,
+            )
         x = self.norm2(x + self.dropout(cross_out))
         return (self.norm3(x + self.dropout(self.ffn(x))),)
 

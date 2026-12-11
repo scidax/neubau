@@ -152,6 +152,20 @@ def validate_causal_mask(causal_mask: torch.Tensor, *, tgt_len: int, exact: bool
     _cache_mask_check(_CAUSAL_MASK_VALIDATED, cache_key, causal_mask, True)
 
 
+def _empty_attention_output(query: torch.Tensor, key: torch.Tensor) -> torch.Tensor | None:
+    """Return the output of attention without a query or without a key, else None.
+
+    ``torch.nn.MultiheadAttention`` cannot reshape a tensor that has no elements, so it fails
+    on an empty batch or a zero-length sequence. Such an input gets what a query that sees no
+    key gets in NEUBAU: zeros, shaped like ``query``. The empty reduction keeps an autograd
+    edge to ``query`` without reading any of its values.
+    """
+
+    if query.shape[0] and query.shape[1] and key.shape[1]:
+        return None
+    return torch.zeros_like(query) + query.reshape(-1)[:0].sum()
+
+
 def validate_right_padded(pad_mask: torch.Tensor) -> bool:
     """Validate that a boolean `(B, S)` pad mask (True marks padding) is right-padded.
 

@@ -8,6 +8,7 @@ from torch import Tensor
 from neubau.node_types.base_node import (
     Node,
     Schemas,
+    _empty_attention_output,
     validate_batch_sequence_hidden,
     validate_batch_sequence_mask,
 )
@@ -173,6 +174,9 @@ class MultiHeadAttentionNode(Node):
         if int(attn_mask.shape[0]) != int(query_len) or int(attn_mask.shape[1]) != int(key_len):
             raise ValueError(f"attn_mask must have shape ({query_len}, {key_len}), got {tuple(attn_mask.shape)}")
 
+        empty = _empty_attention_output(query, key)
+        if empty is not None:
+            return (empty,)
         out, _weights = self.model(
             query=query,
             key=key,
@@ -279,6 +283,9 @@ class SelfAttentionNode(Node):
         if self.model is None:
             raise ValueError(f"SelfAttentionNode '{self.name}' has no model")
 
+        empty = _empty_attention_output(x, x)
+        if empty is not None:
+            return (empty,)
         out, _weights = self.model(
             query=x,
             key=x,
@@ -400,6 +407,9 @@ class CrossAttentionNode(Node):
         if self.model is None:
             raise ValueError(f"CrossAttentionNode '{self.name}' has no model")
 
+        empty = _empty_attention_output(x, memory)
+        if empty is not None:
+            return (empty,)
         out, _weights = self.model(
             query=x,
             key=memory,
