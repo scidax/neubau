@@ -26,7 +26,7 @@ from neubau.node_types import (
     TiedTokenProjectionNode,
 )
 from neubau.persistence.networks import load_network, save_network
-from neubau.utils import make_causal_mask
+from neubau.utils import make_causal_mask, walk_child_nodes
 
 from helpers import assert_networks_behave_identically
 
@@ -323,3 +323,36 @@ def test_every_factory_family_passes_padding_idx_to_its_token_embeddings(padding
         # Every family has token inputs: the language models and the image-text model.
         assert embeddings, family
         assert {node.padding_idx for node in embeddings} == {padding_idx}, family
+
+
+@pytest.mark.parametrize("family", ["default", "moe", "population"])
+def test_every_network_of_a_family_takes_the_activation_and_token_options(family: str) -> None:
+    base = ModelFactorySpec(activation="gelu_tanh", positional_encoding="learned", embedding_scale=False)
+    if family == "default":
+        networks = build_default_networks(base)
+    elif family == "moe":
+        networks = build_moe_networks(MoeFactorySpec(base=base))
+    else:
+        networks = build_population_networks(PopulationFactorySpec(base=base))
+    nodes_by_network = {
+        name: {visit.node.name: visit.node for visit in walk_child_nodes(network.nodes.values())}
+        for name, network in networks.items()
+    }
+    for name, nodes in nodes_by_network.items():
+        assert {node.activation for node in nodes.values() if hasattr(node, "activation")} <= {"gelu_tanh"}, name
+        assert {node.scale for node in nodes.values() if isinstance(node, EmbeddingNode)} <= {False}, name
+        positions = {node.name: node.encoding for node in nodes.values() if isinstance(node, PositionalEncodingNode)}
+        # Text inputs take the spec's encoding; vision inputs keep sinusoidal positions.
+        assert all(node_name.startswith(("text_", "vision_")) for node_name in positions), name
+        assert {encoding for node_name, encoding in positions.items() if node_name.startswith("text_")} <= {"learned"}
+        assert {encoding for node_name, encoding in positions.items() if node_name.startswith("vision_")} <= {
+            "sinusoidal"
+        }
+    # The vision bodies and the contrastive model's text inputs are where an option could be missed.
+    for name in ("image_cls", "image_recon", "image_text_contrastive"):
+        assert any(isinstance(node, EncoderLayer) for node in nodes_by_network[name].values()), name
+    contrastive = nodes_by_network["image_text_contrastive"]
+    assert isinstance(contrastive["text_pos"], PositionalEncodingNode)
+    assert contrastive["text_pos"].encoding == "learned"
+    assert isinstance(contrastive["text_embed"], EmbeddingNode)
+    assert contrastive["text_embed"].scale is False
