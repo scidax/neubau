@@ -34,8 +34,8 @@ poetry run pytest
 ```
 
 CI runs the same checks on Python 3.12, 3.13 and 3.14 for every push and pull request. It also builds the wheel
-and sdist, checks them with `twine check` and imports `neubau` from the installed wheel. Two tests need a CUDA
-device and are skipped without one.
+and sdist, checks them with `twine check` and imports `neubau` from the installed wheel. Tests that need a CUDA
+device are skipped without one, so run them on a GPU machine when you change GPU code paths.
 
 Formatting-only commits are listed in `.git-blame-ignore-revs`. GitHub skips them in its blame view; to do the same
 locally, run `git config blame.ignoreRevsFile .git-blame-ignore-revs`.
