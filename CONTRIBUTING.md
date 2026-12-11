@@ -50,6 +50,12 @@ locally, run `git config blame.ignoreRevsFile .git-blame-ignore-revs`.
 - Use `torch.equal(...)` for exact tensor checks and `torch.allclose(...)` for approximate ones.
 - Use pytest's `tmp_path` for persistence, checkpoint and generated-data tests.
 
+`tests/unit/test_readme.py` runs every ```` ```python ```` block of the README in a temporary directory, so the
+examples cannot drift from the code. Keep each block complete, with its imports, and fast. A ```` ```text ```` block
+right after a python block is the output that block must print. A block that cannot run is marked
+```` ```python no-run ````. Links in the README must be absolute URLs, because PyPI shows the README without the
+repository around it.
+
 ## Code style and architecture
 
 [AGENTS.md](https://github.com/scidax/neubau/blob/main/AGENTS.md) holds the style guide for people and coding
