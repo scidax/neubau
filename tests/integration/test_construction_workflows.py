@@ -531,3 +531,18 @@ def test_lock_rejects_name_colliding_with_existing_node_name() -> None:
 
     with pytest.raises(ValueError, match="duplicates existing node name"):
         network.lock("shared", ["fc1"])
+
+
+@pytest.mark.parametrize("padding_idx", [None, 0])
+def test_seq2seq_builders_pass_padding_idx_to_their_embeddings(padding_idx: int | None) -> None:
+    single = build_seq2seq_transformer_network(
+        name="translate", src_vocab_size=7, tgt_vocab_size=9, padding_idx=padding_idx
+    )
+    multitask = build_multitask_seq2seq_transformer_networks(
+        tasks=[MultitaskTrainingTask(task_name="a", src_vocab_size=7, tgt_vocab_size=9)],
+        padding_idx=padding_idx,
+    )
+    for network in (single, *multitask.values()):
+        embeddings = [node for node in network.nodes.values() if isinstance(node, EmbeddingNode)]
+        assert len(embeddings) == 2
+        assert {node.padding_idx for node in embeddings} == {padding_idx}

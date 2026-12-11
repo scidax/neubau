@@ -6,7 +6,7 @@ import pytest
 import torch
 
 from neubau import Network
-from neubau.node_types import WILDCARD_DIM, InputNode, OutputNode, PositionalEncodingNode
+from neubau.node_types import WILDCARD_DIM, EmbeddingNode, InputNode, OutputNode, PositionalEncodingNode
 
 D_MODEL, MAX_LEN = 8, 5
 
@@ -135,3 +135,46 @@ def test_unknown_positional_encoding_is_rejected() -> None:
     expected = r"encoding must be one of \['sinusoidal', 'learned'\], got 'rotary'"
     with pytest.raises(ValueError, match=expected):
         PositionalEncodingNode(name="pos", d_model=D_MODEL, max_len=MAX_LEN, encoding="rotary")
+
+
+def test_embedding_trains_every_token_by_default() -> None:
+    torch.manual_seed(0)
+    node = EmbeddingNode(name="emb", vocab_size=6, d_model=4)
+    assert node.padding_idx is None
+    assert isinstance(node.model, torch.nn.Embedding)
+    weight = node.model.weight
+    assert float(weight[0].detach().abs().sum()) > 0
+
+    node(torch.tensor([[0, 1, 0]]))[0].sum().backward()
+    assert weight.grad is not None
+    assert float(weight.grad[0].abs().sum()) > 0
+
+
+def test_embedding_padding_token_starts_at_zero_and_gets_no_gradient() -> None:
+    node = EmbeddingNode(name="emb", vocab_size=6, d_model=4, padding_idx=0)
+    assert isinstance(node.model, torch.nn.Embedding)
+    weight = node.model.weight
+    assert torch.equal(weight[0], torch.zeros(4))
+
+    node(torch.tensor([[0, 1, 0]]))[0].sum().backward()
+    assert weight.grad is not None
+    assert torch.equal(weight.grad[0], torch.zeros(4))
+    assert float(weight.grad[1].abs().sum()) > 0
+
+
+@pytest.mark.parametrize("padding_idx", [None, 0, 3])
+def test_embedding_padding_idx_survives_its_persisted_config(padding_idx: int | None) -> None:
+    node = EmbeddingNode(name="emb", vocab_size=6, d_model=4, padding_idx=padding_idx)
+    config = node.to_persisted_config()
+    assert config["padding_idx"] == padding_idx
+
+    loaded = EmbeddingNode.from_persisted_config(name="emb", payload=config)
+    assert loaded.padding_idx == padding_idx
+    assert isinstance(loaded.model, torch.nn.Embedding)
+    assert loaded.model.padding_idx == padding_idx
+
+
+def test_embedding_saved_by_0_1_0_keeps_its_padding_token() -> None:
+    # NEUBAU 0.1.0 always saved padding_idx, with 0 as its default.
+    payload = {"vocab_size": 6, "d_model": 4, "padding_idx": 0, "scale": True}
+    assert EmbeddingNode.from_persisted_config(name="emb", payload=payload).padding_idx == 0

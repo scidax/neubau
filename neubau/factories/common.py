@@ -34,6 +34,7 @@ def get_or_build_text_inputs(spec: ModelFactorySpec, state: FactoryState) -> dic
             max_seq_len=spec.max_seq_len,
             positional_encoding=spec.positional_encoding,
             embedding_scale=spec.embedding_scale,
+            padding_idx=spec.padding_idx,
         )
         state.shared_nodes[cache_key] = shared_text
     return shared_text
@@ -142,6 +143,7 @@ def build_contrastive_text_inputs(spec: ModelFactorySpec) -> dict[str, Node]:
         seq_len=text_seq_len,
         positional_encoding=spec.positional_encoding,
         embedding_scale=spec.embedding_scale,
+        padding_idx=spec.padding_idx,
     )
     text_nodes.pop("pad_mask")
     text_nodes.pop("causal_mask")

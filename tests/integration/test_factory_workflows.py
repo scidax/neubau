@@ -13,7 +13,9 @@ from neubau.factories import (
     build_default_networks,
     build_default_rl_policy,
     build_moe_lm,
+    build_moe_networks,
     build_population_lm,
+    build_population_networks,
 )
 from neubau.node_types import (
     CausalEncoderLayer,
@@ -304,3 +306,20 @@ def test_language_models_give_finite_logits_for_left_padded_batches_in_eval_mode
         with torch.no_grad():
             logits = network(input_ids=input_ids, pad_mask=pad_mask, causal_mask=make_causal_mask(seq_len))["logits"]
         assert torch.isfinite(logits).all(), name
+
+
+@pytest.mark.parametrize("padding_idx", [None, 3])
+def test_every_factory_family_passes_padding_idx_to_its_token_embeddings(padding_idx: int | None) -> None:
+    base = ModelFactorySpec(padding_idx=padding_idx)
+    families = {
+        "default": build_default_networks(base),
+        "moe": build_moe_networks(MoeFactorySpec(base=base)),
+        "population": build_population_networks(PopulationFactorySpec(base=base)),
+    }
+    for family, networks in families.items():
+        embeddings = [
+            node for network in networks.values() for node in network.nodes.values() if isinstance(node, EmbeddingNode)
+        ]
+        # Every family has token inputs: the language models and the image-text model.
+        assert embeddings, family
+        assert {node.padding_idx for node in embeddings} == {padding_idx}, family

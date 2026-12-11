@@ -84,7 +84,9 @@ class ModelFactorySpec:
     and population specs keep their own ``activation`` field for their families.
     ``positional_encoding`` (``"sinusoidal"`` or ``"learned"``) and ``embedding_scale``
     (multiply token embeddings by ``sqrt(d_model)``) configure the token inputs of every
-    family; vision inputs keep sinusoidal positions.
+    family; vision inputs keep sinusoidal positions. ``padding_idx`` names a padding token
+    whose embedding starts at zero and is not trained; the default ``None`` trains every
+    token, since the pad mask already marks padding.
 
     With ``norm_first=True``, ``activation="gelu_tanh"``, ``positional_encoding="learned"``,
     ``embedding_scale=False`` and ``d_ff = 4 * d_model``, the default language model has
@@ -115,6 +117,7 @@ class ModelFactorySpec:
     activation: ActivationName = "gelu"
     positional_encoding: PositionalEncodingKind = "sinusoidal"
     embedding_scale: bool = True
+    padding_idx: int | None = None
     padding_side: Literal["any", "right"] = "any"
     activation_checkpointing: bool = False
 
@@ -179,6 +182,15 @@ class ModelFactorySpec:
         _validate_choice(spec_name, "positional_encoding", self.positional_encoding, set(POSITIONAL_ENCODING_KINDS))
         if not isinstance(self.embedding_scale, bool):
             raise ValueError(f"{spec_name}.embedding_scale must be bool; got {self.embedding_scale!r}")
+        if self.padding_idx is not None and (
+            isinstance(self.padding_idx, bool)
+            or not isinstance(self.padding_idx, Integral)
+            or not 0 <= self.padding_idx < self.vocab_size
+        ):
+            raise ValueError(
+                f"{spec_name}.padding_idx must be None or an int in [0, vocab_size={self.vocab_size}); "
+                f"got {self.padding_idx!r}"
+            )
         _validate_choice(spec_name, "padding_side", self.padding_side, {"any", "right"})
         if not isinstance(self.activation_checkpointing, bool):
             raise ValueError(

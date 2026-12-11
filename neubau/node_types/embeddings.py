@@ -13,7 +13,15 @@ POSITIONAL_ENCODING_KINDS: tuple[PositionalEncodingKind, ...] = get_args(Positio
 
 
 class EmbeddingNode(Node):
-    """Embed token ids shaped `(batch, seq_len)` into dense vectors."""
+    """Embed token ids shaped `(batch, seq_len)` into dense vectors.
+
+    ``padding_idx`` names a padding token: its vector starts at zero and the lookup gives it
+    no gradient, as with ``torch.nn.Embedding(padding_idx=...)``. The default ``None`` treats
+    every token id as an ordinary token, as GPT-2 does. NEUBAU marks padding with a pad mask,
+    which attention and expert routing use, so a model needs no padding row; in many
+    vocabularies token 0 is a real token. ``scale`` multiplies the vectors by
+    ``sqrt(d_model)``.
+    """
 
     def __init__(
         self,
@@ -21,7 +29,7 @@ class EmbeddingNode(Node):
         *,
         vocab_size: int,
         d_model: int,
-        padding_idx: int = 0,
+        padding_idx: int | None = None,
         scale: bool = True,
     ) -> None:
         """Create a token embedding node."""
@@ -30,7 +38,7 @@ class EmbeddingNode(Node):
         self.type = "embedding"
         self.vocab_size = int(vocab_size)
         self.d_model = int(d_model)
-        self.padding_idx = int(padding_idx)
+        self.padding_idx = None if padding_idx is None else int(padding_idx)
         self.scale = bool(scale)
         self.model = torch.nn.Embedding(self.vocab_size, self.d_model, padding_idx=self.padding_idx)
         self.trainable = True
@@ -47,7 +55,11 @@ class EmbeddingNode(Node):
 
     @classmethod
     def from_persisted_config(cls, *, name: str, payload: dict[str, Any]) -> EmbeddingNode:
-        """Create an embedding node from persisted configuration."""
+        """Create an embedding node from persisted configuration.
+
+        Every saved embedding records its ``padding_idx``, so nodes saved by 0.1.0, whose
+        default was 0, load with 0.
+        """
 
         for key in ("vocab_size", "d_model", "padding_idx", "scale"):
             if key not in payload:
@@ -56,7 +68,7 @@ class EmbeddingNode(Node):
             name=name,
             vocab_size=int(payload["vocab_size"]),
             d_model=int(payload["d_model"]),
-            padding_idx=int(payload["padding_idx"]),
+            padding_idx=None if payload["padding_idx"] is None else int(payload["padding_idx"]),
             scale=bool(payload["scale"]),
         )
 

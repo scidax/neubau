@@ -10,7 +10,7 @@ def build_text_input_nodes(
     d_model: int,
     max_seq_len: int,
     dropout_p: float = 0.0,
-    padding_idx: int = 0,
+    padding_idx: int | None = None,
     prefix: str = "text_",
     positional_encoding: PositionalEncodingKind = "sinusoidal",
     embedding_scale: bool = True,
@@ -18,7 +18,8 @@ def build_text_input_nodes(
     """Build embedding and positional-encoding nodes for token inputs.
 
     ``positional_encoding`` selects sinusoidal or learned positions; ``embedding_scale``
-    multiplies token embeddings by ``sqrt(d_model)`` (GPT-2 does not).
+    multiplies token embeddings by ``sqrt(d_model)`` (GPT-2 does not); ``padding_idx`` names
+    a padding token whose embedding starts at zero and is not trained (default: none).
     """
 
     return {
@@ -46,7 +47,7 @@ def build_text_input_group(
     max_seq_len: int,
     seq_len: int | None = None,
     dropout_p: float = 0.0,
-    padding_idx: int = 0,
+    padding_idx: int | None = None,
     prefix: str = "text_",
     positional_encoding: PositionalEncodingKind = "sinusoidal",
     embedding_scale: bool = True,

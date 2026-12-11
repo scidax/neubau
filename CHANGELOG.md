@@ -81,6 +81,14 @@ version is below 1.0, minor versions may change the public API and the save form
   head; this raised "reused with incompatible schemas" before. Concrete sizes and ranks must
   still agree. The node keeps its first interface, so it saves with one state ID and a
   checkpoint of both networks reloads it as one shared node.
+- Token embeddings no longer treat token 0 as padding by default. `EmbeddingNode`,
+  `build_text_input_nodes`, `build_text_input_group` and the seq2seq builders default to
+  `padding_idx=None`, and the factories, which used 0 without a way to change it, take
+  `ModelFactorySpec.padding_idx` (default `None`). With 0, token 0's input embedding started at
+  zero and never trained, although in many vocabularies, GPT-2's among them, token 0 is a real
+  token. NEUBAU marks padding with the pad mask, so a model needs no padding row. Pass
+  `padding_idx=0` for the previous behaviour. Saved embeddings record their `padding_idx`, so
+  nodes saved by 0.1.0 load with 0.
 - `Network.lock` derives the schemas of the composite's inputs from the locking network, not
   from the attributes of the nodes feeding it, which a shared node keeps from its first network.
 - `SparseTopKMoELayerNode` takes `dispatch`. The new default `"grouped"` sorts the token-expert

@@ -77,3 +77,11 @@ def test_vision_input_builders_reject_non_divisible_images(
             patch_size=4,
             d_model=8,
         )
+
+
+def test_model_factory_spec_padding_idx_defaults_to_none_and_is_validated() -> None:
+    assert ModelFactorySpec().padding_idx is None
+    assert ModelFactorySpec(vocab_size=10, padding_idx=9).padding_idx == 9
+    for invalid in (10, -1, True, 1.5, "0"):
+        with pytest.raises(ValueError, match="padding_idx must be None or an int"):
+            ModelFactorySpec(vocab_size=10, padding_idx=invalid)  # type: ignore[arg-type]
