@@ -7,6 +7,7 @@ import pytest
 
 from neubau.builders import build_vision_input_group, build_vision_input_nodes
 from neubau.factories import ModelFactorySpec, MoeFactorySpec, PopulationFactorySpec
+from neubau.factories.specs import spec_fingerprint
 
 
 @pytest.mark.parametrize(
@@ -105,3 +106,24 @@ def test_family_specs_validate_dispatch(family_spec) -> None:
     assert family_spec(dispatch="loop").dispatch == "loop"
     with pytest.raises(ValueError, match="dispatch"):
         family_spec(dispatch="Grouped")
+
+
+def test_specs_store_numpy_numbers_as_python_numbers() -> None:
+    numpy = pytest.importorskip("numpy")
+    base = ModelFactorySpec(d_model=numpy.int64(8), padding_idx=numpy.int64(3), image_size=(numpy.int64(8), 8))
+    assert type(base.d_model) is int
+    assert type(base.padding_idx) is int
+    assert [type(dimension) for dimension in base.image_size] == [int, int]
+    spec = MoeFactorySpec(base=base, capacity_factor=numpy.float32(1.5), output_layers={"text": numpy.int64(2)})
+    assert type(spec.capacity_factor) is float
+    assert type(spec.output_layers["text"]) is int
+    # The fingerprint, taken when a factory builds, failed on NumPy numbers.
+    assert spec_fingerprint(spec) == spec_fingerprint(
+        MoeFactorySpec(base=ModelFactorySpec(padding_idx=3), capacity_factor=1.5, output_layers={"text": 2})
+    )
+
+
+@pytest.mark.parametrize("field_name", ["activation", "padding_side", "positional_encoding", "right_padding_check"])
+def test_specs_refuse_unhashable_choices_with_a_value_error(field_name: str) -> None:
+    with pytest.raises(ValueError, match=f"ModelFactorySpec.{field_name}"):
+        ModelFactorySpec(**{field_name: [field_name]})

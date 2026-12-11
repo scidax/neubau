@@ -4,11 +4,12 @@ import hashlib
 import json
 import math
 from numbers import Integral, Real
-from dataclasses import asdict, dataclass, field, is_dataclass
-from typing import Any, Literal
+from dataclasses import asdict, dataclass, field, fields, is_dataclass
+from typing import Any
 
 from neubau.node_types.embeddings import POSITIONAL_ENCODING_KINDS, PositionalEncodingKind
-from neubau.node_types.moe import DISPATCH_NAMES, DispatchName
+from neubau.node_types.moe import DISPATCH_NAMES, DispatchName, RouterDType
+from neubau.node_types.transformer_blocks import PADDING_SIDES, RIGHT_PADDING_CHECKS, PaddingSide, RightPaddingCheck
 from neubau.utils import ACTIVATION_NAMES, ActivationName
 
 
@@ -30,6 +31,32 @@ def spec_fingerprint(spec: Any) -> str:
         allow_nan=False,
     )
     return hashlib.sha256(serialized.encode("utf-8")).hexdigest()
+
+
+def _builtin_numbers(value: Any) -> Any:
+    """Return ``value`` with other integer and real types, such as NumPy's, as ``int`` and ``float``.
+
+    Tuples and dict values are converted item by item; anything else is returned unchanged.
+    """
+
+    if value is None or isinstance(value, (bool, str)):
+        return value
+    if isinstance(value, Integral):
+        return int(value)
+    if isinstance(value, Real):
+        return float(value)
+    if isinstance(value, tuple):
+        return tuple(_builtin_numbers(item) for item in value)
+    if isinstance(value, dict):
+        return {key: _builtin_numbers(item) for key, item in value.items()}
+    return value
+
+
+def _use_builtin_numbers(spec: Any) -> None:
+    """Store the numbers of a frozen spec as Python numbers, so the spec serialises to JSON."""
+
+    for spec_field in fields(spec):
+        object.__setattr__(spec, spec_field.name, _builtin_numbers(getattr(spec, spec_field.name)))
 
 
 def _validate_int_at_least(spec_name: str, field_name: str, value: Any, minimum: int) -> None:
@@ -54,7 +81,11 @@ def _validate_probability(spec_name: str, field_name: str, value: Any) -> None:
 def _validate_choice(spec_name: str, field_name: str, value: Any, choices: set[Any]) -> None:
     """Validate one factory field against a finite set of choices."""
 
-    if value not in choices:
+    try:
+        valid = value in choices
+    except TypeError:  # unhashable values, such as lists
+        valid = False
+    if not valid:
         allowed = sorted(repr(choice) for choice in choices)
         raise ValueError(f"{spec_name}.{field_name} must be one of {allowed}; got {value!r}")
 
@@ -97,7 +128,8 @@ class ModelFactorySpec:
     ``padding_side`` is passed to the causal encoder layers (text pathways); ``"right"``
     requires right-padded batches and lets attention use fused kernels;
     ``right_padding_check`` (``"first"``, ``"always"`` or ``"off"``) says which batches those
-    layers check for right padding.
+    layers check for right padding. It matters only with ``padding_side="right"``, and neither
+    setting does anything in networks without a text pathway; the spec accepts them there.
     ``activation_checkpointing`` is passed to every Transformer encoder layer.
     """
 
@@ -121,13 +153,14 @@ class ModelFactorySpec:
     positional_encoding: PositionalEncodingKind = "sinusoidal"
     embedding_scale: bool = True
     padding_idx: int | None = None
-    padding_side: Literal["any", "right"] = "any"
-    right_padding_check: Literal["first", "always", "off"] = "first"
+    padding_side: PaddingSide = "any"
+    right_padding_check: RightPaddingCheck = "first"
     activation_checkpointing: bool = False
 
     def __post_init__(self) -> None:
         """Validate shared model dimensions and task configuration."""
 
+        _use_builtin_numbers(self)
         spec_name = type(self).__name__
         for field_name in (
             "vocab_size",
@@ -195,8 +228,8 @@ class ModelFactorySpec:
                 f"{spec_name}.padding_idx must be None or an int in [0, vocab_size={self.vocab_size}); "
                 f"got {self.padding_idx!r}"
             )
-        _validate_choice(spec_name, "padding_side", self.padding_side, {"any", "right"})
-        _validate_choice(spec_name, "right_padding_check", self.right_padding_check, {"first", "always", "off"})
+        _validate_choice(spec_name, "padding_side", self.padding_side, set(PADDING_SIDES))
+        _validate_choice(spec_name, "right_padding_check", self.right_padding_check, set(RIGHT_PADDING_CHECKS))
         if not isinstance(self.activation_checkpointing, bool):
             raise ValueError(
                 f"{spec_name}.activation_checkpointing must be bool; got {self.activation_checkpointing!r}"
@@ -225,7 +258,7 @@ class MoeFactorySpec:
     ffn_dropout_p: float = 0.0
     attention_dropout_p: float = 0.0
     activation: ActivationName | None = None
-    router_dtype: str | None = "fp32"
+    router_dtype: RouterDType | None = "fp32"
     use_noisy_gating: bool = False
     input_jitter_eps: float | None = None
     num_input_layers: int = 1
@@ -239,6 +272,7 @@ class MoeFactorySpec:
     def __post_init__(self) -> None:
         """Validate Top-2 MoE factory configuration."""
 
+        _use_builtin_numbers(self)
         spec_name = type(self).__name__
         if not isinstance(self.base, ModelFactorySpec):
             raise ValueError(f"{spec_name}.base must be a ModelFactorySpec; got {type(self.base)!r}")
@@ -315,7 +349,7 @@ class PopulationFactorySpec:
     ffn_dropout_p: float = 0.0
     attention_dropout_p: float = 0.0
     activation: ActivationName | None = None
-    router_dtype: str | None = "fp32"
+    router_dtype: RouterDType | None = "fp32"
     use_noisy_gating: bool = False
     residual_dropout_p: float | None = None
     dispatch: DispatchName = "grouped"
@@ -323,6 +357,7 @@ class PopulationFactorySpec:
     def __post_init__(self) -> None:
         """Validate sparse Top-K population factory configuration."""
 
+        _use_builtin_numbers(self)
         spec_name = type(self).__name__
         if not isinstance(self.base, ModelFactorySpec):
             raise ValueError(f"{spec_name}.base must be a ModelFactorySpec; got {type(self.base)!r}")

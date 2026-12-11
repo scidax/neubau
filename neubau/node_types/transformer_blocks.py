@@ -25,6 +25,7 @@ from neubau.utils import (
 )
 
 PaddingSide = Literal["any", "right"]
+PADDING_SIDES: tuple[PaddingSide, ...] = ("any", "right")
 RightPaddingCheck = Literal["first", "always", "off"]
 RIGHT_PADDING_CHECKS: tuple[RightPaddingCheck, ...] = ("first", "always", "off")
 # With right_padding_check="first", the most batches without padding a layer checks per network and mode
@@ -441,7 +442,7 @@ class CausalEncoderLayer(EncoderLayer):
     ) -> None:
         """Create a causal encoder layer."""
 
-        if padding_side not in {"any", "right"}:
+        if padding_side not in PADDING_SIDES:
             raise ValueError(f"padding_side must be 'any' or 'right', got {padding_side!r}")
         if right_padding_check not in RIGHT_PADDING_CHECKS:
             raise ValueError(

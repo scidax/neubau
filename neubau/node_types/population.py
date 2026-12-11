@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import Any, Literal, cast
+from typing import Any, cast
 
 import torch
 from torch import Tensor
@@ -14,6 +14,7 @@ from neubau.node_types.base_node import (
 )
 from neubau.node_types.moe import (
     DispatchName,
+    RouterDType,
     FFNExpertNode,
     SoftmaxGatingNode,
     SparseTopKMoELayerNode,
@@ -26,9 +27,6 @@ from neubau.utils import (
     validate_activation_name,
     validate_optional_probability,
 )
-
-
-RouterDType = Literal["fp32", "fp64"]
 
 
 def _masked_sequence_mean(x: Tensor, pad_mask: Tensor) -> Tensor:

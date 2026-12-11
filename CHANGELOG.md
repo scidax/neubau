@@ -152,6 +152,14 @@ version is below 1.0, minor versions may change the public API and the save form
   and when to use something else, and uses absolute links so that it also works on PyPI. The development notes
   moved to `CONTRIBUTING.md`.
 - The test suite runs every python example in the README and compares its printed output with the README.
+- The builders annotate `activation` as `ActivationName`, `router_dtype` as `RouterDType`, and
+  `padding_side` and `right_padding_check` as `PaddingSide` and `RightPaddingCheck`, as the node
+  types do. `RouterDType` moved to `neubau.node_types.moe` and is still importable from
+  `neubau.node_types.population`; `neubau.node_types.transformer_blocks` adds `PADDING_SIDES`.
+- Fixed: the factory specs accepted NumPy integers and floats, and building from such a spec then
+  failed with a `TypeError` while its fingerprint was written as JSON. The specs now store them as
+  Python numbers. An unhashable value in a field with fixed choices, such as `activation=["gelu"]`,
+  raises a `ValueError` that names the field instead of a `TypeError`.
 - Fixed: `validate_causal_mask` caches which masks passed its content check by `id` and version. A new
   mask that got the `id` of a freed, already checked mask skipped the check. Cache entries now hold a
   weak reference, and only the same tensor object counts as checked.

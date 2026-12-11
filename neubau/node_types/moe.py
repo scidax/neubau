@@ -89,7 +89,7 @@ class SoftmaxGatingNode(Node):
         *,
         d_model: int,
         num_experts: int,
-        router_dtype: Literal["fp32", "fp64"] | None = "fp32",
+        router_dtype: RouterDType | None = "fp32",
         use_noisy_gating: bool = False,
     ) -> None:
         """Create a softmax gating node."""
@@ -265,6 +265,7 @@ class MoELayerNode(Node):
         return ((expert_outputs * weights.unsqueeze(-1)).sum(dim=-2),)
 
 
+RouterDType = Literal["fp32", "fp64"]
 DispatchName = Literal["grouped", "loop"]
 DISPATCH_NAMES: tuple[DispatchName, ...] = ("grouped", "loop")
 
@@ -809,6 +810,7 @@ __all__ = [
     "DispatchName",
     "FFNExpertNode",
     "MoELayerNode",
+    "RouterDType",
     "SoftmaxGatingNode",
     "SparseTopKMoELayerNode",
     "validate_dispatch",

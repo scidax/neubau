@@ -1,8 +1,7 @@
 from __future__ import annotations
 
-from typing import Literal
-
-from neubau.node_types.moe import DispatchName
+from neubau.node_types.moe import DispatchName, RouterDType
+from neubau.node_types.transformer_blocks import PaddingSide, RightPaddingCheck
 from neubau.node_types import (
     CausalEncoderLayer,
     DecoderLayer,
@@ -16,7 +15,7 @@ from neubau.node_types import (
     SparseTopKCausalEncoderPopulationLayerNode,
     SparseTopKEncoderPopulationLayerNode,
 )
-from neubau.utils import validate_activation_name
+from neubau.utils import ActivationName, validate_activation_name
 
 
 def build_shared_encoder_nodes(
@@ -27,7 +26,7 @@ def build_shared_encoder_nodes(
     num_encoder_layers: int,
     attention_dropout_p: float = 0.1,
     ffn_dropout_p: float = 0.1,
-    activation: str = "gelu",
+    activation: ActivationName = "gelu",
     prefix: str = "",
     ffn_nodes: list[Node] | None = None,
     include_trailing_layer_norm: bool = True,
@@ -70,7 +69,7 @@ def build_shared_encoder_nodes(
             d_ff=int(d_ff),
             attention_dropout_p=float(attention_dropout_p),
             ffn_dropout_p=float(ffn_dropout_p),
-            activation=activation,  # type: ignore[arg-type]
+            activation=activation,
             ffn_node=None if ffn_nodes is None else ffn_nodes[layer_index],
             norm_first=norm_first,
             residual_dropout_p=residual_dropout_p,
@@ -92,14 +91,14 @@ def build_causal_encoder_nodes(
     num_encoder_layers: int,
     attention_dropout_p: float = 0.1,
     ffn_dropout_p: float = 0.1,
-    activation: str = "gelu",
+    activation: ActivationName = "gelu",
     prefix: str = "",
     ffn_nodes: list[Node] | None = None,
     include_trailing_layer_norm: bool = True,
     norm_first: bool = False,
     residual_dropout_p: float | None = None,
-    padding_side: Literal["any", "right"] = "any",
-    right_padding_check: Literal["first", "always", "off"] = "first",
+    padding_side: PaddingSide = "any",
+    right_padding_check: RightPaddingCheck = "first",
     activation_checkpointing: bool = False,
 ) -> dict[str, Node]:
     """Create a causal Transformer encoder stack and optional trailing norm.
@@ -137,7 +136,7 @@ def build_causal_encoder_nodes(
             d_ff=int(d_ff),
             attention_dropout_p=float(attention_dropout_p),
             ffn_dropout_p=float(ffn_dropout_p),
-            activation=activation,  # type: ignore[arg-type]
+            activation=activation,
             ffn_node=None if ffn_nodes is None else ffn_nodes[layer_index],
             norm_first=norm_first,
             residual_dropout_p=residual_dropout_p,
@@ -162,8 +161,8 @@ def build_sparse_top2_moe_ffn_node(
     top_k: int = 2,
     capacity_factor: float = 1.25,
     ffn_dropout_p: float = 0.0,
-    activation: str = "gelu",
-    router_dtype: str | None = "fp32",
+    activation: ActivationName = "gelu",
+    router_dtype: RouterDType | None = "fp32",
     use_noisy_gating: bool = False,
     input_jitter_eps: float | None = None,
     dispatch: DispatchName = "grouped",
@@ -183,7 +182,7 @@ def build_sparse_top2_moe_ffn_node(
         name=f"{name}_gate",
         d_model=int(d_model),
         num_experts=int(num_experts),
-        router_dtype=router_dtype,  # type: ignore[arg-type]
+        router_dtype=router_dtype,
         use_noisy_gating=bool(use_noisy_gating),
     )
     expert_nodes: list[Node] = [
@@ -192,7 +191,7 @@ def build_sparse_top2_moe_ffn_node(
             d_model=int(d_model),
             d_ff=int(d_ff),
             dropout_p=float(ffn_dropout_p),
-            activation=activation,  # type: ignore[arg-type]
+            activation=activation,
         )
         for expert_index in range(int(num_experts))
     ]
@@ -218,8 +217,8 @@ def build_sparse_top2_moe_ffn_nodes(
     num_experts: int,
     capacity_factor: float = 1.25,
     ffn_dropout_p: float = 0.0,
-    activation: str = "gelu",
-    router_dtype: str | None = "fp32",
+    activation: ActivationName = "gelu",
+    router_dtype: RouterDType | None = "fp32",
     use_noisy_gating: bool = False,
     input_jitter_eps: float | None = None,
     dispatch: DispatchName = "grouped",
@@ -262,8 +261,8 @@ def build_sparse_topk_encoder_population_nodes(
     top_k: int = 2,
     attention_dropout_p: float = 0.0,
     ffn_dropout_p: float = 0.0,
-    activation: str = "gelu",
-    router_dtype: str | None = "fp32",
+    activation: ActivationName = "gelu",
+    router_dtype: RouterDType | None = "fp32",
     use_noisy_gating: bool = False,
     norm_first: bool = False,
     residual_dropout_p: float | None = None,
@@ -286,7 +285,7 @@ def build_sparse_topk_encoder_population_nodes(
             d_ff=int(d_ff),
             attention_dropout_p=float(attention_dropout_p),
             ffn_dropout_p=float(ffn_dropout_p),
-            activation=activation,  # type: ignore[arg-type]
+            activation=activation,
             norm_first=norm_first,
             residual_dropout_p=residual_dropout_p,
             activation_checkpointing=activation_checkpointing,
@@ -302,8 +301,8 @@ def build_sparse_topk_encoder_population_nodes(
             num_experts=int(num_experts),
             top_k=int(top_k),
             dropout_p=float(ffn_dropout_p),
-            activation=activation,  # type: ignore[arg-type]
-            router_dtype=router_dtype,  # type: ignore[arg-type]
+            activation=activation,
+            router_dtype=router_dtype,
             use_noisy_gating=bool(use_noisy_gating),
             expert_nodes=expert_nodes,
         )
@@ -324,13 +323,13 @@ def build_sparse_topk_causal_encoder_population_nodes(
     top_k: int = 2,
     attention_dropout_p: float = 0.0,
     ffn_dropout_p: float = 0.0,
-    activation: str = "gelu",
-    router_dtype: str | None = "fp32",
+    activation: ActivationName = "gelu",
+    router_dtype: RouterDType | None = "fp32",
     use_noisy_gating: bool = False,
     norm_first: bool = False,
     residual_dropout_p: float | None = None,
-    padding_side: Literal["any", "right"] = "any",
-    right_padding_check: Literal["first", "always", "off"] = "first",
+    padding_side: PaddingSide = "any",
+    right_padding_check: RightPaddingCheck = "first",
     activation_checkpointing: bool = False,
     dispatch: DispatchName = "grouped",
 ) -> tuple[list[Node], list[Node]]:
@@ -352,8 +351,8 @@ def build_sparse_topk_causal_encoder_population_nodes(
         num_experts=int(num_experts),
         top_k=int(top_k),
         dropout_p=float(ffn_dropout_p),
-        activation=activation,  # type: ignore[arg-type]
-        router_dtype=router_dtype,  # type: ignore[arg-type]
+        activation=activation,
+        router_dtype=router_dtype,
         use_noisy_gating=bool(use_noisy_gating),
         capacity_factor=1.25,
         dispatch=dispatch,
@@ -368,8 +367,8 @@ def build_sparse_topk_causal_encoder_population_nodes(
             top_k=int(top_k),
             dropout_p=float(ffn_dropout_p),
             attention_dropout_p=float(attention_dropout_p),
-            activation=activation,  # type: ignore[arg-type]
-            router_dtype=router_dtype,  # type: ignore[arg-type]
+            activation=activation,
+            router_dtype=router_dtype,
             use_noisy_gating=bool(use_noisy_gating),
             moe_node=shared_moe,
             norm_first=norm_first,
@@ -496,12 +495,12 @@ def build_causal_body(
     num_encoder_layers: int,
     attention_dropout_p: float = 0.1,
     ffn_dropout_p: float = 0.1,
-    activation: str = "gelu",
+    activation: ActivationName = "gelu",
     prefix: str = "text_",
     norm_first: bool = False,
     residual_dropout_p: float | None = None,
-    padding_side: Literal["any", "right"] = "any",
-    right_padding_check: Literal["first", "always", "off"] = "first",
+    padding_side: PaddingSide = "any",
+    right_padding_check: RightPaddingCheck = "first",
     activation_checkpointing: bool = False,
 ) -> list[Node]:
     """Build an ordered list of causal-encoder body nodes with trailing norm.
@@ -538,7 +537,7 @@ def build_encoder_body(
     num_encoder_layers: int,
     attention_dropout_p: float = 0.1,
     ffn_dropout_p: float = 0.1,
-    activation: str = "gelu",
+    activation: ActivationName = "gelu",
     prefix: str = "image_",
     norm_first: bool = False,
     residual_dropout_p: float | None = None,
