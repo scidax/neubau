@@ -23,8 +23,10 @@ from neubau.factories import (
     build_default_multi_token_lm,
     build_default_rl_policy,
 )
+from neubau.constants import WILDCARD_DIM
 from neubau.node_types import (
     CausalEncoderLayer,
+    CompositeNode,
     CrossAttentionNode,
     DecoderLayer,
     EmbeddingNode,
@@ -33,6 +35,7 @@ from neubau.node_types import (
     InputNode,
     LayerNormNode,
     MultiHeadAttentionNode,
+    Node,
     OutputNode,
     PositionalEncodingNode,
     PreprocessingNode,
@@ -546,3 +549,62 @@ def test_seq2seq_builders_pass_padding_idx_to_their_embeddings(padding_idx: int 
         embeddings = [node for node in network.nodes.values() if isinstance(node, EmbeddingNode)]
         assert len(embeddings) == 2
         assert {node.padding_idx for node in embeddings} == {padding_idx}
+
+
+def _composite_of_any_length() -> CompositeNode:
+    inner = Network(
+        name="inner",
+        nodes={
+            "x": InputNode(name="x", schema=[WILDCARD_DIM, 3]),
+            "fc": FullyConnectedNode(name="fc", in_features=3, out_features=4),
+            "out": OutputNode(name="out"),
+        },
+    )
+    inner.link("x", "fc")
+    inner.link("fc", "out")
+    return CompositeNode(name="composite", network=inner, input_node_names=["x"], output_node_names=["out"])
+
+
+def _outer_network(name: str, node: Node, schema: list[int]) -> Network:
+    outer = Network(
+        name=name,
+        nodes={"x": InputNode(name="x", schema=schema), "composite": node, "out": OutputNode(name="out")},
+    )
+    outer.link("x", "composite")
+    outer.link("composite", "out")
+    return outer
+
+
+def test_composite_with_a_wildcard_input_takes_any_concrete_length() -> None:
+    for schema in ([5, 3], [7, 3], [WILDCARD_DIM, 3]):
+        outer = _outer_network("outer", _composite_of_any_length(), schema)
+        seq_len = 6 if schema[0] == WILDCARD_DIM else schema[0]
+        assert outer(x=torch.randn(2, seq_len, 3))["out"].shape == (2, seq_len, 4)
+
+    # Shared like any other node: an any-length network configured first lets the
+    # composite serve several fixed lengths.
+    shared = _composite_of_any_length()
+    for name, seq_len in (("any", WILDCARD_DIM), ("len5", 5), ("len7", 7)):
+        outer = _outer_network(name, shared, [seq_len, 3])
+        length = 6 if seq_len == WILDCARD_DIM else seq_len
+        assert outer(x=torch.randn(2, length, 3))["out"].shape == (2, length, 4)
+
+    with pytest.raises(ValueError, match="schema mismatch"):
+        _outer_network("wrong_width", _composite_of_any_length(), [5, 2])(x=torch.randn(2, 5, 2))
+
+
+def test_composite_with_a_fixed_input_refuses_other_and_wildcard_lengths() -> None:
+    for schema in ([6, 3], [WILDCARD_DIM, 3]):
+        inner = Network(
+            name="inner",
+            nodes={
+                "x": InputNode(name="x", schema=[5, 3]),
+                "fc": FullyConnectedNode(name="fc", in_features=3, out_features=4),
+                "out": OutputNode(name="out"),
+            },
+        )
+        inner.link("x", "fc")
+        inner.link("fc", "out")
+        composite = CompositeNode(name="composite", network=inner, input_node_names=["x"], output_node_names=["out"])
+        with pytest.raises(ValueError, match="schema mismatch"):
+            _outer_network("outer", composite, schema)(x=torch.randn(2, 6, 3))
