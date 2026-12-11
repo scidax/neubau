@@ -18,6 +18,9 @@ from neubau.factories import ModelFactorySpec, MoeFactorySpec, PopulationFactory
         (lambda: ModelFactorySpec(mtp_head_offsets=()), "mtp_head_offsets"),
         (lambda: ModelFactorySpec(mtp_adapter_type="mlp"), "mtp_adapter_type"),
         (lambda: ModelFactorySpec(norm_first=1), "norm_first"),
+        (lambda: ModelFactorySpec(activation="silu"), "activation"),
+        (lambda: ModelFactorySpec(positional_encoding="rotary"), "positional_encoding"),
+        (lambda: ModelFactorySpec(embedding_scale=0), "embedding_scale"),
         (lambda: MoeFactorySpec(num_experts=1), "num_experts"),
         (lambda: MoeFactorySpec(attention_dropout_p=1.1), "attention_dropout_p"),
         (lambda: MoeFactorySpec(input_layers={"text": 0}), "input_layers"),
@@ -38,6 +41,18 @@ def test_factory_specs_reject_invalid_values(build_spec: Callable[[], object], m
 def test_factory_specs_accept_the_tanh_gelu_activation() -> None:
     assert MoeFactorySpec(activation="gelu_tanh").activation == "gelu_tanh"
     assert PopulationFactorySpec(activation="gelu_tanh").activation == "gelu_tanh"
+
+
+def test_model_factory_spec_token_and_activation_options_default_to_previous_behaviour() -> None:
+    spec = ModelFactorySpec()
+    assert (spec.activation, spec.positional_encoding, spec.embedding_scale) == ("gelu", "sinusoidal", True)
+
+    gpt2_like = ModelFactorySpec(activation="gelu_tanh", positional_encoding="learned", embedding_scale=False)
+    assert (gpt2_like.activation, gpt2_like.positional_encoding, gpt2_like.embedding_scale) == (
+        "gelu_tanh",
+        "learned",
+        False,
+    )
 
 
 @pytest.mark.parametrize("builder", [build_vision_input_nodes, build_vision_input_group])

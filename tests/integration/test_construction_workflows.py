@@ -13,6 +13,8 @@ from neubau.builders import (
     build_seq2seq_transformer_network,
     build_shared_encoder_nodes,
     build_sparse_top2_moe_ffn_node,
+    build_text_input_group,
+    build_text_input_nodes,
     MultitaskTrainingTask,
 )
 from neubau.factories import (
@@ -102,6 +104,27 @@ def test_encoder_bodies_pass_layer_options_and_keep_trailing_norm(norm_first: bo
             assert layer.ffn[2].p == pytest.approx(0.1)
         assert isinstance(final_norm, LayerNormNode)
         assert final_norm.name == f"{prefix}encoder_ln"
+
+
+def test_text_input_builders_pass_position_and_embedding_scale_options() -> None:
+    sizes = {"vocab_size": 11, "d_model": 8, "max_seq_len": 6}
+    default_nodes = build_text_input_group(**sizes)
+    default_embed, default_pos = default_nodes["text_embed"], default_nodes["text_pos"]
+    assert isinstance(default_embed, EmbeddingNode) and default_embed.scale is True
+    assert isinstance(default_pos, PositionalEncodingNode) and default_pos.encoding == "sinusoidal"
+
+    for nodes, prefix in (
+        (build_text_input_group(positional_encoding="learned", embedding_scale=False, **sizes), "text_"),
+        (build_text_input_nodes(positional_encoding="learned", embedding_scale=False, prefix="src_", **sizes), "src_"),
+    ):
+        embed, positions = nodes[f"{prefix}embed"], nodes[f"{prefix}pos"]
+        assert isinstance(embed, EmbeddingNode) and embed.scale is False
+        assert isinstance(positions, PositionalEncodingNode) and positions.encoding == "learned"
+        assert positions.max_len == 6
+        # Without the sqrt(d_model) scale the node returns PyTorch's embedding lookup unchanged.
+        token_ids = torch.randint(0, 11, (2, 6))
+        assert isinstance(embed.model, torch.nn.Embedding)
+        assert torch.equal(embed(token_ids)[0], embed.model(token_ids))
 
 
 def test_multi_head_attention_variants_forward() -> None:

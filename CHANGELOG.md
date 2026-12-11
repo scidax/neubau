@@ -37,6 +37,15 @@ version is below 1.0, minor versions may change the public API and the save form
   `(max_len, d_model)` table looked up by position, like GPT-2's `wpe`, initialised from a normal
   distribution with std 0.02 as in GPT-2; its weights are saved with the node. Dropout follows the
   addition in both cases. Nodes saved by 0.1.0 have no `encoding` field and load as sinusoidal.
+- `build_text_input_nodes` and `build_text_input_group` take `positional_encoding` and
+  `embedding_scale` (multiply token embeddings by `sqrt(d_model)`; GPT-2 does not). The defaults,
+  sinusoidal and scaled, are unchanged.
+- `ModelFactorySpec` takes `positional_encoding` and `embedding_scale` for the token inputs of the
+  default, MoE and population factories, and `activation` for the encoder layers of the default
+  family (default `"gelu"`, as before; the MoE and population specs keep their own `activation`).
+  The spec validates all three. With `norm_first=True`, `activation="gelu_tanh"`,
+  `positional_encoding="learned"`, `embedding_scale=False` and `d_ff = 4 * d_model`,
+  `build_default_lm` builds a language model with GPT-2's layout and parameter count.
 
 ## 0.1.0 (2026-12-09)
 

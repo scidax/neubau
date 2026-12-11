@@ -7,7 +7,8 @@ from numbers import Integral, Real
 from dataclasses import asdict, dataclass, field, is_dataclass
 from typing import Any
 
-from neubau.utils import ACTIVATION_NAMES
+from neubau.node_types.embeddings import POSITIONAL_ENCODING_KINDS, PositionalEncodingKind
+from neubau.utils import ACTIVATION_NAMES, ActivationName
 
 
 def spec_fingerprint(spec: Any) -> str:
@@ -79,6 +80,16 @@ class ModelFactorySpec:
 
     ``norm_first`` makes every Transformer encoder layer the factories build pre-norm
     (GPT-2 style) instead of post-norm; each encoder body keeps its trailing layer norm.
+    ``activation`` is the FFN activation of the default family's encoder layers; the MoE
+    and population specs keep their own ``activation`` field for their families.
+    ``positional_encoding`` (``"sinusoidal"`` or ``"learned"``) and ``embedding_scale``
+    (multiply token embeddings by ``sqrt(d_model)``) configure the token inputs of every
+    family; vision inputs keep sinusoidal positions.
+
+    With ``norm_first=True``, ``activation="gelu_tanh"``, ``positional_encoding="learned"``,
+    ``embedding_scale=False`` and ``d_ff = 4 * d_model``, the default language model has
+    GPT-2's layout and parameter count: tied token embedding, learned positions, pre-norm
+    layers and a final layer norm.
     """
 
     vocab_size: int = 32
@@ -97,6 +108,9 @@ class ModelFactorySpec:
     mtp_adapter_type: str = "residual_linear"
     mtp_adapter_hidden_dim: int = 8
     norm_first: bool = False
+    activation: ActivationName = "gelu"
+    positional_encoding: PositionalEncodingKind = "sinusoidal"
+    embedding_scale: bool = True
 
     def __post_init__(self) -> None:
         """Validate shared model dimensions and task configuration."""
@@ -155,6 +169,10 @@ class ModelFactorySpec:
         )
         if not isinstance(self.norm_first, bool):
             raise ValueError(f"{spec_name}.norm_first must be bool; got {self.norm_first!r}")
+        _validate_choice(spec_name, "activation", self.activation, set(ACTIVATION_NAMES))
+        _validate_choice(spec_name, "positional_encoding", self.positional_encoding, set(POSITIONAL_ENCODING_KINDS))
+        if not isinstance(self.embedding_scale, bool):
+            raise ValueError(f"{spec_name}.embedding_scale must be bool; got {self.embedding_scale!r}")
 
 
 @dataclass(frozen=True, slots=True)

@@ -15,7 +15,14 @@ from neubau.factories import (
     build_moe_lm,
     build_population_lm,
 )
-from neubau.node_types import CausalEncoderLayer, EncoderLayer, LayerNormNode
+from neubau.node_types import (
+    CausalEncoderLayer,
+    EmbeddingNode,
+    EncoderLayer,
+    LayerNormNode,
+    PositionalEncodingNode,
+    TiedTokenProjectionNode,
+)
 from neubau.persistence.networks import load_network, save_network
 from neubau.utils import make_causal_mask
 
@@ -179,6 +186,94 @@ def test_default_factories_build_pre_norm_bodies_that_end_in_layer_norm(tmp_path
         "causal_mask": make_causal_mask(spec.max_seq_len),
     }
     assert_networks_behave_identically(lm, loaded, inputs, output_key="logits")
+
+
+def _gpt2_like_spec() -> ModelFactorySpec:
+    """A tiny spec with every GPT-2 option: pre-norm, tanh GELU, learned positions, no scale."""
+
+    d_model = 16
+    return ModelFactorySpec(
+        vocab_size=97,
+        d_model=d_model,
+        num_heads=2,
+        d_ff=4 * d_model,
+        num_encoder_layers=2,
+        max_seq_len=32,
+        norm_first=True,
+        activation="gelu_tanh",
+        positional_encoding="learned",
+        embedding_scale=False,
+    )
+
+
+def test_gpt2_configured_language_model_has_gpt2_parameter_count() -> None:
+    spec = _gpt2_like_spec()
+    lm = build_default_lm(spec)
+
+    vocab, positions, d, layers = spec.vocab_size, spec.max_seq_len, spec.d_model, spec.num_encoder_layers
+    # wte + wpe + per layer (ln_1, attn c_attn + c_proj, ln_2, mlp c_fc + c_proj) + ln_f; lm_head is tied.
+    gpt2_count = vocab * d + positions * d + layers * (4 * d + 4 * d**2 + 4 * d + 8 * d**2 + 5 * d) + 2 * d
+    assert sum(parameter.numel() for parameter in lm.parameters()) == gpt2_count
+
+    embed, pos = lm.nodes["text_embed"], lm.nodes["text_pos"]
+    assert isinstance(embed, EmbeddingNode) and embed.scale is False
+    assert isinstance(pos, PositionalEncodingNode) and pos.encoding == "learned"
+    head = lm.nodes["lm_head"]
+    assert isinstance(head, TiedTokenProjectionNode) and head.embedding_node is embed
+    assert isinstance(lm.nodes["text_encoder_ln"], LayerNormNode)
+    for index in range(layers):
+        layer = lm.nodes[f"text_encoder_{index}"]
+        assert isinstance(layer, CausalEncoderLayer) and layer.norm_first
+        assert isinstance(layer.ffn[1], torch.nn.GELU) and layer.ffn[1].approximate == "tanh"
+
+
+def test_gpt2_configured_language_model_survives_save_and_load(tmp_path) -> None:
+    spec = _gpt2_like_spec()
+    lm = build_default_lm(spec)
+    save_network(lm, parts_dir=tmp_path)
+    loaded = load_network(lm.object_id, parts_dir=tmp_path)
+
+    loaded_pos = loaded.nodes["text_pos"]
+    loaded_embed = loaded.nodes["text_embed"]
+    assert isinstance(loaded_pos, PositionalEncodingNode) and loaded_pos.encoding == "learned"
+    assert isinstance(loaded_embed, EmbeddingNode) and loaded_embed.scale is False
+    for index in range(spec.num_encoder_layers):
+        loaded_layer = loaded.nodes[f"text_encoder_{index}"]
+        assert isinstance(loaded_layer, CausalEncoderLayer) and loaded_layer.activation == "gelu_tanh"
+    assert sum(p.numel() for p in loaded.parameters()) == sum(p.numel() for p in lm.parameters())
+    inputs = {
+        "input_ids": torch.randint(1, spec.vocab_size, (2, spec.max_seq_len)),
+        "pad_mask": torch.zeros(2, spec.max_seq_len, dtype=torch.bool),
+        "causal_mask": make_causal_mask(spec.max_seq_len),
+    }
+    assert_networks_behave_identically(lm, loaded, inputs, output_key="logits")
+
+
+def test_moe_and_population_language_models_take_token_options_from_their_base_spec() -> None:
+    base = ModelFactorySpec(positional_encoding="learned", embedding_scale=False)
+    for lm in (build_moe_lm(MoeFactorySpec(base=base)), build_population_lm(PopulationFactorySpec(base=base))):
+        embed, pos = lm.nodes["text_embed"], lm.nodes["text_pos"]
+        assert isinstance(embed, EmbeddingNode) and embed.scale is False
+        assert isinstance(pos, PositionalEncodingNode) and pos.encoding == "learned"
+
+
+def test_default_factories_keep_previous_token_inputs_and_activation_by_default() -> None:
+    networks = build_default_networks(ModelFactorySpec())
+    embed = networks["lm"].nodes["text_embed"]
+    assert isinstance(embed, EmbeddingNode) and embed.scale is True
+    positional_nodes = [
+        node
+        for network in networks.values()
+        for node in network.nodes.values()
+        if isinstance(node, PositionalEncodingNode)
+    ]
+    assert positional_nodes
+    assert {node.encoding for node in positional_nodes} == {"sinusoidal"}
+    encoder_layers = [
+        node for network in networks.values() for node in network.nodes.values() if isinstance(node, EncoderLayer)
+    ]
+    assert encoder_layers
+    assert {layer.activation for layer in encoder_layers} == {"gelu"}
 
 
 def test_default_factories_keep_post_norm_by_default() -> None:
