@@ -19,7 +19,13 @@ from neubau.node_types.moe import (
     SparseTopKMoELayerNode,
 )
 from neubau.node_types.transformer_blocks import CausalEncoderLayer, EncoderLayer, PaddingSide, RightPaddingCheck
-from neubau.utils import ActivationName, ensure_int_list, resolve_router_dtype, validate_activation_name
+from neubau.utils import (
+    ActivationName,
+    ensure_int_list,
+    resolve_router_dtype,
+    validate_activation_name,
+    validate_optional_probability,
+)
 
 
 RouterDType = Literal["fp32", "fp64"]
@@ -106,6 +112,52 @@ class SparseTopKEncoderPopulationLayerNode(EncoderLayer):
         if self.model is None:
             raise ValueError(f"Population layer {self.name!r} has no aggregate model")
         self.trainable = any(p.requires_grad for p in self.model.parameters())
+
+    # The coordinator has no attention, norms or FFN of its own. As an EncoderLayer it reports
+    # the layer options its experts share, so code that reads them from every encoder layer
+    # also works here; set them on the experts.
+    @property
+    def norm_first(self) -> bool:
+        """Whether the experts are pre-norm (see :class:`EncoderLayer`)."""
+
+        return cast(bool, self._shared_expert_option("norm_first"))
+
+    @norm_first.setter
+    def norm_first(self, value: bool) -> None:
+        self._refuse_expert_option("norm_first")
+
+    @property
+    def residual_dropout_p(self) -> float | None:
+        """The experts' residual dropout (see :class:`EncoderLayer`)."""
+
+        return cast("float | None", self._shared_expert_option("residual_dropout_p"))
+
+    @residual_dropout_p.setter
+    def residual_dropout_p(self, value: float | None) -> None:
+        self._refuse_expert_option("residual_dropout_p")
+
+    @property
+    def activation_checkpointing(self) -> bool:
+        """Whether the experts recompute their activations in backward (see :class:`EncoderLayer`)."""
+
+        return cast(bool, self._shared_expert_option("activation_checkpointing"))
+
+    @activation_checkpointing.setter
+    def activation_checkpointing(self, value: bool) -> None:
+        self._refuse_expert_option("activation_checkpointing")
+
+    def _shared_expert_option(self, option: str) -> Any:
+        """Return the value of a layer option that all experts share."""
+
+        values = {getattr(expert, option) for expert in self.expert_nodes}
+        if len(values) != 1:
+            raise ValueError(
+                f"The experts of population layer {self.name!r} differ in {option}: {sorted(map(repr, values))}"
+            )
+        return values.pop()
+
+    def _refuse_expert_option(self, option: str) -> None:
+        raise AttributeError(f"Population layer {self.name!r} takes {option} from its experts; set it on them")
 
     def _validate_population_children(self) -> None:
         """Validate router and expert dimensions against this coordinator."""
@@ -385,7 +437,11 @@ class SparseTopKCausalEncoderPopulationLayerNode(CausalEncoderLayer):
             d_model=int(d_model),
             num_heads=int(num_heads),
             d_ff=int(d_ff),
-            attention_dropout_p=float(dropout_p if attention_dropout_p is None else attention_dropout_p),
+            attention_dropout_p=float(
+                dropout_p
+                if attention_dropout_p is None
+                else cast(float, validate_optional_probability("attention_dropout_p", attention_dropout_p))
+            ),
             ffn_dropout_p=float(dropout_p),
             activation=activation,
             ffn_node=moe,

@@ -4,6 +4,7 @@ import copy
 import uuid
 from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass
+from numbers import Real
 from typing import Any, Literal, cast, get_args
 
 import torch
@@ -41,6 +42,28 @@ def validate_activation_name(name: Any) -> ActivationName:
     if value not in ACTIVATION_NAMES:
         raise ValueError(f"activation must be one of {list(ACTIVATION_NAMES)}, got {value!r}")
     return cast(ActivationName, value)
+
+
+def validate_flag(name: str, value: Any) -> bool:
+    """Return ``value`` if it is a bool.
+
+    Options are not passed through ``bool()``, which would read the string ``"false"`` or
+    the number 2 as True.
+    """
+
+    if not isinstance(value, bool):
+        raise ValueError(f"{name} must be True or False, got {value!r}")
+    return value
+
+
+def validate_optional_probability(name: str, value: Any) -> float | None:
+    """Return ``value`` as a float if it is None or a number in [0, 1]; a bool is refused."""
+
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, Real) or not 0.0 <= float(value) <= 1.0:
+        raise ValueError(f"{name} must be None or a number in [0, 1], got {value!r}")
+    return float(value)
 
 
 def ensure_int_list(values: Sequence[int]) -> list[int]:

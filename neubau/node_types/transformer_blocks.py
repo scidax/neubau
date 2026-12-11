@@ -15,7 +15,14 @@ from neubau.node_types.base_node import (
     validate_right_padded,
     _RUNNING_NETWORK,
 )
-from neubau.utils import ActivationName, ensure_int_list, get_activation_module, validate_activation_name
+from neubau.utils import (
+    ActivationName,
+    ensure_int_list,
+    get_activation_module,
+    validate_activation_name,
+    validate_flag,
+    validate_optional_probability,
+)
 
 PaddingSide = Literal["any", "right"]
 RightPaddingCheck = Literal["first", "always", "off"]
@@ -150,9 +157,9 @@ class EncoderLayer(Node):
         self.ffn_dropout_p = float(ffn_dropout_p)
         self.activation = str(activation)
         self.ffn_node = ffn_node
-        self.norm_first = bool(norm_first)
-        self.residual_dropout_p = None if residual_dropout_p is None else float(residual_dropout_p)
-        self.activation_checkpointing = bool(activation_checkpointing)
+        self.norm_first = validate_flag("norm_first", norm_first)
+        self.residual_dropout_p = validate_optional_probability("residual_dropout_p", residual_dropout_p)
+        self.activation_checkpointing = validate_flag("activation_checkpointing", activation_checkpointing)
         self.self_attn = torch.nn.MultiheadAttention(
             self.d_model,
             self.num_heads,

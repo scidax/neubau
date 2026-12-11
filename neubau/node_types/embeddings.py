@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from typing import Any, Literal, cast, get_args
 import math
+from numbers import Integral
 import torch
 from torch import Tensor
 
@@ -19,8 +20,8 @@ class EmbeddingNode(Node):
     no gradient, as with ``torch.nn.Embedding(padding_idx=...)``. The default ``None`` treats
     every token id as an ordinary token, as GPT-2 does. NEUBAU marks padding with a pad mask,
     which attention and expert routing use, so a model needs no padding row; in many
-    vocabularies token 0 is a real token. ``scale`` multiplies the vectors by
-    ``sqrt(d_model)``.
+    vocabularies token 0 is a real token. A negative ``padding_idx`` counts from the end, as
+    in PyTorch. ``scale`` multiplies the vectors by ``sqrt(d_model)``.
     """
 
     def __init__(
@@ -38,6 +39,15 @@ class EmbeddingNode(Node):
         self.type = "embedding"
         self.vocab_size = int(vocab_size)
         self.d_model = int(d_model)
+        if padding_idx is not None and (
+            isinstance(padding_idx, bool)
+            or not isinstance(padding_idx, Integral)
+            or not -self.vocab_size <= padding_idx < self.vocab_size
+        ):
+            raise ValueError(
+                f"EmbeddingNode {self.name!r} padding_idx must be None or an int in "
+                f"[-{self.vocab_size}, {self.vocab_size}), got {padding_idx!r}"
+            )
         self.padding_idx = None if padding_idx is None else int(padding_idx)
         self.scale = bool(scale)
         self.model = torch.nn.Embedding(self.vocab_size, self.d_model, padding_idx=self.padding_idx)

@@ -14,6 +14,10 @@ version is below 1.0, minor versions may change the public API and the save form
   `EncoderLayer` docstring lists which dropout applies where.
 - Both options are saved with the layer. Layers saved by 0.1.0 have neither field and load as
   post-norm with residual dropout equal to `ffn_dropout_p`, so they compute what they did before.
+- `norm_first` and `activation_checkpointing` must be `True` or `False`, and `residual_dropout_p`
+  `None` or a number in [0, 1]. The layers raise a `ValueError` for other values instead of
+  converting them, so the string `"false"` is no longer read as `True`. The same holds for the
+  `attention_dropout_p` of `SparseTopKCausalEncoderPopulationLayerNode`.
 - Node files are now written with the format marker `neubau.node.v2`, because a node may save
   options that 0.1.0 does not know: `norm_first`, `residual_dropout_p`, a positional `encoding`,
   `padding_side`, or a `padding_idx` of `None`. NEUBAU 0.1.0 refuses these files with a format
@@ -25,6 +29,11 @@ version is below 1.0, minor versions may change the public API and the save form
 - `build_causal_body`, `build_encoder_body`, `build_causal_encoder_nodes`,
   `build_shared_encoder_nodes` and the two population builders pass both options to their layers.
   The bodies keep their trailing `LayerNormNode`, which is the final norm a pre-norm stack needs.
+- `SparseTopKEncoderPopulationLayerNode`, the non-causal population layer, is an `EncoderLayer`
+  without attention or norms of its own: its encoder-layer experts carry them. Its `norm_first`,
+  `residual_dropout_p` and `activation_checkpointing` now give the value its experts share,
+  instead of raising an `AttributeError`, so code that reads them from every encoder layer works
+  on it too. They cannot be set on the population layer; set them on its experts.
 - `ModelFactorySpec.norm_first` makes every encoder layer built by the default, MoE and population
   factories pre-norm. `MoeFactorySpec` and `PopulationFactorySpec` take `residual_dropout_p`.
 - `CausalEncoderLayer` and `SparseTopKCausalEncoderPopulationLayerNode` take `padding_side`. The
@@ -104,6 +113,9 @@ version is below 1.0, minor versions may change the public API and the save form
   token. NEUBAU marks padding with the pad mask, so a model needs no padding row. Pass
   `padding_idx=0` for the previous behaviour. Saved embeddings record their `padding_idx`, so
   nodes saved by 0.1.0 load with 0.
+- `EmbeddingNode` refuses a `padding_idx` that is not an integer in `[-vocab_size, vocab_size)`
+  with a `ValueError`. 0.1.0 read `True` as 1 and let values out of range fail in PyTorch with an
+  `AssertionError`. A negative `padding_idx` counts from the end, as in PyTorch.
 - `Network.lock` derives the schemas of the composite's inputs from the locking network, not
   from the attributes of the nodes feeding it, which a shared node keeps from its first network.
 - `SparseTopKMoELayerNode` takes `dispatch`, which is validated also when set later. The new
