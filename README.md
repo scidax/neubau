@@ -457,6 +457,8 @@ MNIST data is cached in `.data/` and the saved parts go to `.parts/mnist_example
 - [Changelog](https://github.com/scidax/neubau/blob/main/CHANGELOG.md): notable changes per version.
 - [Contributing](https://github.com/scidax/neubau/blob/main/CONTRIBUTING.md): development setup, checks, tests and
   how to propose changes.
+- [llms.txt](https://github.com/scidax/neubau/blob/main/llms.txt): an index of these documents and the key
+  conventions for language models and coding agents.
 
 ## Status
 

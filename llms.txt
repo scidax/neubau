@@ -1,0 +1,35 @@
+# NEUBAU
+
+> NEUBAU (PyPI package `neubau`, `pip install neubau`) is a PyTorch library for building neural networks as explicit graphs of named, reusable nodes. A node object placed in several networks gives them the same parameters. Nodes, networks and multi-network checkpoints are saved by ownership, so a shared node is stored once and loading restores the sharing. A `Network` is a `torch.nn.Module`. NEUBAU is pre-alpha: the API and the save format may change before 1.0.
+
+Conventions for code that uses NEUBAU, explained in the README's key conventions:
+
+- Schemas describe one sample and never include the batch dimension.
+- Inputs are keyword arguments named by `InputNode.name`; `Network.forward` returns a dict keyed by `OutputNode.name`.
+- `Network.link(source, target)` takes the keys of the `nodes` mapping; node names must be unique within a network.
+- Sharing is object identity. Optimize several networks together with `neubau.utils.collect_unique_parameters`.
+- Function nodes (`Node(name=..., func=...)`) need `register_callable` before saving and before loading.
+- Load only saved parts you trust: loading imports the module that a saved node names.
+
+## Docs
+
+- [README](https://github.com/scidax/neubau/blob/main/README.md): overview and a complete example of two networks that share a node, saved in one checkpoint ([plain markdown](https://raw.githubusercontent.com/scidax/neubau/main/README.md))
+- [Install](https://github.com/scidax/neubau/blob/main/README.md#install): supported Python and PyTorch versions
+- [Why NEUBAU](https://github.com/scidax/neubau/blob/main/README.md#why-neubau): inspectable graphs, shared parts saved once, plain PyTorch, each with code
+- [When to use something else](https://github.com/scidax/neubau/blob/main/README.md#when-to-use-something-else): what NEUBAU does not do
+- [Key conventions](https://github.com/scidax/neubau/blob/main/README.md#key-conventions): schemas, inputs, outputs, ports, sharing, function nodes, devices, trusted loading
+- [Builders and factories](https://github.com/scidax/neubau/blob/main/README.md#builders-and-factories): ready-made node groups and complete dense, mixture-of-experts and population networks
+- [Persistence](https://github.com/scidax/neubau/blob/main/README.md#persistence): saving and loading nodes, networks and checkpoints, and the directory layout
+- [Custom nodes](https://github.com/scidax/neubau/blob/main/README.md#custom-nodes): writing a node class or wrapping a function
+- [Architecture](https://github.com/scidax/neubau/blob/main/architecture_docs.md): internals and invariants of nodes, networks, persistence, builders and factories ([plain markdown](https://raw.githubusercontent.com/scidax/neubau/main/architecture_docs.md))
+- [Changelog](https://github.com/scidax/neubau/blob/main/CHANGELOG.md): notable changes per version ([plain markdown](https://raw.githubusercontent.com/scidax/neubau/main/CHANGELOG.md))
+
+## Examples
+
+- [MNIST example](https://github.com/scidax/neubau/blob/main/examples/mnist_example.py): builds a mixture-of-experts image classifier with a factory, trains it with a plain PyTorch loop, prints its summary and graph, saves it and reloads it
+
+## Optional
+
+- [Contributing](https://github.com/scidax/neubau/blob/main/CONTRIBUTING.md): development setup, checks, test conventions and how to propose changes
+- [AGENTS.md](https://github.com/scidax/neubau/blob/main/AGENTS.md): style guide for changes to NEUBAU itself
+- [Source code](https://github.com/scidax/neubau/tree/main/neubau): the `neubau` package
