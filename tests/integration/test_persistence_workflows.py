@@ -12,6 +12,7 @@ from neubau.callables import register_callable
 from neubau.factories import build_default_lm, build_population_lm
 from neubau.factories.specs import ModelFactorySpec, PopulationFactorySpec
 from neubau.node_types import (
+    WILDCARD_DIM,
     CausalEncoderLayer,
     EmbeddingNode,
     EncoderLayer,
@@ -310,6 +311,87 @@ def test_checkpoint_preserves_cross_network_shared_node(tmp_path) -> None:
     checkpoint_id = save_checkpoint(name="pair", networks={"a": net_a, "b": net_b}, parts_dir=tmp_path)
     loaded = load_checkpoint(checkpoint_id, parts_dir=tmp_path)
     assert loaded.networks["a"].nodes["shared"] is loaded.networks["b"].nodes["shared"]
+
+
+def _any_length_copy(network: Network, name: str) -> Network:
+    """Reuse every node of `network` behind inputs whose dimensions are all wildcards."""
+
+    nodes: dict[str, Node] = dict(network.nodes)
+    for key, node in network.nodes.items():
+        if isinstance(node, InputNode):
+            nodes[key] = InputNode(name=node.name, schema=[WILDCARD_DIM] * len(node.schema))
+    copy = Network(name=name, nodes=nodes)
+    for connections in network.connections.values():
+        for connection in connections:
+            copy.link(
+                connection.source,
+                connection.target,
+                output_index=connection.output_index,
+                input_index=connection.input_index,
+            )
+    return copy
+
+
+@pytest.mark.parametrize("first_len", [5, WILDCARD_DIM])
+def test_checkpoint_keeps_a_node_shared_by_fixed_and_wildcard_length_networks(tmp_path, first_len: int) -> None:
+    shared = FullyConnectedNode(name="shared", in_features=3, out_features=3)
+    networks: dict[str, Network] = {}
+    for name, seq_len in (("first", first_len), ("second", 5 if first_len == WILDCARD_DIM else WILDCARD_DIM)):
+        network = Network(
+            name=name,
+            nodes={
+                "x": InputNode(name="x", schema=[seq_len, 3]),
+                "shared": shared,
+                "out": OutputNode(name="out"),
+            },
+        )
+        network.link("x", "shared")
+        network.link("shared", "out")
+        networks[name] = network
+
+    checkpoint_id = save_checkpoint(name="lengths", networks=networks, parts_dir=tmp_path)
+    saved_state_id = shared.last_saved_state_id
+    assert shared.input_schemas == [[first_len, 3]]
+    loaded = load_checkpoint(checkpoint_id, parts_dir=tmp_path)
+
+    loaded_shared = loaded.networks["first"].nodes["shared"]
+    assert loaded.networks["second"].nodes["shared"] is loaded_shared
+    assert loaded_shared.last_saved_state_id == saved_state_id
+    x = torch.randn(2, 5, 3)
+    for name in networks:
+        assert torch.allclose(loaded.networks[name](x=x)["out"], networks[name](x=x)["out"])
+
+
+def _lm_inputs(token_ids: torch.Tensor) -> dict[str, torch.Tensor]:
+    batch, seq_len = token_ids.shape
+    return {"input_ids": token_ids, "pad_mask": pad_mask(batch, seq_len), "causal_mask": causal_mask(seq_len)}
+
+
+def test_fixed_length_lm_nodes_run_any_length_in_a_wildcard_network_and_stay_shared(tmp_path) -> None:
+    spec = ModelFactorySpec(positional_encoding="learned")
+    lm = build_default_lm(spec)
+    any_length = _any_length_copy(lm, "any_length_lm")
+    lm.eval()
+    any_length.eval()
+
+    # Causal attention: a prefix computes what the same positions compute in the full sequence.
+    token_ids = torch.randint(1, spec.vocab_size, (2, spec.max_seq_len))
+    full_logits = lm(**_lm_inputs(token_ids))["logits"]
+    for seq_len in (1, 5, spec.max_seq_len):
+        prefix_logits = any_length(**_lm_inputs(token_ids[:, :seq_len]))["logits"]
+        assert torch.allclose(prefix_logits, full_logits[:, :seq_len], atol=1e-6)
+    with pytest.raises(ValueError, match="encodes at most max_len=8 positions, got an input of length 9"):
+        any_length(**_lm_inputs(torch.randint(1, spec.vocab_size, (2, spec.max_seq_len + 1))))
+
+    checkpoint_id = save_checkpoint(name="lengths", networks={"lm": lm, "any": any_length}, parts_dir=tmp_path)
+    loaded = load_checkpoint(checkpoint_id, parts_dir=tmp_path)
+    loaded_lm, loaded_any = loaded.networks["lm"], loaded.networks["any"]
+    for key, node in lm.nodes.items():
+        if not isinstance(node, InputNode):
+            assert loaded_any.nodes[key] is loaded_lm.nodes[key], key
+    loaded_lm.eval()
+    loaded_any.eval()
+    assert torch.allclose(loaded_any(**_lm_inputs(token_ids[:, :5]))["logits"], full_logits[:, :5], atol=1e-6)
 
 
 def test_loaded_network_duplicate_object_ids_preserves_internal_sharing(tmp_path) -> None:

@@ -8,6 +8,7 @@ import uuid
 
 import torch
 
+from neubau.constants import WILDCARD_DIM
 from neubau.node_types import BaseNode, InputNode, OutputNode, format_device_mismatch
 from neubau.utils import (
     reset_node_graph_state,
@@ -17,6 +18,28 @@ from neubau.utils import (
 
 if TYPE_CHECKING:
     from neubau.node_types import CompositeNode
+
+
+def _schemas_match_with_wildcards(previous: Any, current: Any) -> bool:
+    """Return whether two configured node interfaces agree up to wildcard lengths.
+
+    Each interface is an ``(input_schemas, output_schemas)`` pair. They match when they
+    have the same number of schemas of the same ranks, and every dimension is equal or
+    :data:`~neubau.constants.WILDCARD_DIM` on either side.
+    """
+
+    if len(previous) != len(current):
+        return False
+    for previous_schemas, current_schemas in zip(previous, current, strict=True):
+        if len(previous_schemas) != len(current_schemas):
+            return False
+        for previous_schema, current_schema in zip(previous_schemas, current_schemas, strict=True):
+            if len(previous_schema) != len(current_schema):
+                return False
+            for previous_dim, current_dim in zip(previous_schema, current_schema, strict=True):
+                if WILDCARD_DIM not in (previous_dim, current_dim) and previous_dim != current_dim:
+                    return False
+    return True
 
 
 @dataclass(frozen=True, slots=True)
@@ -46,6 +69,10 @@ class Network(torch.nn.Module):
         self.metadata: dict[str, Any] = {}
         # Set when the node/edge topology changes so forward() can lazily rebuild.
         self._structure_dirty = True
+        # Output schemas per node key as this network last configured them. A shared
+        # strict node keeps the interface of its first configuration, so its own
+        # schema attributes can hold another network's wildcard-compatible schemas.
+        self._output_schemas_by_node: dict[str, list[list[int]]] = {}
         self._node_modules = torch.nn.ModuleDict()
         self._validate_unique_node_names()
         self._refresh_modules()
@@ -389,8 +416,9 @@ class Network(torch.nn.Module):
         for index, connection in enumerate(boundary_in):
             in_name = f"__in_{index}"
             input_node_names.append(in_name)
-            parent = self.nodes[connection.source]
-            parent_schemas = parent.output_schemas or []
+            # This network's schemas, not the parent's attributes, which a shared strict
+            # node keeps from the first network that configured it
+            parent_schemas = self._output_schemas_by_node.get(connection.source, [])
             if connection.output_index >= len(parent_schemas):
                 raise ValueError(
                     f"Network '{self.name}': cannot infer schema for locked input from "
@@ -556,21 +584,34 @@ class Network(torch.nn.Module):
                         )
                     input_schemas[connection.input_index] = parent_schemas[connection.output_index]
                 concrete_input_schemas = [list(schema) for schema in input_schemas if schema is not None]
+                strict_reuse = getattr(node, "schema_reuse", "strict") == "strict"
+                previous = schema_states[id(node)][1]["configured_schema"]
+                states_before_reuse = (
+                    [(visit.node, visit.node._capture_schema_state()) for visit in walk_child_nodes([node])]
+                    if strict_reuse and previous is not None
+                    else []
+                )
                 output_schemas = node.configure_from_schemas(concrete_input_schemas)
                 output_schemas_by_node[node_key] = [list(schema) for schema in output_schemas]
                 configured = (
                     concrete_input_schemas,
                     [list(schema) for schema in output_schemas],
                 )
-                previous = schema_states[id(node)][1]["configured_schema"]
-                if getattr(node, "schema_reuse", "strict") == "strict":
+                if strict_reuse:
                     if previous is None:
                         node.configured_schema = configured
                     elif previous != configured:
-                        raise ValueError(
-                            f"Node {node.name!r} was reused with incompatible schemas: "
-                            f"previous={previous}, current={configured}"
-                        )
+                        if not _schemas_match_with_wildcards(previous, configured):
+                            raise ValueError(
+                                f"Node {node.name!r} was reused with incompatible schemas: "
+                                f"previous={previous}, current={configured}"
+                            )
+                        # The schemas differ only where one side has a wildcard length. The
+                        # node and its children keep the interface of their first
+                        # configuration, so the node persists with one state id in every
+                        # network; this network's schemas flow on in output_schemas_by_node.
+                        for reused_node, state in states_before_reuse:
+                            reused_node._restore_schema_state(state)
                 node.used_in_networks.add(self.name)
         except ValueError:
             for schema_node, state in schema_states.values():
@@ -582,6 +623,7 @@ class Network(torch.nn.Module):
             for schema_node, state in schema_states.values():
                 schema_node._restore_schema_state(state)
             raise
+        self._output_schemas_by_node = output_schemas_by_node
         return True
 
     def _required_input_names(self) -> set[str]:

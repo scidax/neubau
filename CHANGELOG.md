@@ -46,6 +46,14 @@ version is below 1.0, minor versions may change the public API and the save form
   The spec validates all three. With `norm_first=True`, `activation="gelu_tanh"`,
   `positional_encoding="learned"`, `embedding_scale=False` and `d_ff = 4 * d_model`,
   `build_default_lm` builds a language model with GPT-2's layout and parameter count.
+- A strict node can be reused where its schemas differ from its first configuration only by a
+  wildcard dimension (`-1`), in either direction. A network with inputs of any length can now
+  share the nodes of a fixed-length network, such as a language model's embedding, positions and
+  head; this raised "reused with incompatible schemas" before. Concrete sizes and ranks must
+  still agree. The node keeps its first interface, so it saves with one state ID and a
+  checkpoint of both networks reloads it as one shared node.
+- `Network.lock` derives the schemas of the composite's inputs from the locking network, not
+  from the attributes of the nodes feeding it, which a shared node keeps from its first network.
 
 ## 0.1.0 (2026-12-09)
 

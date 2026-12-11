@@ -72,6 +72,13 @@ Core nodes default to strict schema reuse. Reusing one node in incompatible grap
 positions raises rather than silently reconfiguring it. This protects shared parameters
 from being applied with conflicting interfaces.
 
+A wildcard dimension (`WILDCARD_DIM`, `-1`) matches any size in this comparison, in
+either direction: a node first configured with `[8, 16]` can be reused where its input is
+`[-1, 16]`, and the other way round, so a fixed-length training network and an
+any-length network can share the same nodes. Concrete sizes and ranks must still agree.
+The node keeps the interface of its first configuration, so it persists with one state
+ID in every network, and each network passes its own schemas downstream.
+
 Schema propagation is transactional across each node hierarchy. Validation computes a
 candidate interface and restores every affected node and child when configuration fails,
 so rejected shared-node reuse cannot alter an already-valid network.
@@ -186,7 +193,8 @@ Default, MoE, and population factory families use this mechanism for shared embe
 encoder bodies, experts, and core processing sections.
 
 Schema reuse remains part of sharing safety. One strict node instance cannot be reused
-with incompatible inferred schemas.
+with incompatible inferred schemas; schemas that differ only where one side has a
+wildcard dimension are compatible.
 
 ### PyTorch module integration
 
