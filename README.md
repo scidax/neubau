@@ -1,221 +1,361 @@
 # NEUBAU
 
 [![CI](https://github.com/scidax/neubau/actions/workflows/ci.yml/badge.svg)](https://github.com/scidax/neubau/actions/workflows/ci.yml)
+[![PyPI](https://img.shields.io/pypi/v/neubau)](https://pypi.org/project/neubau/)
+[![Python versions](https://img.shields.io/pypi/pyversions/neubau)](https://pypi.org/project/neubau/)
+[![License](https://img.shields.io/github/license/scidax/neubau)](https://github.com/scidax/neubau/blob/main/LICENSE)
 
-NEUBAU (package `neubau`) is a PyTorch-native framework for building neural networks as explicit
-graphs of reusable computational nodes. It provides the graph runtime, a growing set
-of node types, standardized builders and model factories, node-centric persistence,
-checkpointing, and terminal-friendly architecture visualization.
+**Build PyTorch models from parts you can name, share between models and save on their own.**
 
-The project is intended for users who want to assemble, share, inspect, train, and
-persist model components, with particular focus on sharability, modularity and reusability.
-
-**Status: pre-alpha.** The public API and the on-disk save format can still change between
-releases. Nodes, networks and checkpoints saved with one version may not load with the next.
-
-## Key functionality
-
-- Build directed acyclic graphs called `Network`s from named nodes and explicit port connections.
-- Reuse the same node objects across networks to share parameters by identity.
-- Compose nodes hierarchically, including nodes that own other nodes or entire networks.
-- Build common architectures through builders and factories.
-- Persist nodes, networks, and multi-network checkpoints while preserving shared state.
-
-## Inspiration and design principles
-
-NEUBAU stands for *Neuronaler Baukasten*, German for "neural construction kit". The
-framework applies the idea of a construction kit to model architecture: small, understandable components should combine into larger
-systems without losing their identity.
-
-The main design principles are:
-
-- **PyTorch-native:** parameters, devices, training mode, forward execution, and
-  optimizers use standard PyTorch behavior.
-- **Node-centric:** computation and parameter ownership live in self-contained nodes.
-- **Explicit graphs:** connections, input ports, output ports, and execution order are
-  inspectable rather than hidden in a monolithic forward method.
-- **Composition over duplication:** nodes and subgraphs can be shared or nested to build
-  larger architectures from existing parts.
-- **Persistence by ownership:** each node stores its own configuration and weights;
-  networks and checkpoints reference those persisted components.
-- **Small reusable construction tools:** builders standardize graph assembly, while
-  factories turn user-facing specifications into complete model families.
-
-See [architecture_docs.md](architecture_docs.md) for contributor-focused architecture
-details and invariants.
-
-## Installation
-
-Requires Python `>=3.12,<3.15`. The package is installed from GitHub; pin a release tag
-for reproducible installs:
-
-```bash
-pip install "git+https://github.com/scidax/neubau.git@v0.1.0"
-```
-
-With Poetry, add it as a dependency of your project:
-
-```bash
-poetry add "git+https://github.com/scidax/neubau.git#v0.1.0"
-```
-
-## Development
-
-Setup, checks, test conventions and how to propose changes are described in
-[CONTRIBUTING.md](https://github.com/scidax/neubau/blob/main/CONTRIBUTING.md).
-
-## First steps
-
-A network is a mapping of nodes plus explicit directed connections. Schemas describe
-one sample and omit the batch dimension.
+NEUBAU describes a model as a graph of named nodes. Put the same node object into two networks and both use
+the same parameters. Save the networks together and that node is stored once, as a part of its own; load them
+and both networks share one node object again. Networks are `torch.nn.Module`s, so PyTorch optimizers, devices
+and `state_dict()` work as usual.
 
 ```python
 import torch
 
-from neubau import FullyConnectedNode, InputNode, Network, OutputNode, ReLUNode
+from neubau import FullyConnectedNode, InputNode, Network, OutputNode, ReLUNode, load_checkpoint, save_checkpoint
+from neubau.visualization import render_graph_tree
 
-network = Network(
-    name="classifier",
-    nodes={
-        "features": InputNode(name="features", schema=[4]),
-        "hidden": FullyConnectedNode(name="hidden", in_features=4, out_features=8),
-        "activation": ReLUNode(name="activation"),
-        "head": FullyConnectedNode(name="head", in_features=8, out_features=2),
-        "output": OutputNode(name="output"),
-    },
-)
-network.link("features", "hidden")
-network.link("hidden", "activation")
-network.link("activation", "head")
-network.link("head", "output")
+encoder = FullyConnectedNode(name="encoder", in_features=16, out_features=32)  # the shared part
 
-batch = torch.randn(16, 4)
-logits = network(features=batch)["output"]
 
-optimizer = torch.optim.Adam(network.parameters(), lr=1e-3)
-loss = logits.square().mean()
+def build_network(name: str, num_outputs: int) -> Network:
+    network = Network(
+        name=name,
+        nodes={
+            "features": InputNode(name="features", schema=[16]),  # one sample, without the batch dimension
+            "encoder": encoder,
+            "relu": ReLUNode(name="relu"),
+            "head": FullyConnectedNode(name="head", in_features=32, out_features=num_outputs),
+            "output": OutputNode(name="output"),
+        },
+    )
+    network.link("features", "encoder")
+    network.link("encoder", "relu")
+    network.link("relu", "head")
+    network.link("head", "output")
+    return network
+
+
+classifier = build_network("classifier", num_outputs=10)
+regressor = build_network("regressor", num_outputs=1)
+
+# One checkpoint under .parts/: the encoder is written once, and both network manifests refer to it.
+checkpoint_id = save_checkpoint(name="two_heads", networks={"classifier": classifier, "regressor": regressor})
+networks = load_checkpoint(checkpoint_id).networks
+assert networks["classifier"].nodes["encoder"] is networks["regressor"].nodes["encoder"]
+
+logits = networks["classifier"](features=torch.randn(8, 16))["output"]  # shape (8, 10)
+print(render_graph_tree(networks["regressor"].export_graph_repr()))
+```
+
+```text
+Network graph (inputs -> outputs):
+
+node: features (#0 features)
+↓ edge: features.out0 -> encoder.in0
+└─ node: encoder (#1 encoder)
+   ↓ edge: encoder.out0 -> relu.in0
+   └─ node: relu (#2 relu)
+      ↓ edge: relu.out0 -> head.in0
+      └─ node: head (#3 head)
+         ↓ edge: head.out0 -> output.in0
+         └─ node: output (#4 output)
+```
+
+NEUBAU is pre-alpha: the API and the save format may still change between versions (see
+[Status](https://github.com/scidax/neubau/blob/main/README.md#status)).
+
+## Install
+
+```bash
+pip install neubau
+```
+
+NEUBAU supports Python 3.12, 3.13 and 3.14 and needs PyTorch 2.10 or newer, below 3.0. pip installs PyTorch
+from PyPI if it is missing; for a CPU-only or a specific CUDA build, install PyTorch first with the command from
+[pytorch.org](https://pytorch.org/get-started/locally/). With Poetry or uv, run `poetry add neubau` or
+`uv add neubau`.
+
+## Why NEUBAU
+
+### Graphs you can read and change
+
+Every node has a key and a name, every connection names its source and target ports, and the execution order
+follows from the connections. A dense Transformer language model from the default factory is nine named nodes:
+
+```python
+from neubau.factories import ModelFactorySpec, build_default_lm
+from neubau.visualization import render_network_summary, summarize_network
+
+lm = build_default_lm(ModelFactorySpec(vocab_size=100, d_model=32, num_heads=4, d_ff=64, max_seq_len=16))
+print(render_network_summary(summarize_network(lm)))
+```
+
+```text
+Network Architecture: lm
+Nodes: 9
+Parameters: 11,808 total, 11,808 trainable
+
+Inputs:
+  input_ids    [16]
+  pad_mask     [16]
+  causal_mask  [16, 16]
+
+Outputs:
+  logits  [16, 100]
+
+Nodes:
+  name            | type                  | parameters | trainable | input                      | output
+  ----------------+-----------------------+------------+-----------+----------------------------+------------
+  input_ids       | input_node            | 0          | False     | [[16]]                     | [[16]]
+  pad_mask        | input_node            | 0          | False     | [[16]]                     | [[16]]
+  causal_mask     | input_node            | 0          | False     | [[16, 16]]                 | [[16, 16]]
+  text_embed      | embedding             | 3,200      | True      | [[16]]                     | [[16, 32]]
+  text_pos        | positional_encoding   | 0          | False     | [[16, 32]]                 | [[16, 32]]
+  text_encoder_0  | causal_encoder_layer  | 8,544      | True      | [[16, 32], [16], [16, 16]] | [[16, 32]]
+  text_encoder_ln | layer_norm            | 64         | True      | [[16, 32]]                 | [[16, 32]]
+  lm_head         | tied_token_projection | 3,200      | False     | [[16, 32]]                 | [[16, 100]]
+  logits          | output_node           | 0          | False     | [[16, 100]]                | [[16, 100]]
+
+Execution order:
+  0. causal_mask
+  1. input_ids
+  2. pad_mask
+  3. text_embed
+  4. text_pos
+  5. text_encoder_0
+  6. text_encoder_ln
+  7. lm_head
+  8. logits
+```
+
+The graph is data: `network.nodes`, `network.connections`, `network.execution_order` and
+`network.export_graph_json()` expose it, and `link`, `unlink`, `add_node` and `lock` change it. `lock` collapses
+connected nodes into one `CompositeNode`. Per-sample shapes are propagated along the edges before a forward pass
+runs any node, so a shape mismatch raises a `ValueError` that names the node and both shapes.
+
+### Parts shared across networks and saved once
+
+Sharing is object identity: a node object placed in several networks gives them the same parameters, and an
+optimizer step through one network changes the others. Factories share parts through a `FactoryState`:
+
+```python
+import torch
+
+from neubau import save_checkpoint
+from neubau.factories import FactoryState, ModelFactorySpec, build_default_lm, build_default_multi_token_lm
+from neubau.utils import collect_unique_parameters
+from neubau.visualization import list_saved_nodes
+
+spec = ModelFactorySpec(vocab_size=100, d_model=32, num_heads=4, d_ff=64, max_seq_len=16)
+state = FactoryState()  # caches parts for later factory calls with the same spec
+lm = build_default_lm(spec, state)
+multi_token_lm = build_default_multi_token_lm(spec, state)
+print("shared:", [key for key in lm.nodes if multi_token_lm.nodes.get(key) is lm.nodes[key]])
+
+# One optimizer for both networks, with every shared tensor listed once.
+optimizer = torch.optim.AdamW(collect_unique_parameters([lm, multi_token_lm]), lr=1e-3)
+
+save_checkpoint(name="language_models", networks={"lm": lm, "multi_token_lm": multi_token_lm})
+print(len(lm.nodes) + len(multi_token_lm.nodes), "nodes in two networks,", len(list_saved_nodes()), "nodes saved")
+```
+
+```text
+shared: ['input_ids', 'pad_mask', 'causal_mask', 'text_embed', 'text_pos', 'text_encoder_0', 'text_encoder_ln']
+20 nodes in two networks, 13 nodes saved
+```
+
+Each node saves its own configuration and weights. A network saves its graph and the IDs of its nodes, and a
+checkpoint saves the IDs of its networks. Nodes inside other nodes, such as the experts of a mixture-of-experts
+layer, are saved as parts of their own too, so a parent's weight file never repeats its children's tensors.
+
+![Two networks, classifier and regressor, use one shared encoder node; save_checkpoint stores it once.](https://raw.githubusercontent.com/scidax/neubau/main/docs/shared-node.svg)
+
+### Still plain PyTorch
+
+A `Network` is a `torch.nn.Module`, and every trainable node keeps its `torch.nn.Module` in `node.model`,
+registered with the network. Optimizers, losses, `.to(device)`, `.train()`, `.eval()` and `state_dict()` are the
+standard PyTorch ones:
+
+```python
+import torch
+
+from neubau.factories import ModelFactorySpec, build_default_image_classifier
+
+spec = ModelFactorySpec(image_size=(28, 28), patch_size=7, in_channels=1, num_classes=10, d_model=32, num_heads=4)
+network = build_default_image_classifier(spec)
+device = torch.device("cpu")  # or "cuda", "mps"
+network.to(device).train()
+optimizer = torch.optim.AdamW(network.parameters(), lr=1e-3)
+
+images = torch.randn(8, 1, 28, 28, device=device)
+pad_mask = torch.zeros(8, 16, dtype=torch.bool, device=device)  # 16 patches, none of them padding
+labels = torch.randint(0, 10, (8,), device=device)
+
+logits = network(image=images, pad_mask=pad_mask)["output"]
+loss = torch.nn.functional.cross_entropy(logits, labels)
 optimizer.zero_grad()
 loss.backward()
 optimizer.step()
+torch.save(network.state_dict(), "image_classifier.pt")
 ```
 
-Inputs are passed by `InputNode.name`. `Network.forward()` returns a dictionary keyed by
-`OutputNode.name`. Calling `network.train()`, `network.eval()`, or `network.to(device)`
-propagates through registered node modules and nested child nodes.
+## When to use something else
 
-### MNIST example
+- **One model whose parts you will not share or save separately:** a plain `torch.nn.Module` subclass needs less
+  code. NEUBAU's names, ports and schemas help once parts are shared, swapped or saved on their own.
+- **Pretrained models:** use [Hugging Face Transformers](https://github.com/huggingface/transformers). NEUBAU ships
+  no pretrained weights and does not load Hugging Face checkpoints.
+- **Training infrastructure:** NEUBAU has no training loop and does not save optimizer or scheduler state. Use
+  plain PyTorch or a training library for loops, mixed precision and distributed training. A `Network` takes
+  keyword inputs and returns a dict, so a tool that expects positional inputs or a single output tensor needs a
+  small wrapper.
+- **A stable file format:** the save format may still change before 1.0. Files saved by one version may not load
+  with the next.
 
-[`examples/mnist_example.py`](examples/mnist_example.py) demonstrates a complete user
-workflow. Run it with:
+## Key conventions
 
-```bash
-poetry install --with examples
-poetry run python examples/mnist_example.py
-```
-
-MNIST data is cached in `.data/`. Persisted example state is written under
-`.parts/mnist_example/`. Both locations are ignored by Git.
+- **Schemas describe one sample.** They never include the batch dimension: `InputNode(name="features", schema=[16])`
+  accepts a tensor of shape `(16,)` or `(batch, 16)`. Images are `[channels, height, width]`, token IDs
+  `[seq_len]` and hidden states `[seq_len, d_model]`.
+- **Inputs by name.** Call `network(**inputs)` with one keyword argument per `InputNode`, named by
+  `InputNode.name`. A missing input raises `ValueError`.
+- **Outputs as a dict.** `network(...)` returns a dict keyed by `OutputNode.name`.
+- **Keys and names.** `link(source, target)` takes the keys of the `nodes` mapping. Names identify inputs and
+  outputs and appear in error messages; they must be unique within a network. Most code uses the same string for
+  both.
+- **Ports.** A node returns a tuple, and position `i` is output port `i`.
+  `link(source, target, output_index=i, input_index=j)` connects one output port to one input port; a node's input
+  ports must be numbered from 0 without gaps.
+- **Sharing is identity.** The same node object in two networks shares its parameters, and by default it must see
+  the same input shapes in both, otherwise `ValueError`. To optimize several networks together, pass
+  `neubau.utils.collect_unique_parameters([network_a, network_b])` to the optimizer so that shared tensors appear
+  once.
+- **Function nodes.** `Node(name=..., func=...)` wraps a plain function. Register the function with
+  `register_callable("stable.id", func)` before saving and before loading; saving a node with an unregistered
+  function raises `ValueError`.
+- **Devices.** Inputs must be on the network's device, otherwise `ValueError`. Loading puts tensors on the CPU
+  unless you pass `map_location`.
+- **Load only trusted parts.** Weights are read with `torch.load(..., weights_only=True)` and loading accepts only
+  `Node` subclasses, but a saved node names the module its class lives in, and loading imports that module.
 
 ## Builders and factories
 
-Builders and factories operate at different abstraction levels.
+**Builders** in `neubau.builders` create standard groups of nodes or wire supplied groups into a network, for
+example `build_text_input_group`, `build_vision_input_group`, `build_causal_body`, `build_encoder_body`,
+`build_image_classification_network`, `build_lm_network`, `build_seq2seq_transformer_network` and
+`build_sparse_top2_moe_ffn_nodes`.
 
-**Builders** are focused graph-construction tools. They create standardized groups of
-nodes or wire supplied node groups into a network. Examples include:
-
-- `build_text_input_group` and `build_vision_input_group`
-- `build_causal_body` and `build_encoder_body`
-- `build_image_classification_network`
-- `build_seq2seq_transformer_network`
-- `build_sparse_top2_moe_ffn_nodes`
-
-**Factories** create complete architectures from dataclass specifications. The public
-factory families are:
-
-- Default dense Transformer-style networks
-- Sparse Top-2 mixture-of-experts networks
-- Sparse Top-K population networks
+**Factories** in `neubau.factories` build complete networks from frozen dataclass specs: `ModelFactorySpec` for the
+shared dimensions, `MoeFactorySpec` and `PopulationFactorySpec` for the expert settings. There are three families:
+dense Transformers (`build_default_*`), sparse top-2 mixture of experts (`build_moe_*`) and sparse top-k
+populations of encoder-layer experts (`build_population_*`). Each family builds a language model, a multi-token
+language model, an image classifier, an image reconstruction autoencoder, an image-text contrastive model and an
+RL policy. `build_default_networks`, `build_moe_networks` and `build_population_networks` build all six with one
+`FactoryState`, so the networks share their common parts:
 
 ```python
-from neubau.factories import (
-    ModelFactorySpec,
-    MoeFactorySpec,
-    build_moe_image_classifier,
-)
+from neubau.factories import ModelFactorySpec, MoeFactorySpec, build_moe_networks
 
-base = ModelFactorySpec(
-    image_size=(28, 28),
-    patch_size=7,
-    in_channels=1,
-    num_classes=10,
-    d_model=32,
-    num_heads=4,
-    d_ff=64,
-)
-network = build_moe_image_classifier(
-    MoeFactorySpec(base=base, num_experts=2)
-)
+base = ModelFactorySpec(vocab_size=100, d_model=32, num_heads=4, d_ff=64, max_seq_len=16)
+networks = build_moe_networks(MoeFactorySpec(base=base, num_experts=4))
+for slot, network in networks.items():
+    print(f"{slot}: {len(network.nodes)} nodes")
 ```
 
-Pass the same `FactoryState` to multiple factory calls when architectures should reuse
-cached shared nodes. This makes parameter sharing explicit and consistent across the
-resulting networks.
+```text
+lm: 13 nodes
+image_cls: 13 nodes
+image_recon: 16 nodes
+rl_policy: 14 nodes
+image_text_contrastive: 27 nodes
+multi_token_lm: 15 nodes
+```
+
+A `FactoryState` is bound to the first spec it is used with; passing it to a factory with a different spec raises
+`ValueError`.
 
 ## Persistence
 
-Persistence follows node ownership. Trainable tensors are saved with the node that owns
-them. A network manifest stores graph configuration and references to exact node object
-and state IDs instead of embedding all weights in one network file.
+Persistence follows ownership. A node saves its configuration and weights, a network saves its graph and
+references to node states, and a checkpoint saves references to networks under slot names. Each object gets a
+directory under `parts_dir`, which defaults to `.parts` in the working directory:
+
+```text
+.parts/
+  .nodes/<object_id>/states/<state_id>/
+  .networks/<object_id>/states/<state_id>/
+  .checkpoints/<object_id>/states/<state_id>/
+```
+
+The `object_id` stays the same across saves of one object; the `state_id` is a SHA-256 hash of the saved content,
+and `current.json` points to the current state. Saving unchanged content again adds no state. By default
+(`keep_n_previous_states=2` in `save_node`, `save_network` and `save_checkpoint`), a save keeps the current state,
+the two previous ones and every state that a kept network or checkpoint state refers to.
 
 ```python
 from pathlib import Path
 
-from neubau import Network
+from neubau import FullyConnectedNode, InputNode, Network, OutputNode, load_checkpoint, save_checkpoint
 
-parts_dir = Path(".parts/my_model")
-object_id = network.save(parts_dir=parts_dir)
-loaded_network = Network.load(object_id, parts_dir=parts_dir, map_location="cpu")
-```
-
-For collections of networks, use 'checkpoints':
-
-```python
-from neubau import load_checkpoint, save_checkpoint
-
-checkpoint_id = save_checkpoint(
-    name="training_result",
-    networks={"classifier": network},
-    parts_dir=parts_dir,
+network = Network(
+    name="regressor",
+    nodes={
+        "features": InputNode(name="features", schema=[4]),
+        "linear": FullyConnectedNode(name="linear", in_features=4, out_features=1),
+        "output": OutputNode(name="output"),
+    },
 )
-loaded_networks = load_checkpoint(checkpoint_id, parts_dir=parts_dir)
+network.link("features", "linear")
+network.link("linear", "output")
+parts_dir = Path(".parts/regressor")
+
+# A network: its nodes, then its graph. Loading returns a new Network.
+network_id = network.save(parts_dir=parts_dir)
+restored = Network.load(network_id, parts_dir=parts_dir, map_location="cpu")
+
+# One node on its own.
+linear_id = network.nodes["linear"].save(parts_dir=parts_dir)
+linear = FullyConnectedNode.load(linear_id, parts_dir=parts_dir)
+
+# A checkpoint: networks under slot names, with a phase and metadata.
+checkpoint_id = save_checkpoint(
+    name="run_1",
+    networks={"regressor": network},
+    parts_dir=parts_dir,
+    phase="in_progress",
+    metadata={"step": 100},
+)
+checkpoint = load_checkpoint(checkpoint_id, parts_dir=parts_dir)
+print(checkpoint.phase, checkpoint.metadata, list(checkpoint.networks))
 ```
 
-Checkpoints preserve network slots and restore shared nodes through a common load cache.
-Persistence also tracks content-derived state IDs, current-state pointers, metadata,
-checkpoint phase, and bounded state history.
-All node, network, and checkpoint load APIs accept `map_location`; persisted tensor dtypes
-are preserved while tensors default to CPU placement.
+```text
+in_progress {'step': 100} ['regressor']
+```
 
-As a PyTorch-native architecture framework NEUBAU only persists networks & nodes, not training tooling such as optimizer state. These are typically handled by the training framework.
+Loading keeps the saved tensor dtypes. `neubau.visualization.list_saved_nodes` and `render_saved_nodes_table` list
+the saved node states in a directory. NEUBAU saves nodes, networks and checkpoints, not training state such as
+optimizer or scheduler state; save those with your training code. Load only parts you trust (see
+[Key conventions](https://github.com/scidax/neubau/blob/main/README.md#key-conventions)).
 
-Only load saved parts you trust. Weights are read with `torch.load(..., weights_only=True)`
-and loading only accepts `Node` subclasses, but a saved node names the module its class
-lives in, and loading imports that module.
+## Custom nodes
 
-## Custom node types
-
-All node types extend `Node`. A node can wrap a `torch.nn.Module`, execute a plain callable, coordinate child nodes, or implement any other tensor computation.
-
-For a custom class, define execution and override schema inference when the operation
-changes shape. Implement persistence configuration when constructor arguments must be
-reconstructed:
+Every node type extends `Node`. A node can wrap a `torch.nn.Module`, call a plain function, coordinate child
+nodes or run any other tensor computation. A custom class implements `__call__`, which returns a tuple with one
+value per output port, and `to_persisted_config` and `from_persisted_config` when constructor arguments must be
+saved:
 
 ```python
 from typing import Any
 
+import torch
 from torch import Tensor
 
-from neubau import Node
+from neubau import InputNode, Network, Node, OutputNode
 
 
 class ScaleNode(Node):
@@ -233,30 +373,105 @@ class ScaleNode(Node):
         return {"scale": self.scale}
 
     @classmethod
-    def from_persisted_config(
-        cls,
-        *,
-        name: str,
-        payload: dict[str, Any],
-    ) -> "ScaleNode":
+    def from_persisted_config(cls, *, name: str, payload: dict[str, Any]) -> "ScaleNode":
         return cls(name=name, scale=float(payload["scale"]))
+
+
+network = Network(
+    name="scaler",
+    nodes={
+        "x": InputNode(name="x", schema=[3]),
+        "scale": ScaleNode(name="scale", scale=2.0),
+        "output": OutputNode(name="output"),
+    },
+)
+network.link("x", "scale")
+network.link("scale", "output")
+print(network(x=torch.ones(3))["output"])
 ```
 
-This node preserves its input schema, so the inherited schema behavior is sufficient.
-A trainable custom node should assign its module to `self.model` and set
-`self.trainable = True`. Persistable custom classes must live in an importable module.
+```text
+tensor([2., 2., 2.])
+```
 
-Function-based nodes can be created directly with `Node(name=..., func=...)`. Register
-their callable with `register_callable` when they must survive persistence and reload.
+`ScaleNode` keeps the shape of its input, so the inherited `configure_from_schema` is enough; a node that changes
+the shape overrides it and returns the output schema. A trainable node assigns its module to `self.model` and sets
+`self.trainable = True`. Saved nodes record their class by module and name, so a persistable class must live in an
+importable module. The [architecture docs](https://github.com/scidax/neubau/blob/main/architecture_docs.md#adding-a-node-type)
+list everything a library node type provides.
+
+A plain function becomes a node with `Node(name=..., func=...)`. Saved files refer to the function by the ID given
+to `register_callable`:
+
+```python
+from pathlib import Path
+
+import torch
+
+from neubau import InputNode, Network, Node, OutputNode, register_callable
+
+
+def double(value: torch.Tensor) -> torch.Tensor:
+    return value * 2
+
+
+register_callable("my_project.double", double)
+
+network = Network(
+    name="doubler",
+    nodes={
+        "x": InputNode(name="x", schema=[3]),
+        "double": Node(name="double", func=double),
+        "output": OutputNode(name="output"),
+    },
+)
+network.link("x", "double")
+network.link("double", "output")
+
+network_id = network.save(parts_dir=Path(".parts/doubler"))
+restored = Network.load(network_id, parts_dir=Path(".parts/doubler"))
+print(restored(x=torch.ones(3))["output"])
+```
+
+```text
+tensor([2., 2., 2.])
+```
+
+## Examples
+
+[`examples/mnist_example.py`](https://github.com/scidax/neubau/blob/main/examples/mnist_example.py) trains a small
+mixture-of-experts image classifier on MNIST for three epochs, prints its summary and graph, saves it, reloads it
+and evaluates it again. It needs TorchVision. From a clone of the repository:
+
+```bash
+poetry install --with examples
+poetry run python examples/mnist_example.py
+```
+
+MNIST data is cached in `.data/` and the saved parts go to `.parts/mnist_example/`, both in the repository root.
+
+## Documentation
+
+- [Architecture](https://github.com/scidax/neubau/blob/main/architecture_docs.md): internals and invariants of
+  nodes, networks, persistence, builders and factories.
+- [Changelog](https://github.com/scidax/neubau/blob/main/CHANGELOG.md): notable changes per version.
+- [Contributing](https://github.com/scidax/neubau/blob/main/CONTRIBUTING.md): development setup, checks, tests and
+  how to propose changes.
+
+## Status
+
+NEUBAU is pre-alpha. The public API and the save format can change in any 0.x release, and nodes, networks and
+checkpoints saved with one version may not load with the next. The
+[changelog](https://github.com/scidax/neubau/blob/main/CHANGELOG.md) lists the changes.
 
 ## History
 
-NEUBAU was first written by hand in a private research repository and has been developed
-with the help of coding agents since early 2026. It was extracted as a standalone package,
-then named `baukasten_core`, in July 2026. The commit history of this repository starts with
-that extraction, so its first commit already contains most of the code, and earlier commits
+NEUBAU stands for *Neuronaler Baukasten*, German for "neural construction kit". It was first written by hand in a
+private research repository and has been developed with the help of coding agents since early 2026. It was
+extracted as a standalone package, then named `baukasten_core`, in July 2026. The commit history of this
+repository starts with that extraction, so its first commit already contains most of the code, and earlier commits
 use the old package name.
 
 ## License
 
-NEUBAU is released under the [MIT License](LICENSE).
+NEUBAU is released under the [MIT License](https://github.com/scidax/neubau/blob/main/LICENSE).

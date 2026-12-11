@@ -74,6 +74,9 @@ version is below 1.0, minor versions may change the public API and the save form
   and imports `neubau` from it.
 - A release workflow publishes to PyPI through trusted publishing when a `v*` tag is pushed, after checking that the
   tag matches the version in `pyproject.toml`. A manual run publishes to TestPyPI.
+- The README starts with two networks that share a node and are saved in one checkpoint, says when to use NEUBAU
+  and when to use something else, and uses absolute links so that it also works on PyPI. The development notes
+  moved to `CONTRIBUTING.md`.
 
 ## 0.1.0 (2026-12-09)
 
