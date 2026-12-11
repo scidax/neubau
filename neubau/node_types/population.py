@@ -318,6 +318,7 @@ class SparseTopKCausalEncoderPopulationLayerNode(CausalEncoderLayer):
     dropout on the attention and expert outputs. ``padding_side="right"`` lets the shared
     attention use fused kernels for right-padded batches, as in
     :class:`CausalEncoderLayer`; routing still excludes padded tokens.
+    ``activation_checkpointing`` recomputes attention, routing and experts in backward.
     """
 
     def __init__(
@@ -338,6 +339,7 @@ class SparseTopKCausalEncoderPopulationLayerNode(CausalEncoderLayer):
         norm_first: bool = False,
         residual_dropout_p: float | None = None,
         padding_side: PaddingSide = "any",
+        activation_checkpointing: bool = False,
     ) -> None:
         """Create a causal per-token routed FFN-expert population layer."""
 
@@ -381,6 +383,7 @@ class SparseTopKCausalEncoderPopulationLayerNode(CausalEncoderLayer):
             norm_first=norm_first,
             residual_dropout_p=residual_dropout_p,
             padding_side=padding_side,
+            activation_checkpointing=activation_checkpointing,
         )
         self.type = "sparse_topk_causal_encoder_population_layer"
         self.schema_reuse = "tolerant"
@@ -472,6 +475,7 @@ class SparseTopKCausalEncoderPopulationLayerNode(CausalEncoderLayer):
             "norm_first": self.norm_first,
             "residual_dropout_p": self.residual_dropout_p,
             "padding_side": self.padding_side,
+            "activation_checkpointing": self.activation_checkpointing,
         }
 
     @classmethod
@@ -493,6 +497,7 @@ class SparseTopKCausalEncoderPopulationLayerNode(CausalEncoderLayer):
             norm_first=bool(payload.get("norm_first", False)),
             residual_dropout_p=payload.get("residual_dropout_p"),
             padding_side=payload.get("padding_side", "any"),
+            activation_checkpointing=bool(payload.get("activation_checkpointing", False)),
         )
 
     @classmethod
@@ -529,6 +534,7 @@ class SparseTopKCausalEncoderPopulationLayerNode(CausalEncoderLayer):
             norm_first=bool(payload.get("norm_first", False)),
             residual_dropout_p=payload.get("residual_dropout_p"),
             padding_side=payload.get("padding_side", "any"),
+            activation_checkpointing=bool(payload.get("activation_checkpointing", False)),
             moe_node=moe,
         )
 
@@ -592,6 +598,10 @@ class SparseTopKCausalEncoderPopulationLayerNode(CausalEncoderLayer):
             seq_len=seq_len,
         )
         validate_causal_mask(causal_mask, tgt_len=seq_len, exact=self.padding_side == "right")
+        return self._run_sublayers(self._encode_with_router_stats, x, src_pad_mask, causal_mask)
+
+    def _encode_with_router_stats(self, x: Tensor, src_pad_mask: Tensor, causal_mask: Tensor) -> tuple[Tensor, ...]:
+        """Apply the attention and routed FFN sub-layers; return output and router statistics."""
 
         # Shared dense causal self-attention (run once over all tokens)
         if self.norm_first:

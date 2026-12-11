@@ -760,7 +760,12 @@ def _causal_layer_network(layer: Node) -> Network:
     return network
 
 
-_LAYER_OPTIONS: dict[str, Any] = {"norm_first": True, "residual_dropout_p": 0.25, "padding_side": "right"}
+_LAYER_OPTIONS: dict[str, Any] = {
+    "norm_first": True,
+    "residual_dropout_p": 0.25,
+    "padding_side": "right",
+    "activation_checkpointing": True,
+}
 
 
 @pytest.mark.parametrize(
@@ -784,6 +789,7 @@ def test_layer_options_survive_network_round_trip(tmp_path, layer: CausalEncoder
     assert loaded_layer.residual_dropout_p == pytest.approx(0.25)
     assert loaded_layer.dropout.p == pytest.approx(0.25)
     assert loaded_layer.padding_side == "right"
+    assert loaded_layer.activation_checkpointing is True
     inputs = {"x": torch.randn(2, 5, 8), "pad_mask": pad_mask(2, 5), "causal_mask": causal_mask(5)}
     inputs["pad_mask"][1, -2:] = True
     assert_networks_behave_identically(network, loaded, inputs, output_key="out")
@@ -812,7 +818,7 @@ def test_gelu_tanh_activation_survives_network_round_trip(tmp_path, layer: Causa
 
 
 # Layer configuration keys written by NEUBAU 0.1.0, and the keys added since.
-_POST_V0_1_LAYER_KEYS = {"norm_first", "residual_dropout_p", "padding_side"}
+_POST_V0_1_LAYER_KEYS = {"norm_first", "residual_dropout_p", "padding_side", "activation_checkpointing"}
 _V0_1_ENCODER_LAYER_KEYS = {"d_model", "num_heads", "d_ff", "attention_dropout_p", "ffn_dropout_p", "activation"}
 _V0_1_CAUSAL_POPULATION_KEYS = {
     "d_model",
@@ -869,6 +875,7 @@ def test_layers_saved_without_new_options_load_as_in_0_1_0(tmp_path, monkeypatch
             assert loaded_layer.residual_dropout_p is None
             assert loaded_layer.dropout.p == pytest.approx(layer.dropout.p)
             assert loaded_layer.padding_side == "any"
+            assert loaded_layer.activation_checkpointing is False
         assert_networks_behave_identically(network, loaded, inputs, output_key="logits")
 
 

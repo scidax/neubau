@@ -113,6 +113,12 @@ position can see a pad key under the causal mask, and attend with
 children still receive the pad mask, and in eager mode the layers check the right padding
 and the causal mask once per mask version.
 
+Encoder layers with `activation_checkpointing=True` run their sub-layers (attention, the
+FFN or MoE child, and for population layers the routing) under non-reentrant
+`torch.utils.checkpoint` in training mode with gradients enabled. Backward recomputes them
+with the forward pass's RNG state, so the option changes memory and compute but not
+outputs, gradients or weights. Input checks run once, outside the checkpointed region.
+
 The child-node contract consists of two methods:
 
 - `child_nodes()` returns directly owned child nodes in deterministic order.

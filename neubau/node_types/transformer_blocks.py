@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import Any, Literal
 import torch
+import torch.utils.checkpoint
 from torch import Tensor
 
 from neubau.node_types.base_node import (
@@ -105,6 +107,13 @@ class EncoderLayer(Node):
 
     Input (embedding) dropout is not part of the layer; text inputs apply it in
     ``PositionalEncodingNode`` (GPT-2's ``embd_pdrop``).
+
+    With ``activation_checkpointing=True`` the layer keeps no activations of its attention
+    and FFN sub-layers for backward and recomputes them there instead
+    (``torch.utils.checkpoint`` with ``use_reentrant=False``): one more forward pass per
+    layer for less activation memory. It applies in training mode with gradients enabled
+    and adds no weights. The recomputation restores the RNG state, so outputs, dropout
+    masks and gradients are the same as without it.
     """
 
     def __init__(
@@ -120,6 +129,7 @@ class EncoderLayer(Node):
         ffn_node: Node | None = None,
         norm_first: bool = False,
         residual_dropout_p: float | None = None,
+        activation_checkpointing: bool = False,
     ) -> None:
         """Create an encoder layer."""
 
@@ -137,6 +147,7 @@ class EncoderLayer(Node):
         self.ffn_node = ffn_node
         self.norm_first = bool(norm_first)
         self.residual_dropout_p = None if residual_dropout_p is None else float(residual_dropout_p)
+        self.activation_checkpointing = bool(activation_checkpointing)
         self.self_attn = torch.nn.MultiheadAttention(
             self.d_model,
             self.num_heads,
@@ -221,6 +232,7 @@ class EncoderLayer(Node):
             "activation": self.activation,
             "norm_first": self.norm_first,
             "residual_dropout_p": self.residual_dropout_p,
+            "activation_checkpointing": self.activation_checkpointing,
         }
 
     @classmethod
@@ -240,6 +252,7 @@ class EncoderLayer(Node):
             "activation": validate_activation_name(payload.get("activation", "relu")),
             "norm_first": bool(payload.get("norm_first", False)),
             "residual_dropout_p": payload.get("residual_dropout_p"),
+            "activation_checkpointing": bool(payload.get("activation_checkpointing", False)),
         }
 
     @classmethod
@@ -340,17 +353,30 @@ class EncoderLayer(Node):
         x = self.norm1(x + self.dropout(self._self_attention(x, pad_mask, attn_mask)))
         return self.norm2(x + self.dropout(self._feed_forward(x, pad_mask)))
 
+    def _run_sublayers(self, sublayers: Callable[..., Any], *args: Tensor | None) -> Any:
+        """Call ``sublayers(*args)``, checkpointed when activation checkpointing applies.
+
+        Checkpointing applies with ``activation_checkpointing`` set, in training mode and with
+        gradients enabled; the call is then recomputed in backward with the RNG state of the
+        forward pass.
+        """
+
+        if self.activation_checkpointing and self.self_attn.training and torch.is_grad_enabled():
+            return torch.utils.checkpoint.checkpoint(sublayers, *args, use_reentrant=False)
+        return sublayers(*args)
+
     def __call__(self, x: Tensor, pad_mask: Tensor | None = None) -> tuple[Tensor, ...]:
         """Apply encoder self-attention and FFN."""
 
-        return (self._encode(x, pad_mask),)
+        return (self._run_sublayers(self._encode, x, pad_mask),)
 
 
 class CausalEncoderLayer(EncoderLayer):
     """Transformer encoder layer with causal self-attention masking.
 
-    Takes the same options as :class:`EncoderLayer`, including ``norm_first`` and
-    ``residual_dropout_p``, and adds a required ``(T, T)`` causal-mask input port.
+    Takes the same options as :class:`EncoderLayer`, including ``norm_first``,
+    ``residual_dropout_p`` and ``activation_checkpointing``, and adds a required ``(T, T)``
+    causal-mask input port.
 
     ``padding_side`` states where padding may be:
 
@@ -470,7 +496,7 @@ class CausalEncoderLayer(EncoderLayer):
         """Apply causal self-attention and FFN."""
 
         validate_causal_mask(causal_mask, tgt_len=int(x.shape[1]), exact=self.padding_side == "right")
-        return (self._encode(x, pad_mask, causal_mask),)
+        return (self._run_sublayers(self._encode, x, pad_mask, causal_mask),)
 
 
 class DecoderLayer(Node):

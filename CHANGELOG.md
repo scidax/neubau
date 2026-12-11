@@ -31,6 +31,12 @@ version is below 1.0, minor versions may change the public API and the save form
 - `validate_right_padded` in `neubau.node_types.base_node` checks that a pad mask is right-padded,
   once per mask version. `validate_causal_mask(..., exact=True)` also requires that the mask blocks
   only future positions.
+- `EncoderLayer`, `CausalEncoderLayer` and `SparseTopKCausalEncoderPopulationLayerNode` take
+  `activation_checkpointing`. When True, in training mode with gradients enabled, the layer keeps
+  no activations of its sub-layers and recomputes them in backward (`torch.utils.checkpoint` with
+  `use_reentrant=False`), trading compute for activation memory. Outputs, dropout masks and
+  gradients are unchanged, and no weights are added. The option is saved with the layer; layers
+  saved without it load with it off.
 - Fixed: in encoder layers, a query position whose keys are all masked, such as padding in a
   left-padded or fully padded sequence, now gets a zero attention output on every attention path.
   The fast path of PyTorch's `MultiheadAttention` (eval mode without gradients) returned NaN
