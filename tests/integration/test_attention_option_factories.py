@@ -28,6 +28,7 @@ from neubau.node_types import (
     CausalEncoderLayer,
     EncoderLayer,
     SparseTopKCausalEncoderPopulationLayerNode,
+    SparseTopKMoELayerNode,
     SparseTopKEncoderPopulationLayerNode,
     base_node,
 )
@@ -250,3 +251,20 @@ def test_causal_population_layers_use_the_spec_attention_dropout() -> None:
         assert layer.self_attn.dropout == 0.3
         assert layer.ffn_dropout_p == 0.05
         assert {expert.dropout_p for expert in layer.expert_nodes} == {0.05}
+
+
+@pytest.mark.parametrize(
+    ("build", "family_spec"),
+    [(build_moe_lm, MoeFactorySpec), (build_population_lm, PopulationFactorySpec)],
+    ids=["moe", "population"],
+)
+@pytest.mark.parametrize("dispatch", ["grouped", "loop"])
+def test_moe_and_population_factories_pass_dispatch_to_their_mixtures(build, family_spec, dispatch) -> None:
+    network = build(family_spec(dispatch=dispatch))
+    mixtures = [
+        visit.node
+        for visit in walk_child_nodes(network.nodes.values())
+        if isinstance(visit.node, SparseTopKMoELayerNode)
+    ]
+    assert mixtures
+    assert {mixture.dispatch for mixture in mixtures} == {dispatch}

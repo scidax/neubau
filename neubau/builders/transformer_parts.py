@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from typing import Literal
 
+from neubau.node_types.moe import DispatchName
 from neubau.node_types import (
     CausalEncoderLayer,
     DecoderLayer,
@@ -165,12 +166,14 @@ def build_sparse_top2_moe_ffn_node(
     router_dtype: str | None = "fp32",
     use_noisy_gating: bool = False,
     input_jitter_eps: float | None = None,
+    dispatch: DispatchName = "grouped",
 ) -> SparseTopKMoELayerNode:
     """Create a node-centric sparse top-k MoE FFN layer.
 
     The returned `SparseTopKMoELayerNode` coordinates one child
     `SoftmaxGatingNode` and `num_experts` child `FFNExpertNode` instances. The
     children remain accessible via `node.gating_node` and `node.expert_nodes`.
+    `dispatch` selects how tokens reach the experts; see `SparseTopKMoELayerNode`.
     """
 
     validate_activation_name(activation)
@@ -202,6 +205,7 @@ def build_sparse_top2_moe_ffn_node(
         input_jitter_eps=input_jitter_eps,
         gating_node=gating_node,
         expert_nodes=expert_nodes,
+        dispatch=dispatch,
     )
 
 
@@ -218,12 +222,13 @@ def build_sparse_top2_moe_ffn_nodes(
     router_dtype: str | None = "fp32",
     use_noisy_gating: bool = False,
     input_jitter_eps: float | None = None,
+    dispatch: DispatchName = "grouped",
 ) -> list[Node]:
     """Build one `SparseTopKMoELayerNode` per encoder layer.
 
     Produces ``num_layers`` independent MoE FFN nodes named
     ``f"{prefix}moe_ffn_{i}"`` for use with the ``ffn_nodes`` argument of the
-    encoder builders.
+    encoder builders. ``dispatch`` is passed to every node.
     """
 
     if num_layers <= 0:
@@ -240,6 +245,7 @@ def build_sparse_top2_moe_ffn_nodes(
             router_dtype=router_dtype,
             use_noisy_gating=bool(use_noisy_gating),
             input_jitter_eps=input_jitter_eps,
+            dispatch=dispatch,
         )
         for layer_index in range(int(num_layers))
     ]
@@ -326,12 +332,14 @@ def build_sparse_topk_causal_encoder_population_nodes(
     padding_side: Literal["any", "right"] = "any",
     right_padding_check: Literal["first", "always", "off"] = "first",
     activation_checkpointing: bool = False,
+    dispatch: DispatchName = "grouped",
 ) -> tuple[list[Node], list[Node]]:
     """Build causal population layers sharing one global FFN expert pool.
 
     Self-attention is per layer; the sparse FFN mixture-of-experts (router and
     experts) is shared across all layers. ``norm_first``, ``residual_dropout_p``,
     ``padding_side``, ``right_padding_check`` and ``activation_checkpointing`` are passed to every layer.
+    ``dispatch`` selects how the shared mixture sends tokens to its experts.
     """
 
     if num_layers <= 0:
@@ -348,6 +356,7 @@ def build_sparse_topk_causal_encoder_population_nodes(
         router_dtype=router_dtype,  # type: ignore[arg-type]
         use_noisy_gating=bool(use_noisy_gating),
         capacity_factor=1.25,
+        dispatch=dispatch,
     )
     body_nodes: list[Node] = [
         SparseTopKCausalEncoderPopulationLayerNode(

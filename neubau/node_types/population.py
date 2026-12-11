@@ -13,6 +13,7 @@ from neubau.node_types.base_node import (
     validate_causal_mask,
 )
 from neubau.node_types.moe import (
+    DispatchName,
     FFNExpertNode,
     SoftmaxGatingNode,
     SparseTopKMoELayerNode,
@@ -321,6 +322,8 @@ class SparseTopKCausalEncoderPopulationLayerNode(CausalEncoderLayer):
     :class:`CausalEncoderLayer`; routing still excludes padded tokens. ``right_padding_check``
     says which batches such a layer checks for right padding, as in :class:`CausalEncoderLayer`.
     ``activation_checkpointing`` recomputes attention, routing and experts in backward.
+    ``dispatch`` selects how a mixture the layer builds itself sends tokens to its experts (see
+    :class:`SparseTopKMoELayerNode`); a given ``moe_node`` keeps its own.
     """
 
     def __init__(
@@ -344,6 +347,7 @@ class SparseTopKCausalEncoderPopulationLayerNode(CausalEncoderLayer):
         padding_side: PaddingSide = "any",
         right_padding_check: RightPaddingCheck = "first",
         activation_checkpointing: bool = False,
+        dispatch: DispatchName = "grouped",
     ) -> None:
         """Create a causal per-token routed FFN-expert population layer."""
 
@@ -371,6 +375,7 @@ class SparseTopKCausalEncoderPopulationLayerNode(CausalEncoderLayer):
                 router_dtype=router_dtype,
                 use_noisy_gating=bool(use_noisy_gating),
                 capacity_factor=float(capacity_factor),
+                dispatch=dispatch,
             )
         )
 
@@ -412,6 +417,7 @@ class SparseTopKCausalEncoderPopulationLayerNode(CausalEncoderLayer):
         router_dtype: RouterDType | None,
         use_noisy_gating: bool,
         capacity_factor: float,
+        dispatch: DispatchName = "grouped",
     ) -> SparseTopKMoELayerNode:
         """Construct the shared sparse FFN mixture-of-experts for this layer."""
 
@@ -443,6 +449,7 @@ class SparseTopKCausalEncoderPopulationLayerNode(CausalEncoderLayer):
             capacity_factor=capacity_factor,
             gating_node=gating_node,
             expert_nodes=expert_nodes,
+            dispatch=dispatch,
         )
 
     @property

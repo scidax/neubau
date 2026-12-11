@@ -106,18 +106,27 @@ version is below 1.0, minor versions may change the public API and the save form
   nodes saved by 0.1.0 load with 0.
 - `Network.lock` derives the schemas of the composite's inputs from the locking network, not
   from the attributes of the nodes feeding it, which a shared node keeps from its first network.
-- `SparseTopKMoELayerNode` takes `dispatch`. The new default `"grouped"` sorts the token-expert
-  pairs by expert, so each expert's tokens form one block. When every expert is a plain
-  `FFNExpertNode` with the same settings, all experts then run in two grouped matrix
-  multiplications (`torch.nn.functional.grouped_mm`; CPU in float32 or bfloat16, CUDA in bfloat16
-  on compute capability 8.0 or newer, under `torch.compile` in bfloat16 only, `d_model` and
-  `d_ff` a multiple of 16 bytes) on their
-  weights stacked for the call; otherwise each expert runs on its block, with one host
-  synchronisation per call instead of one per expert. Each expert keeps its own parameters, so
-  saving, loading, freezing and adding experts are unchanged. `"loop"` keeps 0.1.0's dispatch.
-  The two agree up to rounding, and on which tokens a capacity limit drops up to ties. Layers
-  saved by 0.1.0 load with `"grouped"`; the grouped path bypasses the experts' module forward
-  and its hooks.
+- `SparseTopKMoELayerNode` takes `dispatch`, which is validated also when set later. The new
+  default `"grouped"` sorts the token-expert pairs by expert, so each expert's tokens form one
+  block, and runs each expert's module on its block, with one host synchronisation per call
+  instead of one per expert. When the computation runs in bfloat16 (CPU, or CUDA on compute
+  capability 8.0 or newer) and every expert is a plain `FFNExpertNode` with the same settings
+  (`d_model` and `d_ff` multiples of 8), all experts instead run in two grouped matrix
+  multiplications (`torch.nn.functional.grouped_mm`) on their weights stacked for the call. That
+  path computes the experts' layers itself, so it is taken only while their modules run their
+  own class's `forward` without module hooks and their activation and dropout, train or eval
+  mode included, agree. Each such call keeps its stacked bfloat16 copy of the expert weights for
+  the backward pass, so a mixture that several layers share keeps one copy per layer. Each expert
+  keeps its own parameters, so saving, loading, freezing and adding experts are unchanged.
+  `"loop"` keeps 0.1.0's dispatch. The two select the same pairs, also at capacity, and agree up
+  to rounding; experts that receive no tokens get no gradient in either. With dropout in training
+  they draw different masks. Layers saved by 0.1.0 load with `"grouped"`.
+  `build_sparse_top2_moe_ffn_node`, `build_sparse_top2_moe_ffn_nodes`,
+  `build_sparse_topk_causal_encoder_population_nodes`, `SparseTopKCausalEncoderPopulationLayerNode`,
+  `MoeFactorySpec` and `PopulationFactorySpec` take `dispatch` too.
+- Fixed: an expert at capacity keeps the tokens with the highest combine weight, then the highest
+  router probability, then the earliest. With `top_k=1` every combine weight is 1, so 0.1.0 kept
+  an arbitrary set of tokens.
 - Fixed: `SparseTopKMoELayerNode` failed under bfloat16 autocast. Expert outputs came back in
   bfloat16 and were added into a float32 buffer, which `index_add_` refuses.
 - Published on PyPI as `neubau`, so `pip install neubau` installs it. Earlier versions were installed from GitHub.

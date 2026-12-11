@@ -77,6 +77,7 @@ def _build_moe_ffn_nodes(spec: MoeFactorySpec, *, prefix: str, num_layers: int) 
         router_dtype=spec.router_dtype,
         use_noisy_gating=spec.use_noisy_gating,
         input_jitter_eps=spec.input_jitter_eps,
+        dispatch=spec.dispatch,
     )
 
 

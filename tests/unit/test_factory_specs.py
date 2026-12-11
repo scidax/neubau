@@ -97,3 +97,11 @@ def test_model_factory_spec_padding_idx_defaults_to_none_and_is_validated() -> N
     for invalid in (10, -1, True, 1.5, "0"):
         with pytest.raises(ValueError, match="padding_idx must be None or an int"):
             ModelFactorySpec(vocab_size=10, padding_idx=invalid)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("family_spec", [MoeFactorySpec, PopulationFactorySpec])
+def test_family_specs_validate_dispatch(family_spec) -> None:
+    assert family_spec().dispatch == "grouped"
+    assert family_spec(dispatch="loop").dispatch == "loop"
+    with pytest.raises(ValueError, match="dispatch"):
+        family_spec(dispatch="Grouped")

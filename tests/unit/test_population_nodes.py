@@ -181,3 +181,9 @@ def test_causal_population_layer_attention_dropout_defaults_to_dropout_p_and_is_
     del payload["attention_dropout_p"]
     restored = SparseTopKCausalEncoderPopulationLayerNode.from_persisted_config(name="b", payload=payload)
     assert restored.self_attn.dropout == 0.1
+
+
+def test_causal_population_layer_builds_its_mixture_with_the_given_dispatch() -> None:
+    sizes = {"d_model": 8, "num_heads": 2, "d_ff": 16, "num_experts": 3}
+    assert SparseTopKCausalEncoderPopulationLayerNode(name="a", **sizes).moe_node.dispatch == "grouped"
+    assert SparseTopKCausalEncoderPopulationLayerNode(name="b", dispatch="loop", **sizes).moe_node.dispatch == "loop"

@@ -157,10 +157,11 @@ These options choose how a layer computes. They leave its weights unchanged, so 
 checkpoint loads with any setting of them.
 
 `SparseTopKMoELayerNode` sorts its token-expert pairs by expert (`dispatch="grouped"`, the
-default). Plain `FFNExpertNode` experts with equal settings then run in two grouped matrix
-multiplications on their weights, stacked for each call; the weights stay owned by the expert
-nodes, so the child-node contract above and per-node persistence are unchanged. Other experts
-run one contiguous block each. `dispatch="loop"` runs the experts in turn, as 0.1.0 did.
+default) and runs each expert's module on its contiguous block. In bfloat16, plain
+`FFNExpertNode` experts with equal settings, whose modules run their own `forward` without
+hooks, instead run in two grouped matrix multiplications on their weights, stacked for each
+call; the weights stay owned by the expert nodes, so the child-node contract above and per-node
+persistence are unchanged. `dispatch="loop"` runs the experts in turn, as 0.1.0 did.
 
 By default (`padding_side="any"`) causal layers merge the pad mask into the causal mask,
 which allows padding anywhere but keeps PyTorch's fused flash attention kernel out of

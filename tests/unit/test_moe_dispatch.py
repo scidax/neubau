@@ -1,18 +1,23 @@
 from __future__ import annotations
 
+from collections.abc import Callable, Iterator
+import contextlib
 from typing import Any, Literal
 from unittest import mock
 
 import pytest
 import torch
+import torch.nn.utils.prune
 
 from neubau.node_types import FFNExpertNode, SoftmaxGatingNode, SparseTopKMoELayerNode
 
 
-def _experts(num_experts: int, d_model: int, d_ff: int, activations: list[str] | None = None) -> list[FFNExpertNode]:
+def _experts(
+    num_experts: int, d_model: int, d_ff: int, activations: list[str] | None = None, dropout_p: float = 0.0
+) -> list[FFNExpertNode]:
     names = activations or ["gelu"] * num_experts
     return [
-        FFNExpertNode(name=f"expert_{index}", d_model=d_model, d_ff=d_ff, activation=names[index])  # type: ignore[arg-type]
+        FFNExpertNode(name=f"expert_{index}", d_model=d_model, d_ff=d_ff, activation=names[index], dropout_p=dropout_p)  # type: ignore[arg-type]
         for index in range(num_experts)
     ]
 
@@ -37,134 +42,320 @@ def _layer(
     )
 
 
+def _pair(
+    num_experts: int = 4, d_model: int = 16, d_ff: int = 32, **layer_options: Any
+) -> tuple[SparseTopKMoELayerNode, SparseTopKMoELayerNode]:
+    """Return a grouped and a loop layer over the same router and experts."""
+
+    experts = _experts(num_experts, d_model, d_ff, dropout_p=layer_options.pop("dropout_p", 0.0))
+    gate = SoftmaxGatingNode(name="gate", d_model=d_model, num_experts=num_experts)
+    return (
+        _layer(experts, gate=gate, dispatch="grouped", **layer_options),
+        _layer(experts, gate=gate, dispatch="loop", **layer_options),
+    )
+
+
+def _inputs(
+    batch: int, seq_len: int, d_model: int, dtype: torch.dtype = torch.float32
+) -> tuple[torch.Tensor, torch.Tensor]:
+    x = torch.randn(batch, seq_len, d_model, dtype=dtype)
+    pad_mask = torch.zeros(batch, seq_len, dtype=torch.bool)
+    pad_mask[-1, seq_len // 2 :] = True
+    return x, pad_mask
+
+
 def _run(layer: SparseTopKMoELayerNode, x: torch.Tensor, pad_mask: torch.Tensor) -> tuple[torch.Tensor, ...]:
     return layer(x, pad_mask, return_router_stats=True)
 
 
 def _gradients(
-    layer: SparseTopKMoELayerNode, x: torch.Tensor, pad_mask: torch.Tensor, upstream: torch.Tensor
-) -> dict[str, torch.Tensor]:
-    """Return the gradients of every expert and router weight and of the input."""
+    layer: SparseTopKMoELayerNode,
+    x: torch.Tensor,
+    pad_mask: torch.Tensor,
+    upstream: torch.Tensor,
+    context: Callable[[], Any] = contextlib.nullcontext,
+) -> dict[str, torch.Tensor | None]:
+    """Return the gradients of every expert and router parameter and of the input."""
 
     for node in layer.child_nodes():
         assert node.model is not None
         node.model.zero_grad(set_to_none=True)
     x = x.detach().clone().requires_grad_(True)
-    output = layer(x, pad_mask)[0]
-    (output * upstream).sum().backward()
-    grads = {"input": x.grad.clone()}  # type: ignore[union-attr]
+    with context():
+        output = layer(x, pad_mask)[0]
+    (output.float() * upstream).sum().backward()
+    grads: dict[str, torch.Tensor | None] = {"input": x.grad.clone()}  # type: ignore[union-attr]
     for node in layer.child_nodes():
         assert node.model is not None
         for name, parameter in node.model.named_parameters():
-            assert parameter.grad is not None, f"{node.name}.{name} got no gradient"
-            grads[f"{node.name}.{name}"] = parameter.grad.clone()
+            grads[f"{node.name}.{name}"] = None if parameter.grad is None else parameter.grad.clone()
     return grads
 
 
-def _count_grouped_mm() -> Any:
-    return mock.patch.object(
+def _assert_same_gradients(
+    grouped: dict[str, torch.Tensor | None], loop: dict[str, torch.Tensor | None], **tolerance: float
+) -> None:
+    assert grouped.keys() == loop.keys()
+    for name, value in grouped.items():
+        expected = loop[name]
+        assert (value is None) == (expected is None), name
+        if value is not None and expected is not None:
+            torch.testing.assert_close(value, expected, msg=name, **tolerance)
+
+
+@contextlib.contextmanager
+def _count_grouped_mm() -> Iterator[Any]:
+    with mock.patch.object(
         torch.nn.functional, "grouped_mm", side_effect=torch.nn.functional.grouped_mm, autospec=True
-    )
+    ) as grouped_mm:
+        yield grouped_mm
+
+
+def _bf16_autocast() -> Any:
+    return torch.autocast("cpu", dtype=torch.bfloat16)
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 def test_grouped_dispatch_compiles_and_matches_eager(dtype: torch.dtype) -> None:
-    # torch.compile traces grouped_mm only in bfloat16, so float32 runs the experts block by block there.
+    # float32 runs the experts block by block, bfloat16 through grouped_mm.
     torch.manual_seed(0)
-    experts = _experts(num_experts=4, d_model=8, d_ff=16)
-    gate = SoftmaxGatingNode(name="gate", d_model=8, num_experts=4)
-    layer = _layer(experts, gate=gate, dispatch="grouped", capacity_factor=0.0)
-    for node in layer.child_nodes():
+    grouped, _ = _pair(capacity_factor=0.0)
+    for node in grouped.child_nodes():
         assert node.model is not None
         node.model.to(dtype)
-    x = torch.randn(2, 6, 8, dtype=dtype)
-    pad_mask = torch.zeros(2, 6, dtype=torch.bool)
-    pad_mask[1, 4:] = True
+    x, pad_mask = _inputs(2, 6, 16, dtype)
 
-    expected = layer(x, pad_mask)[0]
+    expected = grouped(x, pad_mask)[0]
     torch._dynamo.reset()
-    compiled = torch.compile(layer, backend="aot_eager")
+    compiled = torch.compile(grouped, backend="aot_eager")
     torch.testing.assert_close(compiled(x, pad_mask)[0], expected)
 
 
+@pytest.mark.parametrize("top_k", [1, 2])
 @pytest.mark.parametrize("capacity_factor", [0.0, 1.25, 0.5])
-def test_grouped_dispatch_matches_the_loop(capacity_factor: float) -> None:
+def test_grouped_dispatch_in_float32_matches_the_loop(capacity_factor: float, top_k: int) -> None:
+    # In float32 the grouped dispatch runs each expert's module on its block.
     torch.manual_seed(0)
-    experts = _experts(num_experts=4, d_model=8, d_ff=16)
-    gate = SoftmaxGatingNode(name="gate", d_model=8, num_experts=4)
-    grouped = _layer(experts, gate=gate, dispatch="grouped", capacity_factor=capacity_factor)
-    loop = _layer(experts, gate=gate, dispatch="loop", capacity_factor=capacity_factor)
-    x = torch.randn(3, 14, 8)
-    pad_mask = torch.zeros(3, 14, dtype=torch.bool)
-    pad_mask[1, 10:] = True
-    pad_mask[2, 3:] = True
+    grouped, loop = _pair(capacity_factor=capacity_factor, top_k=top_k)
+    x, pad_mask = _inputs(3, 14, 16)
 
     with _count_grouped_mm() as grouped_mm:
         grouped_result = _run(grouped, x, pad_mask)
-    assert grouped_mm.call_count == 2
+    assert grouped_mm.call_count == 0
     loop_result = _run(loop, x, pad_mask)
-
     for grouped_value, loop_value in zip(grouped_result, loop_result, strict=True):
         torch.testing.assert_close(grouped_value, loop_value)
-    upstream = torch.randn(3, 14, 8)
-    grouped_grads = _gradients(grouped, x, pad_mask, upstream)
-    loop_grads = _gradients(loop, x, pad_mask, upstream)
-    assert grouped_grads.keys() == loop_grads.keys()
-    for name, value in grouped_grads.items():
-        torch.testing.assert_close(value, loop_grads[name], msg=name)
+    upstream = torch.randn(3, 14, 16)
+    _assert_same_gradients(_gradients(grouped, x, pad_mask, upstream), _gradients(loop, x, pad_mask, upstream))
 
 
-def test_grouped_dispatch_drops_the_same_pairs_as_the_loop_at_capacity() -> None:
+@pytest.mark.parametrize("top_k", [1, 2])
+@pytest.mark.parametrize("capacity_factor", [0.0, 1.25, 0.5])
+def test_grouped_kernels_under_bfloat16_autocast_match_the_loop(capacity_factor: float, top_k: int) -> None:
     torch.manual_seed(1)
-    experts = _experts(num_experts=4, d_model=8, d_ff=16)
-    gate = SoftmaxGatingNode(name="gate", d_model=8, num_experts=4)
-    grouped = _layer(experts, gate=gate, dispatch="grouped", capacity_factor=0.5)
-    loop = _layer(experts, gate=gate, dispatch="loop", capacity_factor=0.5)
-    x = torch.randn(1, 40, 8)
+    grouped, loop = _pair(capacity_factor=capacity_factor, top_k=top_k)
+    x, pad_mask = _inputs(3, 20, 16)
+
+    with _bf16_autocast(), _count_grouped_mm() as grouped_mm:
+        grouped_output = grouped(x, pad_mask)[0]
+    assert grouped_mm.call_count == 2
+    with _bf16_autocast():
+        loop_output = loop(x, pad_mask)[0]
+    torch.testing.assert_close(grouped_output, loop_output, rtol=2e-2, atol=2e-2)
+    upstream = torch.randn(3, 20, 16)
+    _assert_same_gradients(
+        _gradients(grouped, x, pad_mask, upstream, _bf16_autocast),
+        _gradients(loop, x, pad_mask, upstream, _bf16_autocast),
+        rtol=5e-2,
+        atol=5e-2,
+    )
+
+
+@pytest.mark.parametrize("top_k", [1, 2])
+def test_both_dispatches_keep_the_same_pairs_at_capacity(top_k: int) -> None:
+    # With top_k=1 every combine weight is 1, so the router probability decides, then the
+    # token position.
+    torch.manual_seed(2)
+    grouped, loop = _pair(capacity_factor=0.5, top_k=top_k)
+    x = torch.randn(1, 40, 16)
     pad_mask = torch.zeros(1, 40, dtype=torch.bool)
 
-    # 40 tokens with top-2 routing over 4 experts give 20 pairs per expert on average,
-    # against a capacity of 0.5 * 40 * 2 // 4 + 1 = 11, so pairs are dropped.
     selected = _run(loop, x, pad_mask)[2]
-    assert float(selected.max()) > 11
-    torch.testing.assert_close(grouped(x, pad_mask)[0], loop(x, pad_mask)[0])
+    capacity = int(0.5 * 40 * top_k // 4 + 1)
+    assert float(selected.max()) > capacity
+    for dtype_context in (contextlib.nullcontext, _bf16_autocast):
+        with dtype_context():
+            torch.testing.assert_close(grouped(x, pad_mask)[0], loop(x, pad_mask)[0], rtol=2e-2, atol=2e-2)
+
+
+def test_capacity_keeps_the_higher_router_probability_and_then_the_earlier_token() -> None:
+    from neubau.node_types.moe import _capacity_order
+
+    combine = torch.tensor([1.0, 1.0, 1.0, 0.5, 1.0])
+    probs = torch.tensor([0.6, 0.9, 0.6, 0.99, 0.7])
+    assert _capacity_order(combine, probs).tolist() == [1, 4, 0, 2, 3]
+
+
+@pytest.mark.parametrize("context", [contextlib.nullcontext, _bf16_autocast], ids=["float32", "bf16-autocast"])
+def test_experts_without_tokens_get_no_gradient(context: Callable[[], Any]) -> None:
+    torch.manual_seed(3)
+    grouped, loop = _pair()
+    gate_model = grouped.gating_node.model
+    assert isinstance(gate_model, torch.nn.Linear)
+    with torch.no_grad():
+        gate_model.bias[3] = -1e4
+    x, pad_mask = _inputs(2, 10, 16)
+    upstream = torch.randn(2, 10, 16)
+
+    with _count_grouped_mm() as grouped_mm:
+        grouped_grads = _gradients(grouped, x, pad_mask, upstream, context)
+    assert grouped_mm.call_count == (2 if context is _bf16_autocast else 0)
+    assert grouped_grads["expert_3.0.weight"] is None and grouped_grads["expert_3.3.bias"] is None
+    assert grouped_grads["expert_0.0.weight"] is not None
+    _assert_same_gradients(grouped_grads, _gradients(loop, x, pad_mask, upstream, context), rtol=5e-2, atol=5e-2)
+
+
+def _grouped_mm_calls(layer: SparseTopKMoELayerNode, x: torch.Tensor, pad_mask: torch.Tensor) -> int:
+    with _bf16_autocast(), _count_grouped_mm() as grouped_mm:
+        layer(x, pad_mask)
+    return int(grouped_mm.call_count)
+
+
+def test_experts_in_different_modes_run_their_own_dropout() -> None:
+    # Freezing an expert with eval() turns its dropout off; the grouped kernels would apply
+    # the first expert's dropout to every expert. Without a capacity, each expert's block
+    # holds its tokens in token order, so the blocks draw the loop's dropout masks.
+    torch.manual_seed(4)
+    grouped, loop = _pair(dropout_p=0.3, capacity_factor=0.0)
+    x, pad_mask = _inputs(2, 12, 16)
+    for node in grouped.child_nodes():
+        assert node.model is not None
+        node.model.train()
+    assert _grouped_mm_calls(grouped, x, pad_mask) == 2
+
+    for expert_index in (0, 1):
+        for expert in grouped.expert_nodes:
+            assert expert.model is not None
+            expert.model.train()
+        frozen = grouped.expert_nodes[expert_index].model
+        assert frozen is not None
+        frozen.eval()
+        assert _grouped_mm_calls(grouped, x, pad_mask) == 0
+        outputs = []
+        for layer in (grouped, loop):
+            torch.manual_seed(5)
+            with _bf16_autocast():
+                outputs.append(layer(x, pad_mask)[0])
+        torch.testing.assert_close(outputs[0], outputs[1])
+
+
+def test_an_expert_whose_dropout_changed_runs_its_own_module() -> None:
+    torch.manual_seed(6)
+    grouped, _ = _pair()
+    x, pad_mask = _inputs(2, 12, 16)
+    expert_model = grouped.expert_nodes[2].model
+    assert isinstance(expert_model, torch.nn.Sequential)
+    expert_model[2].p = 0.5
+    assert _grouped_mm_calls(grouped, x, pad_mask) == 0
+
+
+class _OffsetLinear(torch.nn.Linear):
+    """A Linear whose forward adds an offset, as a low-rank adapter would add its delta."""
+
+    def forward(self, input: torch.Tensor) -> torch.Tensor:
+        return super().forward(input) + 1.0
+
+
+def test_experts_whose_modules_override_forward_or_have_hooks_run_their_own_modules() -> None:
+    torch.manual_seed(7)
+    x, pad_mask = _inputs(2, 12, 16)
+
+    grouped, loop = _pair()
+    expert_model = grouped.expert_nodes[1].model
+    assert isinstance(expert_model, torch.nn.Sequential)
+    replacement = _OffsetLinear(16, 32)
+    replacement.load_state_dict(expert_model[0].state_dict())
+    expert_model[0] = replacement
+    assert _grouped_mm_calls(grouped, x, pad_mask) == 0
+    with _bf16_autocast():
+        torch.testing.assert_close(grouped(x, pad_mask)[0], loop(x, pad_mask)[0])
+
+    grouped, _ = _pair()
+    calls: list[int] = []
+    expert_model = grouped.expert_nodes[0].model
+    assert isinstance(expert_model, torch.nn.Sequential)
+    handle = expert_model[3].register_forward_hook(lambda *_: calls.append(1))
+    assert _grouped_mm_calls(grouped, x, pad_mask) == 0
+    assert calls
+    handle.remove()
+    assert _grouped_mm_calls(grouped, x, pad_mask) == 2
+
+    handle = torch.nn.modules.module.register_module_forward_hook(lambda *_: None)
+    try:
+        assert _grouped_mm_calls(grouped, x, pad_mask) == 0
+    finally:
+        handle.remove()
+
+
+def test_a_pruned_expert_trains_for_several_steps() -> None:
+    # Pruning recomputes the weight in a forward pre-hook, which the grouped kernels skip.
+    torch.manual_seed(8)
+    grouped, _ = _pair()
+    expert_model = grouped.expert_nodes[0].model
+    assert isinstance(expert_model, torch.nn.Sequential)
+    torch.nn.utils.prune.l1_unstructured(expert_model[0], name="weight", amount=0.5)
+    parameters = [parameter for node in grouped.child_nodes() for parameter in node.model.parameters()]  # type: ignore[union-attr]
+    optimiser = torch.optim.SGD(parameters, lr=0.1)
+    x, pad_mask = _inputs(2, 12, 16)
+    for _ in range(3):
+        optimiser.zero_grad()
+        with _bf16_autocast():
+            grouped(x, pad_mask)[0].float().sum().backward()
+        optimiser.step()
+    assert _grouped_mm_calls(grouped, x, pad_mask) == 0
+
+
+def test_a_float64_layer_under_bfloat16_autocast_stays_in_float64() -> None:
+    torch.manual_seed(9)
+    grouped, loop = _pair()
+    for node in grouped.child_nodes():
+        assert node.model is not None
+        node.model.double()
+    x, pad_mask = _inputs(2, 12, 16, torch.float64)
+    assert _grouped_mm_calls(grouped, x, pad_mask) == 0
+    with _bf16_autocast():
+        torch.testing.assert_close(grouped(x, pad_mask)[0], loop(x, pad_mask)[0])
 
 
 def test_grouped_dispatch_runs_expert_blocks_when_grouped_kernels_cannot() -> None:
-    torch.manual_seed(2)
-    # d_model 6 in float32 is 24 bytes, not a multiple of 16; mixed activations differ per expert.
+    torch.manual_seed(10)
+    # d_model 12 in bfloat16 is 24 bytes, not a multiple of 16; mixed activations differ per expert.
     cases = [
-        (_experts(num_experts=3, d_model=6, d_ff=16), 6),
-        (_experts(num_experts=3, d_model=8, d_ff=16, activations=["gelu", "relu", "gelu"]), 8),
+        (_experts(num_experts=3, d_model=12, d_ff=32), 12),
+        (_experts(num_experts=3, d_model=16, d_ff=32, activations=["gelu", "relu", "gelu"]), 16),
     ]
     for experts, d_model in cases:
         gate = SoftmaxGatingNode(name="gate", d_model=d_model, num_experts=3)
         grouped = _layer(experts, gate=gate, dispatch="grouped")
         loop = _layer(experts, gate=gate, dispatch="loop")
-        x = torch.randn(2, 9, d_model)
-        pad_mask = torch.zeros(2, 9, dtype=torch.bool)
-        pad_mask[0, 7:] = True
-        with _count_grouped_mm() as grouped_mm:
-            grouped_output = grouped(x, pad_mask)[0]
-        assert grouped_mm.call_count == 0
-        torch.testing.assert_close(grouped_output, loop(x, pad_mask)[0])
+        x, pad_mask = _inputs(2, 9, d_model)
+        assert _grouped_mm_calls(grouped, x, pad_mask) == 0
+        with _bf16_autocast():
+            torch.testing.assert_close(grouped(x, pad_mask)[0], loop(x, pad_mask)[0])
         upstream = torch.randn(2, 9, d_model)
-        loop_grads = _gradients(loop, x, pad_mask, upstream)
-        for name, value in _gradients(grouped, x, pad_mask, upstream).items():
-            torch.testing.assert_close(value, loop_grads[name], msg=name)
+        _assert_same_gradients(
+            _gradients(grouped, x, pad_mask, upstream, _bf16_autocast),
+            _gradients(loop, x, pad_mask, upstream, _bf16_autocast),
+        )
 
 
-def test_grouped_dispatch_in_bfloat16_matches_the_loop_up_to_rounding() -> None:
-    torch.manual_seed(3)
-    experts = _experts(num_experts=4, d_model=16, d_ff=32)
-    gate = SoftmaxGatingNode(name="gate", d_model=16, num_experts=4)
-    grouped = _layer(experts, gate=gate, dispatch="grouped")
-    loop = _layer(experts, gate=gate, dispatch="loop")
+def test_grouped_kernels_on_bfloat16_weights_match_the_loop_up_to_rounding() -> None:
+    torch.manual_seed(11)
+    grouped, loop = _pair()
     for node in grouped.child_nodes():
         assert node.model is not None
         node.model.to(torch.bfloat16)
-    x = torch.randn(2, 12, 16, dtype=torch.bfloat16)
-    pad_mask = torch.zeros(2, 12, dtype=torch.bool)
+    x, pad_mask = _inputs(2, 12, 16, torch.bfloat16)
 
     with _count_grouped_mm() as grouped_mm:
         grouped_output = grouped(x, pad_mask)[0]
@@ -174,38 +365,35 @@ def test_grouped_dispatch_in_bfloat16_matches_the_loop_up_to_rounding() -> None:
 
 @pytest.mark.parametrize("dispatch", ["grouped", "loop"])
 def test_sparse_moe_runs_under_bfloat16_autocast(dispatch: Literal["grouped", "loop"]) -> None:
-    torch.manual_seed(6)
-    experts = _experts(num_experts=4, d_model=16, d_ff=32)
-    gate = SoftmaxGatingNode(name="gate", d_model=16, num_experts=4)
-    layer = _layer(experts, gate=gate, dispatch=dispatch)
-    reference = _layer(experts, gate=gate, dispatch="loop")
-    x = torch.randn(2, 12, 16)
-    pad_mask = torch.zeros(2, 12, dtype=torch.bool)
-    pad_mask[1, 8:] = True
+    torch.manual_seed(12)
+    grouped, loop = _pair()
+    layer = grouped if dispatch == "grouped" else loop
+    x, pad_mask = _inputs(2, 12, 16)
 
-    with torch.autocast("cpu", dtype=torch.bfloat16):
+    with _bf16_autocast(), _count_grouped_mm() as grouped_mm:
         output = layer(x, pad_mask)[0]
+    assert grouped_mm.call_count == (2 if dispatch == "grouped" else 0)
     assert output.dtype == torch.float32
-    torch.testing.assert_close(output, reference(x, pad_mask)[0], rtol=3e-2, atol=3e-2)
+    torch.testing.assert_close(output, loop(x, pad_mask)[0], rtol=3e-2, atol=3e-2)
 
 
 def test_grouped_dispatch_keeps_expert_identity_when_an_expert_is_added() -> None:
-    torch.manual_seed(4)
-    experts = _experts(num_experts=4, d_model=8, d_ff=16)
-    gate = SoftmaxGatingNode(name="gate", d_model=8, num_experts=4)
+    torch.manual_seed(13)
+    experts = _experts(num_experts=4, d_model=16, d_ff=32)
+    gate = SoftmaxGatingNode(name="gate", d_model=16, num_experts=4)
     layer = _layer(experts, gate=gate, dispatch="grouped")
-    x = torch.randn(2, 6, 8)
-    pad_mask = torch.zeros(2, 6, dtype=torch.bool)
-    layer(x, pad_mask)
+    x, pad_mask = _inputs(2, 6, 16)
+    with _bf16_autocast():
+        layer(x, pad_mask)
     weights_before = {
         expert.name: {name: value.clone() for name, value in expert.model.state_dict().items()}  # type: ignore[union-attr]
         for expert in experts
     }
 
-    added = FFNExpertNode(name="expert_4", d_model=8, d_ff=16)
+    added = FFNExpertNode(name="expert_4", d_model=16, d_ff=32)
     grown = _layer(
         [*experts, added],
-        gate=SoftmaxGatingNode(name="gate_5", d_model=8, num_experts=5),
+        gate=SoftmaxGatingNode(name="gate_5", d_model=16, num_experts=5),
         dispatch="grouped",
     )
     loop = _layer(list(grown.expert_nodes), gate=grown.gating_node, dispatch="loop")  # type: ignore[arg-type]
@@ -214,7 +402,8 @@ def test_grouped_dispatch_keeps_expert_identity_when_an_expert_is_added() -> Non
     for expert in experts:
         for name, value in expert.model.state_dict().items():  # type: ignore[union-attr]
             assert torch.equal(value, weights_before[expert.name][name])
-    torch.testing.assert_close(grown(x, pad_mask)[0], loop(x, pad_mask)[0])
+    with _bf16_autocast():
+        torch.testing.assert_close(grown(x, pad_mask)[0], loop(x, pad_mask)[0], rtol=2e-2, atol=2e-2)
 
 
 def test_sparse_moe_rejects_unknown_dispatch() -> None:
@@ -222,6 +411,11 @@ def test_sparse_moe_rejects_unknown_dispatch() -> None:
     gate = SoftmaxGatingNode(name="gate", d_model=8, num_experts=2)
     with pytest.raises(ValueError, match="dispatch must be 'grouped' or 'loop', got 'sorted'"):
         _layer(experts, gate=gate, dispatch="sorted")  # type: ignore[arg-type]
+    layer = _layer(experts, gate=gate, dispatch="grouped")
+    with pytest.raises(ValueError, match="got 'Grouped'"):
+        layer.dispatch = "Grouped"  # type: ignore[assignment]
+    layer.dispatch = "loop"
+    assert layer.dispatch == "loop"
 
 
 def test_sparse_moe_dispatch_is_persisted_and_defaults_to_grouped_for_older_payloads() -> None:
@@ -242,13 +436,11 @@ def test_sparse_moe_dispatch_is_persisted_and_defaults_to_grouped_for_older_payl
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
-def test_grouped_dispatch_on_cuda_in_bfloat16_matches_the_loop() -> None:
-    torch.manual_seed(5)
+@pytest.mark.parametrize("capacity_factor", [0.0, 1.25])
+def test_grouped_dispatch_on_cuda_in_bfloat16_matches_the_loop(capacity_factor: float) -> None:
+    torch.manual_seed(14)
     device = torch.device("cuda")
-    experts = _experts(num_experts=8, d_model=64, d_ff=256)
-    gate = SoftmaxGatingNode(name="gate", d_model=64, num_experts=8)
-    grouped = _layer(experts, gate=gate, dispatch="grouped", capacity_factor=0.0)
-    loop = _layer(experts, gate=gate, dispatch="loop", capacity_factor=0.0)
+    grouped, loop = _pair(num_experts=8, d_model=64, d_ff=256, capacity_factor=capacity_factor)
     for node in grouped.child_nodes():
         assert node.model is not None
         node.model.to(device)
@@ -256,8 +448,18 @@ def test_grouped_dispatch_on_cuda_in_bfloat16_matches_the_loop() -> None:
     pad_mask = torch.zeros(4, 100, dtype=torch.bool, device=device)
     pad_mask[1, 60:] = True
 
-    with torch.autocast("cuda", dtype=torch.bfloat16), _count_grouped_mm() as grouped_mm:
+    def cuda_autocast() -> Any:
+        return torch.autocast("cuda", dtype=torch.bfloat16)
+
+    with cuda_autocast(), _count_grouped_mm() as grouped_mm:
         grouped_output = grouped(x, pad_mask)[0]
         loop_output = loop(x, pad_mask)[0]
     assert grouped_mm.call_count == 2
     torch.testing.assert_close(grouped_output, loop_output, rtol=3e-2, atol=3e-2)
+    upstream = torch.randn(4, 100, 64, device=device)
+    _assert_same_gradients(
+        _gradients(grouped, x, pad_mask, upstream, cuda_autocast),
+        _gradients(loop, x, pad_mask, upstream, cuda_autocast),
+        rtol=5e-2,
+        atol=5e-2,
+    )

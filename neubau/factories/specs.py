@@ -8,6 +8,7 @@ from dataclasses import asdict, dataclass, field, is_dataclass
 from typing import Any, Literal
 
 from neubau.node_types.embeddings import POSITIONAL_ENCODING_KINDS, PositionalEncodingKind
+from neubau.node_types.moe import DISPATCH_NAMES, DispatchName
 from neubau.utils import ACTIVATION_NAMES, ActivationName
 
 
@@ -214,7 +215,8 @@ class MoeFactorySpec:
     ``residual_dropout_p`` is the encoder layers' dropout on attention and FFN outputs
     before the residual addition; None uses ``ffn_dropout_p``. ``activation`` is the FFN
     activation of the encoder layers and experts; None, the default, uses
-    ``base.activation`` (see :meth:`effective_activation`).
+    ``base.activation`` (see :meth:`effective_activation`). ``dispatch`` selects how the MoE
+    layers send tokens to their experts (see :class:`~neubau.node_types.SparseTopKMoELayerNode`).
     """
 
     base: ModelFactorySpec = field(default_factory=ModelFactorySpec)
@@ -232,6 +234,7 @@ class MoeFactorySpec:
     input_layers: dict[str, int] = field(default_factory=dict)
     output_layers: dict[str, int] = field(default_factory=dict)
     residual_dropout_p: float | None = None
+    dispatch: DispatchName = "grouped"
 
     def __post_init__(self) -> None:
         """Validate Top-2 MoE factory configuration."""
@@ -251,6 +254,7 @@ class MoeFactorySpec:
         if self.activation is not None:
             _validate_choice(spec_name, "activation", self.activation, set(ACTIVATION_NAMES))
         _validate_choice(spec_name, "router_dtype", self.router_dtype, {None, "fp32", "fp64"})
+        _validate_choice(spec_name, "dispatch", self.dispatch, set(DISPATCH_NAMES))
         if not isinstance(self.use_noisy_gating, bool):
             raise ValueError(f"{spec_name}.use_noisy_gating must be bool; got {self.use_noisy_gating!r}")
         if (
@@ -300,7 +304,9 @@ class PopulationFactorySpec:
     ``residual_dropout_p`` is the layers' dropout on attention and FFN outputs before
     the residual addition; None uses ``ffn_dropout_p``. ``activation`` is the FFN
     activation of the expert layers; None, the default, uses ``base.activation`` (see
-    :meth:`effective_activation`).
+    :meth:`effective_activation`). ``dispatch`` selects how the mixture shared by the causal
+    (text) population layers sends tokens to its experts (see
+    :class:`~neubau.node_types.SparseTopKMoELayerNode`).
     """
 
     base: ModelFactorySpec = field(default_factory=ModelFactorySpec)
@@ -312,6 +318,7 @@ class PopulationFactorySpec:
     router_dtype: str | None = "fp32"
     use_noisy_gating: bool = False
     residual_dropout_p: float | None = None
+    dispatch: DispatchName = "grouped"
 
     def __post_init__(self) -> None:
         """Validate sparse Top-K population factory configuration."""
@@ -330,6 +337,7 @@ class PopulationFactorySpec:
         if self.activation is not None:
             _validate_choice(spec_name, "activation", self.activation, set(ACTIVATION_NAMES))
         _validate_choice(spec_name, "router_dtype", self.router_dtype, {None, "fp32", "fp64"})
+        _validate_choice(spec_name, "dispatch", self.dispatch, set(DISPATCH_NAMES))
         if not isinstance(self.use_noisy_gating, bool):
             raise ValueError(f"{spec_name}.use_noisy_gating must be bool; got {self.use_noisy_gating!r}")
         if self.residual_dropout_p is not None:
