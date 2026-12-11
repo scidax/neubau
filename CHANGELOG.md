@@ -67,6 +67,9 @@ version is below 1.0, minor versions may change the public API and the save form
   and its hooks.
 - Fixed: `SparseTopKMoELayerNode` failed under bfloat16 autocast. Expert outputs came back in
   bfloat16 and were added into a float32 buffer, which `index_add_` refuses.
+- Published on PyPI as `neubau`, so `pip install neubau` installs it. Earlier versions were installed from GitHub.
+- Package metadata lists the homepage, repository, changelog and issue tracker URLs and the `Typing :: Typed`
+  classifier; the wheel ships `py.typed`.
 
 ## 0.1.0 (2026-12-09)
 
