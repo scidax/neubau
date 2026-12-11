@@ -463,3 +463,28 @@ def test_grouped_dispatch_on_cuda_in_bfloat16_matches_the_loop(capacity_factor: 
         rtol=5e-2,
         atol=5e-2,
     )
+
+
+@pytest.mark.parametrize("dispatch", ["grouped", "loop"])
+@pytest.mark.parametrize("shape", [(0, 4, 8), (2, 0, 8)])
+@pytest.mark.parametrize("with_pad_mask", [False, True])
+def test_input_without_tokens_gives_zero_output_and_statistics(
+    dispatch: Literal["grouped", "loop"], shape: tuple[int, int, int], with_pad_mask: bool
+) -> None:
+    node = SparseTopKMoELayerNode(
+        name="moe",
+        d_model=8,
+        num_experts=3,
+        gating_node=SoftmaxGatingNode(name="gate", d_model=8, num_experts=3),
+        expert_nodes=[FFNExpertNode(name=f"expert_{index}", d_model=8, d_ff=16) for index in range(3)],
+        dispatch=dispatch,
+    )
+    x = torch.randn(*shape, requires_grad=True)
+    pad_mask = torch.zeros(shape[:2], dtype=torch.bool) if with_pad_mask else None
+    result = node(x, pad_mask, return_router_stats=True)
+
+    assert result[0].shape == x.shape
+    for value in result[1:]:
+        assert torch.isfinite(value).all()
+        assert torch.count_nonzero(value) == 0
+    sum(value.sum() for value in result).backward()

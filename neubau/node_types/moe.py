@@ -437,13 +437,15 @@ class SparseTopKMoELayerNode(MoELayerNode):
         routed_x = flat_x
         if pad_mask is not None:
             valid_rows = (~pad_mask.reshape(-1)).nonzero(as_tuple=False).flatten()
-            if valid_rows.numel() == 0:
-                # Empty reduction keeps an autograd edge without reading padded values.
-                zeros = torch.zeros_like(x) + x.reshape(-1)[:0].sum()
-                if return_router_stats:
-                    return (zeros, *self._zero_router_stats(x))
-                return (zeros,)
             routed_x = flat_x.index_select(0, valid_rows)
+        if routed_x.shape[0] == 0:
+            # No token to route (all padded, or an empty input): zero output and statistics,
+            # where means over no tokens would be NaN. The empty reduction keeps an autograd
+            # edge without reading padded values.
+            zeros = torch.zeros_like(x) + x.reshape(-1)[:0].sum()
+            if return_router_stats:
+                return (zeros, *self._zero_router_stats(x))
+            return (zeros,)
 
         # Optional training-only input jitter
         if (

@@ -332,13 +332,15 @@ def build_sparse_topk_causal_encoder_population_nodes(
     right_padding_check: RightPaddingCheck = "first",
     activation_checkpointing: bool = False,
     dispatch: DispatchName = "grouped",
+    capacity_factor: float = 1.25,
 ) -> tuple[list[Node], list[Node]]:
     """Build causal population layers sharing one global FFN expert pool.
 
     Self-attention is per layer; the sparse FFN mixture-of-experts (router and
     experts) is shared across all layers. ``norm_first``, ``residual_dropout_p``,
     ``padding_side``, ``right_padding_check`` and ``activation_checkpointing`` are passed to every layer.
-    ``dispatch`` selects how the shared mixture sends tokens to its experts.
+    ``dispatch`` selects how the shared mixture sends tokens to its experts, and
+    ``capacity_factor`` how many tokens each expert takes; 0 turns the limit off.
     """
 
     if num_layers <= 0:
@@ -354,7 +356,7 @@ def build_sparse_topk_causal_encoder_population_nodes(
         activation=activation,
         router_dtype=router_dtype,
         use_noisy_gating=bool(use_noisy_gating),
-        capacity_factor=1.25,
+        capacity_factor=float(capacity_factor),
         dispatch=dispatch,
     )
     body_nodes: list[Node] = [

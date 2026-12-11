@@ -268,3 +268,19 @@ def test_moe_and_population_factories_pass_dispatch_to_their_mixtures(build, fam
     ]
     assert mixtures
     assert {mixture.dispatch for mixture in mixtures} == {dispatch}
+
+
+@pytest.mark.parametrize(
+    ("build", "family_spec"),
+    [(build_moe_lm, MoeFactorySpec), (build_population_lm, PopulationFactorySpec)],
+    ids=["moe", "population"],
+)
+def test_moe_and_population_factories_pass_capacity_factor_to_their_mixtures(build, family_spec) -> None:
+    network = build(family_spec(capacity_factor=0.0))
+    mixtures = [
+        visit.node
+        for visit in walk_child_nodes(network.nodes.values())
+        if isinstance(visit.node, SparseTopKMoELayerNode)
+    ]
+    assert mixtures
+    assert {mixture.capacity_factor for mixture in mixtures} == {0.0}

@@ -151,6 +151,11 @@ version is below 1.0, minor versions may change the public API and the save form
   `neubau.node_types.population`; `neubau.node_types.transformer_blocks` adds `PADDING_SIDES`.
 - A causal encoder layer, population layers included, warns when `right_padding_check` is
   `"always"` or `"off"` while `padding_side` is `"any"`, since no right-padding check runs then.
+- `build_sparse_topk_causal_encoder_population_nodes` and `PopulationFactorySpec` take
+  `capacity_factor`; the builder used 1.25 without a way to change it, and stays at 1.25 by
+  default. `MoeFactorySpec` and `PopulationFactorySpec` accept 0, which turns the capacity limit
+  off, as the layers already did: then no later token can decide whether an earlier one is
+  dropped, so a causal model's earlier outputs never depend on later tokens.
 
 ### Fixed
 
@@ -185,6 +190,10 @@ version is below 1.0, minor versions may change the public API and the save form
 - The factory specs accepted NumPy integers and floats, and building from such a spec then failed
   with a `TypeError` while its fingerprint was written as JSON. The specs now store them as Python
   numbers.
+- `SparseTopKMoELayerNode` returned NaN for `z_loss` and `entropy` when its input had no tokens,
+  an empty batch or sequence without a pad mask; it now returns zero output and statistics, as
+  for a fully padded batch. `SparseTopKEncoderPopulationLayerNode` does the same for an empty
+  batch.
 
 ### Packaging, CI and documentation
 

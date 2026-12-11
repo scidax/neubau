@@ -319,6 +319,12 @@ class SparseTopKEncoderPopulationLayerNode(EncoderLayer):
             seq_len=int(x.shape[1]),
         )
 
+        if batch_size == 0:
+            # Means over no sequences would be NaN; return zero statistics instead.
+            zero_scalar = x.reshape(-1)[:0].sum().float()
+            zero_experts = torch.zeros(self.num_experts, dtype=torch.float32, device=x.device)
+            return torch.zeros_like(x), zero_experts, zero_experts.clone(), zero_scalar, zero_scalar.clone()
+
         router_input = _masked_sequence_mean(x, src_pad_mask)
         scores, logits = self._router_scores_and_logits(router_input)
         topk_probs, topk_indices = torch.topk(scores, k=self.top_k, dim=-1, sorted=True)

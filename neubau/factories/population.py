@@ -94,6 +94,7 @@ def get_or_build_population_body(
             right_padding_check=spec.base.right_padding_check,
             activation_checkpointing=spec.base.activation_checkpointing,
             dispatch=spec.dispatch,
+            capacity_factor=spec.capacity_factor,
         )
     elif encoder_kind == "encoder":
         body_nodes, child_nodes = build_sparse_topk_encoder_population_nodes(

@@ -121,8 +121,9 @@ experts of their shared pool, which see one token at a time. Routing and expert 
 therefore cannot use future token state for an earlier output, with one exception that
 all token-routed mixtures share: with a capacity limit, an expert that is offered more
 tokens than it takes drops those with the lowest combine weights in the whole batch, so a
-later token can decide whether an earlier one is dropped. The causal population builder
-uses a capacity factor of 1.25; a mixture built with `capacity_factor=0` has no limit.
+later token can decide whether an earlier one is dropped. With `capacity_factor=0` a mixture
+has no limit, and causality holds without exception; the builders, `MoeFactorySpec` and
+`PopulationFactorySpec` take it (default 1.25).
 
 The child-node contract consists of two methods:
 

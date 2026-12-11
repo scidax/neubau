@@ -3,6 +3,7 @@ from __future__ import annotations
 import pytest
 import torch
 
+from neubau.builders.transformer_parts import build_sparse_topk_causal_encoder_population_nodes
 from neubau.node_types import (
     SparseTopKCausalEncoderPopulationLayerNode,
     SparseTopKEncoderPopulationLayerNode,
@@ -187,3 +188,43 @@ def test_causal_population_layer_builds_its_mixture_with_the_given_dispatch() ->
     sizes = {"d_model": 8, "num_heads": 2, "d_ff": 16, "num_experts": 3}
     assert SparseTopKCausalEncoderPopulationLayerNode(name="a", **sizes).moe_node.dispatch == "grouped"
     assert SparseTopKCausalEncoderPopulationLayerNode(name="b", dispatch="loop", **sizes).moe_node.dispatch == "loop"
+
+
+def test_encoder_population_layer_gives_zero_statistics_for_an_empty_batch() -> None:
+    node = SparseTopKEncoderPopulationLayerNode(name="pop", d_model=8, num_heads=2, d_ff=16, num_experts=3)
+    x = torch.randn(0, 5, 8, requires_grad=True)
+    result = node(x, torch.zeros(0, 5, dtype=torch.bool))
+
+    assert result[0].shape == (0, 5, 8)
+    for value in result[1:]:
+        assert torch.isfinite(value).all()
+        assert torch.count_nonzero(value) == 0
+    sum(value.sum() for value in result).backward()
+
+
+def test_causal_population_builder_passes_capacity_factor() -> None:
+    body_nodes, _ = build_sparse_topk_causal_encoder_population_nodes(
+        prefix="p_", num_layers=2, d_model=8, num_heads=2, d_ff=16, num_experts=3, capacity_factor=0.0
+    )
+    layers = [node for node in body_nodes if isinstance(node, SparseTopKCausalEncoderPopulationLayerNode)]
+    assert len(layers) == 2
+    assert {layer.moe_node.capacity_factor for layer in layers} == {0.0}
+
+
+def test_causal_population_layer_without_capacity_limit_is_causal() -> None:
+    # A capacity limit ranks tokens across the batch, so a later token can decide whether an
+    # earlier one is dropped. Without one, changing later tokens leaves earlier outputs alone.
+    torch.manual_seed(0)
+    node = SparseTopKCausalEncoderPopulationLayerNode(
+        name="cpop", d_model=8, num_heads=2, d_ff=16, num_experts=3, top_k=1, capacity_factor=0.0
+    )
+    seq = 6
+    x = torch.randn(4, seq, 8)
+    changed = x.clone()
+    changed[:, 4:] = torch.randn(4, seq - 4, 8)
+    no_padding = torch.zeros(4, seq, dtype=torch.bool)
+    with torch.no_grad():
+        before = node(x, no_padding, causal_mask(seq))[0]
+        after = node(changed, no_padding, causal_mask(seq))[0]
+
+    torch.testing.assert_close(before[:, :4], after[:, :4])

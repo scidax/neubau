@@ -90,6 +90,13 @@ def _validate_choice(spec_name: str, field_name: str, value: Any, choices: set[A
         raise ValueError(f"{spec_name}.{field_name} must be one of {allowed}; got {value!r}")
 
 
+def _validate_capacity_factor(spec_name: str, value: Any) -> None:
+    """Validate an expert capacity factor: a finite number >= 0, where 0 turns the limit off."""
+
+    if isinstance(value, bool) or not isinstance(value, Real) or not math.isfinite(float(value)) or value < 0:
+        raise ValueError(f"{spec_name}.capacity_factor must be finite and >= 0 (0 for no limit); got {value!r}")
+
+
 def _validate_layer_overrides(spec_name: str, field_name: str, overrides: Any) -> None:
     """Validate processing-name to positive-layer-count overrides."""
 
@@ -248,6 +255,8 @@ class MoeFactorySpec:
     encoder sections; ``core`` sections wrap one globally shared MoE FFN pool. Section
     depths default to :attr:`num_input_layers` / :attr:`num_shared_encoder_layers` /
     :attr:`num_output_layers`, with optional per-processing-name overrides.
+    ``capacity_factor`` caps how many tokens each expert takes (see
+    :class:`~neubau.node_types.SparseTopKMoELayerNode`); 0 turns the limit off.
     ``residual_dropout_p`` is the encoder layers' dropout on attention and FFN outputs
     before the residual addition; None uses ``ffn_dropout_p``. ``activation`` is the FFN
     activation of the encoder layers and experts; None, the default, uses
@@ -292,15 +301,10 @@ class MoeFactorySpec:
             _validate_choice(spec_name, "activation", self.activation, set(ACTIVATION_NAMES))
         _validate_choice(spec_name, "router_dtype", self.router_dtype, {None, "fp32", "fp64"})
         _validate_choice(spec_name, "dispatch", self.dispatch, set(DISPATCH_NAMES))
+        _validate_capacity_factor(spec_name, self.capacity_factor)
         if not isinstance(self.use_noisy_gating, bool):
             raise ValueError(f"{spec_name}.use_noisy_gating must be bool; got {self.use_noisy_gating!r}")
-        if (
-            isinstance(self.capacity_factor, bool)
-            or not isinstance(self.capacity_factor, Real)
-            or not math.isfinite(float(self.capacity_factor))
-            or self.capacity_factor <= 0
-        ):
-            raise ValueError(f"{spec_name}.capacity_factor must be finite and > 0; " f"got {self.capacity_factor!r}")
+        _validate_capacity_factor(spec_name, self.capacity_factor)
         if self.input_jitter_eps is not None and (
             isinstance(self.input_jitter_eps, bool)
             or not isinstance(self.input_jitter_eps, Real)
@@ -342,7 +346,8 @@ class PopulationFactorySpec:
     the residual addition; None uses ``ffn_dropout_p``. ``activation`` is the FFN
     activation of the expert layers; None, the default, uses ``base.activation`` (see
     :meth:`effective_activation`). ``dispatch`` selects how the mixture shared by the causal
-    (text) population layers sends tokens to its experts (see
+    (text) population layers sends tokens to its experts, and ``capacity_factor`` caps how many
+    tokens each of its experts takes; 0 turns the limit off (see
     :class:`~neubau.node_types.SparseTopKMoELayerNode`).
     """
 
@@ -356,6 +361,7 @@ class PopulationFactorySpec:
     use_noisy_gating: bool = False
     residual_dropout_p: float | None = None
     dispatch: DispatchName = "grouped"
+    capacity_factor: float = 1.25
 
     def __post_init__(self) -> None:
         """Validate sparse Top-K population factory configuration."""
@@ -376,6 +382,7 @@ class PopulationFactorySpec:
             _validate_choice(spec_name, "activation", self.activation, set(ACTIVATION_NAMES))
         _validate_choice(spec_name, "router_dtype", self.router_dtype, {None, "fp32", "fp64"})
         _validate_choice(spec_name, "dispatch", self.dispatch, set(DISPATCH_NAMES))
+        _validate_capacity_factor(spec_name, self.capacity_factor)
         if not isinstance(self.use_noisy_gating, bool):
             raise ValueError(f"{spec_name}.use_noisy_gating must be bool; got {self.use_noisy_gating!r}")
         if self.residual_dropout_p is not None:

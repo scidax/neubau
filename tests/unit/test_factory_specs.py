@@ -127,3 +127,12 @@ def test_specs_store_numpy_numbers_as_python_numbers() -> None:
 def test_specs_refuse_unhashable_choices_with_a_value_error(field_name: str) -> None:
     with pytest.raises(ValueError, match=f"ModelFactorySpec.{field_name}"):
         ModelFactorySpec(**{field_name: [field_name]})
+
+
+@pytest.mark.parametrize("family_spec", [MoeFactorySpec, PopulationFactorySpec])
+def test_family_specs_take_a_capacity_factor_of_zero_for_no_limit(family_spec) -> None:
+    assert family_spec().capacity_factor == 1.25
+    assert family_spec(capacity_factor=0).capacity_factor == 0
+    for value in (-0.5, float("inf"), True):
+        with pytest.raises(ValueError, match="capacity_factor"):
+            family_spec(capacity_factor=value)
