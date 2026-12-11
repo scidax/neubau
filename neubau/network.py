@@ -21,6 +21,14 @@ if TYPE_CHECKING:
     from neubau.node_types import CompositeNode
 
 
+def _saved_interface(state: dict[str, Any]) -> tuple[list[list[int]], list[list[int]]] | None:
+    """Return the ``(input_schemas, output_schemas)`` a captured schema state holds, if any."""
+
+    if state["input_schemas"] is None or state["output_schemas"] is None:
+        return None
+    return [list(schema) for schema in state["input_schemas"]], [list(schema) for schema in state["output_schemas"]]
+
+
 def _schemas_match_with_wildcards(previous: Any, current: Any) -> bool:
     """Return whether two configured node interfaces agree up to wildcard lengths.
 
@@ -587,9 +595,12 @@ class Network(torch.nn.Module):
                 concrete_input_schemas = [list(schema) for schema in input_schemas if schema is not None]
                 strict_reuse = getattr(node, "schema_reuse", "strict") == "strict"
                 previous = schema_states[id(node)][1]["configured_schema"]
+                # A node loaded from a checkpoint has the interface it was saved with but no
+                # configured_schema, which is not saved
+                saved = _saved_interface(schema_states[id(node)][1]) if previous is None else None
                 states_before_reuse = (
                     [(visit.node, visit.node._capture_schema_state()) for visit in walk_child_nodes([node])]
-                    if strict_reuse and previous is not None
+                    if strict_reuse and (previous is not None or saved is not None)
                     else []
                 )
                 output_schemas = node.configure_from_schemas(concrete_input_schemas)
@@ -599,7 +610,15 @@ class Network(torch.nn.Module):
                     [list(schema) for schema in output_schemas],
                 )
                 if strict_reuse:
-                    if previous is None:
+                    if saved is not None and saved != configured and _schemas_match_with_wildcards(saved, configured):
+                        # A loaded node keeps its saved interface (and so its state id) when
+                        # this network matches it up to wildcard lengths, whichever of the
+                        # networks that share it is configured first. A loaded node used
+                        # with another interface is configured afresh, as a new node is.
+                        for reused_node, state in states_before_reuse:
+                            reused_node._restore_schema_state(state)
+                        node.configured_schema = saved
+                    elif previous is None:
                         node.configured_schema = configured
                     elif previous != configured:
                         if not _schemas_match_with_wildcards(previous, configured):

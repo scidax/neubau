@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import itertools
 from typing import Any
 
 import pytest
@@ -356,10 +357,76 @@ def test_checkpoint_keeps_a_node_shared_by_fixed_and_wildcard_length_networks(tm
 
     loaded_shared = loaded.networks["first"].nodes["shared"]
     assert loaded.networks["second"].nodes["shared"] is loaded_shared
-    assert loaded_shared.last_saved_state_id == saved_state_id
+    # Recomputed from the loaded node, not read back from the checkpoint
+    assert loaded_shared.state_id == saved_state_id
     x = torch.randn(2, 5, 3)
     for name in networks:
         assert torch.allclose(loaded.networks[name](x=x)["out"], networks[name](x=x)["out"])
+
+
+@pytest.mark.parametrize(
+    "lengths",
+    list(itertools.permutations([WILDCARD_DIM, 5, 6])),
+    ids=lambda lengths: "-".join("any" if length == WILDCARD_DIM else str(length) for length in lengths),
+)
+def test_checkpoint_of_a_node_shared_by_any_length_and_two_fixed_lengths_loads(tmp_path, lengths) -> None:
+    # Loading rebuilds the networks in their saved order, which need not be the order in
+    # which they were built; the shared node must keep its interface either way.
+    shared = FullyConnectedNode(name="shared", in_features=3, out_features=3)
+    networks: dict[str, Network] = {}
+    built = [length for length in (WILDCARD_DIM, 5, 6) if length in lengths]
+    for seq_len in built:
+        name = "any" if seq_len == WILDCARD_DIM else f"len{seq_len}"
+        network = Network(
+            name=name,
+            nodes={"x": InputNode(name="x", schema=[seq_len, 3]), "shared": shared, "out": OutputNode(name="out")},
+        )
+        network.link("x", "shared")
+        network.link("shared", "out")
+        networks[name] = network
+    ordered = {("any" if length == WILDCARD_DIM else f"len{length}"): None for length in lengths}
+    saved_networks = {name: networks[name] for name in ordered}
+
+    checkpoint_id = save_checkpoint(name="lengths", networks=saved_networks, parts_dir=tmp_path)
+    saved_state_id = shared.last_saved_state_id
+    loaded = load_checkpoint(checkpoint_id, parts_dir=tmp_path)
+
+    loaded_shared = loaded.networks["any"].nodes["shared"]
+    assert all(network.nodes["shared"] is loaded_shared for network in loaded.networks.values())
+    assert loaded_shared.state_id == saved_state_id
+    assert loaded_shared.input_schemas == [[WILDCARD_DIM, 3]]
+    for name, network in saved_networks.items():
+        seq_len = 5 if name == "any" else int(name.removeprefix("len"))
+        x = torch.randn(2, seq_len, 3)
+        assert torch.allclose(loaded.networks[name](x=x)["out"], network(x=x)["out"])
+
+    # Saving the loaded networks again writes no new state for the shared node.
+    save_checkpoint(name="lengths-again", networks=loaded.networks, parts_dir=tmp_path)
+    assert loaded_shared.last_saved_state_id == saved_state_id
+
+
+def test_loaded_node_can_be_used_at_another_fixed_length(tmp_path) -> None:
+    # A node loaded on its own keeps its saved interface only where a network matches it
+    # up to wildcard lengths; another fixed length configures it afresh, as a new node.
+    node = FullyConnectedNode(name="shared", in_features=3, out_features=3)
+    network = Network(
+        name="len5",
+        nodes={"x": InputNode(name="x", schema=[5, 3]), "shared": node, "out": OutputNode(name="out")},
+    )
+    network.link("x", "shared")
+    network.link("shared", "out")
+    save_node(node, parts_dir=tmp_path)
+    loaded = load_node(node.object_id, parts_dir=tmp_path)
+    assert loaded.input_schemas == [[5, 3]]
+
+    other = Network(
+        name="len7",
+        nodes={"x": InputNode(name="x", schema=[7, 3]), "shared": loaded, "out": OutputNode(name="out")},
+    )
+    other.link("x", "shared")
+    other.link("shared", "out")
+    assert loaded.input_schemas == [[7, 3]]
+    assert other(x=torch.randn(2, 7, 3))["out"].shape == (2, 7, 3)
 
 
 def _lm_inputs(token_ids: torch.Tensor) -> dict[str, torch.Tensor]:
