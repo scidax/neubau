@@ -165,3 +165,19 @@ def test_causal_population_ffn_compute_is_topk_sparse() -> None:
     # A single token selects exactly top_k experts, independent of pool size.
     assert 1 <= len(invoked) <= top_k
     assert len(invoked) < num_experts
+
+
+def test_causal_population_layer_attention_dropout_defaults_to_dropout_p_and_is_saved() -> None:
+    sizes = {"d_model": 8, "num_heads": 2, "d_ff": 16, "num_experts": 3, "top_k": 2}
+    assert SparseTopKCausalEncoderPopulationLayerNode(name="a", dropout_p=0.1, **sizes).self_attn.dropout == 0.1
+    layer = SparseTopKCausalEncoderPopulationLayerNode(name="b", dropout_p=0.1, attention_dropout_p=0.2, **sizes)
+    assert layer.self_attn.dropout == 0.2
+
+    payload = layer.to_persisted_config()
+    assert payload["attention_dropout_p"] == 0.2
+    restored = SparseTopKCausalEncoderPopulationLayerNode.from_persisted_config(name="b", payload=payload)
+    assert restored.self_attn.dropout == 0.2
+    # A layer saved by NEUBAU 0.1.0 has no attention_dropout_p and used dropout_p.
+    del payload["attention_dropout_p"]
+    restored = SparseTopKCausalEncoderPopulationLayerNode.from_persisted_config(name="b", payload=payload)
+    assert restored.self_attn.dropout == 0.1

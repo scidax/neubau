@@ -358,6 +358,7 @@ def build_sparse_topk_causal_encoder_population_nodes(
             num_experts=int(num_experts),
             top_k=int(top_k),
             dropout_p=float(ffn_dropout_p),
+            attention_dropout_p=float(attention_dropout_p),
             activation=activation,  # type: ignore[arg-type]
             router_dtype=router_dtype,  # type: ignore[arg-type]
             use_noisy_gating=bool(use_noisy_gating),

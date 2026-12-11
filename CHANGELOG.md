@@ -134,6 +134,11 @@ version is below 1.0, minor versions may change the public API and the save form
 - Fixed: `validate_causal_mask` caches which masks passed its content check by `id` and version. A new
   mask that got the `id` of a freed, already checked mask skipped the check. Cache entries now hold a
   weak reference, and only the same tensor object counts as checked.
+- Fixed: the causal population layers that `build_sparse_topk_causal_encoder_population_nodes` and
+  the population factories build used `ffn_dropout_p` as their attention dropout and ignored
+  `attention_dropout_p`, as in 0.1.0. `SparseTopKCausalEncoderPopulationLayerNode` takes
+  `attention_dropout_p`; the default `None` uses `dropout_p`, as before, and layers saved without it
+  load that way.
 
 ## 0.1.0 (2026-12-09)
 

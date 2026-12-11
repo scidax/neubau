@@ -913,13 +913,18 @@ def test_layers_saved_without_new_options_load_as_in_0_1_0(tmp_path, monkeypatch
         "population": build_population_lm(PopulationFactorySpec()),
     }
 
-    # Save the way NEUBAU 0.1.0 did: the layer configuration lacks the new fields.
-    for layer_cls in (EncoderLayer, CausalEncoderLayer, SparseTopKCausalEncoderPopulationLayerNode):
+    # Save the way NEUBAU 0.1.0 did: the layer configuration lacks the new fields. Encoder
+    # layers saved attention_dropout_p in 0.1.0; the causal population layer did not.
+    for layer_cls, new_keys in (
+        (EncoderLayer, _POST_V0_1_LAYER_KEYS),
+        (CausalEncoderLayer, _POST_V0_1_LAYER_KEYS),
+        (SparseTopKCausalEncoderPopulationLayerNode, _POST_V0_1_LAYER_KEYS | {"attention_dropout_p"}),
+    ):
         current_config = layer_cls.to_persisted_config
 
-        def old_config(self: Node, _current: Any = current_config) -> dict[str, Any]:
+        def old_config(self: Node, _current: Any = current_config, _new_keys: set[str] = new_keys) -> dict[str, Any]:
             config = _current(self)
-            return {key: value for key, value in config.items() if key not in _POST_V0_1_LAYER_KEYS}
+            return {key: value for key, value in config.items() if key not in _new_keys}
 
         monkeypatch.setattr(layer_cls, "to_persisted_config", old_config)
     for network in networks.values():

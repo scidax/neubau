@@ -234,3 +234,19 @@ def test_moe_and_population_networks_use_the_base_activation_unless_their_spec_s
         visit.node.activation for visit in walk_child_nodes(network.nodes.values()) if hasattr(visit.node, "activation")
     }
     assert activations == {expected}
+
+
+def test_causal_population_layers_use_the_spec_attention_dropout() -> None:
+    # attention_dropout_p reached only the non-causal expert layers; the causal layers took
+    # ffn_dropout_p for their attention.
+    spec = PopulationFactorySpec(attention_dropout_p=0.3, ffn_dropout_p=0.05)
+    layers = [
+        visit.node
+        for visit in walk_child_nodes(build_population_lm(spec).nodes.values())
+        if isinstance(visit.node, SparseTopKCausalEncoderPopulationLayerNode)
+    ]
+    assert layers
+    for layer in layers:
+        assert layer.self_attn.dropout == 0.3
+        assert layer.ffn_dropout_p == 0.05
+        assert {expert.dropout_p for expert in layer.expert_nodes} == {0.05}

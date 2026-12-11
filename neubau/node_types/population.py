@@ -313,9 +313,10 @@ class SparseTopKCausalEncoderPopulationLayerNode(CausalEncoderLayer):
     four are router auxiliary statistics computed over the valid tokens.
 
     ``norm_first`` selects post-norm (default) or pre-norm residual blocks as in
-    :class:`EncoderLayer`. ``dropout_p`` is the attention-weight dropout, the dropout
-    inside newly built experts and, while ``residual_dropout_p`` is None, the residual
-    dropout on the attention and expert outputs. ``padding_side="right"`` lets the shared
+    :class:`EncoderLayer`. ``dropout_p`` is the dropout inside newly built experts and,
+    while ``residual_dropout_p`` is None, the residual dropout on the attention and expert
+    outputs. ``attention_dropout_p`` is the attention-weight dropout; None, the default,
+    uses ``dropout_p``. ``padding_side="right"`` lets the shared
     attention use fused kernels for right-padded batches, as in
     :class:`CausalEncoderLayer`; routing still excludes padded tokens. ``right_padding_check``
     says which batches such a layer checks for right padding, as in :class:`CausalEncoderLayer`.
@@ -332,6 +333,7 @@ class SparseTopKCausalEncoderPopulationLayerNode(CausalEncoderLayer):
         num_experts: int,
         top_k: int = 2,
         dropout_p: float = 0.0,
+        attention_dropout_p: float | None = None,
         activation: ActivationName = "gelu",
         router_dtype: RouterDType | None = "fp32",
         use_noisy_gating: bool = False,
@@ -378,7 +380,7 @@ class SparseTopKCausalEncoderPopulationLayerNode(CausalEncoderLayer):
             d_model=int(d_model),
             num_heads=int(num_heads),
             d_ff=int(d_ff),
-            attention_dropout_p=float(dropout_p),
+            attention_dropout_p=float(dropout_p if attention_dropout_p is None else attention_dropout_p),
             ffn_dropout_p=float(dropout_p),
             activation=activation,
             ffn_node=moe,
@@ -471,6 +473,7 @@ class SparseTopKCausalEncoderPopulationLayerNode(CausalEncoderLayer):
             "num_experts": int(self.num_experts),
             "top_k": int(self.top_k),
             "dropout_p": float(self.dropout_p),
+            "attention_dropout_p": float(self.attention_dropout_p),
             "activation": str(self.activation),
             "router_dtype": self.router_dtype,
             "use_noisy_gating": bool(self.use_noisy_gating),
@@ -494,6 +497,7 @@ class SparseTopKCausalEncoderPopulationLayerNode(CausalEncoderLayer):
             num_experts=int(payload["num_experts"]),
             top_k=int(payload["top_k"]),
             dropout_p=float(payload.get("dropout_p", 0.0)),
+            attention_dropout_p=payload.get("attention_dropout_p"),
             activation=validate_activation_name(payload.get("activation", "gelu")),
             router_dtype=payload.get("router_dtype"),
             use_noisy_gating=bool(payload.get("use_noisy_gating", False)),
@@ -532,6 +536,7 @@ class SparseTopKCausalEncoderPopulationLayerNode(CausalEncoderLayer):
             num_experts=int(payload["num_experts"]),
             top_k=int(payload["top_k"]),
             dropout_p=float(payload.get("dropout_p", 0.0)),
+            attention_dropout_p=payload.get("attention_dropout_p"),
             activation=validate_activation_name(payload.get("activation", "gelu")),
             router_dtype=payload.get("router_dtype"),
             use_noisy_gating=bool(payload.get("use_noisy_gating", False)),
