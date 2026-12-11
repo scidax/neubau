@@ -61,34 +61,8 @@ poetry add "git+https://github.com/scidax/neubau.git#v0.1.0"
 
 ## Development
 
-Clone the repository and install the package with its development tools using
-[Poetry](https://python-poetry.org/):
-
-```bash
-poetry install
-```
-
-Run the tests, linter and type checker inside the managed environment:
-
-```bash
-poetry run pytest
-poetry run ruff check .
-poetry run ruff format --check .
-poetry run mypy
-```
-
-CI runs the same checks on Python 3.12, 3.13 and 3.14. Notable changes are listed in
-[CHANGELOG.md](CHANGELOG.md). Two tests need a CUDA device
-and are skipped without one.
-
-Formatting-only commits are listed in `.git-blame-ignore-revs`. GitHub skips them in its
-blame view; to do the same locally, run `git config blame.ignoreRevsFile .git-blame-ignore-revs`.
-
-MNIST tooling is optional because dataset loading is not required by the core package:
-
-```bash
-poetry install --with examples
-```
+Setup, checks, test conventions and how to propose changes are described in
+[CONTRIBUTING.md](https://github.com/scidax/neubau/blob/main/CONTRIBUTING.md).
 
 ## First steps
 
