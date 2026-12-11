@@ -2,10 +2,10 @@
 Install optional dependencies with: poetry install --with examples
 
 This example script:
-- Downloads and normalizes MNIST with TorchVision.
+- Downloads and normalises MNIST with TorchVision.
 - Builds a small image classifier with `build_moe_image_classifier`.
 - Prints a structured architecture summary.
-- Trains for three epochs with a standard PyTorch optimizer and loss.
+- Trains for three epochs with a standard PyTorch optimiser and loss.
 - Evaluates test accuracy.
 - Renders the network graph.
 - Persists the network and renders its saved nodes.

@@ -184,7 +184,7 @@ class Node:
     """Reusable computation unit wrapping a callable or `torch.nn.Module`."""
 
     def __init__(self, name: str, func: Callable[..., Any] | None = None) -> None:
-        """Create a node with optional callable behavior."""
+        """Create a node with optional callable behaviour."""
 
         self.name = str(name)
         self.object_id = uuid.uuid4().hex
@@ -250,7 +250,7 @@ class Node:
         return {}
 
     def to_persisted_config(self) -> dict[str, Any]:
-        """Return JSON-serializable configuration for this node."""
+        """Return JSON-serialisable configuration for this node."""
 
         return self.persisted_config_base()
 

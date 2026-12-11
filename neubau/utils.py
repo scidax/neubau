@@ -15,7 +15,7 @@ ACTIVATION_NAMES: tuple[ActivationName, ...] = get_args(ActivationName)
 
 
 def get_value_pair(value: int | tuple[int, int] | list[int]) -> tuple[int, int]:
-    """Normalize a scalar or length-2 value to a pair."""
+    """Normalise a scalar or length-2 value to a pair."""
 
     if isinstance(value, (tuple, list)):
         return int(value[0]), int(value[1])
@@ -84,7 +84,7 @@ def snapshot_params(model: torch.nn.Module | None) -> dict[str, torch.Tensor]:
 
 
 def normalize_device(device: torch.device | str | None) -> torch.device | None:
-    """Normalize an optional device value."""
+    """Normalise an optional device value."""
 
     if device is None:
         return None

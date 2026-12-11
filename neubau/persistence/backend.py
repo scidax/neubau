@@ -150,7 +150,7 @@ def _unlock_file(lock_file: Any) -> None:
 
 @contextmanager
 def persistence_transaction(parts_dir: Path, *, read_only: bool = False) -> Iterator[None]:
-    """Serialize persistence saves and loads against pruning."""
+    """Serialise persistence saves and loads against pruning."""
 
     if not read_only:
         parts_dir.mkdir(parents=True, exist_ok=True)
@@ -184,7 +184,7 @@ def persistence_transaction(parts_dir: Path, *, read_only: bool = False) -> Iter
 
 
 def canonical_json_bytes(payload: Any) -> bytes:
-    """Serialize JSON in a canonical hash-stable form."""
+    """Serialise JSON in a canonical hash-stable form."""
 
     return json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
 
@@ -246,7 +246,7 @@ def state_dir(object_path: Path, state_id: str) -> Path:
 
 
 def validate_keep_n_previous_states(keep_n_previous_states: int) -> int:
-    """Validate and normalize an object-local history retention count."""
+    """Validate and normalise an object-local history retention count."""
 
     value = int(keep_n_previous_states)
     if value < 0:

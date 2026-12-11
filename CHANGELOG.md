@@ -129,7 +129,7 @@ First public release.
 - Builders and model factories, including `build_default_lm`, `build_moe_lm` and `build_population_lm`.
 - Persistence of nodes, networks and multi-network checkpoints with shared state, content-derived state IDs,
   bounded state history and format markers (`neubau.node.v1` and others).
-- Terminal visualization of network structure and saved parts.
+- Terminal visualisation of network structure and saved parts.
 - Supports Python 3.12, 3.13 and 3.14.
 
 The package was developed as `baukasten_core` before this release and renamed to `neubau` for it.

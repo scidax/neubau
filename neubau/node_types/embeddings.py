@@ -206,7 +206,7 @@ class PositionalEncodingNode(Node):
 
         if self.model is None:
             raise ValueError(f"PositionalEncodingNode {self.name!r} has no model")
-        # A plain comparison, so torch.compile guards on the length instead of specializing it
+        # A plain comparison, so torch.compile guards on the length instead of specialising it
         self._validate_length(x.shape[1])
         if self.encoding == "learned":
             # Look up one learned vector per position, as GPT-2 does with wpe(arange(seq_len))

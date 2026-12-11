@@ -24,8 +24,8 @@ combine into larger systems without losing their identity. These principles shap
 and the [architectural invariants](#architectural-invariants) at the end of this document keep
 changes in line with them:
 
-- **PyTorch-native:** parameters, devices, training mode, forward execution, and optimizers use
-  standard PyTorch behavior.
+- **PyTorch-native:** parameters, devices, training mode, forward execution, and optimisers use
+  standard PyTorch behaviour.
 - **Node-centric:** computation and parameter ownership live in self-contained nodes.
 - **Explicit graphs:** connections, input ports, output ports, and execution order are
   inspectable rather than hidden in a monolithic forward method.
@@ -33,7 +33,7 @@ changes in line with them:
   architectures from existing parts.
 - **Persistence by ownership:** each node stores its own configuration and weights; networks
   and checkpoints reference those persisted components.
-- **Small reusable construction tools:** builders standardize graph assembly, while factories
+- **Small reusable construction tools:** builders standardise graph assembly, while factories
   turn user-facing specifications into complete model families.
 
 ## Nodes
@@ -49,7 +49,7 @@ A node has:
 - An optional `torch.nn.Module` in `model`.
 - A `trainable` flag describing whether the node owns trainable computation.
 - Input and output schemas for graph validation.
-- Optional callable behavior or an overridden `__call__` implementation.
+- Optional callable behaviour or an overridden `__call__` implementation.
 - Persistence configuration, metadata, and a content-derived state identity.
 - Optional child nodes for hierarchical ownership.
 
@@ -65,7 +65,7 @@ layer. Its scope can range from a small operation to a complete subsystem.
 Common forms include:
 
 - A wrapper around one PyTorch module, such as `FullyConnectedNode`.
-- A larger module composed from attention, normalization, and feed-forward layers, such
+- A larger module composed from attention, normalisation, and feed-forward layers, such
   as `EncoderLayer`.
 - A parameter-free tensor transformation, such as `FlattenNode`.
 - A plain function wrapped by `Node(name=..., func=...)`.
@@ -147,7 +147,7 @@ The child-node contract consists of two methods:
 
 This distinction prevents double-counting when a coordinator's `model` is only an
 aggregate view over child modules. Recursive module registration, parameter collection,
-freezing, device inspection, cloning, identity duplication, visualization, and
+freezing, device inspection, cloning, identity duplication, visualisation, and
 persistence all depend on the same hierarchy. Runtime consumers use the shared,
 identity-deduplicated `walk_child_nodes` traversal so shared or cyclic references do not
 recurse indefinitely.
@@ -179,11 +179,11 @@ A new persisted library node should normally provide:
 3. `configure_from_schema` or `configure_from_schemas` when it changes or validates
    shapes.
 4. `__call__` returning a tuple with one value per output port.
-5. `to_persisted_config` containing JSON-serializable constructor state.
+5. `to_persisted_config` containing JSON-serialisable constructor state.
 6. `from_persisted_config`, or `from_persisted_storage` when reconstruction needs child
    nodes or other persisted objects.
-7. `child_nodes` and ownership behavior when it composes nodes hierarchically.
-8. Unit tests for schema behavior and integration tests for graph execution and
+7. `child_nodes` and ownership behaviour when it composes nodes hierarchically.
+8. Unit tests for schema behaviour and integration tests for graph execution and
    persistence round trips.
 
 Function-backed nodes must register persistence-safe callables through
@@ -219,13 +219,13 @@ contracts.
 ### Node sharing between networks
 
 Sharing is based on Python object identity. If the same node instance is inserted into
-multiple networks, those networks use the same module and parameters. An optimizer
+multiple networks, those networks use the same module and parameters. An optimiser
 update through one network is immediately visible through every other network that
 references the node.
 
-When optimizing several networks together, use `collect_unique_parameters` rather than
+When optimising several networks together, use `collect_unique_parameters` rather than
 concatenating each network's parameter iterator. This prevents shared parameters from
-appearing in multiple optimizer groups.
+appearing in multiple optimiser groups.
 
 Factories use `FactoryState.shared_nodes` to cache and intentionally reuse node groups.
 Default, MoE, and population factory families use this mechanism for shared embeddings,
@@ -240,7 +240,7 @@ wildcard dimension are compatible.
 `Network` extends `torch.nn.Module`. It recursively registers unique modules owned by
 graph nodes and child nodes. Consequently:
 
-- `network.parameters()` exposes trainable tensors to PyTorch optimizers.
+- `network.parameters()` exposes trainable tensors to PyTorch optimisers.
 - `network.to(device)` moves the complete registered hierarchy.
 - `network.train()` and `network.eval()` propagate module mode.
 - Autograd traverses node execution normally.
@@ -248,7 +248,7 @@ graph nodes and child nodes. Consequently:
   on the network where their normal custom-module constraints are satisfied.
 
 Mode propagation also traverses the complete node hierarchy. Coordinator aggregate
-modules and disconnected nodes inside composites therefore stay synchronized with
+modules and disconnected nodes inside composites therefore stay synchronised with
 `Network.train()` and `Network.eval()` even when only their child modules are registered.
 
 Under `torch.compile` the executor and the nodes skip checks that read tensor contents
@@ -272,7 +272,7 @@ a tensor-only output may need a small batch/output adapter because core networks
 keyword inputs and dictionary outputs.
 
 The framework deliberately does not own a training loop. Training policy, losses,
-optimizers, schedulers, mixed precision, and metric collection remain external PyTorch
+optimisers, schedulers, mixed precision, and metric collection remain external PyTorch
 concerns.
 
 ## Persistence
@@ -288,7 +288,7 @@ Each object directory contains content-addressed state directories plus `current
 which points to the active state. Save operations retain the current state and a bounded
 number of previous states.
 
-`persistence.backend` centralizes state hashing, paths, current pointers, and retention.
+`persistence.backend` centralises state hashing, paths, current pointers, and retention.
 Pruning keeps recent states plus anything reachable through checkpoint, network, child,
 or composite references.
 
@@ -357,7 +357,7 @@ Garbage collection validates manifests preventing partial pruning from corrupted
 
 ### Builders
 
-Builders are standardized construction tools parameterized by explicit function
+Builders are standardised construction tools parameterised by explicit function
 arguments. They operate close to graph structure and generally do one of two things:
 
 - Create a reusable group or sequence of nodes, such as vision inputs, text inputs,
@@ -367,7 +367,7 @@ arguments. They operate close to graph structure and generally do one of two thi
 
 Builders should remain focused. They should validate structural assumptions, use
 existing node types, assign deterministic names, and return nodes or networks without
-introducing hidden training behavior.
+introducing hidden training behaviour.
 
 ### Factories
 
@@ -378,7 +378,7 @@ builders according to a user-provided specification. Public specifications inclu
 - `MoeFactorySpec` for sparse Top-2 expert routing and processing sections.
 - `PopulationFactorySpec` for sparse Top-K population architectures.
 
-Factory families currently produce language modeling, multi-token language modeling,
+Factory families currently produce language modelling, multi-token language modelling,
 image classification, image reconstruction, reinforcement-learning policy, and
 image-text contrastive networks.
 
@@ -402,7 +402,7 @@ updated across factory call sites, examples, and persistence tests.
 
 Factory-family-specific code selects and builds default, MoE, or population bodies.
 Common input and output-head assembly lives in `factories.common`, preventing task-head
-and multimodal-input behavior from diverging between families.
+and multimodal-input behaviour from diverging between families.
 
 ## Architectural invariants
 
@@ -416,5 +416,5 @@ Changes to core code should preserve these invariants:
 - Parent weight files never duplicate child-owned tensors.
 - Network manifests reference node states rather than owning node weights.
 - Checkpoint reload restores cross-network sharing.
-- Builders remain structural; training behavior remains outside the graph core.
+- Builders remain structural; training behaviour remains outside the graph core.
 - Factories express repeatable architecture policy through explicit specifications.

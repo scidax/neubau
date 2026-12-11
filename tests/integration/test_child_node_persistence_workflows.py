@@ -199,7 +199,7 @@ def test_child_node_shared_across_networks_after_load(tmp_path) -> None:
 def test_moe_constructor_shared_expert_persists_weights(tmp_path) -> None:
     moe_a = build_sparse_top2_moe_ffn_node(name="moe_a", d_model=8, d_ff=16, num_experts=2)
     shared_expert = moe_a.expert_nodes[0]
-    # Give the shared expert a recognizable weight signature.
+    # Give the shared expert a recognisable weight signature.
     with torch.no_grad():
         assert shared_expert.model is not None
         next(shared_expert.model.parameters()).fill_(3.14)

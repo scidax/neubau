@@ -7,7 +7,7 @@ Conventions for code that uses NEUBAU, explained in the README's key conventions
 - Schemas describe one sample and never include the batch dimension.
 - Inputs are keyword arguments named by `InputNode.name`; `Network.forward` returns a dict keyed by `OutputNode.name`.
 - `Network.link(source, target)` takes the keys of the `nodes` mapping; node names must be unique within a network.
-- Sharing is object identity. Optimize several networks together with `neubau.utils.collect_unique_parameters`.
+- Sharing is object identity. Optimise several networks together with `neubau.utils.collect_unique_parameters`.
 - Function nodes (`Node(name=..., func=...)`) need `register_callable` before saving and before loading.
 - Load only saved parts you trust: loading imports the module that a saved node names.
 

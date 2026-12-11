@@ -9,7 +9,7 @@
 
 NEUBAU describes a model as a graph of named nodes. Put the same node object into two networks and both use
 the same parameters. Save the networks together and that node is stored once, as a part of its own; load them
-and both networks share one node object again. Networks are `torch.nn.Module`s, so PyTorch optimizers, devices
+and both networks share one node object again. Networks are `torch.nn.Module`s, so PyTorch optimisers, devices
 and `state_dict()` work as usual.
 
 ```python
@@ -140,7 +140,7 @@ runs any node, so a shape mismatch raises a `ValueError` that names the node and
 ### Parts shared across networks and saved once
 
 Sharing is object identity: a node object placed in several networks gives them the same parameters, and an
-optimizer step through one network changes the others. Factories share parts through a `FactoryState`:
+optimiser step through one network changes the others. Factories share parts through a `FactoryState`:
 
 ```python
 import torch
@@ -156,7 +156,7 @@ lm = build_default_lm(spec, state)
 multi_token_lm = build_default_multi_token_lm(spec, state)
 print("shared:", [key for key in lm.nodes if multi_token_lm.nodes.get(key) is lm.nodes[key]])
 
-# One optimizer for both networks, with every shared tensor listed once.
+# One optimiser for both networks, with every shared tensor listed once.
 optimizer = torch.optim.AdamW(collect_unique_parameters([lm, multi_token_lm]), lr=1e-3)
 
 save_checkpoint(name="language_models", networks={"lm": lm, "multi_token_lm": multi_token_lm})
@@ -177,7 +177,7 @@ layer, are saved as parts of their own too, so a parent's weight file never repe
 ### Still plain PyTorch
 
 A `Network` is a `torch.nn.Module`, and every trainable node keeps its `torch.nn.Module` in `node.model`,
-registered with the network. Optimizers, losses, `.to(device)`, `.train()`, `.eval()` and `state_dict()` are the
+registered with the network. Optimisers, losses, `.to(device)`, `.train()`, `.eval()` and `state_dict()` are the
 standard PyTorch ones:
 
 ```python
@@ -209,7 +209,7 @@ torch.save(network.state_dict(), "image_classifier.pt")
   code. NEUBAU's names, ports and schemas help once parts are shared, swapped or saved on their own.
 - **Pretrained models:** use [Hugging Face Transformers](https://github.com/huggingface/transformers). NEUBAU ships
   no pretrained weights and does not load Hugging Face checkpoints.
-- **Training infrastructure:** NEUBAU has no training loop and does not save optimizer or scheduler state. Use
+- **Training infrastructure:** NEUBAU has no training loop and does not save optimiser or scheduler state. Use
   plain PyTorch or a training library for loops, mixed precision and distributed training. A `Network` takes
   keyword inputs and returns a dict, so a tool that expects positional inputs or a single output tensor needs a
   small wrapper.
@@ -231,8 +231,8 @@ torch.save(network.state_dict(), "image_classifier.pt")
   `link(source, target, output_index=i, input_index=j)` connects one output port to one input port; a node's input
   ports must be numbered from 0 without gaps.
 - **Sharing is identity.** The same node object in two networks shares its parameters, and by default it must see
-  the same input shapes in both, otherwise `ValueError`. To optimize several networks together, pass
-  `neubau.utils.collect_unique_parameters([network_a, network_b])` to the optimizer so that shared tensors appear
+  the same input shapes in both, otherwise `ValueError`. To optimise several networks together, pass
+  `neubau.utils.collect_unique_parameters([network_a, network_b])` to the optimiser so that shared tensors appear
   once.
 - **Function nodes.** `Node(name=..., func=...)` wraps a plain function. Register the function with
   `register_callable("stable.id", func)` before saving and before loading; saving a node with an unregistered
@@ -339,7 +339,7 @@ in_progress {'step': 100} ['regressor']
 
 Loading keeps the saved tensor dtypes. `neubau.visualization.list_saved_nodes` and `render_saved_nodes_table` list
 the saved node states in a directory. NEUBAU saves nodes, networks and checkpoints, not training state such as
-optimizer or scheduler state; save those with your training code. Load only parts you trust (see
+optimiser or scheduler state; save those with your training code. Load only parts you trust (see
 [Key conventions](https://github.com/scidax/neubau/blob/main/README.md#key-conventions)).
 
 ## Custom nodes

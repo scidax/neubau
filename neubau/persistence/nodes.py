@@ -127,7 +127,7 @@ def _weight_state(node: Any, *, save_context: SaveContext | None = None) -> dict
 def _weight_version_key(weight_state: dict[str, torch.Tensor]) -> tuple[Any, ...]:
     """Return a cheap version fingerprint of owned weights (no hashing/sync).
 
-    Uses each tensor's `_version`, which autograd and optimizers bump on
+    Uses each tensor's `_version`, which autograd and optimisers bump on
     in-place mutation, so any training step invalidates a cached digest.
     """
 
@@ -194,7 +194,7 @@ def _clean_config(config: dict[str, Any]) -> dict[str, Any]:
 
 
 def _interfaces(node: Any) -> dict[str, Any]:
-    """Serialize node interfaces."""
+    """Serialise node interfaces."""
 
     persisted = getattr(node, "schema_reuse", "strict") == "strict"
     return {

@@ -42,7 +42,7 @@ locally, run `git config blame.ignoreRevsFile .git-blame-ignore-revs`.
 
 ## Tests
 
-- Add or update tests when behavior changes.
+- Add or update tests when behaviour changes.
 - Test larger features with integration tests in `tests/integration/` that follow real user workflows. Unit tests
   go to `tests/unit/`.
 - Use small synthetic data that follows the shapes of real data.
@@ -70,7 +70,7 @@ the invariants that changes to the core must keep.
   the versions of NEUBAU, PyTorch and Python.
 - Open an issue before a larger change, such as a new dependency, a new design pattern like a plugin system or a
   base-class hierarchy, or a refactor that touches unrelated subsystems.
-- Keep pull requests small and focused. When behavior or a signature changes, update the call sites, tests,
+- Keep pull requests small and focused. When behaviour or a signature changes, update the call sites, tests,
   examples, the README and `architecture_docs.md` in the same pull request.
 - Add a line for each notable change at the end of the `## Unreleased` list in
   [CHANGELOG.md](https://github.com/scidax/neubau/blob/main/CHANGELOG.md).

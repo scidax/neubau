@@ -34,7 +34,7 @@ class MultitaskTrainingTask:
 class Seq2SeqTransformerNodeNames:
     """Semantic node names for a seq2seq Transformer network.
 
-    This lets callers restore or customize a network using descriptive node
+    This lets callers restore or customise a network using descriptive node
     names instead of the default builder-generated names.
     """
 

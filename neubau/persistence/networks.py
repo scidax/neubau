@@ -83,7 +83,7 @@ def build_network_spec(
     save_context = SaveContext() if _save_context is None else _save_context
     retention = validate_keep_n_previous_states(keep_n_previous_states)
     if network.execution_order is None:
-        raise ValueError(f"Network '{network.name}' is not initialized")
+        raise ValueError(f"Network '{network.name}' is not initialised")
     network._update_graph_state(strict=True)
     # Fall back to the network's own metadata when the caller does not override it.
     effective_metadata = dict(metadata) if metadata is not None else dict(getattr(network, "metadata", {}) or {})

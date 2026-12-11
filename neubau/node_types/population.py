@@ -37,7 +37,7 @@ class SparseTopKEncoderPopulationLayerNode(EncoderLayer):
 
     Each forward pass routes every sequence item to ``top_k`` full Transformer
     encoder experts. Experts process full sequences, and selected outputs are
-    mixed with normalized router probabilities.
+    mixed with normalised router probabilities.
     """
 
     def __init__(

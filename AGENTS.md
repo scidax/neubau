@@ -47,6 +47,7 @@ These defaults apply repo-wide unless a task explicitly says otherwise.
 - Avoid broad exception handling unless you can add actionable context or convert external failures into deterministic test skips
 
 ### Documentation
+- Write British English in docs, docstrings, comments, error messages, and commit messages, with -ise spellings (`behaviour`, `initialise`, `normalisation`, `modelling`). Keep the spelling of code identifiers and API names, which stay as they are (`initialized_in_network`, PyTorch's `optimizer`)
 - Add a docstring to every class, function, and method in library code
 - Do not add module/file docstrings unless explicitly requested or the file already uses them for script-level documentation
 - Do not add docstrings to pytest test functions
@@ -54,12 +55,12 @@ These defaults apply repo-wide unless a task explicitly says otherwise.
 - Include tensor shapes, dict schemas, coordinate conventions, or data formats when they are important for correct use
 - Do not mechanically list every argument and return value when the signature and types already make them obvious
 - Make use of short comments that guide the reader through non-obvious logic
-- For new functions or methods longer than about 10 lines, use phase comments when helpful, such as `# Validate inputs`, `# Normalize inputs`, `# Core computation`, `# Assemble outputs`, and `# Update state`
+- For new functions or methods longer than about 10 lines, use phase comments when helpful, such as `# Validate inputs`, `# Normalise inputs`, `# Core computation`, `# Assemble outputs`, and `# Update state`
 - `tests/unit/test_readme.py` runs every python block of README.md and compares its output with the `text` block right after it. Keep the blocks complete and fast, and use absolute links in the README, since PyPI shows it without the repository
 
 ### Testing Guidance
 
-- Add or update tests when behavior changes
+- Add or update tests when behaviour changes
 - Test larger features & functionality with integration tests that duplicate user workflows in order to be close to real-world usage of the framework
 - Use synthetic data for fast tests. Synthetic data should follow real data examples however
 - Mark tests with runtime >10sec with `@pytest.mark.slow`

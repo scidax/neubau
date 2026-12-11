@@ -212,7 +212,7 @@ def test_shared_child_single_parameter_source() -> None:
     sources = collect_parameter_sources([moe_a, moe_b])
     shared_sources = [s for s in sources if s.node is shared_expert]
     assert len(shared_sources) == 1
-    # No duplicate Parameter across the assembled per-node optimizer groups.
+    # No duplicate Parameter across the assembled per-node optimiser groups.
     all_param_ids = [id(p) for s in sources for p in s.params]
     assert len(all_param_ids) == len(set(all_param_ids))
 
