@@ -70,6 +70,8 @@ version is below 1.0, minor versions may change the public API and the save form
 - Published on PyPI as `neubau`, so `pip install neubau` installs it. Earlier versions were installed from GitHub.
 - Package metadata lists the homepage, repository, changelog and issue tracker URLs and the `Typing :: Typed`
   classifier; the wheel ships `py.typed`.
+- CI builds the wheel and sdist, runs `twine check` on them, installs the wheel into a fresh virtual environment
+  and imports `neubau` from it.
 
 ## 0.1.0 (2026-12-09)
 
