@@ -336,7 +336,11 @@ class EncoderLayer(Node):
             attn_mask=merged_mask,
             need_weights=False,
         )
-        return attn_out.masked_fill(empty_rows.unsqueeze(-1), 0.0)
+        # The rows were unmasked above, so they hold no NaN and a product zeroes them. Unlike
+        # masked_fill, which returns a contiguous copy, the product keeps MultiheadAttention's
+        # memory layout in eager and compiled code, so the dropout that follows draws the same
+        # mask for the same seed as NEUBAU 0.1.0 and as a compiled network.
+        return attn_out * (~empty_rows).unsqueeze(-1).to(attn_out.dtype)
 
     def _feed_forward(self, x: Tensor, pad_mask: Tensor | None) -> Tensor:
         """Apply the attached ``ffn_node`` or, without one, the dense FFN."""

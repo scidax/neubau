@@ -289,6 +289,41 @@ def test_fully_masked_rows_give_finite_gradients(norm_first: bool) -> None:
 
 
 @pytest.mark.parametrize("norm_first", [False, True])
+def test_query_row_without_visible_key_gets_zero_attention_in_training_mode(norm_first: bool) -> None:
+    # NEUBAU 0.1.0 gave such a row the attention output bias in training mode.
+    layer = _layer(True, attention_dropout_p=0.0, ffn_dropout_p=0.0, norm_first=norm_first)
+    prepare_for_training([layer])
+    x = torch.randn(BATCH, SEQ_LEN, D_MODEL)
+    blocked_row = 2
+    fully_blocked = causal_mask(SEQ_LEN)
+    fully_blocked[blocked_row] = True
+
+    actual = layer(x, _right_padded_mask(), fully_blocked)[0]
+
+    residual = x[:, blocked_row]
+    if norm_first:
+        residual_only = residual + layer.ffn(layer.norm2(residual))
+    else:
+        hidden = layer.norm1(residual)
+        residual_only = layer.norm2(hidden + layer.ffn(hidden))
+    assert torch.allclose(actual[:, blocked_row], residual_only, atol=1e-6)
+
+
+@pytest.mark.parametrize("causal", [False, True])
+def test_attention_output_keeps_the_memory_layout_of_multihead_attention(causal: bool) -> None:
+    # The residual dropout draws its mask in memory order, so the same layout gives the same
+    # dropout masks for the same seed as NEUBAU 0.1.0, which returned this output unchanged.
+    layer = _layer(causal)
+    x = torch.randn(BATCH, SEQ_LEN, D_MODEL)
+    attn_mask = causal_mask(SEQ_LEN) if causal else None
+    direct, _ = layer.self_attn(x, x, x, need_weights=False)
+
+    filled = layer._self_attention(x, _right_padded_mask(), attn_mask)
+
+    assert filled.stride() == direct.stride()
+
+
+@pytest.mark.parametrize("norm_first", [False, True])
 def test_causal_population_layer_query_row_without_visible_key_is_finite(norm_first: bool) -> None:
     torch.manual_seed(0)
     layer = SparseTopKCausalEncoderPopulationLayerNode(
