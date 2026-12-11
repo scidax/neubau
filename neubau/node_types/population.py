@@ -17,7 +17,7 @@ from neubau.node_types.moe import (
     SoftmaxGatingNode,
     SparseTopKMoELayerNode,
 )
-from neubau.node_types.transformer_blocks import CausalEncoderLayer, EncoderLayer
+from neubau.node_types.transformer_blocks import CausalEncoderLayer, EncoderLayer, PaddingSide
 from neubau.utils import ActivationName, ensure_int_list, resolve_router_dtype, validate_activation_name
 
 
@@ -315,7 +315,9 @@ class SparseTopKCausalEncoderPopulationLayerNode(CausalEncoderLayer):
     ``norm_first`` selects post-norm (default) or pre-norm residual blocks as in
     :class:`EncoderLayer`. ``dropout_p`` is the attention-weight dropout, the dropout
     inside newly built experts and, while ``residual_dropout_p`` is None, the residual
-    dropout on the attention and expert outputs.
+    dropout on the attention and expert outputs. ``padding_side="right"`` lets the shared
+    attention use fused kernels for right-padded batches, as in
+    :class:`CausalEncoderLayer`; routing still excludes padded tokens.
     """
 
     def __init__(
@@ -335,6 +337,7 @@ class SparseTopKCausalEncoderPopulationLayerNode(CausalEncoderLayer):
         moe_node: SparseTopKMoELayerNode | None = None,
         norm_first: bool = False,
         residual_dropout_p: float | None = None,
+        padding_side: PaddingSide = "any",
     ) -> None:
         """Create a causal per-token routed FFN-expert population layer."""
 
@@ -377,6 +380,7 @@ class SparseTopKCausalEncoderPopulationLayerNode(CausalEncoderLayer):
             ffn_node=moe,
             norm_first=norm_first,
             residual_dropout_p=residual_dropout_p,
+            padding_side=padding_side,
         )
         self.type = "sparse_topk_causal_encoder_population_layer"
         self.schema_reuse = "tolerant"
@@ -467,6 +471,7 @@ class SparseTopKCausalEncoderPopulationLayerNode(CausalEncoderLayer):
             "capacity_factor": float(self.capacity_factor),
             "norm_first": self.norm_first,
             "residual_dropout_p": self.residual_dropout_p,
+            "padding_side": self.padding_side,
         }
 
     @classmethod
@@ -487,6 +492,7 @@ class SparseTopKCausalEncoderPopulationLayerNode(CausalEncoderLayer):
             capacity_factor=float(payload.get("capacity_factor", 1.25)),
             norm_first=bool(payload.get("norm_first", False)),
             residual_dropout_p=payload.get("residual_dropout_p"),
+            padding_side=payload.get("padding_side", "any"),
         )
 
     @classmethod
@@ -522,6 +528,7 @@ class SparseTopKCausalEncoderPopulationLayerNode(CausalEncoderLayer):
             capacity_factor=float(payload.get("capacity_factor", 1.25)),
             norm_first=bool(payload.get("norm_first", False)),
             residual_dropout_p=payload.get("residual_dropout_p"),
+            padding_side=payload.get("padding_side", "any"),
             moe_node=moe,
         )
 
@@ -584,7 +591,7 @@ class SparseTopKCausalEncoderPopulationLayerNode(CausalEncoderLayer):
             batch_size=batch_size,
             seq_len=seq_len,
         )
-        validate_causal_mask(causal_mask, tgt_len=seq_len)
+        validate_causal_mask(causal_mask, tgt_len=seq_len, exact=self.padding_side == "right")
 
         # Shared dense causal self-attention (run once over all tokens)
         if self.norm_first:

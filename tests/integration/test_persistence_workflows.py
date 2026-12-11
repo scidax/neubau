@@ -760,17 +760,20 @@ def _causal_layer_network(layer: Node) -> Network:
     return network
 
 
+_LAYER_OPTIONS: dict[str, Any] = {"norm_first": True, "residual_dropout_p": 0.25, "padding_side": "right"}
+
+
 @pytest.mark.parametrize(
     "layer",
     [
-        CausalEncoderLayer(name="layer", d_model=8, num_heads=2, d_ff=16, norm_first=True, residual_dropout_p=0.25),
+        CausalEncoderLayer(name="layer", d_model=8, num_heads=2, d_ff=16, **_LAYER_OPTIONS),
         SparseTopKCausalEncoderPopulationLayerNode(
-            name="layer", d_model=8, num_heads=2, d_ff=16, num_experts=3, norm_first=True, residual_dropout_p=0.25
+            name="layer", d_model=8, num_heads=2, d_ff=16, num_experts=3, **_LAYER_OPTIONS
         ),
     ],
     ids=["causal_encoder_layer", "causal_population_layer"],
 )
-def test_norm_and_residual_dropout_options_survive_network_round_trip(tmp_path, layer: CausalEncoderLayer) -> None:
+def test_layer_options_survive_network_round_trip(tmp_path, layer: CausalEncoderLayer) -> None:
     network = _causal_layer_network(layer)
     save_network(network, parts_dir=tmp_path)
     loaded = load_network(network.object_id, parts_dir=tmp_path)
@@ -780,7 +783,9 @@ def test_norm_and_residual_dropout_options_survive_network_round_trip(tmp_path, 
     assert loaded_layer.norm_first is True
     assert loaded_layer.residual_dropout_p == pytest.approx(0.25)
     assert loaded_layer.dropout.p == pytest.approx(0.25)
+    assert loaded_layer.padding_side == "right"
     inputs = {"x": torch.randn(2, 5, 8), "pad_mask": pad_mask(2, 5), "causal_mask": causal_mask(5)}
+    inputs["pad_mask"][1, -2:] = True
     assert_networks_behave_identically(network, loaded, inputs, output_key="out")
 
 
@@ -806,7 +811,8 @@ def test_gelu_tanh_activation_survives_network_round_trip(tmp_path, layer: Causa
     assert_networks_behave_identically(network, loaded, inputs, output_key="out")
 
 
-# Layer configuration keys written by NEUBAU 0.1.0, before norm_first and residual_dropout_p.
+# Layer configuration keys written by NEUBAU 0.1.0, and the keys added since.
+_POST_V0_1_LAYER_KEYS = {"norm_first", "residual_dropout_p", "padding_side"}
 _V0_1_ENCODER_LAYER_KEYS = {"d_model", "num_heads", "d_ff", "attention_dropout_p", "ffn_dropout_p", "activation"}
 _V0_1_CAUSAL_POPULATION_KEYS = {
     "d_model",
@@ -822,19 +828,19 @@ _V0_1_CAUSAL_POPULATION_KEYS = {
 }
 
 
-def test_layers_saved_without_norm_options_load_as_post_norm(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_layers_saved_without_new_options_load_as_in_0_1_0(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
     networks = {
         "default": build_default_lm(ModelFactorySpec()),
         "population": build_population_lm(PopulationFactorySpec()),
     }
 
     # Save the way NEUBAU 0.1.0 did: the layer configuration lacks the new fields.
-    for layer_cls in (EncoderLayer, SparseTopKCausalEncoderPopulationLayerNode):
+    for layer_cls in (EncoderLayer, CausalEncoderLayer, SparseTopKCausalEncoderPopulationLayerNode):
         current_config = layer_cls.to_persisted_config
 
         def old_config(self: Node, _current: Any = current_config) -> dict[str, Any]:
             config = _current(self)
-            return {key: value for key, value in config.items() if key not in {"norm_first", "residual_dropout_p"}}
+            return {key: value for key, value in config.items() if key not in _POST_V0_1_LAYER_KEYS}
 
         monkeypatch.setattr(layer_cls, "to_persisted_config", old_config)
     for network in networks.values():
@@ -862,6 +868,7 @@ def test_layers_saved_without_norm_options_load_as_post_norm(tmp_path, monkeypat
             assert loaded_layer.norm_first is False
             assert loaded_layer.residual_dropout_p is None
             assert loaded_layer.dropout.p == pytest.approx(layer.dropout.p)
+            assert loaded_layer.padding_side == "any"
         assert_networks_behave_identically(network, loaded, inputs, output_key="logits")
 
 

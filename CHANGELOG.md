@@ -19,6 +19,18 @@ version is below 1.0, minor versions may change the public API and the save form
   The bodies keep their trailing `LayerNormNode`, which is the final norm a pre-norm stack needs.
 - `ModelFactorySpec.norm_first` makes every encoder layer built by the default, MoE and population
   factories pre-norm. `MoeFactorySpec` and `PopulationFactorySpec` take `residual_dropout_p`.
+- `CausalEncoderLayer` and `SparseTopKCausalEncoderPopulationLayerNode` take `padding_side`. The
+  default `"any"` keeps the merged pad and causal mask. `"right"` is for batches in which every
+  sequence is right-padded, as in language-model training: the layer leaves the pad mask out of
+  attention and calls `scaled_dot_product_attention` with `is_causal=True` and no mask tensor, so
+  PyTorch can use its flash and memory-efficient kernels. Real positions compute the same values as
+  with `"any"`; padded positions get other, finite values. In eager mode the layer raises
+  `ValueError` for a pad mask with a real token after padding and for a causal mask that blocks more
+  than the future positions. Both settings use the same weights. The option is saved with the
+  layer; layers saved without it load as `"any"`.
+- `validate_right_padded` in `neubau.node_types.base_node` checks that a pad mask is right-padded,
+  once per mask version. `validate_causal_mask(..., exact=True)` also requires that the mask blocks
+  only future positions.
 - Fixed: in encoder layers, a query position whose keys are all masked, such as padding in a
   left-padded or fully padded sequence, now gets a zero attention output on every attention path.
   The fast path of PyTorch's `MultiheadAttention` (eval mode without gradients) returned NaN

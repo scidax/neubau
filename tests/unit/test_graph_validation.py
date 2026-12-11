@@ -245,7 +245,7 @@ def test_causal_mask_check_cache_ignores_entries_of_other_masks(monkeypatch: pyt
 
     # A mask allocated where a freed mask lived gets that mask's id and version 0; a cache
     # entry under its key that refers to another tensor must not skip its check.
-    reused_key = (id(unchecked), unchecked._version, 4, str(unchecked.device))
+    reused_key = (id(unchecked), unchecked._version, 4, str(unchecked.device), False)
     monkeypatch.setitem(base_node._CAUSAL_MASK_VALIDATED, reused_key, weakref.ref(checked))
     with pytest.raises(ValueError, match="must block every future sequence position"):
         validate_causal_mask(unchecked, tgt_len=4)

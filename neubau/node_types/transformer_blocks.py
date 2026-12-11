@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Literal
 import torch
 from torch import Tensor
 
@@ -10,8 +10,11 @@ from neubau.node_types.base_node import (
     Schemas,
     validate_batch_sequence_mask,
     validate_causal_mask,
+    validate_right_padded,
 )
 from neubau.utils import ActivationName, ensure_int_list, get_activation_module, validate_activation_name
+
+PaddingSide = Literal["any", "right"]
 
 
 class FeedForwardBlock(Node):
@@ -204,18 +207,7 @@ class EncoderLayer(Node):
         _ = parts_dir, node_cache
         children = list(child_nodes or [])
         ffn_node = children[0] if children else None
-        return cls(
-            name=name,
-            d_model=int(payload["d_model"]),
-            num_heads=int(payload["num_heads"]),
-            d_ff=int(payload["d_ff"]),
-            attention_dropout_p=float(payload.get("attention_dropout_p", 0.0)),
-            ffn_dropout_p=float(payload.get("ffn_dropout_p", 0.0)),
-            activation=validate_activation_name(payload.get("activation", "relu")),
-            ffn_node=ffn_node,
-            norm_first=bool(payload.get("norm_first", False)),
-            residual_dropout_p=payload.get("residual_dropout_p"),
-        )
+        return cls(name=name, ffn_node=ffn_node, **cls._options_from_payload(payload))
 
     def to_persisted_config(self) -> dict[str, Any]:
         """Return persisted encoder layer configuration."""
@@ -232,20 +224,29 @@ class EncoderLayer(Node):
         }
 
     @classmethod
+    def _options_from_payload(cls, payload: dict[str, Any]) -> dict[str, Any]:
+        """Return constructor options from a persisted configuration.
+
+        Options added after 0.1.0 take their defaults when missing, so layers saved by
+        older versions load with the behaviour they were saved with.
+        """
+
+        return {
+            "d_model": int(payload["d_model"]),
+            "num_heads": int(payload["num_heads"]),
+            "d_ff": int(payload["d_ff"]),
+            "attention_dropout_p": float(payload.get("attention_dropout_p", 0.0)),
+            "ffn_dropout_p": float(payload.get("ffn_dropout_p", 0.0)),
+            "activation": validate_activation_name(payload.get("activation", "relu")),
+            "norm_first": bool(payload.get("norm_first", False)),
+            "residual_dropout_p": payload.get("residual_dropout_p"),
+        }
+
+    @classmethod
     def from_persisted_config(cls, *, name: str, payload: dict[str, Any]) -> EncoderLayer:
         """Create an encoder layer from persisted configuration."""
 
-        return cls(
-            name=name,
-            d_model=int(payload["d_model"]),
-            num_heads=int(payload["num_heads"]),
-            d_ff=int(payload["d_ff"]),
-            attention_dropout_p=float(payload.get("attention_dropout_p", 0.0)),
-            ffn_dropout_p=float(payload.get("ffn_dropout_p", 0.0)),
-            activation=validate_activation_name(payload.get("activation", "relu")),
-            norm_first=bool(payload.get("norm_first", False)),
-            residual_dropout_p=payload.get("residual_dropout_p"),
-        )
+        return cls(name=name, **cls._options_from_payload(payload))
 
     def configure_from_schemas(self, input_schemas: Schemas) -> Schemas:
         """Configure from hidden states and an optional padding-mask schema."""
@@ -350,13 +351,94 @@ class CausalEncoderLayer(EncoderLayer):
 
     Takes the same options as :class:`EncoderLayer`, including ``norm_first`` and
     ``residual_dropout_p``, and adds a required ``(T, T)`` causal-mask input port.
+
+    ``padding_side`` states where padding may be:
+
+    - ``"any"`` (default): anywhere, for example left padding. The layer merges the pad
+      mask into the causal mask, which gives a per-sample ``(batch * heads, T, T)`` mask,
+      so PyTorch cannot use its fused flash attention kernel.
+    - ``"right"``: every sequence is right-padded, with padding only after its last real
+      token, as in language-model training batches. Under the causal mask a real position
+      never sees a pad key then, so the layer leaves the pad mask out of attention and calls
+      ``scaled_dot_product_attention`` with ``is_causal=True`` and no mask tensor, which
+      lets PyTorch pick its flash and memory-efficient kernels. Real positions compute the
+      same values as with ``"any"``; padded positions get other, finite values. An attached
+      ``ffn_node`` still receives the pad mask. In eager mode the layer raises
+      ``ValueError`` for a pad mask with a real token after padding
+      (:func:`~neubau.node_types.base_node.validate_right_padded`) and for a causal mask
+      that blocks more than the future positions, since it attends with ``is_causal=True``
+      instead of that mask. The pad-mask check is skipped while ``torch.compile`` traces
+      the layer, so a caller that compiles the network should run ``validate_right_padded``
+      on each batch before the compiled call.
+
+    Both settings use the same weights, so a checkpoint loads with either.
     """
 
-    def __init__(self, *args: Any, **kwargs: Any) -> None:
+    def __init__(self, *args: Any, padding_side: PaddingSide = "any", **kwargs: Any) -> None:
         """Create a causal encoder layer."""
 
+        if padding_side not in {"any", "right"}:
+            raise ValueError(f"padding_side must be 'any' or 'right', got {padding_side!r}")
         super().__init__(*args, **kwargs)
         self.type = "causal_encoder_layer"
+        self.padding_side: PaddingSide = padding_side
+
+    def to_persisted_config(self) -> dict[str, Any]:
+        """Return persisted causal encoder layer configuration."""
+
+        return {**super().to_persisted_config(), "padding_side": self.padding_side}
+
+    @classmethod
+    def _options_from_payload(cls, payload: dict[str, Any]) -> dict[str, Any]:
+        """Return constructor options; layers saved without ``padding_side`` load as ``"any"``."""
+
+        return {**super()._options_from_payload(payload), "padding_side": payload.get("padding_side", "any")}
+
+    def _self_attention(self, x: Tensor, pad_mask: Tensor | None, attn_mask: Tensor | None = None) -> Tensor:
+        """Apply self-attention as :class:`EncoderLayer` does, or causal-only for ``"right"``.
+
+        For ``padding_side="right"`` the causal mask has already been validated to block
+        exactly the future positions, so ``attn_mask`` is not used.
+        """
+
+        if self.padding_side == "any":
+            return super()._self_attention(x, pad_mask, attn_mask)
+        if pad_mask is not None:
+            validate_batch_sequence_mask(
+                pad_mask,
+                name="pad_mask",
+                batch_size=int(x.shape[0]),
+                seq_len=int(x.shape[1]),
+            )
+            validate_right_padded(pad_mask)
+        return self._causal_self_attention(x)
+
+    def _causal_self_attention(self, x: Tensor) -> Tensor:
+        """Attend with ``is_causal=True`` and no mask tensor, using the ``self_attn`` weights.
+
+        Equivalent to ``self_attn`` with the causal mask (projection weights, head split,
+        attention dropout in training mode, output projection), but calls
+        ``scaled_dot_product_attention`` directly, so no mask reaches the kernel.
+        """
+
+        attention = self.self_attn
+        batch_size, seq_len, _ = x.shape
+        head_dim = self.d_model // self.num_heads
+
+        # (B, T, 3 * D) -> query, key and value, each (B, heads, T, head_dim)
+        packed = torch.nn.functional.linear(x, attention.in_proj_weight, attention.in_proj_bias)
+        query, key, value = (
+            packed.view(batch_size, seq_len, 3, self.num_heads, head_dim).permute(2, 0, 3, 1, 4).unbind(0)
+        )
+        attended = torch.nn.functional.scaled_dot_product_attention(
+            query,
+            key,
+            value,
+            dropout_p=attention.dropout if attention.training else 0.0,
+            is_causal=True,
+        )
+        attended = attended.transpose(1, 2).reshape(batch_size, seq_len, self.d_model)
+        return torch.nn.functional.linear(attended, attention.out_proj.weight, attention.out_proj.bias)
 
     def configure_from_schemas(self, input_schemas: Schemas) -> Schemas:
         """Configure from hidden states, padding mask, and causal mask."""
@@ -387,7 +469,7 @@ class CausalEncoderLayer(EncoderLayer):
     ) -> tuple[Tensor, ...]:
         """Apply causal self-attention and FFN."""
 
-        validate_causal_mask(causal_mask, tgt_len=int(x.shape[1]))
+        validate_causal_mask(causal_mask, tgt_len=int(x.shape[1]), exact=self.padding_side == "right")
         return (self._encode(x, pad_mask, causal_mask),)
 
 

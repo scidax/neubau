@@ -57,7 +57,8 @@ def validate_batch_sequence_mask(
 # mutated mask misses the cache and is re-validated. Each entry keeps a weak
 # reference to its mask, so a new mask that reuses a freed mask's id misses
 # too. Bounded to prevent unbounded growth under changing masks.
-_CAUSAL_MASK_VALIDATED: dict[tuple[int, int, int, str], weakref.ref[torch.Tensor]] = {}
+_CAUSAL_MASK_VALIDATED: dict[tuple[int, int, int, str, bool], weakref.ref[torch.Tensor]] = {}
+_RIGHT_PADDED_VALIDATED: dict[tuple[int, int, str], weakref.ref[torch.Tensor]] = {}
 _MASK_CACHE_LIMIT = 1024
 
 
@@ -76,8 +77,13 @@ def _cache_mask_check(cache: dict[Any, weakref.ref[torch.Tensor]], key: Any, mas
     cache[key] = weakref.ref(mask)
 
 
-def validate_causal_mask(causal_mask: torch.Tensor, *, tgt_len: int) -> None:
-    """Validate `(T, T)` boolean causal attention masks."""
+def validate_causal_mask(causal_mask: torch.Tensor, *, tgt_len: int, exact: bool = False) -> None:
+    """Validate `(T, T)` boolean causal attention masks; True blocks a key.
+
+    The mask must block every future position. With ``exact=True`` it must block only
+    those, as layers that attend with ``is_causal=True`` instead of the mask need. The
+    content check runs once per mask version.
+    """
 
     # Cheap structural checks always run; no allocation, no host sync.
     if not isinstance(causal_mask, torch.Tensor):
@@ -96,6 +102,7 @@ def validate_causal_mask(causal_mask: torch.Tensor, *, tgt_len: int) -> None:
         causal_mask._version,
         int(tgt_len),
         str(causal_mask.device),
+        bool(exact),
     )
     if _mask_check_cached(_CAUSAL_MASK_VALIDATED, cache_key, causal_mask):
         return
@@ -103,8 +110,53 @@ def validate_causal_mask(causal_mask: torch.Tensor, *, tgt_len: int) -> None:
     future_positions = torch.triu(torch.ones_like(causal_mask, dtype=torch.bool), diagonal=1)
     if not bool(causal_mask[future_positions].all()):
         raise ValueError("causal_mask must block every future sequence position")
+    if exact:
+        blocked_other = int(causal_mask[~future_positions].sum())
+        if blocked_other:
+            raise ValueError(
+                "causal_mask must block only future sequence positions for a layer that attends "
+                f"with is_causal=True, but it blocks {blocked_other} past or current positions"
+            )
 
     _cache_mask_check(_CAUSAL_MASK_VALIDATED, cache_key, causal_mask)
+
+
+def validate_right_padded(pad_mask: torch.Tensor) -> None:
+    """Validate that a boolean `(B, S)` pad mask (True marks padding) is right-padded.
+
+    Right-padded means no real token follows padding in any row; unpadded and fully
+    padded rows qualify. The content check costs a host sync, so it runs once per mask
+    version. It is skipped while ``torch.compile`` traces the caller; a caller that
+    compiles a network with ``padding_side="right"`` layers can run this on each batch
+    before the compiled call.
+    """
+
+    # Cheap structural checks always run; no allocation, no host sync.
+    if not isinstance(pad_mask, torch.Tensor):
+        raise ValueError(f"pad_mask must be a torch.Tensor, got {type(pad_mask)!r}")
+    if pad_mask.ndim != 2:
+        raise ValueError(f"pad_mask must have shape (batch, seq_len), got {tuple(pad_mask.shape)}")
+    if pad_mask.dtype != torch.bool:
+        raise ValueError(f"pad_mask must be dtype=bool, got {pad_mask.dtype}")
+    if torch.compiler.is_compiling():
+        return
+
+    cache_key = (id(pad_mask), pad_mask._version, str(pad_mask.device))
+    if _mask_check_cached(_RIGHT_PADDED_VALIDATED, cache_key, pad_mask):
+        return
+
+    # A real position right after a padded one breaks right padding.
+    real_after_padding = (pad_mask[:, :-1] & ~pad_mask[:, 1:]).any(dim=1)
+    if bool(real_after_padding.any()):
+        rows = real_after_padding.nonzero().flatten().tolist()
+        shown_rows = f"{rows[:8]} and {len(rows) - 8} more" if len(rows) > 8 else f"{rows}"
+        raise ValueError(
+            "pad_mask must be right-padded (no real token after padding), but rows "
+            f"{shown_rows} have a real token after padding; left-padded or packed sequences "
+            "need padding_side='any'"
+        )
+
+    _cache_mask_check(_RIGHT_PADDED_VALIDATED, cache_key, pad_mask)
 
 
 def format_device_mismatch(
@@ -371,4 +423,5 @@ __all__ = [
     "validate_batch_sequence_hidden",
     "validate_batch_sequence_mask",
     "validate_causal_mask",
+    "validate_right_padded",
 ]

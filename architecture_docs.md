@@ -105,6 +105,13 @@ default). Plain `FFNExpertNode` experts with equal settings then run in two grou
 multiplications on their weights, stacked for each call; the weights stay owned by the expert
 nodes, so the child-node contract below and per-node persistence are unchanged. Other experts
 run one contiguous block each. `dispatch="loop"` runs the experts in turn, as 0.1.0 did.
+By default (`padding_side="any"`) causal layers merge the pad mask into the causal mask,
+which allows padding anywhere but keeps PyTorch's fused flash attention kernel out of
+reach. With `padding_side="right"` they assume right-padded sequences, in which no real
+position can see a pad key under the causal mask, and attend with
+`scaled_dot_product_attention(..., is_causal=True)` and no mask tensor. Attached FFN
+children still receive the pad mask, and in eager mode the layers check the right padding
+and the causal mask once per mask version.
 
 The child-node contract consists of two methods:
 
