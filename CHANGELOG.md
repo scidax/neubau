@@ -72,6 +72,8 @@ version is below 1.0, minor versions may change the public API and the save form
   classifier; the wheel ships `py.typed`.
 - CI builds the wheel and sdist, runs `twine check` on them, installs the wheel into a fresh virtual environment
   and imports `neubau` from it.
+- A release workflow publishes to PyPI through trusted publishing when a `v*` tag is pushed, after checking that the
+  tag matches the version in `pyproject.toml`. A manual run publishes to TestPyPI.
 
 ## 0.1.0 (2026-12-09)
 
