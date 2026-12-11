@@ -11,7 +11,7 @@ from neubau.constants import (
     CHECKPOINT_STATE_PAYLOAD_FORMAT,
     NETWORK_PART_FORMAT,
     NETWORK_STATE_PAYLOAD_FORMAT,
-    NODE_PART_FORMAT,
+    READABLE_NODE_PART_FORMATS,
     NODE_STATE_PAYLOAD_FORMAT,
     NODE_WEIGHTS_BACKEND_FORMAT,
 )
@@ -80,7 +80,7 @@ def _require_str(value: Any, *, field: str, context: str) -> str:
 def _validate_manifest_identity(
     manifest: dict[str, Any],
     *,
-    expected_format: str,
+    expected_formats: tuple[str, ...],
     expected_object_id: str,
     expected_state_id: str,
     context: str,
@@ -89,8 +89,12 @@ def _validate_manifest_identity(
 
     validate_object_id(expected_object_id)
     validate_state_id(expected_state_id)
-    if manifest.get("format") != expected_format:
-        raise ValueError(f"{context} format mismatch: expected {expected_format!r}, " f"got {manifest.get('format')!r}")
+    if manifest.get("format") not in expected_formats:
+        readable = " or ".join(repr(name) for name in expected_formats)
+        raise ValueError(
+            f"{context} format mismatch: this NEUBAU version reads {readable}, got "
+            f"{manifest.get('format')!r}; a file written by a newer NEUBAU version needs that version"
+        )
     object_id = _require_str(manifest.get("object_id"), field="object_id", context=context)
     state_id = _require_str(manifest.get("state_id"), field="state_id", context=context)
     validate_object_id(object_id)
@@ -154,7 +158,7 @@ def validate_node_manifest(
     context = f"Node state {expected_object_id}:{expected_state_id}"
     _validate_manifest_identity(
         manifest,
-        expected_format=NODE_PART_FORMAT,
+        expected_formats=READABLE_NODE_PART_FORMATS,
         expected_object_id=expected_object_id,
         expected_state_id=expected_state_id,
         context=context,
@@ -217,7 +221,7 @@ def validate_network_manifest(
     context = f"Network state {expected_object_id}:{expected_state_id}"
     _validate_manifest_identity(
         manifest,
-        expected_format=NETWORK_PART_FORMAT,
+        expected_formats=(NETWORK_PART_FORMAT,),
         expected_object_id=expected_object_id,
         expected_state_id=expected_state_id,
         context=context,
@@ -259,7 +263,7 @@ def validate_checkpoint_manifest(
     context = f"Checkpoint state {expected_object_id}:{expected_state_id}"
     _validate_manifest_identity(
         manifest,
-        expected_format=CHECKPOINT_PART_FORMAT,
+        expected_formats=(CHECKPOINT_PART_FORMAT,),
         expected_object_id=expected_object_id,
         expected_state_id=expected_state_id,
         context=context,

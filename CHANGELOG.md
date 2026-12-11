@@ -14,6 +14,12 @@ version is below 1.0, minor versions may change the public API and the save form
   `EncoderLayer` docstring lists which dropout applies where.
 - Both options are saved with the layer. Layers saved by 0.1.0 have neither field and load as
   post-norm with residual dropout equal to `ffn_dropout_p`, so they compute what they did before.
+- Node files are now written with the format marker `neubau.node.v2`, because a node may save
+  options that 0.1.0 does not know: `norm_first`, `residual_dropout_p`, a positional `encoding`,
+  `padding_side`, or a `padding_idx` of `None`. NEUBAU 0.1.0 refuses these files with a format
+  mismatch; it would otherwise ignore the options and load a model that computes something else,
+  or fail with an unrelated error. 0.2.0 still reads `neubau.node.v1` files. Network and checkpoint
+  files keep their markers.
 - `build_causal_body`, `build_encoder_body`, `build_causal_encoder_nodes`,
   `build_shared_encoder_nodes` and the two population builders pass both options to their layers.
   The bodies keep their trailing `LayerNormNode`, which is the final norm a pre-norm stack needs.

@@ -7,6 +7,7 @@ import pytest
 import torch
 
 from neubau import Network
+from neubau.constants import NODE_PART_FORMAT
 from neubau.node_types import FullyConnectedNode, InputNode, OutputNode
 from neubau.persistence import (
     load_checkpoint,
@@ -110,6 +111,38 @@ def test_node_class_import_accepts_node_subclasses() -> None:
 def test_node_class_import_rejects_paths_that_are_not_node_classes(import_path: str) -> None:
     with pytest.raises(ValueError, match="Node subclass|Cannot import class"):
         persistence_nodes._import_class(import_path)
+
+
+def _rewrite_node_format(tmp_path: Path, node: FullyConnectedNode, state_id: str, node_format: str) -> None:
+    manifest_path = node_state_part_dir(tmp_path, node.object_id, state_id) / "node.json"
+    manifest = DEFAULT_BACKEND.read_manifest(path=manifest_path)
+    assert manifest["format"] == NODE_PART_FORMAT
+    manifest["format"] = node_format
+    DEFAULT_BACKEND.write_manifest(path=manifest_path, payload=manifest)
+
+
+def test_node_files_written_by_neubau_0_1_0_still_load(tmp_path: Path) -> None:
+    # 0.1.0 wrote the same content under the marker neubau.node.v1; the marker is not part
+    # of the state id.
+    node = FullyConnectedNode(name="node", in_features=3, out_features=2)
+    state_id = save_node(node, parts_dir=tmp_path)
+    _rewrite_node_format(tmp_path, node, state_id, "neubau.node.v1")
+
+    loaded = load_node(node.object_id, parts_dir=tmp_path)
+
+    assert loaded.state_id == state_id
+    assert loaded.model is not None and node.model is not None
+    for key, value in node.model.state_dict().items():
+        assert torch.equal(loaded.model.state_dict()[key], value)
+
+
+def test_node_load_refuses_a_format_it_does_not_read(tmp_path: Path) -> None:
+    node = FullyConnectedNode(name="node", in_features=3, out_features=2)
+    state_id = save_node(node, parts_dir=tmp_path)
+    _rewrite_node_format(tmp_path, node, state_id, "neubau.node.v3")
+
+    with pytest.raises(ValueError, match="format mismatch.*newer NEUBAU version"):
+        load_node(node.object_id, parts_dir=tmp_path)
 
 
 def test_node_load_rejects_noncanonical_weight_path(tmp_path: Path) -> None:
