@@ -67,6 +67,26 @@ def _count_grouped_mm() -> Any:
     )
 
 
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_grouped_dispatch_compiles_and_matches_eager(dtype: torch.dtype) -> None:
+    # torch.compile traces grouped_mm only in bfloat16, so float32 runs the experts block by block there.
+    torch.manual_seed(0)
+    experts = _experts(num_experts=4, d_model=8, d_ff=16)
+    gate = SoftmaxGatingNode(name="gate", d_model=8, num_experts=4)
+    layer = _layer(experts, gate=gate, dispatch="grouped", capacity_factor=0.0)
+    for node in layer.child_nodes():
+        assert node.model is not None
+        node.model.to(dtype)
+    x = torch.randn(2, 6, 8, dtype=dtype)
+    pad_mask = torch.zeros(2, 6, dtype=torch.bool)
+    pad_mask[1, 4:] = True
+
+    expected = layer(x, pad_mask)[0]
+    torch._dynamo.reset()
+    compiled = torch.compile(layer, backend="aot_eager")
+    torch.testing.assert_close(compiled(x, pad_mask)[0], expected)
+
+
 @pytest.mark.parametrize("capacity_factor", [0.0, 1.25, 0.5])
 def test_grouped_dispatch_matches_the_loop(capacity_factor: float) -> None:
     torch.manual_seed(0)

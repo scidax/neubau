@@ -81,7 +81,8 @@ version is below 1.0, minor versions may change the public API and the save form
   pairs by expert, so each expert's tokens form one block. When every expert is a plain
   `FFNExpertNode` with the same settings, all experts then run in two grouped matrix
   multiplications (`torch.nn.functional.grouped_mm`; CPU in float32 or bfloat16, CUDA in bfloat16
-  on compute capability 8.0 or newer, `d_model` and `d_ff` a multiple of 16 bytes) on their
+  on compute capability 8.0 or newer, under `torch.compile` in bfloat16 only, `d_model` and
+  `d_ff` a multiple of 16 bytes) on their
   weights stacked for the call; otherwise each expert runs on its block, with one host
   synchronisation per call instead of one per expert. Each expert keeps its own parameters, so
   saving, loading, freezing and adding experts are unchanged. `"loop"` keeps 0.1.0's dispatch.

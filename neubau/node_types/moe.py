@@ -588,6 +588,9 @@ class SparseTopKMoELayerNode(MoELayerNode):
                 return None
         elif device_type != "cpu" or dtype not in (torch.float32, torch.bfloat16):
             return None
+        if dtype != torch.bfloat16 and torch.compiler.is_compiling():
+            # torch.compile traces grouped_mm with a meta function that accepts only bfloat16
+            return None
         if (reference.d_model * dtype.itemsize) % 16 or (reference.d_ff * dtype.itemsize) % 16:
             return None
         return dtype
