@@ -168,15 +168,22 @@ reach. With `padding_side="right"` they assume right-padded sequences, in which 
 position can see a pad key under the causal mask, and attend with
 `scaled_dot_product_attention(..., is_causal=True)` and no mask tensor. Attached FFN
 children still receive the pad mask. In eager mode the layers check the causal mask once
-per mask version and, by default, the right padding of the first batch they see: the
-code that builds the batches decides the padding, so one batch tests that code without a
-host sync in every step. `right_padding_check="always"` checks every batch, `"off"` none.
+per mask tensor and version. By default (`right_padding_check="first"`) they check the
+right padding of the first batches only: for each network that runs the layer, in
+training and in evaluation mode, until a batch with padding has passed, and at most eight
+batches without padding. The code that builds the batches decides the padding, so a few
+batches test that code without a host sync in every step. `"always"` checks every batch,
+`"off"` none. This path calls `scaled_dot_product_attention` with the `self_attn`
+projection weights directly, so forward hooks on `self_attn` and wrappers that replace
+its forward, such as LoRA adapters or quantised attention, are bypassed; layers that use
+them need `padding_side="any"`.
 
 Encoder layers with `activation_checkpointing=True` run their sub-layers (attention, the
 FFN or MoE child, and for population layers the routing) under non-reentrant
 `torch.utils.checkpoint` in training mode with gradients enabled. Backward recomputes them
 with the forward pass's RNG state, so the option changes memory and compute but not
-outputs, gradients or weights. Input checks run once, outside the checkpointed region.
+outputs, gradients or weights. Input checks run again in the recomputation; the mask
+checks reuse their cached results there, so the repeat costs no host sync.
 
 ### Adding a node type
 

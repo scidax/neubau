@@ -13,12 +13,15 @@ from neubau.node_types.base_node import (
     validate_batch_sequence_mask,
     validate_causal_mask,
     validate_right_padded,
+    _RUNNING_NETWORK,
 )
 from neubau.utils import ActivationName, ensure_int_list, get_activation_module, validate_activation_name
 
 PaddingSide = Literal["any", "right"]
 RightPaddingCheck = Literal["first", "always", "off"]
 RIGHT_PADDING_CHECKS: tuple[RightPaddingCheck, ...] = ("first", "always", "off")
+# With right_padding_check="first", the most batches without padding a layer checks per network and mode
+RIGHT_PADDING_BATCHES_WITHOUT_PADDING = 8
 
 
 class FeedForwardBlock(Node):
@@ -402,13 +405,22 @@ class CausalEncoderLayer(EncoderLayer):
 
     ``right_padding_check`` says which batches a ``"right"`` layer checks for a real token
     after padding (:func:`~neubau.node_types.base_node.validate_right_padded`), which costs
-    a host synchronisation: ``"first"`` (default) the first batch the layer sees,
-    ``"always"`` every batch, ``"off"`` none. The code that builds the batches decides
-    how they are padded, not the data, so one batch is a sanity check of that code; use
-    ``"always"`` while changing a data pipeline. Both checks are skipped while
-    ``torch.compile`` traces the layer, so a caller that compiles the network can run
-    ``validate_right_padded`` on a batch and ``validate_causal_mask(..., exact=True)`` on
-    its causal mask before the compiled calls.
+    a host synchronisation:
+
+    - ``"first"`` (default): the first batches, until the check has seen right padding.
+      For each network that runs the layer (the outermost one called), separately in
+      training and evaluation mode, the layer checks batches until one that contains
+      padding has passed, and at most ``RIGHT_PADDING_BATCHES_WITHOUT_PADDING`` (8)
+      batches without padding. The code that builds the batches decides how they are
+      padded, not the data, so this is a sanity check of that code at a cost of a few
+      synchronisations per run. The record is kept per layer and is not saved; a copy of
+      the layer starts afresh.
+    - ``"always"``: every batch, for example while changing a data pipeline.
+    - ``"off"``: none.
+
+    Both checks are skipped while ``torch.compile`` traces the layer, so a caller that
+    compiles the network can run ``validate_right_padded`` on a batch and
+    ``validate_causal_mask(..., exact=True)`` on its causal mask before the compiled calls.
 
     Both padding sides use the same weights, so a checkpoint loads with either.
     """
@@ -432,8 +444,16 @@ class CausalEncoderLayer(EncoderLayer):
         self.type = "causal_encoder_layer"
         self.padding_side: PaddingSide = padding_side
         self.right_padding_check: RightPaddingCheck = right_padding_check
-        # Set once a batch has passed the right-padding check (for right_padding_check="first")
-        self._right_padding_checked = False
+        # For right_padding_check="first": checked batches without padding per (network, training);
+        # RIGHT_PADDING_BATCHES_WITHOUT_PADDING once a batch with padding has passed
+        self._right_padding_checks: dict[tuple[int | None, bool], int] = {}
+
+    def __getstate__(self) -> dict[str, Any]:
+        """Return the state to copy or pickle; a copy checks its own first batches again."""
+
+        state = self.__dict__.copy()
+        state["_right_padding_checks"] = {}
+        return state
 
     def to_persisted_config(self) -> dict[str, Any]:
         """Return persisted causal encoder layer configuration."""
@@ -478,10 +498,15 @@ class CausalEncoderLayer(EncoderLayer):
 
         if self.right_padding_check == "off" or torch.compiler.is_compiling():
             return
-        if self.right_padding_check == "first" and self._right_padding_checked:
+        if self.right_padding_check == "always":
+            validate_right_padded(pad_mask)
             return
-        validate_right_padded(pad_mask)
-        self._right_padding_checked = True
+        key = (_RUNNING_NETWORK.get(), bool(self.self_attn.training))
+        checked = self._right_padding_checks.get(key, 0)
+        if checked >= RIGHT_PADDING_BATCHES_WITHOUT_PADDING:
+            return
+        has_padding = validate_right_padded(pad_mask)
+        self._right_padding_checks[key] = RIGHT_PADDING_BATCHES_WITHOUT_PADDING if has_padding else checked + 1
 
     def _causal_self_attention(self, x: Tensor) -> Tensor:
         """Attend with ``is_causal=True`` and no mask tensor, using the ``self_attn`` weights.

@@ -10,6 +10,7 @@ import torch
 
 from neubau.constants import WILDCARD_DIM
 from neubau.node_types import BaseNode, InputNode, OutputNode, format_device_mismatch
+from neubau.node_types.base_node import _RUNNING_NETWORK
 from neubau.utils import (
     reset_node_graph_state,
     set_modules_training_mode,
@@ -642,6 +643,19 @@ class Network(torch.nn.Module):
         node's parameters, so it is skipped while ``torch.compile`` traces the network,
         which keeps the whole forward pass in one graph.
         """
+
+        # Outside a trace, record the outermost running network for nodes that keep
+        # per-network records; a network run inside another one keeps the outer record.
+        if torch.compiler.is_compiling() or _RUNNING_NETWORK.get() is not None:
+            return self._run_graph(kwargs)
+        token = _RUNNING_NETWORK.set(id(self))
+        try:
+            return self._run_graph(kwargs)
+        finally:
+            _RUNNING_NETWORK.reset(token)
+
+    def _run_graph(self, kwargs: dict[str, Any]) -> dict[str, Any]:
+        """Run the graph's nodes in execution order on the keyword inputs of ``forward``."""
 
         if self.execution_order is None or self.reverse_connections is None:
             raise ValueError(f"Network '{self.name}': link nodes before calling")

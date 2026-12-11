@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from typing import Any
 from unittest import mock
+import copy
 
 import pytest
 import torch
@@ -202,20 +203,114 @@ def _left_padded_batch() -> torch.Tensor:
     return _right_padded_batch().flip(-1)
 
 
+def _check_calls(layer: CausalEncoderLayer, x: torch.Tensor, pad_masks: list[torch.Tensor]) -> int:
+    """Run the layer on each pad mask and return how many of them the right-padding check read."""
+
+    with mock.patch.object(transformer_blocks, "validate_right_padded", wraps=validate_right_padded) as check:
+        for pad_mask in pad_masks:
+            layer(x, pad_mask, causal_mask(SEQ_LEN))
+    return check.call_count
+
+
 @pytest.mark.parametrize("kind", LAYER_KINDS)
-def test_right_padding_check_first_checks_only_the_first_batch(kind: str) -> None:
+def test_right_padding_check_first_stops_once_a_padded_batch_passed(kind: str) -> None:
     layer = _causal_layer(kind, padding_side="right")
     assert layer.right_padding_check == "first"
     x = torch.randn(3, SEQ_LEN, D_MODEL)
-    with mock.patch.object(transformer_blocks, "validate_right_padded", wraps=validate_right_padded) as check:
-        layer(x, _right_padded_batch(), causal_mask(SEQ_LEN))
-        # A sanity check of the code that builds the batches: later batches are not checked.
-        layer(x, _left_padded_batch(), causal_mask(SEQ_LEN))
-        layer(x, _right_padded_batch(), causal_mask(SEQ_LEN))
-    assert check.call_count == 1
+    # A sanity check of the code that builds the batches: later batches are not checked.
+    assert _check_calls(layer, x, [_right_padded_batch(), _left_padded_batch(), _right_padded_batch()]) == 1
 
     with pytest.raises(ValueError, match="pad_mask must be right-padded"):
         _causal_layer(kind, padding_side="right")(x, _left_padded_batch(), causal_mask(SEQ_LEN))
+
+
+@pytest.mark.parametrize("kind", LAYER_KINDS)
+def test_right_padding_check_first_is_not_settled_by_batches_without_padding(kind: str) -> None:
+    layer = _causal_layer(kind, padding_side="right")
+    x = torch.randn(3, SEQ_LEN, D_MODEL)
+    unpadded = torch.zeros(3, SEQ_LEN, dtype=torch.bool)
+    # A warm-up batch without padding passes whatever side the batches are padded on.
+    layer(x, unpadded, causal_mask(SEQ_LEN))
+    with pytest.raises(ValueError, match="pad_mask must be right-padded"):
+        layer(x, _left_padded_batch(), causal_mask(SEQ_LEN))
+
+    # A pipeline that never pads stops being checked after a few batches.
+    layer = _causal_layer(kind, padding_side="right")
+    limit = transformer_blocks.RIGHT_PADDING_BATCHES_WITHOUT_PADDING
+    assert _check_calls(layer, x, [torch.zeros(3, SEQ_LEN, dtype=torch.bool) for _ in range(limit + 2)]) == limit
+
+
+@pytest.mark.parametrize("kind", LAYER_KINDS)
+def test_right_padding_check_first_checks_each_mode_and_network_on_their_own(kind: str) -> None:
+    layer = _causal_layer(kind, padding_side="right")
+    x = torch.randn(3, SEQ_LEN, D_MODEL)
+    _set_mode(layer, True)
+    layer(x, _right_padded_batch(), causal_mask(SEQ_LEN))
+
+    # Evaluation batches often come from other code, such as a generation loop.
+    _set_mode(layer, False)
+    with pytest.raises(ValueError, match="pad_mask must be right-padded"):
+        layer(x, _left_padded_batch(), causal_mask(SEQ_LEN))
+
+    # So do the batches of another network that shares the layer.
+    _set_mode(layer, True)
+    token = base_node._RUNNING_NETWORK.set(12345)
+    try:
+        with pytest.raises(ValueError, match="pad_mask must be right-padded"):
+            layer(x, _left_padded_batch(), causal_mask(SEQ_LEN))
+    finally:
+        base_node._RUNNING_NETWORK.reset(token)
+
+
+@pytest.mark.parametrize("kind", LAYER_KINDS)
+def test_copied_layer_checks_its_first_batches_again(kind: str) -> None:
+    layer = _causal_layer(kind, padding_side="right")
+    x = torch.randn(3, SEQ_LEN, D_MODEL)
+    layer(x, _right_padded_batch(), causal_mask(SEQ_LEN))
+
+    for copied in (layer.clone(), copy.deepcopy(layer)):
+        assert isinstance(copied, CausalEncoderLayer)
+        with pytest.raises(ValueError, match="pad_mask must be right-padded"):
+            copied(x, _left_padded_batch(), causal_mask(SEQ_LEN))
+    # The original keeps its record.
+    layer(x, _left_padded_batch(), causal_mask(SEQ_LEN))
+
+
+@pytest.mark.parametrize("kind", LAYER_KINDS)
+@pytest.mark.parametrize("padding_side", ["any", "right"])
+def test_layers_run_under_inference_mode(kind: str, padding_side: str) -> None:
+    # Inference tensors have no version counter, so their mask checks are not cached.
+    layer = _causal_layer(kind, padding_side=padding_side, right_padding_check="always")
+    prepare_for_inference([layer])
+    x = torch.randn(3, SEQ_LEN, D_MODEL)
+    with torch.no_grad():
+        expected = layer(x, _right_padded_batch(), causal_mask(SEQ_LEN))[0]
+    with torch.inference_mode():
+        mask = causal_mask(SEQ_LEN)
+        actual = layer(x, _right_padded_batch(), mask)[0]
+        again = layer(x, _right_padded_batch(), mask)[0]
+        if padding_side == "right":
+            with pytest.raises(ValueError, match="pad_mask must be right-padded"):
+                layer(x, _left_padded_batch(), mask)
+        allows_future = mask.clone()
+        allows_future[0, 1] = False
+        with pytest.raises(ValueError, match="future"):
+            layer(x, _right_padded_batch(), allows_future)
+    assert torch.equal(actual, expected) and torch.equal(again, expected)
+
+
+def test_mask_checks_skip_the_contents_of_meta_tensors() -> None:
+    meta_mask = torch.ones(3, SEQ_LEN, dtype=torch.bool, device="meta")
+    assert validate_right_padded(meta_mask) is False
+    base_node.validate_causal_mask(torch.zeros(SEQ_LEN, SEQ_LEN, dtype=torch.bool, device="meta"), tgt_len=SEQ_LEN)
+
+
+def test_right_padding_check_reports_whether_the_mask_has_padding() -> None:
+    padded = _right_padded_batch()
+    assert validate_right_padded(padded) is True
+    # The cached result gives the same answer.
+    assert validate_right_padded(padded) is True
+    assert validate_right_padded(torch.zeros(3, SEQ_LEN, dtype=torch.bool)) is False
 
 
 @pytest.mark.parametrize("kind", LAYER_KINDS)

@@ -3,6 +3,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any, Literal
+import contextvars
 import copy
 import hashlib
 import secrets
@@ -57,24 +58,54 @@ def validate_batch_sequence_mask(
 # mutated mask misses the cache and is re-validated. Each entry keeps a weak
 # reference to its mask, so a new mask that reuses a freed mask's id misses
 # too. Bounded to prevent unbounded growth under changing masks.
-_CAUSAL_MASK_VALIDATED: dict[tuple[int, int, int, str, bool], weakref.ref[torch.Tensor]] = {}
-_RIGHT_PADDED_VALIDATED: dict[tuple[int, int, str], weakref.ref[torch.Tensor]] = {}
+# id of the outermost Network whose forward pass is running (None outside one), so that nodes
+# shared by several networks can keep per-network records such as the right-padding check's
+_RUNNING_NETWORK: contextvars.ContextVar[int | None] = contextvars.ContextVar("neubau_running_network", default=None)
+
+# Masks that passed a content check, keyed by mask tensor and version, with the check's result
+_CAUSAL_MASK_VALIDATED: dict[tuple[Any, ...], tuple[weakref.ref[torch.Tensor], bool]] = {}
+_RIGHT_PADDED_VALIDATED: dict[tuple[Any, ...], tuple[weakref.ref[torch.Tensor], bool]] = {}
 _MASK_CACHE_LIMIT = 1024
 
 
-def _mask_check_cached(cache: dict[Any, weakref.ref[torch.Tensor]], key: Any, mask: torch.Tensor) -> bool:
-    """Return whether `mask` itself passed the content check cached under `key`."""
+def _mask_cache_key(mask: torch.Tensor, *extra: Any) -> tuple[Any, ...] | None:
+    """Return the cache key of a mask's content check, or None for a mask that is not cached.
 
-    cached_ref = cache.get(key)
-    return cached_ref is not None and cached_ref() is mask
+    Inference tensors (created under ``torch.inference_mode``) have no version counter, so
+    an in-place change cannot be detected and their checks are not cached.
+    """
+
+    if mask.is_inference():
+        return None
+    return (id(mask), mask._version, str(mask.device), *extra)
 
 
-def _cache_mask_check(cache: dict[Any, weakref.ref[torch.Tensor]], key: Any, mask: torch.Tensor) -> None:
-    """Remember that `mask` passed a content check in its current version."""
+def _cached_mask_check(
+    cache: dict[tuple[Any, ...], tuple[weakref.ref[torch.Tensor], bool]],
+    key: tuple[Any, ...] | None,
+    mask: torch.Tensor,
+) -> bool | None:
+    """Return the cached result of `mask`'s content check under `key`, or None if there is none."""
 
+    entry = None if key is None else cache.get(key)
+    if entry is None or entry[0]() is not mask:
+        return None
+    return entry[1]
+
+
+def _cache_mask_check(
+    cache: dict[tuple[Any, ...], tuple[weakref.ref[torch.Tensor], bool]],
+    key: tuple[Any, ...] | None,
+    mask: torch.Tensor,
+    result: bool,
+) -> None:
+    """Remember that `mask` passed a content check in its current version, with its result."""
+
+    if key is None:
+        return
     if len(cache) >= _MASK_CACHE_LIMIT:
         cache.clear()
-    cache[key] = weakref.ref(mask)
+    cache[key] = (weakref.ref(mask), result)
 
 
 def validate_causal_mask(causal_mask: torch.Tensor, *, tgt_len: int, exact: bool = False) -> None:
@@ -82,10 +113,11 @@ def validate_causal_mask(causal_mask: torch.Tensor, *, tgt_len: int, exact: bool
 
     The mask must block every future position. With ``exact=True`` it must block only
     those, as layers that attend with ``is_causal=True`` instead of the mask need. The
-    content check costs a host sync, so it runs once per mask version, and it is skipped
-    while ``torch.compile`` traces the caller, which keeps the traced graph whole. A
-    caller that compiles a network can run this check on its causal mask once, before
-    the compiled calls.
+    content check costs a host sync, so it runs once per mask tensor and version (every
+    time for a tensor created under ``torch.inference_mode``, which has no version), and
+    it is skipped for a mask on the meta device and while ``torch.compile`` traces the
+    caller, which keeps the traced graph whole. A caller that compiles a network can run
+    this check on its causal mask once, before the compiled calls.
     """
 
     # Cheap structural checks always run; no allocation, no host sync.
@@ -97,19 +129,13 @@ def validate_causal_mask(causal_mask: torch.Tensor, *, tgt_len: int, exact: bool
         raise ValueError(f"causal_mask must be dtype=bool, got {causal_mask.dtype}")
     if int(causal_mask.shape[0]) != int(tgt_len) or int(causal_mask.shape[1]) != int(tgt_len):
         raise ValueError(f"causal_mask must have shape ({tgt_len}, {tgt_len}), got {tuple(causal_mask.shape)}")
-    if torch.compiler.is_compiling():
+    if torch.compiler.is_compiling() or causal_mask.is_meta:
         return
 
     # Skip the expensive triangle-content check (triu + gather + host sync)
     # for masks already validated in their current version.
-    cache_key = (
-        id(causal_mask),
-        causal_mask._version,
-        int(tgt_len),
-        str(causal_mask.device),
-        bool(exact),
-    )
-    if _mask_check_cached(_CAUSAL_MASK_VALIDATED, cache_key, causal_mask):
+    cache_key = _mask_cache_key(causal_mask, int(tgt_len), bool(exact))
+    if _cached_mask_check(_CAUSAL_MASK_VALIDATED, cache_key, causal_mask) is not None:
         return
 
     future_positions = torch.triu(torch.ones_like(causal_mask, dtype=torch.bool), diagonal=1)
@@ -123,17 +149,20 @@ def validate_causal_mask(causal_mask: torch.Tensor, *, tgt_len: int, exact: bool
                 f"with is_causal=True, but it blocks {blocked_other} past or current positions"
             )
 
-    _cache_mask_check(_CAUSAL_MASK_VALIDATED, cache_key, causal_mask)
+    _cache_mask_check(_CAUSAL_MASK_VALIDATED, cache_key, causal_mask, True)
 
 
-def validate_right_padded(pad_mask: torch.Tensor) -> None:
+def validate_right_padded(pad_mask: torch.Tensor) -> bool:
     """Validate that a boolean `(B, S)` pad mask (True marks padding) is right-padded.
 
     Right-padded means no real token follows padding in any row; unpadded and fully
-    padded rows qualify. The content check costs a host sync, so it runs once per mask
-    version, and it is skipped while ``torch.compile`` traces the caller, which keeps the
-    traced graph whole. A caller that compiles a network with ``padding_side="right"``
-    layers can run this check on each batch before the compiled call.
+    padded rows qualify. Returns whether the mask contains any padding, read with the
+    same host sync, since a mask without padding passes whatever side a collator pads.
+    The content check runs once per mask tensor and version (every time for a tensor
+    created under ``torch.inference_mode``, which has no version), and it is skipped,
+    returning False, for a mask on the meta device and while ``torch.compile`` traces the
+    caller, which keeps the traced graph whole. A caller that compiles a network with
+    ``padding_side="right"`` layers can run this check on a batch before the compiled call.
     """
 
     # Cheap structural checks always run; no allocation, no host sync.
@@ -143,16 +172,19 @@ def validate_right_padded(pad_mask: torch.Tensor) -> None:
         raise ValueError(f"pad_mask must have shape (batch, seq_len), got {tuple(pad_mask.shape)}")
     if pad_mask.dtype != torch.bool:
         raise ValueError(f"pad_mask must be dtype=bool, got {pad_mask.dtype}")
-    if torch.compiler.is_compiling():
-        return
+    if torch.compiler.is_compiling() or pad_mask.is_meta:
+        return False
 
-    cache_key = (id(pad_mask), pad_mask._version, str(pad_mask.device))
-    if _mask_check_cached(_RIGHT_PADDED_VALIDATED, cache_key, pad_mask):
-        return
+    cache_key = _mask_cache_key(pad_mask)
+    cached = _cached_mask_check(_RIGHT_PADDED_VALIDATED, cache_key, pad_mask)
+    if cached is not None:
+        return cached
 
-    # A real position right after a padded one breaks right padding.
+    # A real position right after a padded one breaks right padding; one host sync reads
+    # that and whether the mask has padding at all.
     real_after_padding = (pad_mask[:, :-1] & ~pad_mask[:, 1:]).any(dim=1)
-    if bool(real_after_padding.any()):
+    violated, has_padding = torch.stack((real_after_padding.any(), pad_mask.any())).tolist()
+    if violated:
         rows = real_after_padding.nonzero().flatten().tolist()
         shown_rows = f"{rows[:8]} and {len(rows) - 8} more" if len(rows) > 8 else f"{rows}"
         raise ValueError(
@@ -161,7 +193,8 @@ def validate_right_padded(pad_mask: torch.Tensor) -> None:
             "need padding_side='any'"
         )
 
-    _cache_mask_check(_RIGHT_PADDED_VALIDATED, cache_key, pad_mask)
+    _cache_mask_check(_RIGHT_PADDED_VALIDATED, cache_key, pad_mask, bool(has_padding))
+    return bool(has_padding)
 
 
 def format_device_mismatch(

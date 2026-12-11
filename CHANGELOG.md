@@ -27,12 +27,14 @@ version is below 1.0, minor versions may change the public API and the save form
   with `"any"`; padded positions get other, finite values. In eager mode the layer raises
   `ValueError` for a causal mask that blocks more than the future positions, and for a pad mask with
   a real token after padding in the batches that `right_padding_check` names: `"first"` (default)
-  the first batch the layer sees, `"always"` every batch, `"off"` none. The code that builds the
-  batches decides how they are padded, so checking one batch catches a wrong collator without a
-  host synchronisation in every step. Both settings use the same weights. Both options are saved
+  the first batches of each network that runs the layer, in training and in evaluation mode, until
+  one with padding has passed (at most eight without padding), `"always"` every batch, `"off"`
+  none. The code that builds the batches decides how they are padded, so checking a few batches
+  catches a wrong collator without a host synchronisation in every step. Both padding sides use the
+  same weights. Both options are saved
   with the layer; layers saved without them load as `"any"` and `"first"`.
-- `validate_right_padded` in `neubau.node_types.base_node` checks that a pad mask is right-padded,
-  once per mask version. `validate_causal_mask(..., exact=True)` also requires that the mask blocks
+- `validate_right_padded` in `neubau.node_types.base_node` checks that a pad mask is right-padded
+  and returns whether it has any padding, once per mask tensor and version. `validate_causal_mask(..., exact=True)` also requires that the mask blocks
   only future positions.
 - `EncoderLayer`, `CausalEncoderLayer` and `SparseTopKCausalEncoderPopulationLayerNode` take
   `activation_checkpointing`. When True, in training mode with gradients enabled, the layer keeps

@@ -29,6 +29,7 @@ from neubau.node_types import (
     EncoderLayer,
     SparseTopKCausalEncoderPopulationLayerNode,
     SparseTopKEncoderPopulationLayerNode,
+    base_node,
 )
 from neubau.utils import make_causal_mask
 
@@ -147,6 +148,38 @@ def test_right_padded_lms_match_default_lms_at_real_positions(factory: str) -> N
 
     assert torch.isfinite(actual).all()
     torch.testing.assert_close(actual[real], expected[real], rtol=1e-5, atol=1e-5)
+
+
+NETWORK_BUILDERS: dict[str, Callable[[ModelFactorySpec], dict[str, Network]]] = {
+    "default": build_default_networks,
+    "moe": lambda base: build_moe_networks(MoeFactorySpec(base=base)),
+    "population": lambda base: build_population_networks(PopulationFactorySpec(base=base)),
+}
+
+
+@pytest.mark.parametrize("factory", sorted(NETWORK_BUILDERS))
+def test_networks_sharing_right_padded_layers_each_check_their_first_batches(factory: str) -> None:
+    networks = NETWORK_BUILDERS[factory](ModelFactorySpec(padding_side="right"))
+    spec = ModelFactorySpec()
+    with torch.no_grad():
+        # The language model's right-padded batch passes the shared causal layers' check ...
+        networks["lm"](**_lm_inputs(spec))
+        assert base_node._RUNNING_NETWORK.get() is None
+
+        # ... and the contrastive network's left-padded batch is still checked.
+        seq_len = spec.max_seq_len - 1
+        text_pad_mask = torch.zeros(2, seq_len, dtype=torch.bool)
+        text_pad_mask[1, :3] = True
+        contrastive_inputs = {
+            "input_ids": torch.randint(0, spec.vocab_size, (2, seq_len)),
+            "text_pad_mask": text_pad_mask,
+            "text_causal_mask": make_causal_mask(seq_len),
+            "image": torch.randn(2, 3, 8, 8),
+            "image_pad_mask": torch.zeros(2, 4, dtype=torch.bool),
+        }
+        with pytest.raises(ValueError, match="pad_mask must be right-padded"):
+            networks["image_text_contrastive"](**contrastive_inputs)
+        assert base_node._RUNNING_NETWORK.get() is None
 
 
 @pytest.mark.parametrize("factory", sorted(LM_BUILDERS))
