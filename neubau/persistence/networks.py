@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 import json
+import os
 from pathlib import Path
 from typing import Any
 
@@ -30,19 +31,19 @@ from neubau.persistence.nodes import (
 from neubau.persistence.validation import validate_network_manifest
 
 
-def networks_dir(parts_dir: Path) -> Path:
+def networks_dir(parts_dir: str | os.PathLike[str]) -> Path:
     """Return network storage root."""
 
     return store_dir(parts_dir, "networks")
 
 
-def network_part_dir(parts_dir: Path, object_id: str) -> Path:
+def network_part_dir(parts_dir: str | os.PathLike[str], object_id: str) -> Path:
     """Return network object directory."""
 
     return object_dir(networks_dir(parts_dir), object_id)
 
 
-def network_state_part_dir(parts_dir: Path, object_id: str, state_id: str) -> Path:
+def network_state_part_dir(parts_dir: str | os.PathLike[str], object_id: str, state_id: str) -> Path:
     """Return network state directory."""
 
     return state_dir(network_part_dir(parts_dir, object_id), state_id)
@@ -51,7 +52,7 @@ def network_state_part_dir(parts_dir: Path, object_id: str, state_id: str) -> Pa
 def build_network_spec(
     network: Network,
     *,
-    parts_dir: Path = Path(".parts"),
+    parts_dir: str | os.PathLike[str] = Path(".parts"),
     save_node_states: bool = True,
     metadata: dict[str, Any] | None = None,
     overwrite: bool = True,
@@ -60,6 +61,7 @@ def build_network_spec(
 ) -> dict[str, Any]:
     """Build a lightweight network manifest."""
 
+    parts_dir = Path(parts_dir)
     if save_node_states and _save_context is None:
         save_context = SaveContext()
         with persistence_transaction(parts_dir):
@@ -173,7 +175,7 @@ def _saved_state_complete(parts_dir: Path, *, object_id: str, state_id: str) -> 
 def save_network(
     network: Network,
     *,
-    parts_dir: Path = Path(".parts"),
+    parts_dir: str | os.PathLike[str] = Path(".parts"),
     overwrite: bool = True,
     metadata: dict[str, Any] | None = None,
     keep_n_previous_states: int = 2,
@@ -181,6 +183,7 @@ def save_network(
 ) -> str:
     """Save one network under a transaction spanning state, pointer, and pruning."""
 
+    parts_dir = Path(parts_dir)
     if _save_context is not None:
         return _save_network(
             network,
@@ -256,7 +259,7 @@ def _save_network(
 def load_network(
     object_id: str,
     *,
-    parts_dir: Path = Path(".parts"),
+    parts_dir: str | os.PathLike[str] = Path(".parts"),
     state_id: str | None = None,
     map_location: torch.device | str | None = "cpu",
     node_cache: dict[str, Any] | None = None,
@@ -264,6 +267,7 @@ def load_network(
 ) -> Network:
     """Load one network while preventing concurrent pruning of referenced state."""
 
+    parts_dir = Path(parts_dir)
     if _within_transaction:
         return _load_network(
             object_id,

@@ -3,6 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 import json
+import os
 from pathlib import Path
 from typing import Any, Iterable, Literal
 import uuid
@@ -44,19 +45,19 @@ class LoadedCheckpoint:
     metadata: dict[str, Any] = field(default_factory=dict)
 
 
-def checkpoints_dir(parts_dir: Path) -> Path:
+def checkpoints_dir(parts_dir: str | os.PathLike[str]) -> Path:
     """Return checkpoint storage root."""
 
     return store_dir(parts_dir, "checkpoints")
 
 
-def checkpoint_part_dir(parts_dir: Path, object_id: str) -> Path:
+def checkpoint_part_dir(parts_dir: str | os.PathLike[str], object_id: str) -> Path:
     """Return checkpoint object directory."""
 
     return object_dir(checkpoints_dir(parts_dir), object_id)
 
 
-def checkpoint_state_part_dir(parts_dir: Path, object_id: str, state_id: str) -> Path:
+def checkpoint_state_part_dir(parts_dir: str | os.PathLike[str], object_id: str, state_id: str) -> Path:
     """Return checkpoint state directory."""
 
     return state_dir(checkpoint_part_dir(parts_dir, object_id), state_id)
@@ -82,7 +83,7 @@ def save_checkpoint(
     *,
     name: str,
     networks: dict[str, Network] | Iterable[Network],
-    parts_dir: Path = Path(".parts"),
+    parts_dir: str | os.PathLike[str] = Path(".parts"),
     checkpoint_object_id: str | None = None,
     metadata: dict[str, Any] | None = None,
     phase: CheckpointPhase = "final",
@@ -90,6 +91,7 @@ def save_checkpoint(
 ) -> str:
     """Save one checkpoint under a transaction spanning all referenced state."""
 
+    parts_dir = Path(parts_dir)
     with persistence_transaction(parts_dir):
         return _save_checkpoint(
             name=name,
@@ -192,12 +194,13 @@ def _save_checkpoint(
 def load_checkpoint(
     object_id: str,
     *,
-    parts_dir: Path = Path(".parts"),
+    parts_dir: str | os.PathLike[str] = Path(".parts"),
     state_id: str | None = None,
     map_location: torch.device | str | None = "cpu",
 ) -> LoadedCheckpoint:
     """Load a checkpoint while preventing concurrent pruning of referenced state."""
 
+    parts_dir = Path(parts_dir)
     with persistence_transaction(parts_dir, read_only=True):
         return _load_checkpoint(
             object_id,

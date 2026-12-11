@@ -20,6 +20,8 @@ version is below 1.0, minor versions may change the public API and the save form
   mismatch; it would otherwise ignore the options and load a model that computes something else,
   or fail with an unrelated error. 0.2.0 still reads `neubau.node.v1` files. Network and checkpoint
   files keep their markers.
+- The save and load functions of `neubau.persistence`, and its store path helpers, take `parts_dir`
+  as a `str` or any `os.PathLike`, not only as a `Path`.
 - `build_causal_body`, `build_encoder_body`, `build_causal_encoder_nodes`,
   `build_shared_encoder_nodes` and the two population builders pass both options to their layers.
   The bodies keep their trailing `LayerNormNode`, which is the final norm a pre-norm stack needs.

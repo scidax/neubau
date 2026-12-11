@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 import importlib
+import os
 import json
 from pathlib import Path
 import shutil
@@ -206,19 +207,19 @@ def _interfaces(node: Any) -> dict[str, Any]:
     }
 
 
-def nodes_dir(parts_dir: Path) -> Path:
+def nodes_dir(parts_dir: str | os.PathLike[str]) -> Path:
     """Return node storage root."""
 
     return store_dir(parts_dir, "nodes")
 
 
-def node_part_dir(parts_dir: Path, object_id: str) -> Path:
+def node_part_dir(parts_dir: str | os.PathLike[str], object_id: str) -> Path:
     """Return node object directory."""
 
     return object_dir(nodes_dir(parts_dir), object_id)
 
 
-def node_state_part_dir(parts_dir: Path, object_id: str, state_id: str) -> Path:
+def node_state_part_dir(parts_dir: str | os.PathLike[str], object_id: str, state_id: str) -> Path:
     """Return node state directory."""
 
     return state_dir(node_part_dir(parts_dir, object_id), state_id)
@@ -380,7 +381,7 @@ def _saved_state_complete(
 def save_node(
     node: Any,
     *,
-    parts_dir: Path = Path(".parts"),
+    parts_dir: str | os.PathLike[str] = Path(".parts"),
     overwrite: bool = True,
     metadata: dict[str, Any] | None = None,
     keep_n_previous_states: int = 2,
@@ -388,6 +389,7 @@ def save_node(
 ) -> str:
     """Save one node under a transaction spanning state, pointer, and pruning."""
 
+    parts_dir = Path(parts_dir)
     if _save_context is not None:
         return _save_node(
             node,
@@ -498,7 +500,7 @@ def _save_node(
 def load_node(
     object_id: str,
     *,
-    parts_dir: Path = Path(".parts"),
+    parts_dir: str | os.PathLike[str] = Path(".parts"),
     state_id: str | None = None,
     map_location: torch.device | str | None = "cpu",
     node_cache: dict[str, Any] | None = None,
@@ -506,6 +508,7 @@ def load_node(
 ) -> Any:
     """Load one node while preventing concurrent pruning of referenced state."""
 
+    parts_dir = Path(parts_dir)
     if _within_transaction:
         return _load_node(
             object_id,

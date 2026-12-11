@@ -1027,3 +1027,34 @@ def test_positional_encodings_saved_without_encoding_load_as_sinusoidal(
     new_manifest = _saved_node_manifest(tmp_path, loaded_positions)
     assert new_manifest["config"]["encoding"] == "sinusoidal"
     assert new_manifest["weights"]["num_params"] == 0
+
+
+class _PartsDir:
+    """An os.PathLike that is neither a str nor a Path."""
+
+    def __init__(self, path: Path) -> None:
+        self._path = path
+
+    def __fspath__(self) -> str:
+        return str(self._path)
+
+
+@pytest.mark.parametrize("as_parts_dir", [str, _PartsDir], ids=["str", "pathlike"])
+def test_persistence_takes_parts_dir_as_str_or_pathlike(tmp_path, as_parts_dir) -> None:
+    node = FullyConnectedNode(name="fc", in_features=3, out_features=2)
+    network = Network(name="n", nodes={"x": InputNode(name="x", schema=[3]), "fc": node, "out": OutputNode(name="out")})
+    network.link("x", "fc")
+    network.link("fc", "out")
+    parts_dir = as_parts_dir(tmp_path / "parts")
+
+    save_node(node, parts_dir=parts_dir)
+    assert load_node(node.object_id, parts_dir=parts_dir).state_id == node.state_id
+    save_network(network, parts_dir=parts_dir)
+    assert load_network(network.object_id, parts_dir=parts_dir).nodes["fc"].state_id == node.state_id
+    checkpoint_id = save_checkpoint(name="c", networks={"n": network}, parts_dir=parts_dir)
+    x = torch.randn(2, 3)
+    loaded = load_checkpoint(checkpoint_id, parts_dir=parts_dir)
+    assert torch.equal(loaded.networks["n"](x=x)["out"], network(x=x)["out"])
+
+    assert node_part_dir(parts_dir, node.object_id) == node_part_dir(tmp_path / "parts", node.object_id)
+    assert checkpoint_part_dir(parts_dir, checkpoint_id).is_dir()

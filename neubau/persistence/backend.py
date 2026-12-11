@@ -221,12 +221,12 @@ def resolve_contained_path(root: Path, *components: str) -> Path:
     return resolved_path
 
 
-def store_dir(parts_dir: Path, store_name: str) -> Path:
+def store_dir(parts_dir: str | os.PathLike[str], store_name: str) -> Path:
     """Return a named persistence store directory."""
 
     if _OBJECT_ID_PATTERN.fullmatch(store_name) is None:
         raise ValueError(f"Invalid persistence store name: {store_name!r}")
-    return resolve_contained_path(parts_dir, f".{store_name}")
+    return resolve_contained_path(Path(parts_dir), f".{store_name}")
 
 
 def object_dir(store_path: Path, object_id: str) -> Path:
