@@ -140,7 +140,11 @@ def build_default_image_reconstruction(spec: ModelFactorySpec, state: FactorySta
 
 
 def build_default_image_text_contrastive(spec: ModelFactorySpec, state: FactoryState | None = None) -> Network:
-    """Build a tiny default dual-encoder image/text contrastive network."""
+    """Build a tiny default dual-encoder image/text contrastive network.
+
+    Its text encoder is the causal text body kept in the factory state, which the LM uses
+    too; its text inputs (token embedding and positions) are always its own.
+    """
 
     factory_state = _state(state, spec)
     text_nodes = build_contrastive_text_inputs(spec)
@@ -175,8 +179,10 @@ def build_default_rl_policy(spec: ModelFactorySpec, state: FactoryState | None =
 def build_default_networks(spec: ModelFactorySpec, state: FactoryState | None = None) -> dict[str, Network]:
     """Build the full default network collection sharing one factory state.
 
-    Networks share text inputs and the causal text body. The LM is built before
-    the multi-token LM so the latter reuses the shared body.
+    The LM and the multi-token LM share their text inputs and the causal text body. The
+    image-text contrastive network shares the causal text body but has text inputs of its
+    own (token embedding and positions). The LM is built before the multi-token LM so the
+    latter reuses the shared body.
     """
 
     factory_state = _state(state, spec)

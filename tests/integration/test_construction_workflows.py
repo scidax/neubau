@@ -19,9 +19,14 @@ from neubau.builders import (
 )
 from neubau.factories import (
     ModelFactorySpec,
+    MoeFactorySpec,
+    PopulationFactorySpec,
     build_default_image_classifier,
     build_default_multi_token_lm,
+    build_default_networks,
     build_default_rl_policy,
+    build_moe_networks,
+    build_population_networks,
 )
 from neubau.constants import WILDCARD_DIM
 from neubau.node_types import (
@@ -608,3 +613,38 @@ def test_composite_with_a_fixed_input_refuses_other_and_wildcard_lengths() -> No
         composite = CompositeNode(name="composite", network=inner, input_node_names=["x"], output_node_names=["out"])
         with pytest.raises(ValueError, match="schema mismatch"):
             _outer_network("outer", composite, schema)(x=torch.randn(2, 6, 3))
+
+
+@pytest.mark.parametrize(
+    ("build_networks", "spec", "shared_text_body"),
+    [
+        (build_default_networks, ModelFactorySpec(), {"text_encoder_0", "text_encoder_ln"}),
+        (
+            build_moe_networks,
+            MoeFactorySpec(),
+            {
+                "text_input_processing_encoder_encoder_0",
+                "text_input_processing_ln",
+                "text_core_processing_encoder_encoder_0",
+                "text_core_processing_ln",
+            },
+        ),
+        (
+            build_population_networks,
+            PopulationFactorySpec(),
+            {"text_causal_population_population_layer_0", "text_causal_population_ln"},
+        ),
+    ],
+    ids=["default", "moe", "population"],
+)
+def test_network_sets_share_what_their_docstrings_say(build_networks, spec, shared_text_body) -> None:
+    networks = build_networks(spec)
+    lm = networks["lm"].nodes
+
+    def shared_with_lm(name: str) -> set[str]:
+        return {key for key, node in networks[name].nodes.items() if key in lm and lm[key] is node}
+
+    text_inputs = {"input_ids", "pad_mask", "causal_mask", "text_embed", "text_pos"}
+    assert text_inputs | shared_text_body <= shared_with_lm("multi_token_lm")
+    # The contrastive network shares the text body, not the text inputs.
+    assert shared_with_lm("image_text_contrastive") == shared_text_body

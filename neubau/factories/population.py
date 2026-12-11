@@ -193,7 +193,11 @@ def build_population_rl_policy(spec: PopulationFactorySpec, state: FactoryState 
 
 
 def build_population_image_text_contrastive(spec: PopulationFactorySpec, state: FactoryState | None = None) -> Network:
-    """Build the population-network dual-encoder contrastive network."""
+    """Build the population-network dual-encoder contrastive network.
+
+    Its text encoder is the causal population body kept in the factory state, which the LM
+    uses too; its text inputs (token embedding and positions) are always its own.
+    """
 
     factory_state = _state(state, spec)
     text_nodes = build_contrastive_text_inputs(spec.base)
@@ -243,8 +247,10 @@ def build_population_multi_token_lm(spec: PopulationFactorySpec, state: FactoryS
 def build_population_networks(spec: PopulationFactorySpec, state: FactoryState | None = None) -> dict[str, Network]:
     """Build the full population-network collection sharing one factory state.
 
-    Networks share text inputs and the LM body/expert pool. The LM is built before
-    the multi-token LM so the latter reuses the shared body.
+    The LM and the multi-token LM share their text inputs and the LM body with its expert
+    pool. The image-text contrastive network shares the LM body and expert pool but has
+    text inputs of its own (token embedding and positions). The LM is built before the
+    multi-token LM so the latter reuses the shared body.
     """
 
     factory_state = _state(state, spec)

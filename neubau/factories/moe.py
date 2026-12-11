@@ -346,7 +346,12 @@ def build_moe_rl_policy(spec: MoeFactorySpec, state: FactoryState | None = None)
 
 
 def build_moe_image_text_contrastive(spec: MoeFactorySpec, state: FactoryState | None = None) -> Network:
-    """Build the MoE dual-encoder image/text contrastive network."""
+    """Build the MoE dual-encoder image/text contrastive network.
+
+    Its text encoder uses the text input and core sections kept in the factory state, which
+    the LM uses too, and an output section of its own; its text inputs (token embedding and
+    positions) are always its own.
+    """
 
     factory_state = _state(state, spec)
     text_nodes = build_contrastive_text_inputs(spec.base)
@@ -413,8 +418,11 @@ def build_moe_multi_token_lm(spec: MoeFactorySpec, state: FactoryState | None = 
 def build_moe_networks(spec: MoeFactorySpec, state: FactoryState | None = None) -> dict[str, Network]:
     """Build the full MoE network collection sharing one factory state.
 
-    Networks share text inputs, the LM body, and the global core MoE FFN pool. The
-    LM is built before the multi-token LM so the latter reuses the shared body.
+    All networks share the global core MoE FFN pool. The LM and the multi-token LM share
+    their text inputs and the LM body. The image-text contrastive network shares the input
+    and core sections of the LM body, but has its own output section and text inputs
+    (token embedding and positions). The LM is built before the multi-token LM so the
+    latter reuses the shared body.
     """
 
     factory_state = _state(state, spec)
