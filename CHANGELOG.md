@@ -54,6 +54,19 @@ version is below 1.0, minor versions may change the public API and the save form
   checkpoint of both networks reloads it as one shared node.
 - `Network.lock` derives the schemas of the composite's inputs from the locking network, not
   from the attributes of the nodes feeding it, which a shared node keeps from its first network.
+- `SparseTopKMoELayerNode` takes `dispatch`. The new default `"grouped"` sorts the token-expert
+  pairs by expert, so each expert's tokens form one block. When every expert is a plain
+  `FFNExpertNode` with the same settings, all experts then run in two grouped matrix
+  multiplications (`torch.nn.functional.grouped_mm`; CPU in float32 or bfloat16, CUDA in bfloat16
+  on compute capability 8.0 or newer, `d_model` and `d_ff` a multiple of 16 bytes) on their
+  weights stacked for the call; otherwise each expert runs on its block, with one host
+  synchronisation per call instead of one per expert. Each expert keeps its own parameters, so
+  saving, loading, freezing and adding experts are unchanged. `"loop"` keeps 0.1.0's dispatch.
+  The two agree up to rounding, and on which tokens a capacity limit drops up to ties. Layers
+  saved by 0.1.0 load with `"grouped"`; the grouped path bypasses the experts' module forward
+  and its hooks.
+- Fixed: `SparseTopKMoELayerNode` failed under bfloat16 autocast. Expert outputs came back in
+  bfloat16 and were added into a float32 buffer, which `index_add_` refuses.
 
 ## 0.1.0 (2026-12-09)
 

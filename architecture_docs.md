@@ -100,6 +100,12 @@ layers route each valid token independently, then run selected full-sequence exp
 the causal mask. Routing and expert execution therefore cannot use future token state for
 an earlier output.
 
+`SparseTopKMoELayerNode` sorts its token-expert pairs by expert (`dispatch="grouped"`, the
+default). Plain `FFNExpertNode` experts with equal settings then run in two grouped matrix
+multiplications on their weights, stacked for each call; the weights stay owned by the expert
+nodes, so the child-node contract below and per-node persistence are unchanged. Other experts
+run one contiguous block each. `dispatch="loop"` runs the experts in turn, as 0.1.0 did.
+
 The child-node contract consists of two methods:
 
 - `child_nodes()` returns directly owned child nodes in deterministic order.

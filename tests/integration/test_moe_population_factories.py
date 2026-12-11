@@ -252,6 +252,8 @@ def test_sparse_top2_moe_capacity_drops_tokens() -> None:
         moe.gating_node.model.weight.zero_()
         moe.gating_node.model.bias.copy_(torch.tensor([10.0, 0.0]))
 
+    # The loop dispatch calls each expert's module, so the spies see how many tokens each keeps.
+    moe.dispatch = "loop"
     seen: list[int] = []
     for expert in moe.expert_nodes:
         assert expert.model is not None
@@ -263,11 +265,16 @@ def test_sparse_top2_moe_capacity_drops_tokens() -> None:
 
         expert.model.forward = spy
 
+    x = torch.randn(1, 8, 4)
     pad_mask = torch.tensor([[False, False, False, True, True, True, True, True]])
-    output = moe(torch.randn(1, 8, 4), pad_mask)[0]
+    output = moe(x, pad_mask)[0]
     # Capacity uses three valid tokens: floor(0.5 * 3 * 2 / 2) + 1 = 2.
     assert seen == [2, 2]
     assert torch.equal(output[pad_mask], torch.zeros_like(output[pad_mask]))
+
+    # The grouped dispatch keeps the same tokens.
+    moe.dispatch = "grouped"
+    torch.testing.assert_close(moe(x, pad_mask)[0], output)
 
 
 def test_gating_node_router_dtype_affects_precision() -> None:
