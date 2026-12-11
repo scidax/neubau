@@ -393,9 +393,10 @@ class CausalEncoderLayer(EncoderLayer):
       ``ValueError`` for a pad mask with a real token after padding
       (:func:`~neubau.node_types.base_node.validate_right_padded`) and for a causal mask
       that blocks more than the future positions, since it attends with ``is_causal=True``
-      instead of that mask. The pad-mask check is skipped while ``torch.compile`` traces
-      the layer, so a caller that compiles the network should run ``validate_right_padded``
-      on each batch before the compiled call.
+      instead of that mask. Both checks are skipped while ``torch.compile`` traces the
+      layer, so a caller that compiles the network should run ``validate_right_padded`` on
+      each batch and ``validate_causal_mask(..., exact=True)`` on its causal mask before
+      the compiled calls.
 
     Both settings use the same weights, so a checkpoint loads with either.
     """

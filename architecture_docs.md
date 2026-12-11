@@ -187,7 +187,7 @@ configuration, and PyTorch module registration.
 At runtime, `Network.forward(**kwargs)`:
 
 1. Resolves required inputs from `InputNode.name`.
-2. Validates that tensor inputs use the network device.
+2. Validates that tensor inputs use the network device (eager mode only, see below).
 3. Executes nodes in topological order.
 4. Routes tuple outputs through explicit connection ports.
 5. Returns a dictionary keyed by `OutputNode.name`.
@@ -230,6 +230,17 @@ graph nodes and child nodes. Consequently:
 Mode propagation also traverses the complete node hierarchy. Coordinator aggregate
 modules and disconnected nodes inside composites therefore stay synchronized with
 `Network.train()` and `Network.eval()` even when only their child modules are registered.
+
+Under `torch.compile` the executor and the nodes skip checks that read tensor contents
+or walk the node hierarchy: the network's input-device check, the causal-mask content
+check and the right-padding check of `padding_side="right"` layers. Structural checks of
+shapes and dtypes still run, and in eager mode all checks run. Without these host syncs
+a dense network such as the one `build_default_lm` builds compiles to a single graph,
+forward and backward, with either padding side and with activation checkpointing. A
+caller that compiles a network can run `validate_causal_mask` and
+`validate_right_padded` itself before the compiled calls. Token-routed MoE and
+population layers gather a data-dependent number of tokens per expert, so they still
+break the graph.
 
 Training-time snapshots use the network's flat PyTorch `state_dict`, which covers every
 registered root and child parameter or buffer and restores through strict

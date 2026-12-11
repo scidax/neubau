@@ -636,7 +636,12 @@ class Network(torch.nn.Module):
         }
 
     def forward(self, **kwargs: Any) -> dict[str, Any]:
-        """Execute the graph with keyword tensors keyed by input node name."""
+        """Execute the graph with keyword tensors keyed by input node name.
+
+        In eager mode tensor inputs must be on the network's device. The check walks every
+        node's parameters, so it is skipped while ``torch.compile`` traces the network,
+        which keeps the whole forward pass in one graph.
+        """
 
         if self.execution_order is None or self.reverse_connections is None:
             raise ValueError(f"Network '{self.name}': link nodes before calling")
@@ -650,7 +655,7 @@ class Network(torch.nn.Module):
         if missing:
             raise ValueError(f"Network '{self.name}': missing required inputs {missing}; provided={sorted(kwargs)}")
 
-        network_device = self.device
+        network_device = None if torch.compiler.is_compiling() else self.device
         if network_device is not None:
             for input_name, input_value in kwargs.items():
                 if isinstance(input_value, torch.Tensor) and input_value.device != network_device:

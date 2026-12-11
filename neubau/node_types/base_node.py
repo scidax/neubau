@@ -82,7 +82,10 @@ def validate_causal_mask(causal_mask: torch.Tensor, *, tgt_len: int, exact: bool
 
     The mask must block every future position. With ``exact=True`` it must block only
     those, as layers that attend with ``is_causal=True`` instead of the mask need. The
-    content check runs once per mask version.
+    content check costs a host sync, so it runs once per mask version, and it is skipped
+    while ``torch.compile`` traces the caller, which keeps the traced graph whole. A
+    caller that compiles a network can run this check on its causal mask once, before
+    the compiled calls.
     """
 
     # Cheap structural checks always run; no allocation, no host sync.
@@ -94,6 +97,8 @@ def validate_causal_mask(causal_mask: torch.Tensor, *, tgt_len: int, exact: bool
         raise ValueError(f"causal_mask must be dtype=bool, got {causal_mask.dtype}")
     if int(causal_mask.shape[0]) != int(tgt_len) or int(causal_mask.shape[1]) != int(tgt_len):
         raise ValueError(f"causal_mask must have shape ({tgt_len}, {tgt_len}), got {tuple(causal_mask.shape)}")
+    if torch.compiler.is_compiling():
+        return
 
     # Skip the expensive triangle-content check (triu + gather + host sync)
     # for masks already validated in their current version.
@@ -126,9 +131,9 @@ def validate_right_padded(pad_mask: torch.Tensor) -> None:
 
     Right-padded means no real token follows padding in any row; unpadded and fully
     padded rows qualify. The content check costs a host sync, so it runs once per mask
-    version. It is skipped while ``torch.compile`` traces the caller; a caller that
-    compiles a network with ``padding_side="right"`` layers can run this on each batch
-    before the compiled call.
+    version, and it is skipped while ``torch.compile`` traces the caller, which keeps the
+    traced graph whole. A caller that compiles a network with ``padding_side="right"``
+    layers can run this check on each batch before the compiled call.
     """
 
     # Cheap structural checks always run; no allocation, no host sync.

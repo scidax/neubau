@@ -42,6 +42,12 @@ version is below 1.0, minor versions may change the public API and the save form
   layers, `activation_checkpointing` to all. The encoder builders (`build_causal_encoder_nodes`,
   `build_shared_encoder_nodes`, `build_causal_body`, `build_encoder_body` and the two population
   builders) take the same options. Defaults are unchanged.
+- Dense networks such as `build_default_lm` compile with `torch.compile(..., fullgraph=True)` to a
+  single graph, forward and backward, with either padding side and with activation checkpointing.
+  While `torch.compile` traces a network, `Network.forward` skips its input-device check and
+  `validate_causal_mask` and `validate_right_padded` skip their content checks; all three still run
+  in eager mode, and structural checks always run. Token-routed MoE and population layers still
+  break the graph, since they gather a data-dependent number of tokens per expert.
 - Fixed: in encoder layers, a query position whose keys are all masked, such as padding in a
   left-padded or fully padded sequence, now gets a zero attention output on every attention path.
   The fast path of PyTorch's `MultiheadAttention` (eval mode without gradients) returned NaN
