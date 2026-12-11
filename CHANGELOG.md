@@ -158,6 +158,7 @@ version is below 1.0, minor versions may change the public API and the save form
 - The README starts with two networks that share a node and are saved in one checkpoint, says when to use NEUBAU
   and when to use something else, and uses absolute links so that it also works on PyPI. The development notes
   moved to `CONTRIBUTING.md`.
+- CI also runs the tests with the oldest supported PyTorch (2.10.0) and NumPy (2.5.1), on Python 3.12.
 - The test suite runs every python example in the README and compares its printed output with the README.
 - The builders annotate `activation` as `ActivationName`, `router_dtype` as `RouterDType`, and
   `padding_side` and `right_padding_check` as `PaddingSide` and `RightPaddingCheck`, as the node
