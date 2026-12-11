@@ -4,10 +4,14 @@ import copy
 import uuid
 from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass
-from typing import Any, Literal, cast
+from typing import Any, Literal, cast, get_args
 
 import torch
 from torch import Tensor
+
+# Feed-forward activations: "gelu" is exact GELU, "gelu_tanh" its tanh approximation (GPT-2).
+ActivationName = Literal["relu", "gelu", "gelu_tanh"]
+ACTIVATION_NAMES: tuple[ActivationName, ...] = get_args(ActivationName)
 
 
 def get_value_pair(value: int | tuple[int, int] | list[int]) -> tuple[int, int]:
@@ -19,22 +23,24 @@ def get_value_pair(value: int | tuple[int, int] | list[int]) -> tuple[int, int]:
 
 
 def get_activation_module(name: str) -> torch.nn.Module:
-    """Return a supported activation module."""
+    """Return the activation module for a name in :data:`ACTIVATION_NAMES`."""
 
     if name == "relu":
         return torch.nn.ReLU()
     if name == "gelu":
         return torch.nn.GELU()
-    raise ValueError(f"activation must be 'relu' or 'gelu', got {name!r}")
+    if name == "gelu_tanh":
+        return torch.nn.GELU(approximate="tanh")
+    raise ValueError(f"activation must be one of {list(ACTIVATION_NAMES)}, got {name!r}")
 
 
-def validate_activation_name(name: Any) -> Literal["relu", "gelu"]:
+def validate_activation_name(name: Any) -> ActivationName:
     """Validate and return a supported activation name."""
 
     value = str(name)
-    if value not in {"relu", "gelu"}:
-        raise ValueError(f"activation must be 'relu' or 'gelu', got {value!r}")
-    return cast(Literal["relu", "gelu"], value)
+    if value not in ACTIVATION_NAMES:
+        raise ValueError(f"activation must be one of {list(ACTIVATION_NAMES)}, got {value!r}")
+    return cast(ActivationName, value)
 
 
 def ensure_int_list(values: Sequence[int]) -> list[int]:

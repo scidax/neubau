@@ -4,8 +4,17 @@ import pytest
 import torch
 
 from neubau import Network
-from neubau.builders import build_sparse_top2_moe_ffn_node
+from neubau.builders import (
+    build_causal_body,
+    build_encoder_body,
+    build_sparse_top2_moe_ffn_node,
+    build_sparse_topk_causal_encoder_population_nodes,
+    build_sparse_topk_encoder_population_nodes,
+)
 from neubau.node_types import (
+    DecoderLayer,
+    EncoderLayer,
+    FeedForwardBlock,
     FFNExpertNode,
     FullyConnectedNode,
     InputNode,
@@ -14,6 +23,8 @@ from neubau.node_types import (
     OutputNode,
     ReLUNode,
     SoftmaxGatingNode,
+    SparseTopKCausalEncoderPopulationLayerNode,
+    SparseTopKEncoderPopulationLayerNode,
     SparseTopKMoELayerNode,
     TiedTokenProjectionNode,
 )
@@ -24,7 +35,9 @@ from neubau.utils import (
     collect_unique_parameters,
     duplicate_network_object_ids,
     freeze_network,
+    get_activation_module,
     make_causal_mask,
+    validate_activation_name,
     walk_child_nodes,
 )
 
@@ -263,3 +276,80 @@ def test_network_device_uses_model_less_node_override() -> None:
     network.link("custom", "out")
 
     assert network.device == torch.device("meta")
+
+
+def test_gelu_tanh_activation_is_pytorchs_tanh_approximation() -> None:
+    x = torch.linspace(-6.0, 6.0, steps=121)
+    activation = get_activation_module("gelu_tanh")
+
+    assert isinstance(activation, torch.nn.GELU)
+    assert activation.approximate == "tanh"
+    assert torch.equal(activation(x), torch.nn.GELU(approximate="tanh")(x))
+    assert not torch.equal(activation(x), get_activation_module("gelu")(x))
+    assert validate_activation_name("gelu_tanh") == "gelu_tanh"
+
+
+def test_unknown_activation_names_are_rejected_with_the_supported_names() -> None:
+    expected = r"activation must be one of \['relu', 'gelu', 'gelu_tanh'\], got 'silu'"
+    with pytest.raises(ValueError, match=expected):
+        validate_activation_name("silu")
+    with pytest.raises(ValueError, match=expected):
+        get_activation_module("silu")
+    with pytest.raises(ValueError, match=expected):
+        build_causal_body(d_model=8, num_heads=2, d_ff=16, num_encoder_layers=1, activation="silu")
+
+
+def _is_tanh_gelu(module: torch.nn.Module) -> bool:
+    return isinstance(module, torch.nn.GELU) and module.approximate == "tanh"
+
+
+def test_every_activation_option_accepts_gelu_tanh() -> None:
+    options = {"d_model": 8, "d_ff": 16, "activation": "gelu_tanh"}
+    feed_forward = FeedForwardBlock(name="feed_forward", **options)
+    encoder = EncoderLayer(name="encoder", num_heads=2, **options)
+    decoder = DecoderLayer(name="decoder", num_heads=2, **options)
+    expert = FFNExpertNode(name="expert", **options)
+    population = SparseTopKEncoderPopulationLayerNode(name="population", num_heads=2, num_experts=2, **options)
+    causal_population = SparseTopKCausalEncoderPopulationLayerNode(
+        name="causal_population", num_heads=2, num_experts=2, **options
+    )
+    assert feed_forward.model is not None and expert.model is not None
+    hidden_activations = [
+        feed_forward.model[1],
+        encoder.ffn[1],
+        decoder.ffn[1],
+        expert.model[1],
+        *(population_expert.ffn[1] for population_expert in population.expert_nodes),
+        *(ffn_expert.model[1] for ffn_expert in causal_population.expert_nodes if ffn_expert.model is not None),
+    ]
+    assert len(hidden_activations) == 8
+    assert all(_is_tanh_gelu(activation) for activation in hidden_activations)
+
+    # The activation is saved with the node and restored from its configuration.
+    for node in (feed_forward, encoder, decoder, expert, causal_population):
+        config = node.to_persisted_config()
+        assert config["activation"] == "gelu_tanh"
+        assert type(node).from_persisted_config(name=node.name, payload=config).activation == "gelu_tanh"
+
+
+def test_builders_accept_gelu_tanh() -> None:
+    sizes = {"d_model": 8, "num_heads": 2, "d_ff": 16}
+    body_layers = [
+        *build_causal_body(num_encoder_layers=2, activation="gelu_tanh", **sizes)[:-1],
+        *build_encoder_body(num_encoder_layers=2, activation="gelu_tanh", **sizes)[:-1],
+    ]
+    assert all(isinstance(layer, EncoderLayer) and _is_tanh_gelu(layer.ffn[1]) for layer in body_layers)
+
+    moe = build_sparse_top2_moe_ffn_node(name="moe", d_model=8, d_ff=16, num_experts=2, activation="gelu_tanh")
+    population_options = {"prefix": "p_", "num_layers": 1, "num_experts": 2, "activation": "gelu_tanh", **sizes}
+    population_layers, _ = build_sparse_topk_encoder_population_nodes(**population_options)
+    causal_population_layers, _ = build_sparse_topk_causal_encoder_population_nodes(**population_options)
+    activations = [expert.model[1] for expert in moe.expert_nodes if expert.model is not None]
+    for layer in population_layers:
+        assert isinstance(layer, SparseTopKEncoderPopulationLayerNode)
+        activations.extend(expert.ffn[1] for expert in layer.expert_nodes)
+    for layer in causal_population_layers:
+        assert isinstance(layer, SparseTopKCausalEncoderPopulationLayerNode)
+        activations.extend(expert.model[1] for expert in layer.expert_nodes if expert.model is not None)
+    assert len(activations) == 6
+    assert all(_is_tanh_gelu(activation) for activation in activations)

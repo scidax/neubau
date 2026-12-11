@@ -701,6 +701,28 @@ def test_norm_and_residual_dropout_options_survive_network_round_trip(tmp_path, 
     assert_networks_behave_identically(network, loaded, inputs, output_key="out")
 
 
+@pytest.mark.parametrize(
+    "layer",
+    [
+        CausalEncoderLayer(name="layer", d_model=8, num_heads=2, d_ff=16, activation="gelu_tanh"),
+        SparseTopKCausalEncoderPopulationLayerNode(
+            name="layer", d_model=8, num_heads=2, d_ff=16, num_experts=3, activation="gelu_tanh"
+        ),
+    ],
+    ids=["causal_encoder_layer", "causal_population_layer"],
+)
+def test_gelu_tanh_activation_survives_network_round_trip(tmp_path, layer: CausalEncoderLayer) -> None:
+    network = _causal_layer_network(layer)
+    save_network(network, parts_dir=tmp_path)
+    loaded = load_network(network.object_id, parts_dir=tmp_path)
+
+    loaded_layer = loaded.nodes["layer"]
+    assert isinstance(loaded_layer, type(layer))
+    assert loaded_layer.activation == "gelu_tanh"
+    inputs = {"x": torch.randn(2, 5, 8), "pad_mask": pad_mask(2, 5), "causal_mask": causal_mask(5)}
+    assert_networks_behave_identically(network, loaded, inputs, output_key="out")
+
+
 # Layer configuration keys written by NEUBAU 0.1.0, before norm_first and residual_dropout_p.
 _V0_1_ENCODER_LAYER_KEYS = {"d_model", "num_heads", "d_ff", "attention_dropout_p", "ffn_dropout_p", "activation"}
 _V0_1_CAUSAL_POPULATION_KEYS = {

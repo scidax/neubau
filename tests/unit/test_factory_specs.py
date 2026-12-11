@@ -23,6 +23,7 @@ from neubau.factories import ModelFactorySpec, MoeFactorySpec, PopulationFactory
         (lambda: MoeFactorySpec(input_layers={"text": 0}), "input_layers"),
         (lambda: MoeFactorySpec(router_dtype="bf16"), "router_dtype"),
         (lambda: MoeFactorySpec(residual_dropout_p=1.5), "residual_dropout_p"),
+        (lambda: MoeFactorySpec(activation="tanh"), "activation"),
         (lambda: PopulationFactorySpec(top_k=0), "top_k"),
         (lambda: PopulationFactorySpec(num_experts=2, top_k=3), "num_experts"),
         (lambda: PopulationFactorySpec(activation="silu"), "activation"),
@@ -32,6 +33,11 @@ from neubau.factories import ModelFactorySpec, MoeFactorySpec, PopulationFactory
 def test_factory_specs_reject_invalid_values(build_spec: Callable[[], object], message: str) -> None:
     with pytest.raises(ValueError, match=message):
         build_spec()
+
+
+def test_factory_specs_accept_the_tanh_gelu_activation() -> None:
+    assert MoeFactorySpec(activation="gelu_tanh").activation == "gelu_tanh"
+    assert PopulationFactorySpec(activation="gelu_tanh").activation == "gelu_tanh"
 
 
 @pytest.mark.parametrize("builder", [build_vision_input_nodes, build_vision_input_group])

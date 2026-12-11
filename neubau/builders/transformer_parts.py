@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-from typing import Literal
-
 from neubau.node_types import (
     CausalEncoderLayer,
     DecoderLayer,
@@ -15,8 +13,7 @@ from neubau.node_types import (
     SparseTopKCausalEncoderPopulationLayerNode,
     SparseTopKEncoderPopulationLayerNode,
 )
-
-Activation = Literal["relu", "gelu"]
+from neubau.utils import validate_activation_name
 
 
 def build_shared_encoder_nodes(
@@ -43,8 +40,7 @@ def build_shared_encoder_nodes(
     # Validate inputs
     if num_encoder_layers <= 0:
         raise ValueError(f"num_encoder_layers must be > 0, got {num_encoder_layers}")
-    if activation not in {"relu", "gelu"}:
-        raise ValueError(f"activation must be 'relu' or 'gelu', got {activation!r}")
+    validate_activation_name(activation)
     if ffn_nodes is not None and len(ffn_nodes) != int(num_encoder_layers):
         raise ValueError(
             "ffn_nodes must contain exactly one node per encoder layer; "
@@ -106,8 +102,7 @@ def build_causal_encoder_nodes(
     # Validate inputs
     if num_encoder_layers <= 0:
         raise ValueError(f"num_encoder_layers must be > 0, got {num_encoder_layers}")
-    if activation not in {"relu", "gelu"}:
-        raise ValueError(f"activation must be 'relu' or 'gelu', got {activation!r}")
+    validate_activation_name(activation)
     if ffn_nodes is not None and len(ffn_nodes) != int(num_encoder_layers):
         raise ValueError(
             "ffn_nodes must contain exactly one node per encoder layer; "
@@ -166,8 +161,7 @@ def build_sparse_top2_moe_ffn_node(
     children remain accessible via `node.gating_node` and `node.expert_nodes`.
     """
 
-    if activation not in {"relu", "gelu"}:
-        raise ValueError(f"activation must be 'relu' or 'gelu', got {activation!r}")
+    validate_activation_name(activation)
     if router_dtype not in {None, "fp32", "fp64"}:
         raise ValueError(f"router_dtype must be None, 'fp32', or 'fp64', got {router_dtype!r}")
     gating_node = SoftmaxGatingNode(
@@ -263,8 +257,7 @@ def build_sparse_topk_encoder_population_nodes(
 
     if num_layers <= 0:
         raise ValueError(f"num_layers must be > 0, got {num_layers}")
-    if activation not in {"relu", "gelu"}:
-        raise ValueError(f"activation must be 'relu' or 'gelu', got {activation!r}")
+    validate_activation_name(activation)
     expert_nodes: list[EncoderLayer] = [
         EncoderLayer(
             name=f"{prefix}population_expert_{expert_index}",
@@ -325,8 +318,7 @@ def build_sparse_topk_causal_encoder_population_nodes(
 
     if num_layers <= 0:
         raise ValueError(f"num_layers must be > 0, got {num_layers}")
-    if activation not in {"relu", "gelu"}:
-        raise ValueError(f"activation must be 'relu' or 'gelu', got {activation!r}")
+    validate_activation_name(activation)
     shared_moe = SparseTopKCausalEncoderPopulationLayerNode._build_moe(
         name=f"{prefix}population",
         d_model=int(d_model),

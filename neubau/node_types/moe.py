@@ -6,6 +6,7 @@ from torch import Tensor
 
 from neubau.node_types.base_node import Node, Schema
 from neubau.utils import (
+    ActivationName,
     ensure_int_list,
     get_activation_module,
     resolve_router_dtype,
@@ -23,7 +24,7 @@ class FFNExpertNode(Node):
         d_model: int,
         d_ff: int,
         dropout_p: float = 0.0,
-        activation: Literal["relu", "gelu"] = "gelu",
+        activation: ActivationName = "gelu",
     ) -> None:
         """Create a feed-forward expert."""
 

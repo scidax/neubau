@@ -25,6 +25,9 @@ version is below 1.0, minor versions may change the public API and the save form
   there, and the next layer spread it to every position of that sequence; in training mode such
   positions got the attention output bias. Positions with at least one visible key compute exactly what they did
   before. Encoder layers now also require `pad_mask` to be a boolean `(batch, seq_len)` tensor.
+- New activation `"gelu_tanh"`, the tanh approximation of GELU that GPT-2 uses
+  (`torch.nn.GELU(approximate="tanh")`), next to `"relu"` and `"gelu"`. Every node, builder and
+  factory spec that takes an activation accepts it; `neubau.utils.ActivationName` names the choices.
 
 ## 0.1.0 (2026-12-09)
 

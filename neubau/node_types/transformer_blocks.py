@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import Any, Literal
+from typing import Any
 import torch
 from torch import Tensor
 
@@ -11,7 +11,7 @@ from neubau.node_types.base_node import (
     validate_batch_sequence_mask,
     validate_causal_mask,
 )
-from neubau.utils import ensure_int_list, get_activation_module, validate_activation_name
+from neubau.utils import ActivationName, ensure_int_list, get_activation_module, validate_activation_name
 
 
 class FeedForwardBlock(Node):
@@ -24,7 +24,7 @@ class FeedForwardBlock(Node):
         d_model: int,
         d_ff: int,
         dropout_p: float = 0.0,
-        activation: Literal["relu", "gelu"] = "relu",
+        activation: ActivationName = "relu",
     ) -> None:
         """Create a feed-forward block."""
 
@@ -113,7 +113,7 @@ class EncoderLayer(Node):
         d_ff: int,
         attention_dropout_p: float = 0.0,
         ffn_dropout_p: float = 0.0,
-        activation: Literal["relu", "gelu"] = "relu",
+        activation: ActivationName = "relu",
         ffn_node: Node | None = None,
         norm_first: bool = False,
         residual_dropout_p: float | None = None,
@@ -403,7 +403,7 @@ class DecoderLayer(Node):
         d_ff: int,
         attention_dropout_p: float = 0.0,
         ffn_dropout_p: float = 0.0,
-        activation: Literal["relu", "gelu"] = "relu",
+        activation: ActivationName = "relu",
     ) -> None:
         """Create a decoder layer."""
 

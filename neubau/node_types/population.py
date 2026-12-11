@@ -18,10 +18,9 @@ from neubau.node_types.moe import (
     SparseTopKMoELayerNode,
 )
 from neubau.node_types.transformer_blocks import CausalEncoderLayer, EncoderLayer
-from neubau.utils import ensure_int_list, resolve_router_dtype
+from neubau.utils import ActivationName, ensure_int_list, resolve_router_dtype, validate_activation_name
 
 
-Activation = Literal["relu", "gelu"]
 RouterDType = Literal["fp32", "fp64"]
 
 
@@ -51,7 +50,7 @@ class SparseTopKEncoderPopulationLayerNode(EncoderLayer):
         num_experts: int,
         top_k: int = 2,
         dropout_p: float = 0.0,
-        activation: Activation = "gelu",
+        activation: ActivationName = "gelu",
         router_dtype: RouterDType | None = "fp32",
         use_noisy_gating: bool = False,
         gating_node: SoftmaxGatingNode | None = None,
@@ -68,7 +67,7 @@ class SparseTopKEncoderPopulationLayerNode(EncoderLayer):
         self.num_experts = int(num_experts)
         self.top_k = int(top_k)
         self.dropout_p = float(dropout_p)
-        self.activation: Activation = activation
+        self.activation: ActivationName = validate_activation_name(activation)
         self.router_dtype = router_dtype
         self.use_noisy_gating = bool(use_noisy_gating)
 
@@ -76,8 +75,6 @@ class SparseTopKEncoderPopulationLayerNode(EncoderLayer):
             raise ValueError(f"num_experts must be >= 2, got {self.num_experts}")
         if self.top_k <= 0 or self.top_k > self.num_experts:
             raise ValueError(f"top_k must be in [1, {self.num_experts}], got {self.top_k}")
-        if self.activation not in {"relu", "gelu"}:
-            raise ValueError(f"activation must be 'relu' or 'gelu', got {self.activation!r}")
 
         self.gating_node = gating_node or SoftmaxGatingNode(
             name=f"{name}_gate",
@@ -189,7 +186,7 @@ class SparseTopKEncoderPopulationLayerNode(EncoderLayer):
             num_experts=int(payload["num_experts"]),
             top_k=int(payload["top_k"]),
             dropout_p=float(payload["dropout_p"]),
-            activation=cast(Activation, str(payload["activation"])),
+            activation=validate_activation_name(payload["activation"]),
             router_dtype=payload.get("router_dtype"),
             use_noisy_gating=bool(payload.get("use_noisy_gating", False)),
             gating_node=gate,
@@ -331,7 +328,7 @@ class SparseTopKCausalEncoderPopulationLayerNode(CausalEncoderLayer):
         num_experts: int,
         top_k: int = 2,
         dropout_p: float = 0.0,
-        activation: Activation = "gelu",
+        activation: ActivationName = "gelu",
         router_dtype: RouterDType | None = "fp32",
         use_noisy_gating: bool = False,
         capacity_factor: float = 1.25,
@@ -348,8 +345,7 @@ class SparseTopKCausalEncoderPopulationLayerNode(CausalEncoderLayer):
             raise ValueError(f"num_experts must be >= 2, got {num_experts}")
         if top_k <= 0 or top_k > num_experts:
             raise ValueError(f"top_k must be in [1, {num_experts}], got {top_k}")
-        if activation not in {"relu", "gelu"}:
-            raise ValueError(f"activation must be 'relu' or 'gelu', got {activation!r}")
+        activation = validate_activation_name(activation)
 
         # Build or reuse the shared sparse FFN mixture-of-experts
         moe = (
@@ -400,7 +396,7 @@ class SparseTopKCausalEncoderPopulationLayerNode(CausalEncoderLayer):
         num_experts: int,
         top_k: int,
         dropout_p: float,
-        activation: Activation,
+        activation: ActivationName,
         router_dtype: RouterDType | None,
         use_noisy_gating: bool,
         capacity_factor: float,
@@ -485,7 +481,7 @@ class SparseTopKCausalEncoderPopulationLayerNode(CausalEncoderLayer):
             num_experts=int(payload["num_experts"]),
             top_k=int(payload["top_k"]),
             dropout_p=float(payload.get("dropout_p", 0.0)),
-            activation=cast(Activation, str(payload.get("activation", "gelu"))),
+            activation=validate_activation_name(payload.get("activation", "gelu")),
             router_dtype=payload.get("router_dtype"),
             use_noisy_gating=bool(payload.get("use_noisy_gating", False)),
             capacity_factor=float(payload.get("capacity_factor", 1.25)),
@@ -520,7 +516,7 @@ class SparseTopKCausalEncoderPopulationLayerNode(CausalEncoderLayer):
             num_experts=int(payload["num_experts"]),
             top_k=int(payload["top_k"]),
             dropout_p=float(payload.get("dropout_p", 0.0)),
-            activation=cast(Activation, str(payload.get("activation", "gelu"))),
+            activation=validate_activation_name(payload.get("activation", "gelu")),
             router_dtype=payload.get("router_dtype"),
             use_noisy_gating=bool(payload.get("use_noisy_gating", False)),
             capacity_factor=float(payload.get("capacity_factor", 1.25)),

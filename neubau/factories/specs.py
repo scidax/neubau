@@ -7,6 +7,8 @@ from numbers import Integral, Real
 from dataclasses import asdict, dataclass, field, is_dataclass
 from typing import Any
 
+from neubau.utils import ACTIVATION_NAMES
+
 
 def spec_fingerprint(spec: Any) -> str:
     """Return a deterministic SHA-256 fingerprint for a dataclass spec."""
@@ -199,7 +201,7 @@ class MoeFactorySpec:
             _validate_int_at_least(spec_name, field_name, getattr(self, field_name), 1)
         for field_name in ("ffn_dropout_p", "attention_dropout_p"):
             _validate_probability(spec_name, field_name, getattr(self, field_name))
-        _validate_choice(spec_name, "activation", self.activation, {"relu", "gelu"})
+        _validate_choice(spec_name, "activation", self.activation, set(ACTIVATION_NAMES))
         _validate_choice(spec_name, "router_dtype", self.router_dtype, {None, "fp32", "fp64"})
         if not isinstance(self.use_noisy_gating, bool):
             raise ValueError(f"{spec_name}.use_noisy_gating must be bool; got {self.use_noisy_gating!r}")
@@ -270,7 +272,7 @@ class PopulationFactorySpec:
             )
         for field_name in ("ffn_dropout_p", "attention_dropout_p"):
             _validate_probability(spec_name, field_name, getattr(self, field_name))
-        _validate_choice(spec_name, "activation", self.activation, {"relu", "gelu"})
+        _validate_choice(spec_name, "activation", self.activation, set(ACTIVATION_NAMES))
         _validate_choice(spec_name, "router_dtype", self.router_dtype, {None, "fp32", "fp64"})
         if not isinstance(self.use_noisy_gating, bool):
             raise ValueError(f"{spec_name}.use_noisy_gating must be bool; got {self.use_noisy_gating!r}")
