@@ -52,7 +52,7 @@ locally, run `git config blame.ignoreRevsFile .git-blame-ignore-revs`.
 
 `tests/unit/test_readme.py` runs every ```` ```python ```` block of the README in a temporary directory, so the
 examples cannot drift from the code. Keep each block complete, with its imports, and fast. A ```` ```text ```` block
-right after a python block is the output that block must print. A block that cannot run is marked
+right after a Python block is the output that block must print. A block that cannot run is marked
 ```` ```python no-run ````. Links in the README must be absolute URLs, because PyPI shows the README without the
 repository around it.
 
@@ -78,7 +78,10 @@ the invariants that changes to the core must keep.
 
 ## Releasing
 
-Maintainers release from `main`:
+Maintainers release from `main`. Publishing needs a one-time setup: PyPI and TestPyPI list this repository's
+`release.yml` as a trusted publisher, for the GitHub environments `pypi` and `testpypi`, and the `pypi`
+environment accepts deployments only from tags matching `v*`.
+
 
 1. Set the version in `pyproject.toml` and change the `## Unreleased` heading of `CHANGELOG.md` to the version and
    the release date, as in `## 0.2.0 (YYYY-MM-DD)`.

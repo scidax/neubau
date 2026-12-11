@@ -120,27 +120,6 @@ layers route each valid token independently, then run selected full-sequence exp
 the causal mask. Routing and expert execution therefore cannot use future token state for
 an earlier output.
 
-`SparseTopKMoELayerNode` sorts its token-expert pairs by expert (`dispatch="grouped"`, the
-default). Plain `FFNExpertNode` experts with equal settings then run in two grouped matrix
-multiplications on their weights, stacked for each call; the weights stay owned by the expert
-nodes, so the child-node contract below and per-node persistence are unchanged. Other experts
-run one contiguous block each. `dispatch="loop"` runs the experts in turn, as 0.1.0 did.
-By default (`padding_side="any"`) causal layers merge the pad mask into the causal mask,
-which allows padding anywhere but keeps PyTorch's fused flash attention kernel out of
-reach. With `padding_side="right"` they assume right-padded sequences, in which no real
-position can see a pad key under the causal mask, and attend with
-`scaled_dot_product_attention(..., is_causal=True)` and no mask tensor. Attached FFN
-children still receive the pad mask. In eager mode the layers check the causal mask once
-per mask version and, by default, the right padding of the first batch they see: the
-code that builds the batches decides the padding, so one batch tests that code without a
-host sync in every step. `right_padding_check="always"` checks every batch, `"off"` none.
-
-Encoder layers with `activation_checkpointing=True` run their sub-layers (attention, the
-FFN or MoE child, and for population layers the routing) under non-reentrant
-`torch.utils.checkpoint` in training mode with gradients enabled. Backward recomputes them
-with the forward pass's RNG state, so the option changes memory and compute but not
-outputs, gradients or weights. Input checks run once, outside the checkpointed region.
-
 The child-node contract consists of two methods:
 
 - `child_nodes()` returns directly owned child nodes in deterministic order.
@@ -171,6 +150,33 @@ be treated as one reusable component while retaining the internal network's stru
 derives boundary ports, creates the internal network, and rewires the outer graph.
 Locked nodes are cloned as one group, preserving identity sharing between nodes in the
 group. References to nodes outside the locked group remain shared with the outer graph.
+
+### Attention, expert and memory options
+
+These options choose how a layer computes. They leave its weights unchanged, so a
+checkpoint loads with any setting of them.
+
+`SparseTopKMoELayerNode` sorts its token-expert pairs by expert (`dispatch="grouped"`, the
+default). Plain `FFNExpertNode` experts with equal settings then run in two grouped matrix
+multiplications on their weights, stacked for each call; the weights stay owned by the expert
+nodes, so the child-node contract above and per-node persistence are unchanged. Other experts
+run one contiguous block each. `dispatch="loop"` runs the experts in turn, as 0.1.0 did.
+
+By default (`padding_side="any"`) causal layers merge the pad mask into the causal mask,
+which allows padding anywhere but keeps PyTorch's fused flash attention kernel out of
+reach. With `padding_side="right"` they assume right-padded sequences, in which no real
+position can see a pad key under the causal mask, and attend with
+`scaled_dot_product_attention(..., is_causal=True)` and no mask tensor. Attached FFN
+children still receive the pad mask. In eager mode the layers check the causal mask once
+per mask version and, by default, the right padding of the first batch they see: the
+code that builds the batches decides the padding, so one batch tests that code without a
+host sync in every step. `right_padding_check="always"` checks every batch, `"off"` none.
+
+Encoder layers with `activation_checkpointing=True` run their sub-layers (attention, the
+FFN or MoE child, and for population layers the routing) under non-reentrant
+`torch.utils.checkpoint` in training mode with gradients enabled. Backward recomputes them
+with the forward pass's RNG state, so the option changes memory and compute but not
+outputs, gradients or weights. Input checks run once, outside the checkpointed region.
 
 ### Adding a node type
 

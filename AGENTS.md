@@ -56,7 +56,7 @@ These defaults apply repo-wide unless a task explicitly says otherwise.
 - Do not mechanically list every argument and return value when the signature and types already make them obvious
 - Make use of short comments that guide the reader through non-obvious logic
 - For new functions or methods longer than about 10 lines, use phase comments when helpful, such as `# Validate inputs`, `# Normalise inputs`, `# Core computation`, `# Assemble outputs`, and `# Update state`
-- `tests/unit/test_readme.py` runs every python block of README.md and compares its output with the `text` block right after it. Keep the blocks complete and fast, and use absolute links in the README, since PyPI shows it without the repository
+- `tests/unit/test_readme.py` runs every Python block of README.md and compares its output with the `text` block right after it. Keep the blocks complete and fast, and use absolute links in the README, since PyPI shows it without the repository
 
 ### Testing Guidance
 

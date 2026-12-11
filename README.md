@@ -3,7 +3,7 @@
 [![CI](https://github.com/scidax/neubau/actions/workflows/ci.yml/badge.svg)](https://github.com/scidax/neubau/actions/workflows/ci.yml)
 [![PyPI](https://img.shields.io/pypi/v/neubau)](https://pypi.org/project/neubau/)
 [![Python versions](https://img.shields.io/pypi/pyversions/neubau)](https://pypi.org/project/neubau/)
-[![License](https://img.shields.io/github/license/scidax/neubau)](https://github.com/scidax/neubau/blob/main/LICENSE)
+[![Licence](https://img.shields.io/github/license/scidax/neubau?label=licence)](https://github.com/scidax/neubau/blob/main/LICENSE)
 
 **Build PyTorch models from parts you can name, share between models and save on their own.**
 
@@ -237,8 +237,8 @@ torch.save(network.state_dict(), "image_classifier.pt")
 - **Function nodes.** `Node(name=..., func=...)` wraps a plain function. Register the function with
   `register_callable("stable.id", func)` before saving and before loading; saving a node with an unregistered
   function raises `ValueError`.
-- **Devices.** Inputs must be on the network's device, otherwise `ValueError`. Loading puts tensors on the CPU
-  unless you pass `map_location`.
+- **Devices.** Inputs must be on the network's device, otherwise `ValueError` (checked in eager mode, not while
+  `torch.compile` traces). Loading puts tensors on the CPU unless you pass `map_location`.
 - **Load only trusted parts.** Weights are read with `torch.load(..., weights_only=True)` and loading accepts only
   `Node` subclasses, but a saved node names the module its class lives in, and loading imports that module.
 
@@ -474,6 +474,6 @@ extracted as a standalone package, then named `baukasten_core`, in July 2026. Th
 repository starts with that extraction, so its first commit already contains most of the code, and earlier commits
 use the old package name.
 
-## License
+## Licence
 
 NEUBAU is released under the [MIT License](https://github.com/scidax/neubau/blob/main/LICENSE).

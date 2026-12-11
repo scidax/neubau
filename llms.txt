@@ -13,7 +13,7 @@ Conventions for code that uses NEUBAU, explained in the README's key conventions
 
 ## Docs
 
-- [README](https://github.com/scidax/neubau/blob/main/README.md): overview and a complete example of two networks that share a node, saved in one checkpoint ([plain markdown](https://raw.githubusercontent.com/scidax/neubau/main/README.md))
+- [README](https://github.com/scidax/neubau/blob/main/README.md): overview and a complete example of two networks that share a node, saved in one checkpoint ([plain Markdown](https://raw.githubusercontent.com/scidax/neubau/main/README.md))
 - [Install](https://github.com/scidax/neubau/blob/main/README.md#install): supported Python and PyTorch versions
 - [Why NEUBAU](https://github.com/scidax/neubau/blob/main/README.md#why-neubau): inspectable graphs, shared parts saved once, plain PyTorch, each with code
 - [When to use something else](https://github.com/scidax/neubau/blob/main/README.md#when-to-use-something-else): what NEUBAU does not do
@@ -21,8 +21,8 @@ Conventions for code that uses NEUBAU, explained in the README's key conventions
 - [Builders and factories](https://github.com/scidax/neubau/blob/main/README.md#builders-and-factories): ready-made node groups and complete dense, mixture-of-experts and population networks
 - [Persistence](https://github.com/scidax/neubau/blob/main/README.md#persistence): saving and loading nodes, networks and checkpoints, and the directory layout
 - [Custom nodes](https://github.com/scidax/neubau/blob/main/README.md#custom-nodes): writing a node class or wrapping a function
-- [Architecture](https://github.com/scidax/neubau/blob/main/architecture_docs.md): design principles, and the internals and invariants of nodes, networks, persistence, builders and factories ([plain markdown](https://raw.githubusercontent.com/scidax/neubau/main/architecture_docs.md))
-- [Changelog](https://github.com/scidax/neubau/blob/main/CHANGELOG.md): notable changes per version ([plain markdown](https://raw.githubusercontent.com/scidax/neubau/main/CHANGELOG.md))
+- [Architecture](https://github.com/scidax/neubau/blob/main/architecture_docs.md): design principles, and the internals and invariants of nodes, networks, persistence, builders and factories ([plain Markdown](https://raw.githubusercontent.com/scidax/neubau/main/architecture_docs.md))
+- [Changelog](https://github.com/scidax/neubau/blob/main/CHANGELOG.md): notable changes per version ([plain Markdown](https://raw.githubusercontent.com/scidax/neubau/main/CHANGELOG.md))
 
 ## Examples
 
