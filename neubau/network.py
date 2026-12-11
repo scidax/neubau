@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 from collections import defaultdict, deque
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 import uuid
+import warnings
 
 import torch
 
@@ -64,8 +66,14 @@ class Connection:
 class Network(torch.nn.Module):
     """Explicit graph of named nodes, exposed as a PyTorch module."""
 
-    def __init__(self, name: str, nodes: dict[str, BaseNode] | None = None) -> None:
-        """Create a network over a plain node mapping."""
+    def __init__(
+        self,
+        name: str,
+        nodes: dict[str, BaseNode] | None = None,
+        *,
+        run_settings: Mapping[str, Any] | None = None,
+    ) -> None:
+        """Create a network over a plain node mapping, with optional network-wide run settings."""
 
         super().__init__()
         self.name = str(name)
@@ -83,8 +91,15 @@ class Network(torch.nn.Module):
         # schema attributes can hold another network's wildcard-compatible schemas.
         self._output_schemas_by_node: dict[str, list[list[int]]] = {}
         self._node_modules = torch.nn.ModuleDict()
+        # Run settings: network-wide values, values by node object ID, and the cached list of
+        # (node, setting, value) the network sets (see set_run_settings).
+        self._run_settings: dict[str, Any] = {}
+        self._node_run_settings: dict[str, dict[str, Any]] = {}
+        self._run_settings_plan: list[tuple[Any, str, Any]] | None = None
         self._validate_unique_node_names()
         self._refresh_modules()
+        if run_settings:
+            self.set_run_settings(**run_settings)
 
     def _validate_unique_node_names(self, nodes: dict[str, BaseNode] | None = None) -> None:
         """Raise if two nodes share a `name`, which would alias inputs/outputs."""
@@ -108,6 +123,7 @@ class Network(torch.nn.Module):
         self.nodes[normalized_key] = node
         self._structure_dirty = True
         self._refresh_modules()
+        self.apply_run_settings()
 
     def add_nodes(self, nodes: dict[str, BaseNode]) -> None:
         """Add multiple nodes."""
@@ -123,6 +139,7 @@ class Network(torch.nn.Module):
         self.nodes.update(normalized_nodes)
         self._structure_dirty = True
         self._refresh_modules()
+        self.apply_run_settings()
 
     @property
     def board(self) -> None:
@@ -257,6 +274,8 @@ class Network(torch.nn.Module):
                         safe_key = f"{safe_key}_{len(modules)}"
                     modules[safe_key] = model
         self._node_modules = modules
+        # The nodes may have changed, so the network works out anew which run settings it sets.
+        self._run_settings_plan = None
 
     def to(self, *args: Any, **kwargs: Any) -> "Network":
         """Move all node modules through PyTorch's module machinery."""
@@ -669,6 +688,7 @@ class Network(torch.nn.Module):
             return self._run_graph(kwargs)
         token = _RUNNING_NETWORK.set(id(self))
         try:
+            self.apply_run_settings()
             return self._run_graph(kwargs)
         finally:
             _RUNNING_NETWORK.reset(token)
@@ -745,6 +765,145 @@ class Network(torch.nn.Module):
         if not outputs:
             raise ValueError(f"Network '{self.name}': produced no outputs")
         return outputs
+
+    # ------------------------------------------------------------------
+    # Run settings
+    # ------------------------------------------------------------------
+
+    @property
+    def run_settings(self) -> dict[str, Any]:
+        """Return the run settings this network sets on all of its nodes that take them."""
+
+        return dict(self._run_settings)
+
+    def set_run_settings(self, nodes: str | Iterable[str] | None = None, **settings: Any) -> None:
+        """Set how this network runs its nodes.
+
+        Run settings choose how a node computes, not what it computes:
+        ``activation_checkpointing``, ``padding_side``, ``right_padding_check`` and
+        ``dispatch`` (see :mod:`neubau.run_settings`). They are no part of a node's state ID.
+        The network saves them in its own manifest, so changing one gives the network a new
+        state ID and leaves its nodes' state IDs as they are.
+
+        Without ``nodes``, each setting applies to every node of the network that takes it,
+        child nodes included, and replaces any value set for single nodes. With ``nodes``, one
+        or more node keys of this network, it applies to those nodes and their child nodes, and
+        each key needs at least one node there that takes it. Settings apply in the order of the
+        calls, as assignments do.
+
+        The network sets them as attributes of its nodes now, when nodes are added, on loading
+        and whenever it runs as the outermost network, so a node that several networks share runs
+        with the settings of the network that runs it. A node keeps the values a network last
+        set; a node that no network sets a value on keeps its own, which the network saves
+        too. A network compiled with ``torch.compile`` runs with the settings its nodes had
+        when it was compiled, as Python code does not run on compiled calls; call
+        :meth:`apply_run_settings` before such a call if another network with other settings
+        has run shared nodes since.
+        """
+
+        from neubau.run_settings import validate_run_setting
+
+        validated = {str(name): validate_run_setting(str(name), value) for name, value in settings.items()}
+        if nodes is None:
+            for name, value in validated.items():
+                self._run_settings[name] = value
+                for record in self._node_run_settings.values():
+                    record.pop(name, None)
+            self._node_run_settings = {key: record for key, record in self._node_run_settings.items() if record}
+        else:
+            node_keys = [nodes] if isinstance(nodes, str) else [str(key) for key in nodes]
+            missing = sorted(key for key in node_keys if key not in self.nodes)
+            if missing:
+                raise ValueError(f"Network '{self.name}' has no nodes {missing}")
+            # Check every node key before recording anything, so a failing call changes nothing.
+            updates: list[tuple[str, str, Any]] = []
+            for node_key in node_keys:
+                subtree = [visit.node for visit in walk_child_nodes([self.nodes[node_key]])]
+                for name, value in validated.items():
+                    takers = [node for node in subtree if name in getattr(node, "RUN_SETTINGS", {})]
+                    if not takers:
+                        raise ValueError(
+                            f"Network '{self.name}': no node at {node_key!r} or among its child nodes "
+                            f"takes the run setting {name!r}"
+                        )
+                    updates.extend((str(node.object_id), name, value) for node in takers)
+            for object_id, name, value in updates:
+                self._node_run_settings.setdefault(object_id, {})[name] = value
+        self._run_settings_plan = None
+        self.apply_run_settings()
+        messages: list[str] = []
+        for visit in walk_child_nodes(self.nodes.values()):
+            message = visit.node._run_settings_warning() if hasattr(visit.node, "_run_settings_warning") else None
+            if message is not None and message not in messages:
+                messages.append(message)
+        for message in messages:
+            warnings.warn(message, UserWarning, stacklevel=2)
+
+    def apply_run_settings(self) -> None:
+        """Set this network's run settings on its nodes, where a node holds another value."""
+
+        if self._run_settings_plan is None:
+            self._run_settings_plan = self._build_run_settings_plan()
+        for node, name, value in self._run_settings_plan:
+            if getattr(node, name) != value:
+                setattr(node, name, value)
+
+    def _build_run_settings_plan(self) -> list[tuple[Any, str, Any]]:
+        """Return ``(node, setting, value)`` for every run setting this network sets on a node."""
+
+        plan: list[tuple[Any, str, Any]] = []
+        if not self._run_settings and not self._node_run_settings:
+            return plan
+        for visit in walk_child_nodes(self.nodes.values()):
+            node = visit.node
+            own_record = self._node_run_settings.get(str(node.object_id), {})
+            for name in getattr(node, "RUN_SETTINGS", {}):
+                value = own_record.get(name, self._run_settings.get(name))
+                if value is not None:
+                    plan.append((node, name, value))
+        return plan
+
+    def _run_settings_to_save(self) -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
+        """Return the network-wide run settings and, by node object ID, the other node values.
+
+        A node's value is saved when it differs from what the loaded network gives it: the
+        network-wide value or, without one, the node type's default. Values set for single
+        nodes count, and so do the nodes' own values for settings the network does not set.
+        """
+
+        node_values: dict[str, dict[str, Any]] = {}
+        for visit in walk_child_nodes(self.nodes.values()):
+            node = visit.node
+            defaults = getattr(node, "RUN_SETTINGS", {})
+            if not defaults:
+                continue
+            own_record = self._node_run_settings.get(str(node.object_id), {})
+            values: dict[str, Any] = {}
+            for name, default in sorted(defaults.items()):
+                if name in own_record:
+                    value = own_record[name]
+                elif name in self._run_settings:
+                    continue
+                else:
+                    value = getattr(node, name)
+                if value != self._run_settings.get(name, default):
+                    values[name] = value
+            if values:
+                node_values[str(node.object_id)] = values
+        return dict(sorted(self._run_settings.items())), dict(sorted(node_values.items()))
+
+    def _restore_run_settings(self, run_settings: dict[str, Any], node_run_settings: dict[str, dict[str, Any]]) -> None:
+        """Restore run settings a manifest holds and set them on the nodes."""
+
+        from neubau.run_settings import validate_run_settings
+
+        self._run_settings = validate_run_settings(run_settings, context=f"Network '{self.name}'")
+        self._node_run_settings = {
+            str(object_id): validate_run_settings(values, context=f"Network '{self.name}' node {object_id!r}")
+            for object_id, values in node_run_settings.items()
+        }
+        self._run_settings_plan = None
+        self.apply_run_settings()
 
     def export_graph_repr(self) -> dict[str, Any]:
         """Return a JSON-friendly graph representation."""

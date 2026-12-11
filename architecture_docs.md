@@ -159,7 +159,8 @@ group. References to nodes outside the locked group remain shared with the outer
 ### Attention, expert and memory options
 
 These options choose how a layer computes. They leave its weights unchanged, so a
-checkpoint loads with any setting of them.
+checkpoint loads with any setting of them. They are run settings, which the network sets on
+its nodes (see "Run settings" below).
 
 `SparseTopKMoELayerNode` sorts its token-expert pairs by expert (`dispatch="grouped"`, the
 default) and runs each expert's module on its contiguous block. In bfloat16, plain
@@ -211,6 +212,31 @@ FFN or MoE child, and for population layers the routing) under non-reentrant
 with the forward pass's RNG state, so the option changes memory and compute but not
 outputs, gradients or weights. Input checks run again in the recomputation; the mask
 checks reuse their cached results there, so the repeat costs no host sync.
+
+### Run settings
+
+`activation_checkpointing`, `padding_side`, `right_padding_check` and `dispatch` are run
+settings: they choose how a node computes, not what it computes, so they describe how a
+network runs rather than what a node is. They are no part of a node's state ID; the network
+saves them in its own manifest. A node type lists the run settings it takes, with their
+defaults, in its `RUN_SETTINGS` class attribute, and holds them as attributes of those names.
+
+`Network.set_run_settings(**settings)` sets a value network-wide: on every node that takes the
+setting, child nodes included, replacing values set for single nodes.
+`Network.set_run_settings(nodes=[...], **settings)` sets it on the named nodes and their
+children. Calls apply in order, as assignments do. The network sets the values as attributes
+of its nodes when they are set, when nodes are added, on loading, and whenever it runs as the
+outermost network. A node that several networks share therefore runs with the settings of the
+network that runs it, and keeps them until another network with other values runs it. A
+setting that the network does not set keeps the node's own value, which a node takes from its
+constructor or an assignment. A compiled network runs with the values its nodes had when it
+was compiled, since no Python code runs on its compiled calls; `apply_run_settings()` sets
+them again.
+
+Saving writes the network-wide values and, keyed by node object ID, every node value that
+differs from what loading would give that node: the network-wide value, or the node type's
+default where there is none. This covers values set for single nodes and the nodes' own
+values. A network without run settings saves none, and its state ID is computed as in 0.1.0.
 
 ### Adding a node type
 
@@ -375,6 +401,8 @@ contains:
 - Node keys mapped to exact node object/state references.
 - Directed edges and port indices.
 - User metadata.
+- Run settings: the network-wide values and, by node object ID, node values that differ from
+  them (see "Run settings" above).
 
 Saving a network first saves its reachable nodes. Loading reconstructs referenced nodes,
 then rebuilds connections, execution order, schemas, and module registration.

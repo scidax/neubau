@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import Any, Literal, cast
+from typing import Any, ClassVar, Literal, cast
 import torch
 from torch import Tensor
 
@@ -307,7 +307,13 @@ class SparseTopKMoELayerNode(MoELayerNode):
     to rounding; experts that receive no tokens get no gradient in either. With dropout in
     training the two draw different masks, so their outputs and the random state after the
     layer differ. A pad mask adds one host synchronisation to either.
+
+    ``dispatch`` is a run setting: a network that sets it
+    (:meth:`~neubau.network.Network.set_run_settings`) saves it with the network, and it is no
+    part of the layer's state ID.
     """
+
+    RUN_SETTINGS: ClassVar[dict[str, Any]] = {"dispatch": "grouped"}
 
     def __init__(
         self,
@@ -357,7 +363,6 @@ class SparseTopKMoELayerNode(MoELayerNode):
             "top_k": self.top_k,
             "capacity_factor": self.capacity_factor,
             "input_jitter_eps": self.input_jitter_eps,
-            "dispatch": self.dispatch,
         }
 
     @classmethod

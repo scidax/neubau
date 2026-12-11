@@ -135,12 +135,14 @@ class ModelFactorySpec:
     feed-forward layers, none on the embeddings (GPT-2: 0.1 on the embeddings, none between
     the feed-forward layers).
 
-    ``padding_side`` is passed to the causal encoder layers (text pathways); ``"right"``
-    requires right-padded batches and lets attention use fused kernels;
-    ``right_padding_check`` (``"first"``, ``"always"`` or ``"off"``) says which batches those
-    layers check for right padding. It matters only with ``padding_side="right"``, and neither
-    setting does anything in networks without a text pathway; the spec accepts them there.
-    ``activation_checkpointing`` is passed to every Transformer encoder layer.
+    ``padding_side``, ``right_padding_check`` and ``activation_checkpointing`` are run
+    settings, which the factories set on each network they build where nodes of the network take
+    them (see :meth:`~neubau.network.Network.set_run_settings`). ``padding_side`` applies to the
+    causal encoder layers (text pathways); ``"right"`` requires right-padded batches and lets
+    attention use fused kernels; ``right_padding_check`` (``"first"``, ``"always"`` or ``"off"``)
+    says which batches those layers check for right padding. It matters only with
+    ``padding_side="right"``, and networks without a text pathway record neither.
+    ``activation_checkpointing`` applies to every Transformer encoder layer.
     """
 
     vocab_size: int = 32
@@ -260,8 +262,9 @@ class MoeFactorySpec:
     ``residual_dropout_p`` is the encoder layers' dropout on attention and FFN outputs
     before the residual addition; None uses ``ffn_dropout_p``. ``activation`` is the FFN
     activation of the encoder layers and experts; None, the default, uses
-    ``base.activation`` (see :meth:`effective_activation`). ``dispatch`` selects how the MoE
-    layers send tokens to their experts (see :class:`~neubau.node_types.SparseTopKMoELayerNode`).
+    ``base.activation`` (see :meth:`effective_activation`). ``dispatch``, a run setting the
+    factories set on each network, selects how the MoE layers send tokens to their experts (see
+    :class:`~neubau.node_types.SparseTopKMoELayerNode`).
     """
 
     base: ModelFactorySpec = field(default_factory=ModelFactorySpec)
@@ -345,8 +348,9 @@ class PopulationFactorySpec:
     ``residual_dropout_p`` is the layers' dropout on attention and FFN outputs before
     the residual addition; None uses ``ffn_dropout_p``. ``activation`` is the FFN
     activation of the expert layers; None, the default, uses ``base.activation`` (see
-    :meth:`effective_activation`). ``dispatch`` selects how the mixture shared by the causal
-    (text) population layers sends tokens to its experts, and ``capacity_factor`` caps how many
+    :meth:`effective_activation`). ``dispatch``, a run setting the factories set on each
+    network, selects how the mixture shared by the causal (text) population layers sends tokens to
+    its experts, and ``capacity_factor`` caps how many
     tokens each of its experts takes; 0 turns the limit off (see
     :class:`~neubau.node_types.SparseTopKMoELayerNode`). With ``"grouped"`` every layer keeps
     its own bfloat16 copy of the whole pool's weights for backward; ``base.activation_checkpointing``

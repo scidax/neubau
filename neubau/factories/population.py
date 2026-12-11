@@ -11,6 +11,7 @@ from neubau.builders import (
     build_sparse_topk_encoder_population_nodes,
 )
 from neubau.factories.common import (
+    set_spec_run_settings,
     build_contrastive_heads,
     build_contrastive_text_inputs,
     build_contrastive_vision_inputs,
@@ -90,10 +91,6 @@ def get_or_build_population_body(
             use_noisy_gating=spec.use_noisy_gating,
             norm_first=spec.base.norm_first,
             residual_dropout_p=spec.residual_dropout_p,
-            padding_side=spec.base.padding_side,
-            right_padding_check=spec.base.right_padding_check,
-            activation_checkpointing=spec.base.activation_checkpointing,
-            dispatch=spec.dispatch,
             capacity_factor=spec.capacity_factor,
         )
     elif encoder_kind == "encoder":
@@ -112,7 +109,6 @@ def get_or_build_population_body(
             use_noisy_gating=spec.use_noisy_gating,
             norm_first=spec.base.norm_first,
             residual_dropout_p=spec.residual_dropout_p,
-            activation_checkpointing=spec.base.activation_checkpointing,
         )
     else:
         raise ValueError(f"encoder_kind must be 'causal' or 'encoder', got {encoder_kind!r}")
@@ -139,12 +135,13 @@ def build_population_lm(spec: PopulationFactorySpec, state: FactoryState | None 
     factory_state.shared_nodes[factory_state.cache_key("lm_body")] = body_nodes
     factory_state.shared_nodes[factory_state.cache_key("lm_children")] = child_nodes
     output_head_nodes = build_lm_head(spec.base, shared_text)
-    return build_lm_network(
+    network = build_lm_network(
         network_name="lm",
         input_nodes=shared_text,
         body_nodes=body_nodes,
         output_head_nodes=output_head_nodes,
     )
+    return set_spec_run_settings(network, spec.base, dispatch=spec.dispatch)
 
 
 def build_population_image_classifier(spec: PopulationFactorySpec, state: FactoryState | None = None) -> Network:
@@ -156,12 +153,13 @@ def build_population_image_classifier(spec: PopulationFactorySpec, state: Factor
         spec, factory_state, encoder_kind="encoder", processing_name="image_cls"
     )
     output_head_nodes = build_image_classifier_head(spec.base)
-    return build_image_classification_network(
+    network = build_image_classification_network(
         network_name="image_cls",
         input_nodes=vision_nodes,
         body_nodes=body_nodes,
         output_head_nodes=output_head_nodes,
     )
+    return set_spec_run_settings(network, spec.base, dispatch=spec.dispatch)
 
 
 def build_population_image_reconstruction(spec: PopulationFactorySpec, state: FactoryState | None = None) -> Network:
@@ -173,12 +171,13 @@ def build_population_image_reconstruction(spec: PopulationFactorySpec, state: Fa
         spec, factory_state, encoder_kind="encoder", processing_name="image_recon"
     )
     output_head_nodes = build_image_reconstruction_head(spec.base)
-    return build_image_reconstruction_network(
+    network = build_image_reconstruction_network(
         network_name="image_recon",
         input_nodes=vision_nodes,
         body_nodes=body_nodes,
         output_head_nodes=output_head_nodes,
     )
+    return set_spec_run_settings(network, spec.base, dispatch=spec.dispatch)
 
 
 def build_population_rl_policy(spec: PopulationFactorySpec, state: FactoryState | None = None) -> Network:
@@ -186,12 +185,13 @@ def build_population_rl_policy(spec: PopulationFactorySpec, state: FactoryState 
 
     _ = state
     input_nodes, output_head_nodes = build_mlp_rl_groups(spec.base)
-    return build_rl_policy_network(
+    network = build_rl_policy_network(
         network_name="rl_policy",
         input_nodes=input_nodes,
         body_nodes=[],
         output_head_nodes=output_head_nodes,
     )
+    return set_spec_run_settings(network, spec.base, dispatch=spec.dispatch)
 
 
 def build_population_image_text_contrastive(spec: PopulationFactorySpec, state: FactoryState | None = None) -> Network:
@@ -210,7 +210,7 @@ def build_population_image_text_contrastive(spec: PopulationFactorySpec, state: 
         spec, factory_state, encoder_kind="encoder", processing_name="itc_vision"
     )
     output_head_nodes = build_contrastive_heads(spec.base)
-    return build_image_text_contrastive_network(
+    network = build_image_text_contrastive_network(
         network_name="image_text_contrastive",
         text_input_nodes=text_nodes,
         text_body_nodes=text_body,
@@ -218,6 +218,7 @@ def build_population_image_text_contrastive(spec: PopulationFactorySpec, state: 
         vision_body_nodes=vision_body,
         output_head_nodes=output_head_nodes,
     )
+    return set_spec_run_settings(network, spec.base, dispatch=spec.dispatch)
 
 
 def build_population_multi_token_lm(spec: PopulationFactorySpec, state: FactoryState | None = None) -> Network:
@@ -238,12 +239,13 @@ def build_population_multi_token_lm(spec: PopulationFactorySpec, state: FactoryS
 
     output_head_nodes = build_mtp_heads(spec.base, shared_text)
 
-    return build_multi_token_lm_network(
+    network = build_multi_token_lm_network(
         network_name="multi_token_lm",
         input_nodes=shared_text,
         body_nodes=body_nodes,
         output_head_nodes=output_head_nodes,
     )
+    return set_spec_run_settings(network, spec.base, dispatch=spec.dispatch)
 
 
 def build_population_networks(spec: PopulationFactorySpec, state: FactoryState | None = None) -> dict[str, Network]:

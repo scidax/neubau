@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, ClassVar, Literal
 import contextvars
 import copy
 import hashlib
@@ -230,6 +230,10 @@ def format_device_mismatch(
 class Node:
     """Reusable computation unit wrapping a callable or `torch.nn.Module`."""
 
+    # The run settings this node type takes, with their defaults: attributes of these names
+    # that a network sets (see `Network.set_run_settings`). They are no part of the state ID.
+    RUN_SETTINGS: ClassVar[dict[str, Any]] = {}
+
     def __init__(self, name: str, func: Callable[..., Any] | None = None) -> None:
         """Create a node with optional callable behaviour."""
 
@@ -285,6 +289,11 @@ class Node:
         """Return internally-owned child nodes."""
 
         return []
+
+    def _run_settings_warning(self) -> str | None:
+        """Return a warning about run settings of this node that have no effect together, if any."""
+
+        return None
 
     def include_own_parameters_with_children(self) -> bool:
         """Return whether own parameters should be collected with children."""

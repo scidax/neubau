@@ -9,17 +9,18 @@ version is below 1.0, minor versions may change the public API and the save form
 
 - Node files are now written with the format marker `neubau.node.v2`, because a node may save
   options that 0.1.0 does not know: `norm_first`, `residual_dropout_p`, a positional `encoding`,
-  `padding_side`, or a `padding_idx` of `None`. NEUBAU 0.1.0 refuses these files with a format
-  mismatch; it would otherwise ignore the options and load a model that computes something else, or
-  fail with an unrelated error. 0.2.0 still reads `neubau.node.v1` files. Network and checkpoint
-  files keep their markers.
-- Five node types save more settings than in 0.1.0: `EncoderLayer`, `CausalEncoderLayer`,
-  `PositionalEncodingNode`, `SparseTopKMoELayerNode` and
-  `SparseTopKCausalEncoderPopulationLayerNode`. Their content-derived state IDs therefore change: a
-  network or checkpoint saved by 0.1.0 counts as changed as soon as it loads, and saving it again
-  writes new states, although its weights and outputs are the same. The options that only choose how
-  a layer computes, `padding_side`, `right_padding_check`, `activation_checkpointing` and
-  `dispatch`, are saved too, so changing one of them also gives a new state ID.
+  or a `padding_idx` of `None`. NEUBAU 0.1.0 refuses these files with a format mismatch; it would
+  otherwise ignore the options and load a model that computes something else, or fail with an
+  unrelated error. 0.2.0 still reads `neubau.node.v1` files. Network files are written as
+  `neubau.network.v2` for the same reason, as a network may save run settings (see "New"); 0.2.0
+  still reads `neubau.network.v1` files. Checkpoint files keep their marker.
+- Four node types save more settings than in 0.1.0: `EncoderLayer`, `CausalEncoderLayer`,
+  `PositionalEncodingNode` and `SparseTopKCausalEncoderPopulationLayerNode`. Their content-derived
+  state IDs therefore change: a network or checkpoint saved by 0.1.0 counts as changed as soon as it
+  loads, and saving it again writes new states, although its weights and outputs are the same. The
+  options that only choose how a layer computes, `padding_side`, `right_padding_check`,
+  `activation_checkpointing` and `dispatch`, are run settings: the network saves them, not the node,
+  so changing one gives the network a new state ID and leaves its nodes' state IDs as they are.
 - Token embeddings no longer treat token 0 as padding by default. `EmbeddingNode`,
   `build_text_input_nodes`, `build_text_input_group` and the seq2seq builders default to
   `padding_idx=None`, and the factories, which used 0 without a way to change it, take
@@ -41,8 +42,8 @@ version is below 1.0, minor versions may change the public API and the save form
   mixture that several layers share keeps one copy per layer. Each expert keeps its own parameters,
   so saving, loading, freezing and adding experts are unchanged. `"loop"` keeps 0.1.0's dispatch.
   The two select the same pairs, also at capacity, and agree up to rounding; experts that receive no
-  tokens get no gradient in either. With dropout in training they draw different masks. Layers saved
-  by 0.1.0 load with `"grouped"`. `build_sparse_top2_moe_ffn_node`,
+  tokens get no gradient in either. With dropout in training they draw different masks. `dispatch`
+  is a run setting; layers saved by 0.1.0 load with `"grouped"`. `build_sparse_top2_moe_ffn_node`,
   `build_sparse_top2_moe_ffn_nodes`, `build_sparse_topk_causal_encoder_population_nodes`,
   `SparseTopKCausalEncoderPopulationLayerNode`, `MoeFactorySpec` and `PopulationFactorySpec` take
   `dispatch` too.
@@ -59,6 +60,19 @@ version is below 1.0, minor versions may change the public API and the save form
 
 ### New
 
+- Run settings. `activation_checkpointing`, `padding_side`, `right_padding_check` and `dispatch`
+  choose how a node computes, not what it computes, and are no part of a node's state ID.
+  `Network.set_run_settings(**settings)` sets them on every node of the network that takes them,
+  child nodes included; with `nodes=[...]` it sets them on those nodes and their children only.
+  `Network(..., run_settings={...})` sets them network-wide too, and `Network.run_settings` returns
+  the network-wide values. The network saves them in its manifest, with the values its nodes hold
+  of their own where they differ from the defaults, and sets them on its nodes when they are set,
+  when nodes are added, on loading and whenever it runs as the outermost network. Networks that
+  share nodes can therefore run them with different settings, for example a training network with
+  activation checkpointing and an evaluation network without. A network compiled with
+  `torch.compile` runs with the settings its nodes had when it was compiled;
+  `Network.apply_run_settings()` sets them again. Node types list the settings they take, with their
+  defaults, in `RUN_SETTINGS`, and `neubau.run_settings` validates them.
 - `EncoderLayer`, `CausalEncoderLayer` and `SparseTopKCausalEncoderPopulationLayerNode` take
   `norm_first`. The default `False` keeps the post-norm layout of the original Transformer; `True`
   gives pre-norm residual blocks as in GPT-2: `x + dropout(attn(norm1(x)))`, then
@@ -81,8 +95,8 @@ version is below 1.0, minor versions may change the public API and the save form
   the layer, in training and in evaluation mode, until one with padding has passed (at most eight
   without padding), `"always"` every batch, `"off"` none. The code that builds the batches decides
   how they are padded, so checking a few batches catches a wrong collator without a host
-  synchronisation in every step. Both padding sides use the same weights. Both options are saved
-  with the layer; layers saved without them load as `"any"` and `"first"`.
+  synchronisation in every step. Both padding sides use the same weights. Both options are run
+  settings; layers saved by 0.1.0 load as `"any"` and `"first"`.
 - `validate_right_padded` in `neubau.node_types.base_node` checks that a pad mask is right-padded
   and returns whether it has any padding, once per mask tensor and version.
   `validate_causal_mask(..., exact=True)` also requires that the mask blocks only future positions.
@@ -90,18 +104,20 @@ version is below 1.0, minor versions may change the public API and the save form
   `activation_checkpointing`. When True, in training mode with gradients enabled, the layer keeps no
   activations of its sub-layers and recomputes them in backward (`torch.utils.checkpoint` with
   `use_reentrant=False`), trading compute for activation memory. Outputs, dropout masks and
-  gradients are unchanged, and no weights are added. The option is saved with the layer; layers
-  saved without it load with it off.
+  gradients are unchanged, and no weights are added. The option is a run setting; layers saved by
+  0.1.0 load with it off.
 - `build_causal_body`, `build_encoder_body`, `build_causal_encoder_nodes`,
   `build_shared_encoder_nodes` and the two population builders take `norm_first`,
   `residual_dropout_p` and `activation_checkpointing`, and those that build causal layers also
   `padding_side` and `right_padding_check`; they pass them to their layers. The bodies keep their
   trailing `LayerNormNode`, which is the final norm a pre-norm stack needs. Defaults are unchanged.
 - `ModelFactorySpec` takes `norm_first`, `padding_side`, `right_padding_check` and
-  `activation_checkpointing`, and the default, MoE and population factories pass them to the encoder
-  layers they build: `padding_side` and `right_padding_check` to the causal layers, the others to
-  all. `MoeFactorySpec` and `PopulationFactorySpec` take `residual_dropout_p`. Defaults are
-  unchanged.
+  `activation_checkpointing`. The default, MoE and population factories pass `norm_first` to the
+  encoder layers they build, and set the other three, and the `dispatch` of `MoeFactorySpec` and
+  `PopulationFactorySpec`, as run settings on each network they build, where nodes of the network
+  take them: `padding_side` and `right_padding_check` reach the causal layers, `dispatch` the
+  mixtures, `activation_checkpointing` every encoder layer. `MoeFactorySpec` and
+  `PopulationFactorySpec` take `residual_dropout_p`. Defaults are unchanged.
 - `SparseTopKEncoderPopulationLayerNode`, the non-causal population layer, is an `EncoderLayer`
   without attention or norms of its own: its encoder-layer experts carry them. Its `norm_first`,
   `residual_dropout_p` and `activation_checkpointing` now give the value its experts share, instead
@@ -150,7 +166,8 @@ version is below 1.0, minor versions may change the public API and the save form
   types do. `RouterDType` moved to `neubau.node_types.moe` and is still importable from
   `neubau.node_types.population`; `neubau.node_types.transformer_blocks` adds `PADDING_SIDES`.
 - A causal encoder layer, population layers included, warns when `right_padding_check` is
-  `"always"` or `"off"` while `padding_side` is `"any"`, since no right-padding check runs then.
+  `"always"` or `"off"` while `padding_side` is `"any"`, since no right-padding check runs then, and
+  so does `Network.set_run_settings` when it leaves a layer in that state.
 - `build_sparse_topk_causal_encoder_population_nodes` and `PopulationFactorySpec` take
   `capacity_factor`; the builder used 1.25 without a way to change it, and stays at 1.25 by
   default. `MoeFactorySpec` and `PopulationFactorySpec` accept 0, which turns the capacity limit

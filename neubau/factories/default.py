@@ -11,6 +11,7 @@ from neubau.builders import (
     build_rl_policy_network,
 )
 from neubau.factories.common import (
+    set_spec_run_settings,
     build_contrastive_heads,
     build_contrastive_text_inputs,
     build_contrastive_vision_inputs,
@@ -50,9 +51,6 @@ def _shared_causal_body(spec: ModelFactorySpec, state: FactoryState) -> list[Nod
         activation=spec.activation,
         prefix="text_",
         norm_first=spec.norm_first,
-        padding_side=spec.padding_side,
-        right_padding_check=spec.right_padding_check,
-        activation_checkpointing=spec.activation_checkpointing,
     )
     state.shared_nodes[cache_key] = body
     return body
@@ -73,7 +71,6 @@ def _shared_vision_body(spec: ModelFactorySpec, state: FactoryState, *, processi
         activation=spec.activation,
         prefix=f"{processing_name}_",
         norm_first=spec.norm_first,
-        activation_checkpointing=spec.activation_checkpointing,
     )
     state.shared_nodes[cache_key] = body
     return body
@@ -86,12 +83,13 @@ def build_default_lm(spec: ModelFactorySpec, state: FactoryState | None = None) 
     shared_text = get_or_build_text_inputs(spec, factory_state)
     body = _shared_causal_body(spec, factory_state)
     output_head_nodes = build_lm_head(spec, shared_text)
-    return build_lm_network(
+    network = build_lm_network(
         network_name="lm",
         input_nodes=shared_text,
         body_nodes=body,
         output_head_nodes=output_head_nodes,
     )
+    return set_spec_run_settings(network, spec)
 
 
 def build_default_multi_token_lm(spec: ModelFactorySpec, state: FactoryState | None = None) -> Network:
@@ -101,12 +99,13 @@ def build_default_multi_token_lm(spec: ModelFactorySpec, state: FactoryState | N
     shared_text = get_or_build_text_inputs(spec, factory_state)
     body = _shared_causal_body(spec, factory_state)
     output_head_nodes = build_mtp_heads(spec, shared_text)
-    return build_multi_token_lm_network(
+    network = build_multi_token_lm_network(
         network_name="multi_token_lm",
         input_nodes=shared_text,
         body_nodes=body,
         output_head_nodes=output_head_nodes,
     )
+    return set_spec_run_settings(network, spec)
 
 
 def build_default_image_classifier(spec: ModelFactorySpec, state: FactoryState | None = None) -> Network:
@@ -116,12 +115,13 @@ def build_default_image_classifier(spec: ModelFactorySpec, state: FactoryState |
     input_nodes = build_vision_inputs(spec)
     body_nodes = _shared_vision_body(spec, factory_state, processing_name="image_cls")
     output_head_nodes = build_image_classifier_head(spec)
-    return build_image_classification_network(
+    network = build_image_classification_network(
         network_name="image_cls",
         input_nodes=input_nodes,
         body_nodes=body_nodes,
         output_head_nodes=output_head_nodes,
     )
+    return set_spec_run_settings(network, spec)
 
 
 def build_default_image_reconstruction(spec: ModelFactorySpec, state: FactoryState | None = None) -> Network:
@@ -131,12 +131,13 @@ def build_default_image_reconstruction(spec: ModelFactorySpec, state: FactorySta
     input_nodes = build_vision_inputs(spec)
     body_nodes = _shared_vision_body(spec, factory_state, processing_name="image_recon")
     output_head_nodes = build_image_reconstruction_head(spec)
-    return build_image_reconstruction_network(
+    network = build_image_reconstruction_network(
         network_name="image_recon",
         input_nodes=input_nodes,
         body_nodes=body_nodes,
         output_head_nodes=output_head_nodes,
     )
+    return set_spec_run_settings(network, spec)
 
 
 def build_default_image_text_contrastive(spec: ModelFactorySpec, state: FactoryState | None = None) -> Network:
@@ -153,7 +154,7 @@ def build_default_image_text_contrastive(spec: ModelFactorySpec, state: FactoryS
     text_body = _shared_causal_body(spec, factory_state)
     vision_body = _shared_vision_body(spec, factory_state, processing_name="itc_vision")
     output_head_nodes = build_contrastive_heads(spec)
-    return build_image_text_contrastive_network(
+    network = build_image_text_contrastive_network(
         network_name="image_text_contrastive",
         text_input_nodes=text_nodes,
         text_body_nodes=text_body,
@@ -161,6 +162,7 @@ def build_default_image_text_contrastive(spec: ModelFactorySpec, state: FactoryS
         vision_body_nodes=vision_body,
         output_head_nodes=output_head_nodes,
     )
+    return set_spec_run_settings(network, spec)
 
 
 def build_default_rl_policy(spec: ModelFactorySpec, state: FactoryState | None = None) -> Network:
@@ -168,12 +170,13 @@ def build_default_rl_policy(spec: ModelFactorySpec, state: FactoryState | None =
 
     _ = state
     input_nodes, output_head_nodes = build_mlp_rl_groups(spec)
-    return build_rl_policy_network(
+    network = build_rl_policy_network(
         network_name="rl_policy",
         input_nodes=input_nodes,
         body_nodes=[],
         output_head_nodes=output_head_nodes,
     )
+    return set_spec_run_settings(network, spec)
 
 
 def build_default_networks(spec: ModelFactorySpec, state: FactoryState | None = None) -> dict[str, Network]:

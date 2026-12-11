@@ -128,22 +128,26 @@ def build_network_spec(
                     "input_index": int(connection.input_index),
                 }
             )
-    state_payload = {
+    state_payload: dict[str, Any] = {
         "format": NETWORK_STATE_PAYLOAD_FORMAT,
         "name": str(network.name),
         "nodes": node_refs,
         "edges": edges,
         "metadata": effective_metadata,
     }
+    # Run settings enter the payload only when there are any, so a network without them keeps
+    # the state ID NEUBAU 0.1.0 gave it.
+    run_settings, node_run_settings = network._run_settings_to_save()
+    if run_settings:
+        state_payload["run_settings"] = run_settings
+    if node_run_settings:
+        state_payload["node_run_settings"] = node_run_settings
     state_id = content_state_id(state_payload)
     spec = {
         "format": NETWORK_PART_FORMAT,
         "object_id": str(network.object_id),
         "state_id": state_id,
-        "name": str(network.name),
-        "nodes": node_refs,
-        "edges": edges,
-        "metadata": effective_metadata,
+        **{key: value for key, value in state_payload.items() if key != "format"},
         "written_at": datetime.now(UTC).isoformat(),
     }
     return spec
@@ -341,5 +345,9 @@ def _load_network(
             )
         )
     network._update_graph_state()
+    network._restore_run_settings(
+        dict(spec.get("run_settings") or {}),
+        {str(key): dict(value) for key, value in (spec.get("node_run_settings") or {}).items()},
+    )
     network.last_saved_state_id = resolved_state_id
     return network

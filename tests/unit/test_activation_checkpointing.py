@@ -145,19 +145,17 @@ def test_checkpointing_applies_only_in_training_with_gradients(
 
 
 @pytest.mark.parametrize("kind", ["encoder_layer", "causal_encoder_layer", "causal_population_layer"])
-def test_activation_checkpointing_is_persisted_and_defaults_to_off(kind: str) -> None:
+def test_activation_checkpointing_is_a_run_setting_and_defaults_to_off(kind: str) -> None:
     layer = _layer(kind, dropout_p=0.0, activation_checkpointing=True)
     config = layer.to_persisted_config()
-    assert config["activation_checkpointing"] is True
-    assert type(layer).from_persisted_config(name="layer", payload=config).activation_checkpointing is True
-    assert _layer(kind, dropout_p=0.0, activation_checkpointing=False).to_persisted_config() == {
-        **config,
-        "activation_checkpointing": False,
-    }
-
-    # Configuration saved by NEUBAU 0.1.0, which had no activation_checkpointing.
-    del config["activation_checkpointing"]
+    assert "activation_checkpointing" not in config
+    assert type(layer).RUN_SETTINGS["activation_checkpointing"] is False
+    assert _layer(kind, dropout_p=0.0, activation_checkpointing=False).to_persisted_config() == config
     assert type(layer).from_persisted_config(name="layer", payload=config).activation_checkpointing is False
+
+    # A configuration that holds the setting still sets it.
+    restored = type(layer).from_persisted_config(name="layer", payload={**config, "activation_checkpointing": True})
+    assert restored.activation_checkpointing is True
 
 
 def test_activation_checkpointing_adds_no_weights() -> None:

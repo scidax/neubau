@@ -9,7 +9,7 @@ import torch
 from neubau.constants import (
     CHECKPOINT_PART_FORMAT,
     CHECKPOINT_STATE_PAYLOAD_FORMAT,
-    NETWORK_PART_FORMAT,
+    READABLE_NETWORK_PART_FORMATS,
     NETWORK_STATE_PAYLOAD_FORMAT,
     READABLE_NODE_PART_FORMATS,
     NODE_STATE_PAYLOAD_FORMAT,
@@ -221,7 +221,7 @@ def validate_network_manifest(
     context = f"Network state {expected_object_id}:{expected_state_id}"
     _validate_manifest_identity(
         manifest,
-        expected_formats=(NETWORK_PART_FORMAT,),
+        expected_formats=READABLE_NETWORK_PART_FORMATS,
         expected_object_id=expected_object_id,
         expected_state_id=expected_state_id,
         context=context,
@@ -241,17 +241,26 @@ def validate_network_manifest(
             value = edge.get(field)
             if not isinstance(value, int) or isinstance(value, bool) or value < 0:
                 raise ValueError(f"{context} edge field {field!r} must be a non-negative integer, " f"got {value!r}")
-    _validate_content_identity(
-        {
-            "format": NETWORK_STATE_PAYLOAD_FORMAT,
-            "name": name,
-            "nodes": nodes,
-            "edges": edges,
-            "metadata": metadata,
-        },
-        expected_state_id=expected_state_id,
-        context=context,
-    )
+    from neubau.run_settings import validate_run_settings
+
+    payload: dict[str, Any] = {
+        "format": NETWORK_STATE_PAYLOAD_FORMAT,
+        "name": name,
+        "nodes": nodes,
+        "edges": edges,
+        "metadata": metadata,
+    }
+    if "run_settings" in manifest:
+        run_settings = _require_dict(manifest.get("run_settings"), field="run_settings", context=context)
+        validate_run_settings(run_settings, context=context)
+        payload["run_settings"] = run_settings
+    if "node_run_settings" in manifest:
+        node_run_settings = _require_dict(manifest.get("node_run_settings"), field="node_run_settings", context=context)
+        for object_id, values in node_run_settings.items():
+            validate_object_id(object_id)
+            validate_run_settings(values, context=f"{context} node {object_id!r}")
+        payload["node_run_settings"] = node_run_settings
+    _validate_content_identity(payload, expected_state_id=expected_state_id, context=context)
     return refs
 
 

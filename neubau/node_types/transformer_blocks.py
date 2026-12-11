@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import warnings
 from collections.abc import Callable
-from typing import Any, Literal
+from typing import Any, ClassVar, Literal
 import torch
 import torch.utils.checkpoint
 from torch import Tensor
@@ -128,8 +128,12 @@ class EncoderLayer(Node):
     (``torch.utils.checkpoint`` with ``use_reentrant=False``): one more forward pass per
     layer for less activation memory. It applies in training mode with gradients enabled
     and adds no weights. The recomputation restores the RNG state, so outputs, dropout
-    masks and gradients are the same as without it.
+    masks and gradients are the same as without it. It is a run setting: a network that sets
+    it (:meth:`~neubau.network.Network.set_run_settings`) saves it with the network, and it is
+    no part of the layer's state ID.
     """
+
+    RUN_SETTINGS: ClassVar[dict[str, Any]] = {"activation_checkpointing": False}
 
     def __init__(
         self,
@@ -247,7 +251,6 @@ class EncoderLayer(Node):
             "activation": self.activation,
             "norm_first": self.norm_first,
             "residual_dropout_p": self.residual_dropout_p,
-            "activation_checkpointing": self.activation_checkpointing,
         }
 
     @classmethod
@@ -255,7 +258,8 @@ class EncoderLayer(Node):
         """Return constructor options from a persisted configuration.
 
         Options added after 0.1.0 take their defaults when missing, so layers saved by
-        older versions load with the behaviour they were saved with.
+        older versions load with the behaviour they were saved with. Run settings are saved
+        with the network; a configuration that holds one still sets it.
         """
 
         return {
@@ -440,7 +444,15 @@ class CausalEncoderLayer(EncoderLayer):
     ``validate_causal_mask(..., exact=True)`` on its causal mask before the compiled calls.
 
     Both padding sides use the same weights, so a checkpoint loads with either.
+    ``padding_side`` and ``right_padding_check`` are run settings, like
+    ``activation_checkpointing``.
     """
+
+    RUN_SETTINGS: ClassVar[dict[str, Any]] = {
+        **EncoderLayer.RUN_SETTINGS,
+        "padding_side": "any",
+        "right_padding_check": "first",
+    }
 
     def __init__(
         self,
@@ -461,13 +473,9 @@ class CausalEncoderLayer(EncoderLayer):
         self.type = "causal_encoder_layer"
         self.padding_side: PaddingSide = padding_side
         self.right_padding_check: RightPaddingCheck = right_padding_check
-        if padding_side == "any" and right_padding_check != "first":
-            warnings.warn(
-                f"{type(self).__name__}: right_padding_check={right_padding_check!r} has no "
-                "effect with padding_side='any', which runs no right-padding check",
-                UserWarning,
-                stacklevel=2,
-            )
+        message = self._run_settings_warning()
+        if message is not None:
+            warnings.warn(message, UserWarning, stacklevel=2)
         # For right_padding_check="first": checked batches without padding per (network, training);
         # RIGHT_PADDING_BATCHES_WITHOUT_PADDING once a batch with padding has passed
         self._right_padding_checks: dict[tuple[int | None, bool], int] = {}
@@ -479,14 +487,15 @@ class CausalEncoderLayer(EncoderLayer):
         state["_right_padding_checks"] = {}
         return state
 
-    def to_persisted_config(self) -> dict[str, Any]:
-        """Return persisted causal encoder layer configuration."""
+    def _run_settings_warning(self) -> str | None:
+        """Warn when ``right_padding_check`` is set but ``padding_side="any"`` runs no check."""
 
-        return {
-            **super().to_persisted_config(),
-            "padding_side": self.padding_side,
-            "right_padding_check": self.right_padding_check,
-        }
+        if self.padding_side == "any" and self.right_padding_check != "first":
+            return (
+                f"{type(self).__name__}: right_padding_check={self.right_padding_check!r} has no "
+                "effect with padding_side='any', which runs no right-padding check"
+            )
+        return None
 
     @classmethod
     def _options_from_payload(cls, payload: dict[str, Any]) -> dict[str, Any]:

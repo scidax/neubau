@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import Any, cast
+from typing import Any, ClassVar, cast
 
 import torch
 from torch import Tensor
@@ -43,7 +43,11 @@ class SparseTopKEncoderPopulationLayerNode(EncoderLayer):
     Each forward pass routes every sequence item to ``top_k`` full Transformer
     encoder experts. Experts process full sequences, and selected outputs are
     mixed with normalised router probabilities.
+
+    Its experts take the run setting ``activation_checkpointing``; the layer itself takes none.
     """
+
+    RUN_SETTINGS: ClassVar[dict[str, Any]] = {}
 
     def __init__(
         self,
@@ -547,9 +551,6 @@ class SparseTopKCausalEncoderPopulationLayerNode(CausalEncoderLayer):
             "capacity_factor": float(self.capacity_factor),
             "norm_first": self.norm_first,
             "residual_dropout_p": self.residual_dropout_p,
-            "padding_side": self.padding_side,
-            "right_padding_check": self.right_padding_check,
-            "activation_checkpointing": self.activation_checkpointing,
         }
 
     @classmethod

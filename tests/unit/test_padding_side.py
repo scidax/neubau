@@ -187,16 +187,17 @@ def test_padding_side_is_validated_and_only_causal_layers_take_it() -> None:
 
 
 @pytest.mark.parametrize("kind", LAYER_KINDS)
-def test_padding_side_is_persisted_and_defaults_to_any(kind: str) -> None:
+def test_padding_side_is_a_run_setting_and_defaults_to_any(kind: str) -> None:
     layer = _causal_layer(kind, padding_side="right")
     config = layer.to_persisted_config()
-    assert config["padding_side"] == "right"
-    assert type(layer).from_persisted_config(name="layer", payload=config).padding_side == "right"
+    assert "padding_side" not in config
+    assert type(layer).RUN_SETTINGS["padding_side"] == "any"
     assert _causal_layer(kind).padding_side == "any"
-
-    # Configuration saved by NEUBAU 0.1.0, which had no padding_side.
-    del config["padding_side"]
     assert type(layer).from_persisted_config(name="layer", payload=config).padding_side == "any"
+
+    # A configuration that holds the setting still sets it.
+    restored = type(layer).from_persisted_config(name="layer", payload={**config, "padding_side": "right"})
+    assert restored.padding_side == "right"
 
 
 def _left_padded_batch() -> torch.Tensor:
@@ -330,18 +331,19 @@ def test_right_padding_check_always_checks_every_batch_and_off_none(kind: str) -
 
 
 @pytest.mark.parametrize("kind", LAYER_KINDS)
-def test_right_padding_check_is_validated_persisted_and_defaults_to_first(kind: str) -> None:
+def test_right_padding_check_is_validated_is_a_run_setting_and_defaults_to_first(kind: str) -> None:
     with pytest.raises(ValueError, match=r"right_padding_check must be one of \['first', 'always', 'off'\]"):
         _causal_layer(kind, right_padding_check="sometimes")
 
     layer = _causal_layer(kind, padding_side="right", right_padding_check="off")
     config = layer.to_persisted_config()
-    assert config["right_padding_check"] == "off"
-    assert type(layer).from_persisted_config(name="layer", payload=config).right_padding_check == "off"
-
-    # Configuration saved before the option existed.
-    del config["right_padding_check"]
+    assert "right_padding_check" not in config
+    assert type(layer).RUN_SETTINGS["right_padding_check"] == "first"
     assert type(layer).from_persisted_config(name="layer", payload=config).right_padding_check == "first"
+
+    # A configuration that holds the setting still sets it.
+    payload = {**config, "padding_side": "right", "right_padding_check": "off"}
+    assert type(layer).from_persisted_config(name="layer", payload=payload).right_padding_check == "off"
 
 
 def test_right_padding_check_accepts_right_padded_rows_and_names_the_others() -> None:

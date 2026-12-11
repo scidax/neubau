@@ -418,21 +418,22 @@ def test_sparse_moe_rejects_unknown_dispatch() -> None:
     assert layer.dispatch == "loop"
 
 
-def test_sparse_moe_dispatch_is_persisted_and_defaults_to_grouped_for_older_payloads() -> None:
+def test_sparse_moe_dispatch_is_a_run_setting_and_defaults_to_grouped() -> None:
     experts = _experts(num_experts=2, d_model=8, d_ff=16)
     gate = SoftmaxGatingNode(name="gate", d_model=8, num_experts=2)
     layer = _layer(experts, gate=gate, dispatch="loop")
 
     payload = layer.to_persisted_config()
-    assert payload["dispatch"] == "loop"
+    assert "dispatch" not in payload
+    assert SparseTopKMoELayerNode.RUN_SETTINGS == {"dispatch": "grouped"}
     restored = SparseTopKMoELayerNode.from_persisted_storage(name="moe", payload=payload, child_nodes=[gate, *experts])
-    assert restored.dispatch == "loop"
+    assert restored.dispatch == "grouped"
 
-    older = {key: value for key, value in payload.items() if key != "dispatch"}
-    restored_older = SparseTopKMoELayerNode.from_persisted_storage(
-        name="moe", payload=older, child_nodes=[gate, *experts]
+    # A configuration that holds the setting still sets it.
+    restored_with_dispatch = SparseTopKMoELayerNode.from_persisted_storage(
+        name="moe", payload={**payload, "dispatch": "loop"}, child_nodes=[gate, *experts]
     )
-    assert restored_older.dispatch == "grouped"
+    assert restored_with_dispatch.dispatch == "loop"
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
