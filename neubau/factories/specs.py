@@ -80,8 +80,8 @@ class ModelFactorySpec:
 
     ``norm_first`` makes every Transformer encoder layer the factories build pre-norm
     (GPT-2 style) instead of post-norm; each encoder body keeps its trailing layer norm.
-    ``activation`` is the FFN activation of the default family's encoder layers; the MoE
-    and population specs keep their own ``activation`` field for their families.
+    ``activation`` is the FFN activation of the encoder layers of every family; the MoE and
+    population specs can set their own instead.
     ``positional_encoding`` (``"sinusoidal"`` or ``"learned"``) and ``embedding_scale``
     (multiply token embeddings by ``sqrt(d_model)``) configure the token inputs of every
     family; vision inputs keep sinusoidal positions. ``padding_idx`` names a padding token
@@ -212,7 +212,9 @@ class MoeFactorySpec:
     depths default to :attr:`num_input_layers` / :attr:`num_shared_encoder_layers` /
     :attr:`num_output_layers`, with optional per-processing-name overrides.
     ``residual_dropout_p`` is the encoder layers' dropout on attention and FFN outputs
-    before the residual addition; None uses ``ffn_dropout_p``.
+    before the residual addition; None uses ``ffn_dropout_p``. ``activation`` is the FFN
+    activation of the encoder layers and experts; None, the default, uses
+    ``base.activation`` (see :meth:`effective_activation`).
     """
 
     base: ModelFactorySpec = field(default_factory=ModelFactorySpec)
@@ -220,7 +222,7 @@ class MoeFactorySpec:
     capacity_factor: float = 1.25
     ffn_dropout_p: float = 0.0
     attention_dropout_p: float = 0.0
-    activation: str = "gelu"
+    activation: ActivationName | None = None
     router_dtype: str | None = "fp32"
     use_noisy_gating: bool = False
     input_jitter_eps: float | None = None
@@ -246,7 +248,8 @@ class MoeFactorySpec:
             _validate_int_at_least(spec_name, field_name, getattr(self, field_name), 1)
         for field_name in ("ffn_dropout_p", "attention_dropout_p"):
             _validate_probability(spec_name, field_name, getattr(self, field_name))
-        _validate_choice(spec_name, "activation", self.activation, set(ACTIVATION_NAMES))
+        if self.activation is not None:
+            _validate_choice(spec_name, "activation", self.activation, set(ACTIVATION_NAMES))
         _validate_choice(spec_name, "router_dtype", self.router_dtype, {None, "fp32", "fp64"})
         if not isinstance(self.use_noisy_gating, bool):
             raise ValueError(f"{spec_name}.use_noisy_gating must be bool; got {self.use_noisy_gating!r}")
@@ -271,6 +274,11 @@ class MoeFactorySpec:
         if self.residual_dropout_p is not None:
             _validate_probability(spec_name, "residual_dropout_p", self.residual_dropout_p)
 
+    def effective_activation(self) -> ActivationName:
+        """Return ``activation``, or ``base.activation`` when it is None."""
+
+        return self.base.activation if self.activation is None else self.activation
+
     def input_layers_for(self, processing_name: str) -> int:
         """Return the input-section layer count for a processing name."""
 
@@ -290,7 +298,9 @@ class PopulationFactorySpec:
     adds population-specific settings. Each pathway is one fixed-template body whose
     layers route over a shared pool of full encoder-layer experts.
     ``residual_dropout_p`` is the layers' dropout on attention and FFN outputs before
-    the residual addition; None uses ``ffn_dropout_p``.
+    the residual addition; None uses ``ffn_dropout_p``. ``activation`` is the FFN
+    activation of the expert layers; None, the default, uses ``base.activation`` (see
+    :meth:`effective_activation`).
     """
 
     base: ModelFactorySpec = field(default_factory=ModelFactorySpec)
@@ -298,7 +308,7 @@ class PopulationFactorySpec:
     top_k: int = 2
     ffn_dropout_p: float = 0.0
     attention_dropout_p: float = 0.0
-    activation: str = "gelu"
+    activation: ActivationName | None = None
     router_dtype: str | None = "fp32"
     use_noisy_gating: bool = False
     residual_dropout_p: float | None = None
@@ -317,12 +327,18 @@ class PopulationFactorySpec:
             )
         for field_name in ("ffn_dropout_p", "attention_dropout_p"):
             _validate_probability(spec_name, field_name, getattr(self, field_name))
-        _validate_choice(spec_name, "activation", self.activation, set(ACTIVATION_NAMES))
+        if self.activation is not None:
+            _validate_choice(spec_name, "activation", self.activation, set(ACTIVATION_NAMES))
         _validate_choice(spec_name, "router_dtype", self.router_dtype, {None, "fp32", "fp64"})
         if not isinstance(self.use_noisy_gating, bool):
             raise ValueError(f"{spec_name}.use_noisy_gating must be bool; got {self.use_noisy_gating!r}")
         if self.residual_dropout_p is not None:
             _validate_probability(spec_name, "residual_dropout_p", self.residual_dropout_p)
+
+    def effective_activation(self) -> ActivationName:
+        """Return ``activation``, or ``base.activation`` when it is None."""
+
+        return self.base.activation if self.activation is None else self.activation
 
     def effective_top_k(self) -> int:
         """Return the validated sequence-level top-k expert count."""

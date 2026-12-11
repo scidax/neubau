@@ -31,7 +31,7 @@ from neubau.node_types import (
     SparseTopKEncoderPopulationLayerNode,
     base_node,
 )
-from neubau.utils import make_causal_mask
+from neubau.utils import make_causal_mask, walk_child_nodes
 
 LmBuilder = Callable[[dict[str, Any]], Network]
 LM_BUILDERS: dict[str, LmBuilder] = {
@@ -217,3 +217,20 @@ def test_checkpointed_lms_train_exactly_like_plain_lms(factory: str) -> None:
 def test_model_factory_spec_validates_attention_options(options: dict[str, Any], message: str) -> None:
     with pytest.raises(ValueError, match=message):
         ModelFactorySpec(**options)
+
+
+@pytest.mark.parametrize(
+    ("build", "family_spec"),
+    [(build_moe_lm, MoeFactorySpec), (build_population_lm, PopulationFactorySpec)],
+    ids=["moe", "population"],
+)
+@pytest.mark.parametrize(("family_activation", "expected"), [(None, "gelu_tanh"), ("relu", "relu")])
+def test_moe_and_population_networks_use_the_base_activation_unless_their_spec_sets_one(
+    build, family_spec, family_activation, expected
+) -> None:
+    spec = family_spec(base=ModelFactorySpec(activation="gelu_tanh"), activation=family_activation)
+    network = build(spec)
+    activations = {
+        visit.node.activation for visit in walk_child_nodes(network.nodes.values()) if hasattr(visit.node, "activation")
+    }
+    assert activations == {expected}

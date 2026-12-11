@@ -83,8 +83,10 @@ version is below 1.0, minor versions may change the public API and the save form
   `embedding_scale` (multiply token embeddings by `sqrt(d_model)`; GPT-2 does not). The defaults,
   sinusoidal and scaled, are unchanged.
 - `ModelFactorySpec` takes `positional_encoding` and `embedding_scale` for the token inputs of the
-  default, MoE and population factories, and `activation` for the encoder layers of the default
-  family (default `"gelu"`, as before; the MoE and population specs keep their own `activation`).
+  default, MoE and population factories, and `activation` for the encoder layers of every family
+  (default `"gelu"`, as before). `MoeFactorySpec.activation` and `PopulationFactorySpec.activation`
+  now default to `None`, which uses the base activation; set them to give a family its own.
+  `effective_activation()` returns the activation in use.
   The spec validates all three. With `norm_first=True`, `activation="gelu_tanh"`,
   `positional_encoding="learned"`, `embedding_scale=False` and `d_ff = 4 * d_model`,
   `build_default_lm` builds a language model with GPT-2's layout and parameter count.

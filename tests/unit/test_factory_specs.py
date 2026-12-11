@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+import dataclasses
 
 import pytest
 
@@ -39,8 +40,19 @@ def test_factory_specs_reject_invalid_values(build_spec: Callable[[], object], m
 
 
 def test_factory_specs_accept_the_tanh_gelu_activation() -> None:
-    assert MoeFactorySpec(activation="gelu_tanh").activation == "gelu_tanh"
-    assert PopulationFactorySpec(activation="gelu_tanh").activation == "gelu_tanh"
+    assert MoeFactorySpec(activation="gelu_tanh").effective_activation() == "gelu_tanh"
+    assert PopulationFactorySpec(activation="gelu_tanh").effective_activation() == "gelu_tanh"
+
+
+@pytest.mark.parametrize("family_spec", [MoeFactorySpec, PopulationFactorySpec])
+def test_family_specs_take_the_base_activation_unless_they_set_their_own(family_spec) -> None:
+    assert family_spec().effective_activation() == "gelu"
+    base = ModelFactorySpec(activation="gelu_tanh")
+    assert family_spec(base=base).effective_activation() == "gelu_tanh"
+    assert family_spec(base=base, activation="relu").effective_activation() == "relu"
+    # The spec keeps "not set", so a new base passes its activation on.
+    replaced = dataclasses.replace(family_spec(), base=base)
+    assert replaced.activation is None and replaced.effective_activation() == "gelu_tanh"
 
 
 def test_model_factory_spec_token_and_activation_options_default_to_previous_behaviour() -> None:
