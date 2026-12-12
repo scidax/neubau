@@ -84,11 +84,10 @@ Maintainers release from `main`. Publishing needs a one-time setup: PyPI and Tes
 `release.yml` as a trusted publisher, for the GitHub environments `pypi` and `testpypi`, and the `pypi`
 environment accepts deployments only from tags matching `v*`.
 
-
 1. Set the version in `pyproject.toml` and change the `## Unreleased` heading of `CHANGELOG.md` to the version and
    the release date, as in `## 0.2.0 (YYYY-MM-DD)`.
 2. Optionally, run the Release workflow by hand from the Actions tab. It publishes the selected branch to
    TestPyPI, which accepts each version only once.
-3. Tag the release commit as `v` plus the version, for example `v0.2.0`, and push the tag. The Release workflow
-   checks that the tag matches `pyproject.toml`, builds the wheel and sdist, and publishes them to PyPI through
-   trusted publishing.
+3. Merge the release commit into `main`, tag it as `v` plus the version, for example `v0.2.0`, and push the tag.
+   The Release workflow runs the CI checks, checks that the tag is on `main`, matches `pyproject.toml` and has its
+   `CHANGELOG.md` heading, builds the wheel and sdist, and publishes them to PyPI through trusted publishing.

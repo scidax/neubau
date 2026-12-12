@@ -4,12 +4,16 @@ on:
   push:
   pull_request:
   workflow_dispatch:
+  # The Release workflow runs these checks before it publishes.
+  workflow_call:
 
 permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.ref }}
+  # Called from the Release workflow, github.workflow names that workflow, so the run of a pushed
+  # tag does not cancel the checks of its release.
+  group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
