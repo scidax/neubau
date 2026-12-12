@@ -118,8 +118,8 @@ def make_causal_mask(tgt_len: int, *, device: torch.device | str | None = None) 
     """Return a boolean `(tgt_len, tgt_len)` causal attention mask."""
 
     length = int(tgt_len)
-    if length <= 0:
-        raise ValueError(f"tgt_len must be > 0, got {tgt_len}")
+    if length < 0:
+        raise ValueError(f"tgt_len must be >= 0, got {tgt_len}")
     return torch.triu(torch.ones((length, length), dtype=torch.bool, device=device), diagonal=1)
 
 
@@ -347,9 +347,22 @@ def duplicate_network_object_ids(network: Any, node_cache: dict[str, Any] | None
     network.last_saved_state_id = None
     for node_key, node in list(network.nodes.items()):
         network.nodes[node_key] = duplicate_node_object_ids(node, node_cache)
+    # Run settings set for single nodes follow the nodes to their new object ids
+    _rename_node_run_settings(
+        network, {old: str(node.object_id) for old, node in node_cache.items() if str(node.object_id) != old}
+    )
     if hasattr(network, "_refresh_modules"):
         network._refresh_modules()
     return network
+
+
+def _rename_node_run_settings(network: Any, new_object_ids: dict[str, str]) -> None:
+    """Key a network's run settings for single nodes by the nodes' new object ids."""
+
+    records = getattr(network, "_node_run_settings", None)
+    if records:
+        network._node_run_settings = {new_object_ids.get(key, key): values for key, values in records.items()}
+        network._run_settings_plan = None
 
 
 def duplicate_loaded_checkpoint_objects(networks: Iterable[Any]) -> None:
@@ -410,16 +423,21 @@ def clone_node_mapping(nodes: dict[str, Any]) -> dict[str, Any]:
         setattr(cloned_owner, attr_name, cloned_value)
 
     visits = list(walk_child_nodes(cloned_nodes.values()))
+    new_object_ids: dict[str, str] = {}
+    composite_networks: list[Any] = []
     for visit in visits:
         node = visit.node
         if id(node) in original_node_ids:
             continue
-        node.object_id = uuid.uuid4().hex
+        new_object_ids[str(node.object_id)] = node.object_id = uuid.uuid4().hex
         node.last_saved_state_id = None
         reset_node_graph_state(node)
         if getattr(node, "type", None) == "composite_node" and hasattr(node, "network"):
             node.network.object_id = uuid.uuid4().hex
             node.network.last_saved_state_id = None
+            composite_networks.append(node.network)
+    for network in composite_networks:
+        _rename_node_run_settings(network, new_object_ids)
 
     for visit in reversed(visits):
         node = visit.node

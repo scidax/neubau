@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Iterator
 import contextlib
 import contextvars
+import weakref
 from typing import Any
 from unittest import mock
 
@@ -166,7 +167,7 @@ def test_checkpointed_layers_rebuild_the_stacks_in_backward() -> None:
     _assert_same_gradients(checkpointed, expected, relative=1e-4)
 
 
-def test_a_forward_pass_without_gradients_shares_its_stacks() -> None:
+def test_a_forward_pass_without_gradients_shares_its_stacks_from_the_second_call_on() -> None:
     network = _lm()
     network.eval()
     with torch.no_grad(), _autocast():
@@ -174,9 +175,66 @@ def test_a_forward_pass_without_gradients_shares_its_stacks() -> None:
             expected = network(**_inputs())["logits"]
         with _count_stacks() as built:
             logits = network(**_inputs())["logits"]
-    assert built == [4, 4]
+    # The first layer's stacks are freed after it; the second layer builds them again and keeps them
+    assert built == [4, 4, 4, 4]
     assert logits.grad_fn is None
     torch.testing.assert_close(logits, expected)
+
+
+def test_a_forward_pass_without_gradients_keeps_a_stack_only_once_a_second_call_needs_it() -> None:
+    weights = [torch.randn(4, 8) for _ in range(2)]
+    stack_weights = moe_module._stacked_expert_weights
+    token = _FORWARD_PASS.set({})
+    try:
+        with torch.no_grad():
+            (first,) = stack_weights([weights], [2, 0], torch.bfloat16)
+            first_reference = weakref.ref(first)
+            del first
+            assert first_reference() is None
+            (second,) = stack_weights([weights], [2, 0], torch.bfloat16)
+            (third,) = stack_weights([weights], [1, 1], torch.bfloat16)
+            assert third is second
+    finally:
+        _FORWARD_PASS.reset(token)
+
+
+def test_experts_whose_weights_are_inference_tensors_run_in_a_network() -> None:
+    with torch.inference_mode():
+        network = _lm()
+        with _autocast(), _count_stacks() as built:
+            logits = network(**_inputs())["logits"]
+    assert logits.shape == (2, SEQ_LEN, VOCAB_SIZE)
+    # Inference tensors have no version, so the layers do not share their stacks
+    assert built == [4, 4] * NUM_LAYERS
+
+
+def test_a_second_backward_pass_through_shared_stacks_reaches_only_its_own_experts() -> None:
+    torch.manual_seed(3)
+    weights = [torch.randn(4, 8, requires_grad=True) for _ in range(2)]
+    stack_weights = moe_module._stacked_expert_weights
+    token = _FORWARD_PASS.set({})
+    try:
+        (first,) = stack_weights([weights], [2, 0], torch.bfloat16)
+        (second,) = stack_weights([weights], [0, 3], torch.bfloat16)
+    finally:
+        _FORWARD_PASS.reset(token)
+    first_gradients = torch.autograd.grad(first.float().sum(), weights, retain_graph=True, allow_unused=True)
+    assert first_gradients[0] is not None and first_gradients[1] is None
+    second_gradients = torch.autograd.grad(second.float().sum(), weights, allow_unused=True)
+    assert second_gradients[0] is None and second_gradients[1] is not None
+
+
+def test_stacks_can_be_differentiated_twice() -> None:
+    torch.manual_seed(4)
+    weights = [torch.randn(4, 8, requires_grad=True) for _ in range(2)]
+    token = _FORWARD_PASS.set({})
+    try:
+        (stack,) = moe_module._stacked_expert_weights([weights], [2, 1], torch.float32)
+    finally:
+        _FORWARD_PASS.reset(token)
+    (gradient,) = torch.autograd.grad(stack.square().sum(), weights[0], create_graph=True)
+    gradient.sum().backward()
+    torch.testing.assert_close(weights[0].grad, torch.full((4, 8), 2.0))
 
 
 def test_stacks_are_shared_only_for_the_same_weights_dtype_and_gradient_mode() -> None:

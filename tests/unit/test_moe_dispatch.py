@@ -7,6 +7,7 @@ from unittest import mock
 
 import pytest
 import torch
+import torch.autograd.forward_ad as forward_ad
 import torch.nn.utils.prune
 
 from neubau.node_types import FFNExpertNode, SoftmaxGatingNode, SparseTopKMoELayerNode
@@ -518,3 +519,49 @@ def test_input_without_tokens_gives_zero_output_and_statistics(
         assert torch.isfinite(value).all()
         assert torch.count_nonzero(value) == 0
     sum(value.sum() for value in result).backward()
+
+
+def test_forward_mode_differentiation_and_function_transforms_run_the_experts_own_modules() -> None:
+    torch.manual_seed(12)
+    grouped, loop = _pair(capacity_factor=0.0)
+    for node in grouped.child_nodes():
+        assert node.model is not None
+        node.model.to(torch.bfloat16)
+    x, pad_mask = _inputs(2, 6, 16, torch.bfloat16)
+    tangent = torch.randn_like(x)
+    with forward_ad.dual_level():
+        tangents = [
+            forward_ad.unpack_dual(layer(forward_ad.make_dual(x, tangent), pad_mask)[0]).tangent
+            for layer in (grouped, loop)
+        ]
+    torch.testing.assert_close(tangents[0], tangents[1])
+
+    expert = grouped.expert_nodes[0].model
+    assert expert is not None
+    parameters = {name: parameter.detach() for name, parameter in expert.named_parameters()}
+
+    def loss(values: dict[str, torch.Tensor], layer: SparseTopKMoELayerNode) -> torch.Tensor:
+        own = torch.func.functional_call(expert, values, (x,))
+        return own.float().sum() + layer(x, pad_mask)[0].float().sum()
+
+    grouped_gradients, loop_gradients = (torch.func.grad(loss)(parameters, layer) for layer in (grouped, loop))
+    for name in parameters:
+        torch.testing.assert_close(grouped_gradients[name], loop_gradients[name])
+
+
+def test_a_compiled_grouped_dispatch_is_not_compiled_again_for_other_block_sizes() -> None:
+    # Code compiled after the dispatch's host synchronisation would be specialised to the block
+    # sizes, such as which of 16 experts get no pairs, and compiled again for most batches.
+    torch.manual_seed(13)
+    grouped, _ = _pair(num_experts=16)
+    x, pad_mask = _inputs(2, 8, 16)
+    torch._dynamo.reset()
+    try:
+        compiled = torch.compile(grouped, backend="eager")
+        with _bf16_autocast():
+            compiled(x, pad_mask)
+            with torch._dynamo.config.patch(error_on_recompile=True):
+                for _ in range(4):
+                    compiled(torch.randn_like(x), pad_mask)
+    finally:
+        torch._dynamo.reset()

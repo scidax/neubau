@@ -42,7 +42,11 @@ version is below 1.0, minor versions may change the public API and the save form
   bfloat16 as they are copied, and every call of the pass shares the stack, so a mixture that
   several layers share keeps one bfloat16 copy for backward, as the loop does under autocast. A
   network compiled in place with `network.compile()` shares the stacks too; a mixture called outside
-  a network, or in a network wrapped with `torch.compile`, stacks in each call. Each expert keeps
+  a network, or in a network wrapped with `torch.compile`, stacks in each call. Everything that
+  depends on the block sizes, from the dispatch's one host synchronisation on, runs eagerly, also in
+  a compiled network, which would otherwise be compiled again for most batches. Under forward-mode
+  automatic differentiation or a `torch.func` transform, which the grouped path does not support,
+  every expert runs its own module. Each expert keeps
   its own parameters and gradients, so saving, loading, freezing, adding experts and per-expert
   optimiser settings are unchanged. `"loop"` keeps 0.1.0's dispatch. The two select the same pairs,
   also at capacity, and agree up to rounding; experts that receive no tokens in a forward pass get
@@ -65,19 +69,23 @@ version is below 1.0, minor versions may change the public API and the save form
 ### New
 
 - Run settings. `activation_checkpointing`, `padding_side`, `right_padding_check` and `dispatch`
-  choose how a node computes, not what it computes, and are no part of a node's state ID.
-  `Network.set_run_settings(**settings)` sets them on every node of the network that takes them,
-  child nodes included; with `nodes=[...]` it sets them on those nodes and their children only.
+  choose how a node computes, not what it computes, and are no part of a node's state ID. A node
+  has its own value of each setting it takes, from its constructor or an assignment, which
+  validates it. `Network.set_run_settings(**settings)` sets them for every node of the network that
+  takes them, child nodes included; with `nodes=[...]` for those nodes and their children only.
   `Network(..., run_settings={...})` sets them network-wide too, and `Network.run_settings` returns
-  the network-wide values. The network saves them in its manifest, with the values its nodes hold
-  of their own where they differ from the defaults, and sets them on its nodes when they are set,
-  when nodes are added, on loading and whenever it runs as the outermost network. Networks that
-  share nodes can therefore run them with different settings, for example a training network with
-  activation checkpointing and an evaluation network without. A network compiled in place with
-  `network.compile()` sets them on every call too; one wrapped with `torch.compile(network)` runs with
-  the settings its nodes had when it was compiled, and `Network.apply_run_settings()` sets them
-  again. Node types list the settings they take, with their
-  defaults, in `RUN_SETTINGS`, and `neubau.run_settings` validates them.
+  the network-wide values. The network saves them in its manifest, with its nodes' own values where
+  they differ from the defaults. It sets the values its nodes run with when they are set, when
+  nodes are added, on loading and whenever it runs as the outermost network: its own, and a node's
+  own value where it sets none. Networks that share nodes can therefore run them with different
+  settings, for example a training network with activation checkpointing and an evaluation
+  network without, and a checkpointed layer recomputes in backward with the settings of its
+  forward pass, whichever network ran it in between. A network compiled in place with
+  `network.compile()` sets them on every call too. One wrapped with `torch.compile(network)` does not
+  run the Python code that sets them, so its nodes run with the values they hold;
+  `Network.apply_run_settings()` sets them before such a call. Networks that share nodes must not
+  run in several threads at once. Node types list the settings they take, with their defaults, in
+  `RUN_SETTINGS`, and `neubau.run_settings` validates them.
 - `EncoderLayer`, `CausalEncoderLayer` and `SparseTopKCausalEncoderPopulationLayerNode` take
   `norm_first`. The default `False` keeps the post-norm layout of the original Transformer; `True`
   gives pre-norm residual blocks as in GPT-2: `x + dropout(attn(norm1(x)))`, then
@@ -92,13 +100,13 @@ version is below 1.0, minor versions may change the public API and the save form
   sequence is right-padded, as in language-model training: the layer leaves the pad mask out of
   attention and calls `scaled_dot_product_attention` with `is_causal=True` and no mask tensor, so
   PyTorch can use its flash and memory-efficient kernels. Real positions compute the same values as
-  with `"any"`, up to rounding, in evaluation mode or without attention dropout; with attention
-  dropout in training, PyTorch's fused CUDA kernels draw other dropout masks. Padded positions get
+  with `"any"`, up to rounding, in evaluation mode or in training without dropout; in
+  training with dropout they draw other dropout masks. Padded positions get
   other, finite values. In eager mode the layer raises `ValueError` for a causal mask that blocks
   more than the future positions, and for a pad mask with a real token after padding in the batches
   that `right_padding_check` names: `"first"` (default) the first batches of each network that runs
-  the layer, in training and in evaluation mode, until one with padding has passed (at most eight
-  without padding), `"always"` every batch, `"off"` none. The code that builds the batches decides
+  the layer, in training and in evaluation mode, until one with a partly padded sequence has passed
+  (at most eight without one), `"always"` every batch, `"off"` none. The code that builds the batches decides
   how they are padded, so checking a few batches catches a wrong collator without a host
   synchronisation in every step. Both padding sides use the same weights. Both options are run
   settings; layers saved by 0.1.0 load as `"any"` and `"first"`.
@@ -181,11 +189,12 @@ version is below 1.0, minor versions may change the public API and the save form
 
 ### Fixed
 
-- In encoder layers, a query position whose keys are all masked, such as padding in a left-padded or
-  fully padded sequence, now gets a zero attention output on every attention path. The fast path of
-  PyTorch's `MultiheadAttention` (eval mode without gradients) returned NaN there, and the next
-  layer spread it to every position of that sequence; in training mode such positions got the
-  attention output bias. Positions with at least one visible key compute what they did before, up to
+- A query position whose keys are all masked, such as padding in a left-padded or fully padded
+  sequence, now gets a zero attention output on every attention path: in encoder, causal encoder,
+  population and decoder layers, and in `MultiHeadAttentionNode`, `SelfAttentionNode` and
+  `CrossAttentionNode`. The fast path of PyTorch's `MultiheadAttention` (self-attention in eval mode
+  without gradients) returned NaN there, and the next layer spread it to every position of that
+  sequence; the other paths gave such positions the attention output bias. Positions with at least one visible key compute what they did before, up to
   rounding, and draw the same dropout masks for a given seed.
 - `PositionalEncodingNode` called with an input longer than its `max_len` now raises a `ValueError`
   naming the node, `max_len` and the input's length. It failed with a PyTorch broadcast error
@@ -220,7 +229,11 @@ version is below 1.0, minor versions may change the public API and the save form
   or a zero-length sequence: encoder, causal encoder, population and decoder layers, and
   `MultiHeadAttentionNode`, `SelfAttentionNode` and `CrossAttentionNode`. Such an input now gives
   an empty output, and a query without any key, such as cross-attention to a memory without
-  positions, gives zeros, as a query whose keys are all masked does.
+  positions, gives zeros, as a query whose keys are all masked does. `make_causal_mask(0)` returns
+  an empty mask instead of raising a `ValueError`.
+- A node with child nodes, such as a population layer, now gets a new state ID as soon as a child's
+  weights change. It kept the state ID from its children's last save until it was saved again, so
+  `Network.state_id` missed changes to experts between saves; saving itself wrote the right states.
 
 ### Packaging, CI and documentation
 

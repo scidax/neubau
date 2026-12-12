@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from typing import Any
+import gc
 import warnings
 
 import pytest
@@ -11,6 +12,7 @@ import torch
 from neubau import Network
 from neubau.factories import build_default_networks, build_population_lm
 from neubau.factories.specs import ModelFactorySpec, PopulationFactorySpec
+from neubau.node_types import base_node
 from neubau.node_types import (
     CausalEncoderLayer,
     InputNode,
@@ -22,7 +24,7 @@ from neubau.node_types import (
 )
 from neubau.persistence.nodes import compute_node_state_id
 from neubau.run_settings import RUN_SETTING_NAMES
-from neubau.utils import walk_child_nodes
+from neubau.utils import deepcopy_network, walk_child_nodes
 
 from helpers import causal_mask, pad_mask
 
@@ -160,18 +162,18 @@ def test_shared_nodes_run_with_the_settings_of_the_running_network() -> None:
 
     training(**_inputs())
     assert layer.activation_checkpointing is True
-    # A network that sets no value leaves the node's value as it is.
+    # A network that sets no value runs the node with the node's own value.
     plain(**_inputs())
-    assert layer.activation_checkpointing is True
+    assert layer.activation_checkpointing is False
     inference(**_inputs())
     assert layer.activation_checkpointing is False
 
-    # A value set on the node itself holds until a network that sets one runs it.
+    # An assignment changes the node's own value, which networks that set none run it with.
     layer.activation_checkpointing = True
-    plain(**_inputs())
-    assert layer.activation_checkpointing is True
     inference(**_inputs())
     assert layer.activation_checkpointing is False
+    plain(**_inputs())
+    assert layer.activation_checkpointing is True
 
 
 def test_nodes_added_later_take_the_network_wide_settings() -> None:
@@ -239,3 +241,134 @@ def test_a_network_compiled_in_place_sets_its_run_settings_on_every_call() -> No
         assert layer.activation_checkpointing is True
     finally:
         torch.compiler.reset()
+
+
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [("activation_checkpointing", "false"), ("padding_side", "left"), ("right_padding_check", "sometimes")],
+)
+def test_run_settings_assigned_to_a_node_are_validated(name: str, value: Any) -> None:
+    layer = _causal_layer("layer")
+    with pytest.raises(ValueError, match=name):
+        setattr(layer, name, value)
+    assert getattr(layer, name) == CausalEncoderLayer.RUN_SETTINGS[name]
+    moe = _moe(_population_layer("population"))
+    with pytest.raises(ValueError, match="dispatch must be 'grouped' or 'loop'"):
+        moe.dispatch = "sorted"  # type: ignore[assignment]
+    assert moe.dispatch == "grouped"
+
+
+def test_a_network_saves_the_own_values_of_its_nodes_not_those_other_networks_set() -> None:
+    layer = _causal_layer("layer")
+    plain = _network("plain", {"layer": layer})
+    state_id = plain.state_id
+    other = _network(
+        "other", {"layer": layer}, run_settings={"activation_checkpointing": True, "padding_side": "right"}
+    )
+    other(**_inputs())
+    assert layer.activation_checkpointing is True and layer.padding_side == "right"
+    assert plain.state_id == state_id
+    assert plain._run_settings_to_save() == ({}, {})
+
+    # An assignment gives the node its own value, which the network saves and runs with.
+    layer.padding_side = "right"
+    assert plain._run_settings_to_save() == ({}, {str(layer.object_id): {"padding_side": "right"}})
+    assert plain.state_id != state_id
+    other.set_run_settings(padding_side="any")
+    other(**_inputs())
+    plain(**_inputs())
+    assert layer.padding_side == "right" and layer.activation_checkpointing is False
+
+
+def test_run_settings_of_an_outer_network_leave_a_composite_node_state_id() -> None:
+    outer = _network("outer", {"a": _causal_layer("a"), "b": _causal_layer("b")})
+    composite = outer.lock("comp", ["a"])
+    state_id = compute_node_state_id(composite)
+    outer.set_run_settings(activation_checkpointing=True, padding_side="right")
+    outer(**_inputs())
+    assert compute_node_state_id(composite) == state_id
+
+
+def test_copies_of_a_network_keep_the_settings_of_single_nodes() -> None:
+    network = _network(
+        "net",
+        {"first": _population_layer("first"), "second": _population_layer("second")},
+        run_settings={"dispatch": "loop"},
+    )
+    network.set_run_settings(nodes="second", dispatch="grouped")
+    copied = deepcopy_network(network)
+    assert copied._run_key is not network._run_key
+    copied(**_inputs())
+    assert _moe(copied.nodes["first"]).dispatch == "loop"
+    assert _moe(copied.nodes["second"]).dispatch == "grouped"
+    assert copied._run_settings_to_save()[1] == {str(_moe(copied.nodes["second"]).object_id): {"dispatch": "grouped"}}
+
+
+def _parameter_gradients(network: Network) -> list[torch.Tensor]:
+    return [parameter.grad.clone() for parameter in network.parameters() if parameter.grad is not None]
+
+
+@pytest.mark.parametrize(
+    ("forward_settings", "other_settings"),
+    [
+        ({"padding_side": "right"}, {"padding_side": "any"}),
+        ({"padding_side": "any"}, {"padding_side": "right"}),
+        ({"dispatch": "grouped"}, {"dispatch": "loop"}),
+    ],
+)
+def test_checkpointed_layers_recompute_with_the_settings_of_their_forward_pass(
+    forward_settings: dict[str, Any], other_settings: dict[str, Any]
+) -> None:
+    # Backward recomputes a checkpointed layer after a network that shares it with other run
+    # settings has run, as when two networks' losses are summed before one backward pass.
+    torch.manual_seed(0)
+    layers: dict[str, Node] = {"a": _causal_layer("a", residual_dropout_p=0.1), "b": _population_layer("b")}
+    training = _network("training", layers, run_settings={"activation_checkpointing": True, **forward_settings})
+    other = _network("other", layers, run_settings=other_settings)
+    inputs = _inputs()
+
+    torch.manual_seed(1)
+    training(**inputs)["out"].sum().backward()
+    expected = _parameter_gradients(training)
+    training.zero_grad(set_to_none=True)
+
+    torch.manual_seed(1)
+    output = training(**inputs)["out"]
+    other(**inputs)
+    output.sum().backward()
+    for actual, reference in zip(_parameter_gradients(training), expected, strict=True):
+        torch.testing.assert_close(actual, reference)
+    # The recomputation ran inside the forward pass's network, so it left no record outside one
+    records = layers["a"]._right_padding_checks  # type: ignore[attr-defined]
+    assert records is None or base_node._NO_NETWORK not in records
+
+
+def test_a_network_called_through_forward_sets_its_run_settings() -> None:
+    layer = _causal_layer("layer")
+    checkpointing = _network("checkpointing", {"layer": layer}, run_settings={"activation_checkpointing": True})
+    plain = _network("plain", {"layer": layer})
+    plain(**_inputs())
+    assert layer.activation_checkpointing is False
+    checkpointing.forward(**_inputs())
+    assert layer.activation_checkpointing is True
+
+
+def test_restored_settings_for_single_nodes_must_belong_to_nodes_that_take_them() -> None:
+    # Loading checks the manifest's content hash first, so this guards hand-made manifests.
+    layer = _causal_layer("layer")
+    network = _network("net", {"layer": layer})
+    with pytest.raises(ValueError, match="which it lacks"):
+        network._restore_run_settings({}, {"0" * 32: {"padding_side": "right"}})
+    with pytest.raises(ValueError, match="which takes none of them"):
+        network._restore_run_settings({}, {str(layer.object_id): {"dispatch": "loop"}})
+
+
+def test_records_a_shared_layer_keeps_for_each_network_go_with_the_network() -> None:
+    layer = _causal_layer("layer", padding_side="right")
+    network = _network("kept", {"layer": layer})
+    network(**_inputs())
+    for _ in range(3):
+        _network("temporary", {"layer": layer})(**_inputs())
+    gc.collect()
+    records = layer._right_padding_checks
+    assert records is not None and list(records) == [network._run_key]

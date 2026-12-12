@@ -246,7 +246,7 @@ def test_sparse_top2_moe_jitter_only_in_training() -> None:
 def test_sparse_top2_moe_capacity_drops_tokens() -> None:
     moe = build_sparse_top2_moe_ffn_node(name="moe", d_model=4, d_ff=8, num_experts=2, capacity_factor=0.5)
     moe.configure_from_schema([8, 4])
-    # Force all tokens toward expert 0 via router bias.
+    # Force all tokens towards expert 0 via router bias.
     with torch.no_grad():
         assert isinstance(moe.gating_node.model, torch.nn.Linear)
         moe.gating_node.model.weight.zero_()

@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import functools
 import warnings
+import weakref
 from collections.abc import Callable
-from typing import Any, ClassVar, Literal
+from typing import Any, ClassVar, Literal, cast
 import torch
 import torch.utils.checkpoint
 from torch import Tensor
@@ -15,7 +17,12 @@ from neubau.node_types.base_node import (
     validate_batch_sequence_mask,
     validate_causal_mask,
     validate_right_padded,
+    _NO_NETWORK,
     _RUNNING_NETWORK,
+    _recompute_contexts,
+    _RunKey,
+    _attend,
+    run_setting,
 )
 from neubau.utils import (
     ActivationName,
@@ -30,6 +37,24 @@ PaddingSide = Literal["any", "right"]
 PADDING_SIDES: tuple[PaddingSide, ...] = ("any", "right")
 RightPaddingCheck = Literal["first", "always", "off"]
 RIGHT_PADDING_CHECKS: tuple[RightPaddingCheck, ...] = ("first", "always", "off")
+
+
+def validate_padding_side(value: Any) -> PaddingSide:
+    """Return ``value`` if it is a valid ``padding_side``."""
+
+    if value not in PADDING_SIDES:
+        raise ValueError(f"padding_side must be 'any' or 'right', got {value!r}")
+    return cast(PaddingSide, value)
+
+
+def validate_right_padding_check(value: Any) -> RightPaddingCheck:
+    """Return ``value`` if it is a valid ``right_padding_check``."""
+
+    if value not in RIGHT_PADDING_CHECKS:
+        raise ValueError(f"right_padding_check must be one of {list(RIGHT_PADDING_CHECKS)}, got {value!r}")
+    return cast(RightPaddingCheck, value)
+
+
 # With right_padding_check="first", the most batches without padding a layer checks per network and mode
 RIGHT_PADDING_BATCHES_WITHOUT_PADDING = 8
 
@@ -134,6 +159,11 @@ class EncoderLayer(Node):
     """
 
     RUN_SETTINGS: ClassVar[dict[str, Any]] = {"activation_checkpointing": False}
+    activation_checkpointing = run_setting(
+        "activation_checkpointing",
+        lambda value: validate_flag("activation_checkpointing", value),
+        "Whether the layer recomputes its activations in backward instead of keeping them.",
+    )
 
     def __init__(
         self,
@@ -166,7 +196,7 @@ class EncoderLayer(Node):
         self.ffn_node = ffn_node
         self.norm_first = validate_flag("norm_first", norm_first)
         self.residual_dropout_p = validate_optional_probability("residual_dropout_p", residual_dropout_p)
-        self.activation_checkpointing = validate_flag("activation_checkpointing", activation_checkpointing)
+        self.activation_checkpointing = activation_checkpointing
         self.self_attn = torch.nn.MultiheadAttention(
             self.d_model,
             self.num_heads,
@@ -312,8 +342,9 @@ class EncoderLayer(Node):
         such as a padded position of a left-padded or fully padded sequence, would take
         a softmax over only ``-inf``; the ``MultiheadAttention`` fast path (eval mode
         without gradients) returns NaN for it.
-        Such rows attend to every key instead and their output is replaced by zeros, so
-        no path produces NaN and rows with a visible key get the same result as before.
+        Such rows attend to every key instead and their output is replaced by zeros (see
+        ``_attend``), so no path produces NaN and rows with a visible key get the same result
+        as before.
         An input without positions, an empty batch or a zero-length sequence, gets an empty
         output, which ``MultiheadAttention`` itself cannot produce.
         """
@@ -330,39 +361,7 @@ class EncoderLayer(Node):
         if empty is not None:
             return empty
 
-        # Unmask every key for query rows that would otherwise see none
-        key_padding_mask: Tensor | None = None
-        merged_mask: Tensor | None = None
-        if attn_mask is None:
-            if pad_mask is None:
-                attn_out, _ = self.self_attn(x, x, x, need_weights=False)
-                return attn_out
-            empty_rows = pad_mask.all(dim=-1, keepdim=True)  # (B, 1): fully padded sequences
-            key_padding_mask = pad_mask & ~empty_rows
-        else:
-            blocked = attn_mask.unsqueeze(0)
-            if pad_mask is not None:
-                blocked = blocked | pad_mask.unsqueeze(1)  # (B, T, T)
-            empty_rows = blocked.all(dim=-1)  # (B, T), or (1, T) without a pad mask
-            blocked = blocked & ~empty_rows.unsqueeze(-1)
-            # MultiheadAttention takes a per-sample mask as (B * num_heads, T, T); it builds a
-            # mask of that size itself when it merges a pad mask with an attention mask.
-            merged_mask = blocked[0] if pad_mask is None else blocked.repeat_interleave(self.num_heads, dim=0)
-
-        # Core computation
-        attn_out, _ = self.self_attn(
-            x,
-            x,
-            x,
-            key_padding_mask=key_padding_mask,
-            attn_mask=merged_mask,
-            need_weights=False,
-        )
-        # The rows were unmasked above, so they hold no NaN and a product zeroes them. Unlike
-        # masked_fill, which returns a contiguous copy, the product keeps MultiheadAttention's
-        # memory layout in eager and compiled code, so the dropout that follows draws the same
-        # mask for the same seed as NEUBAU 0.1.0 and as a compiled network.
-        return attn_out * (~empty_rows).unsqueeze(-1).to(attn_out.dtype)
+        return _attend(self.self_attn, x, x, x, key_padding_mask=pad_mask, attn_mask=attn_mask)
 
     def _feed_forward(self, x: Tensor, pad_mask: Tensor | None) -> Tensor:
         """Apply the attached ``ffn_node`` or, without one, the dense FFN."""
@@ -390,7 +389,13 @@ class EncoderLayer(Node):
         """
 
         if self.activation_checkpointing and self.self_attn.training and torch.is_grad_enabled():
-            return torch.utils.checkpoint.checkpoint(sublayers, *args, use_reentrant=False)
+            if torch.compiler.is_compiling():
+                return torch.utils.checkpoint.checkpoint(sublayers, *args, use_reentrant=False)
+            # Recompute with the run settings of the forward pass, which a network that shares
+            # this layer may have changed by the time backward runs
+            return torch.utils.checkpoint.checkpoint(
+                sublayers, *args, use_reentrant=False, context_fn=functools.partial(_recompute_contexts, self)
+            )
         return sublayers(*args)
 
     def __call__(self, x: Tensor, pad_mask: Tensor | None = None) -> tuple[Tensor, ...]:
@@ -416,9 +421,11 @@ class CausalEncoderLayer(EncoderLayer):
       never sees a pad key then, so the layer leaves the pad mask out of attention and calls
       ``scaled_dot_product_attention`` with ``is_causal=True`` and no mask tensor, which
       lets PyTorch pick its flash and memory-efficient kernels. Real positions compute the
-      same values as with ``"any"``, up to rounding, in eval mode or without attention
-      dropout (with attention dropout in training, PyTorch's fused CUDA kernels draw other
-      dropout masks); padded positions get other, finite values. An attached
+      same values as with ``"any"``, up to rounding, in eval mode or in training without
+      dropout; in training with dropout they draw other dropout masks (the attention output
+      has another memory layout, which the residual dropout draws its mask in, and PyTorch's
+      fused CUDA kernels draw their own attention dropout masks). Padded positions get
+      other, finite values. An attached
       ``ffn_node`` still receives the pad mask. The layer raises ``ValueError`` for a causal
       mask that blocks more than the future positions, since it attends with
       ``is_causal=True`` instead of that mask; the causal mask is usually the same tensor
@@ -430,9 +437,9 @@ class CausalEncoderLayer(EncoderLayer):
 
     - ``"first"`` (default): the first batches, until the check has seen right padding.
       For each network that runs the layer (the outermost one called), separately in
-      training and evaluation mode, the layer checks batches until one that contains
-      padding has passed, and at most ``RIGHT_PADDING_BATCHES_WITHOUT_PADDING`` (8)
-      batches without padding. The code that builds the batches decides how they are
+      training and evaluation mode, the layer checks batches until one with a partly padded
+      sequence has passed, and at most ``RIGHT_PADDING_BATCHES_WITHOUT_PADDING`` (8) batches
+      without one. The code that builds the batches decides how they are
       padded, not the data, so this is a sanity check of that code at a cost of a few
       synchronisations per run. The record is kept per layer and is not saved; a copy of
       the layer starts afresh.
@@ -453,6 +460,14 @@ class CausalEncoderLayer(EncoderLayer):
         "padding_side": "any",
         "right_padding_check": "first",
     }
+    padding_side = run_setting(
+        "padding_side", validate_padding_side, 'Where sequences may be padded, ``"any"`` or ``"right"``.'
+    )
+    right_padding_check = run_setting(
+        "right_padding_check",
+        validate_right_padding_check,
+        'Which batches the layer checks for right padding with ``padding_side="right"``.',
+    )
 
     def __init__(
         self,
@@ -463,28 +478,25 @@ class CausalEncoderLayer(EncoderLayer):
     ) -> None:
         """Create a causal encoder layer."""
 
-        if padding_side not in PADDING_SIDES:
-            raise ValueError(f"padding_side must be 'any' or 'right', got {padding_side!r}")
-        if right_padding_check not in RIGHT_PADDING_CHECKS:
-            raise ValueError(
-                f"right_padding_check must be one of {list(RIGHT_PADDING_CHECKS)}, got {right_padding_check!r}"
-            )
+        validate_padding_side(padding_side)
+        validate_right_padding_check(right_padding_check)
         super().__init__(*args, **kwargs)
         self.type = "causal_encoder_layer"
-        self.padding_side: PaddingSide = padding_side
-        self.right_padding_check: RightPaddingCheck = right_padding_check
+        self.padding_side = padding_side
+        self.right_padding_check = right_padding_check
         message = self._run_settings_warning()
         if message is not None:
             warnings.warn(message, UserWarning, stacklevel=2)
-        # For right_padding_check="first": checked batches without padding per (network, training);
-        # RIGHT_PADDING_BATCHES_WITHOUT_PADDING once a batch with padding has passed
-        self._right_padding_checks: dict[tuple[int | None, bool], int] = {}
+        # For right_padding_check="first": checked batches without a partly padded sequence
+        # per network and training mode; RIGHT_PADDING_BATCHES_WITHOUT_PADDING once a batch
+        # with one has passed. A network's records go when the network does.
+        self._right_padding_checks: weakref.WeakKeyDictionary[_RunKey, dict[bool, int]] | None = None
 
     def __getstate__(self) -> dict[str, Any]:
         """Return the state to copy or pickle; a copy checks its own first batches again."""
 
         state = self.__dict__.copy()
-        state["_right_padding_checks"] = {}
+        state["_right_padding_checks"] = None
         return state
 
     def _run_settings_warning(self) -> str | None:
@@ -537,12 +549,16 @@ class CausalEncoderLayer(EncoderLayer):
         if self.right_padding_check == "always":
             validate_right_padded(pad_mask)
             return
-        key = (_RUNNING_NETWORK.get(), bool(self.self_attn.training))
-        checked = self._right_padding_checks.get(key, 0)
+        if self._right_padding_checks is None:
+            self._right_padding_checks = weakref.WeakKeyDictionary()
+        running = _RUNNING_NETWORK.get()
+        records = self._right_padding_checks.setdefault(_NO_NETWORK if running is None else running._run_key, {})
+        training = bool(self.self_attn.training)
+        checked = records.get(training, 0)
         if checked >= RIGHT_PADDING_BATCHES_WITHOUT_PADDING:
             return
         has_padding = validate_right_padded(pad_mask)
-        self._right_padding_checks[key] = RIGHT_PADDING_BATCHES_WITHOUT_PADDING if has_padding else checked + 1
+        records[training] = RIGHT_PADDING_BATCHES_WITHOUT_PADDING if has_padding else checked + 1
 
     def _causal_self_attention(self, x: Tensor) -> Tensor:
         """Attend with ``is_causal=True`` and no mask tensor, using the ``self_attn`` weights.
@@ -759,29 +775,17 @@ class DecoderLayer(Node):
         """Apply decoder attention and FFN.
 
         Attention without a query or without a key, an empty batch or a zero-length target
-        or memory, gives zeros, which ``MultiheadAttention`` itself cannot produce.
+        or memory, gives zeros, which ``MultiheadAttention`` itself cannot produce, and so does
+        a query whose keys are all masked (see ``_attend``).
         """
 
         attn_out = _empty_attention_output(x, x)
         if attn_out is None:
-            attn_out, _ = self.self_attn(
-                x,
-                x,
-                x,
-                key_padding_mask=tgt_pad_mask,
-                attn_mask=causal_mask,
-                need_weights=False,
-            )
+            attn_out = _attend(self.self_attn, x, x, x, key_padding_mask=tgt_pad_mask, attn_mask=causal_mask)
         x = self.norm1(x + self.dropout(attn_out))
         cross_out = _empty_attention_output(x, memory)
         if cross_out is None:
-            cross_out, _ = self.cross_attn(
-                x,
-                memory,
-                memory,
-                key_padding_mask=memory_pad_mask,
-                need_weights=False,
-            )
+            cross_out = _attend(self.cross_attn, x, memory, memory, key_padding_mask=memory_pad_mask)
         x = self.norm2(x + self.dropout(cross_out))
         return (self.norm3(x + self.dropout(self.ffn(x))),)
 

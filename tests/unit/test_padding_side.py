@@ -3,6 +3,7 @@ from __future__ import annotations
 from typing import Any
 from unittest import mock
 import copy
+import types
 import warnings
 
 import pytest
@@ -256,7 +257,7 @@ def test_right_padding_check_first_checks_each_mode_and_network_on_their_own(kin
 
     # So do the batches of another network that shares the layer.
     _set_mode(layer, True)
-    token = base_node._RUNNING_NETWORK.set(12345)
+    token = base_node._RUNNING_NETWORK.set(types.SimpleNamespace(_run_key=base_node._RunKey()))
     try:
         with pytest.raises(ValueError, match="pad_mask must be right-padded"):
             layer(x, _left_padded_batch(), causal_mask(SEQ_LEN))
@@ -458,3 +459,15 @@ def test_layers_do_not_warn_about_right_padding_checks_that_run(kind: str) -> No
         _causal_layer(kind)
         for check in ("first", "always", "off"):
             _causal_layer(kind, padding_side="right", right_padding_check=check)
+
+
+@pytest.mark.parametrize("kind", LAYER_KINDS)
+def test_right_padding_check_first_is_not_settled_by_fully_padded_sequences(kind: str) -> None:
+    # A fully padded sequence is padded on both sides, so it tells nothing about the collator.
+    layer = _causal_layer(kind, padding_side="right")
+    x = torch.randn(3, SEQ_LEN, D_MODEL)
+    only_fully_padded = torch.zeros(3, SEQ_LEN, dtype=torch.bool)
+    only_fully_padded[0] = True
+    layer(x, only_fully_padded, causal_mask(SEQ_LEN))
+    with pytest.raises(ValueError, match="pad_mask must be right-padded"):
+        layer(x, _left_padded_batch(), causal_mask(SEQ_LEN))

@@ -12,7 +12,7 @@ from __future__ import annotations
 from typing import Any
 
 from neubau.node_types.moe import validate_dispatch
-from neubau.node_types.transformer_blocks import PADDING_SIDES, RIGHT_PADDING_CHECKS
+from neubau.node_types.transformer_blocks import validate_padding_side, validate_right_padding_check
 from neubau.utils import validate_flag
 
 RUN_SETTING_NAMES: tuple[str, ...] = ("activation_checkpointing", "padding_side", "right_padding_check", "dispatch")
@@ -24,13 +24,9 @@ def validate_run_setting(name: str, value: Any) -> Any:
     if name == "activation_checkpointing":
         return validate_flag(name, value)
     if name == "padding_side":
-        if value not in PADDING_SIDES:
-            raise ValueError(f"padding_side must be 'any' or 'right', got {value!r}")
-        return value
+        return validate_padding_side(value)
     if name == "right_padding_check":
-        if value not in RIGHT_PADDING_CHECKS:
-            raise ValueError(f"right_padding_check must be one of {list(RIGHT_PADDING_CHECKS)}, got {value!r}")
-        return value
+        return validate_right_padding_check(value)
     if name == "dispatch":
         return validate_dispatch(value)
     raise ValueError(f"Unknown run setting {name!r}; the run settings are {list(RUN_SETTING_NAMES)}")

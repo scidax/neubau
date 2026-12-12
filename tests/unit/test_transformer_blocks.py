@@ -7,10 +7,14 @@ import torch
 
 from neubau.node_types import (
     CausalEncoderLayer,
+    CrossAttentionNode,
+    DecoderLayer,
     EncoderLayer,
+    MultiHeadAttentionNode,
+    SelfAttentionNode,
     SparseTopKCausalEncoderPopulationLayerNode,
 )
-from neubau.utils import prepare_for_inference, prepare_for_training
+from neubau.utils import make_causal_mask, prepare_for_inference, prepare_for_training
 
 from helpers import causal_mask
 
@@ -351,3 +355,56 @@ def test_pad_mask_must_be_boolean_batch_by_sequence() -> None:
         layer(x, torch.zeros(BATCH, SEQ_LEN), causal_mask(SEQ_LEN))
     with pytest.raises(ValueError, match="pad_mask must have shape"):
         layer(x, torch.zeros(BATCH, SEQ_LEN + 1, dtype=torch.bool), causal_mask(SEQ_LEN))
+
+
+@pytest.mark.parametrize(
+    "kind", ["self_attention", "multi_head_attention", "cross_attention", "decoder_self", "decoder_cross"]
+)
+@pytest.mark.parametrize("training", [False, True])
+@pytest.mark.parametrize("grad_enabled", [False, True])
+def test_queries_without_visible_keys_get_zero_attention_on_every_attention_path(
+    kind: str, training: bool, grad_enabled: bool
+) -> None:
+    # The fast path of MultiheadAttention (self-attention in eval mode without gradients) gave
+    # NaN for such a query, and the other paths the output projection's bias.
+    torch.manual_seed(0)
+    x = torch.randn(BATCH, SEQ_LEN, D_MODEL)
+    memory = torch.randn(BATCH, SEQ_LEN + 1, D_MODEL)
+    no_padding = torch.zeros(BATCH, SEQ_LEN, dtype=torch.bool)
+    no_memory_padding = torch.zeros(BATCH, SEQ_LEN + 1, dtype=torch.bool)
+    node: Any
+    if kind == "self_attention":
+        node = SelfAttentionNode(name="node", d_model=D_MODEL, num_heads=2)
+        run = lambda pad, memory_pad: node(x, pad)[0]  # noqa: E731
+    elif kind == "multi_head_attention":
+        node = MultiHeadAttentionNode(name="node", d_model=D_MODEL, num_heads=2)
+        unmasked = torch.zeros(SEQ_LEN, SEQ_LEN, dtype=torch.bool)
+        run = lambda pad, memory_pad: node(x, x, x, pad, unmasked)[0]  # noqa: E731
+    elif kind == "cross_attention":
+        node = CrossAttentionNode(name="node", d_model=D_MODEL, num_heads=2)
+        run = lambda pad, memory_pad: node(x, memory, memory_pad)[0]  # noqa: E731
+    else:
+        node = DecoderLayer(name="node", d_model=D_MODEL, num_heads=2, d_ff=16)
+        causal = make_causal_mask(SEQ_LEN)
+        run = lambda pad, memory_pad: node(x, pad, memory, memory_pad, causal)[0]  # noqa: E731
+    (prepare_for_training if training else prepare_for_inference)([node])
+    fully_padded, fully_padded_memory = no_padding.clone(), no_memory_padding.clone()
+    if kind in ("cross_attention", "decoder_cross"):
+        fully_padded_memory[0] = True
+    else:
+        fully_padded[0] = True
+
+    with torch.set_grad_enabled(grad_enabled):
+        expected = run(no_padding, no_memory_padding)
+        actual = run(fully_padded, fully_padded_memory)
+
+    assert torch.isfinite(actual).all()
+    torch.testing.assert_close(actual[1:], expected[1:])
+    if not kind.startswith("decoder"):
+        assert torch.equal(actual[0], torch.zeros_like(actual[0]))
+
+
+def test_a_causal_mask_may_have_length_zero() -> None:
+    assert make_causal_mask(0).shape == (0, 0)
+    with pytest.raises(ValueError, match="tgt_len must be >= 0"):
+        make_causal_mask(-1)

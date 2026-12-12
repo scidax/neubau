@@ -249,7 +249,9 @@ def _child_node_refs(node: Any) -> list[dict[str, str]]:
     refs: list[dict[str, str]] = []
     direct_children = node.child_nodes() if hasattr(node, "child_nodes") else []
     for child_node in direct_children:
-        state_id = child_node.last_saved_state_id or compute_node_state_id(child_node)
+        # The child's current state, which saving writes before its parent: the state it last
+        # saved is out of date once its weights have changed since
+        state_id = compute_node_state_id(child_node)
         refs.append(
             {
                 "name": str(child_node.name),

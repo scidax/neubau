@@ -40,7 +40,7 @@ changes in line with them:
 
 ### Foundational building block
 
-`Node` in `neubau.node_types.base_node` is the foundational computation unit ; every core node type extends this contract.
+`Node` in `neubau.node_types.base_node` is the foundational computation unit; every core node type extends this contract.
 
 A node has:
 
@@ -195,11 +195,19 @@ to them. With `activation_checkpointing=True` the layers drop the stack after th
 pass, and each layer builds its own again when backward recomputes it, so backward holds one
 at a time, at the cost of one more forward pass of those layers, stacking included.
 
-The stacking runs eagerly, also in a compiled network, next to the host synchronisation the
-grouped dispatch has anyway. A network compiled in place with `network.compile()` shares the
-stacks within a pass, as an eager one does; a network wrapped with `torch.compile(network)`
-stacks in each call, as outside a network, since the outermost network's Python code does not
-run on its compiled calls.
+Everything that depends on the block sizes, from the grouped dispatch's one host
+synchronisation on, runs eagerly, also in a compiled network: the experts, their stacking and
+the combination of their outputs. Compiled code would be specialised to the block sizes, such
+as which experts get no pairs, and compiled again for most batches. A network compiled in place
+with `network.compile()` shares the stacks within a pass, as an eager one does; a network
+wrapped with `torch.compile(network)` stacks in each call, as outside a network, since the
+outermost network's Python code does not run on its compiled calls.
+
+A pass without gradients keeps a stack only while a call uses it, until a second call with the
+same weights shows that later calls need it too, so layers with experts of their own free their
+stacks as they go. Experts whose weights are inference tensors, which have no version to tell
+changes by, stack in each call. Under forward-mode automatic differentiation or a `torch.func`
+transform, which the grouped path does not support, every expert runs its own module.
 
 Experts on several devices are not supported yet; the grouped dispatch leaves one place for
 them. `SparseTopKMoELayerNode._run_expert_class` is where a class of experts meets its tokens:
@@ -241,26 +249,39 @@ checks reuse their cached results there, so the repeat costs no host sync.
 settings: they choose how a node computes, not what it computes, so they describe how a
 network runs rather than what a node is. They are no part of a node's state ID; the network
 saves them in its own manifest. A node type lists the run settings it takes, with their
-defaults, in its `RUN_SETTINGS` class attribute, and holds them as attributes of those names.
+defaults, in its `RUN_SETTINGS` class attribute, and makes each a property with
+`base_node.run_setting`. A node keeps two values of each: its own, from its constructor or an
+assignment to the property, which validates it, and the value it runs with, which the property
+returns.
 
-`Network.set_run_settings(**settings)` sets a value network-wide: on every node that takes the
+`Network.set_run_settings(**settings)` sets a value network-wide: for every node that takes the
 setting, child nodes included, replacing values set for single nodes.
-`Network.set_run_settings(nodes=[...], **settings)` sets it on the named nodes and their
-children. Calls apply in order, as assignments do. The network sets the values as attributes
-of its nodes when they are set, when nodes are added, on loading, and whenever it runs as the
-outermost network. A node that several networks share therefore runs with the settings of the
-network that runs it, and keeps them until another network with other values runs it. A
-setting that the network does not set keeps the node's own value, which a node takes from its
-constructor or an assignment. The network does this in `Network.__call__`, before
-PyTorch's module call, so a network compiled in place with `network.compile()` does it on
-every call. A network wrapped with `torch.compile(network)` runs with the values its nodes
-had when it was compiled, since no Python code runs on its compiled calls;
-`apply_run_settings()` sets them again.
+`Network.set_run_settings(nodes=[...], **settings)` sets it for the nodes with those keys and
+their children. Calls apply in order, as assignments do. The network sets the values its nodes
+run with when they are set, when nodes are added, on loading, and whenever it runs as the
+outermost network: its value for the node or network-wide, and otherwise the node's own value.
+A node that several networks share therefore runs with the settings of the network that runs
+it, whichever network ran it before. The network does this in `Network.__call__`, before
+PyTorch's module call, and in `Network.forward` called directly, so a network compiled in place
+with `network.compile()` does it on every call. A network wrapped with `torch.compile(network)`
+does not run that Python code on its compiled calls, so its nodes run with the values they
+hold, which another network that shares them may have set; `apply_run_settings()` sets them
+again. As the values a node runs with belong to the node, networks that share nodes must not
+run in several threads at once.
+
+A checkpointed layer recomputes its activations in backward, possibly after another network
+that shares it has set other values. `torch.utils.checkpoint` then runs it with the values of
+its forward pass, inside the same outermost network, so its records per network, such as those
+of the right-padding check, stay that network's. Those records hold the network weakly and go
+with it.
 
 Saving writes the network-wide values and, keyed by node object ID, every node value that
 differs from what loading would give that node: the network-wide value, or the node type's
 default where there is none. This covers values set for single nodes and the nodes' own
-values. A network without run settings saves none, and its state ID is computed as in 0.1.0.
+values, not values that other networks set. Loading refuses values for nodes the network lacks
+and settings a node does not take. Copies made with `deepcopy_network` or by cloning nodes keep
+the values set for single nodes, under the copies' object IDs. A network that sets no run
+settings and whose nodes keep the defaults saves none, and its state ID is computed as in 0.1.0.
 
 ### Adding a node type
 

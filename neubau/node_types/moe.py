@@ -2,10 +2,11 @@ from __future__ import annotations
 
 from typing import Any, ClassVar, Literal, cast
 import functools
+import weakref
 import torch
 from torch import Tensor
 
-from neubau.node_types.base_node import _FORWARD_PASS, Node, Schema
+from neubau.node_types.base_node import _FORWARD_PASS, Node, Schema, run_setting
 from neubau.utils import (
     ActivationName,
     ensure_int_list,
@@ -316,6 +317,9 @@ class SparseTopKMoELayerNode(MoELayerNode):
     """
 
     RUN_SETTINGS: ClassVar[dict[str, Any]] = {"dispatch": "grouped"}
+    dispatch = run_setting(
+        "dispatch", validate_dispatch, 'How tokens reach their experts, ``"grouped"`` or ``"loop"``; see above.'
+    )
 
     def __init__(
         self,
@@ -345,16 +349,6 @@ class SparseTopKMoELayerNode(MoELayerNode):
         self.type = "sparse_topk_moe_layer"
         self.capacity_factor = float(capacity_factor)
         self.input_jitter_eps = input_jitter_eps
-
-    @property
-    def dispatch(self) -> DispatchName:
-        """How tokens reach their experts, ``"grouped"`` or ``"loop"``; see the class docstring."""
-
-        return self._dispatch
-
-    @dispatch.setter
-    def dispatch(self, value: DispatchName) -> None:
-        self._dispatch = validate_dispatch(value)
 
     def to_persisted_config(self) -> dict[str, Any]:
         """Return persisted sparse MoE configuration."""
@@ -590,6 +584,28 @@ class SparseTopKMoELayerNode(MoELayerNode):
         expert_ids = expert_ids.index_select(0, order)
         counts = torch.zeros(len(self.expert_nodes), dtype=torch.long, device=expert_ids.device)
         counts.scatter_add_(0, expert_ids, torch.ones_like(expert_ids))
+        return self._run_sorted_pairs(runs, routed_x, token_ids, pair_weights, expert_ids, order, counts, capacity)
+
+    @torch.compiler.disable
+    def _run_sorted_pairs(
+        self,
+        runs: list[tuple[list[int], torch.dtype | None]],
+        routed_x: Tensor,
+        token_ids: Tensor,
+        pair_weights: Tensor,
+        expert_ids: Tensor,
+        order: Tensor,
+        counts: Tensor,
+        capacity: int | None,
+    ) -> Tensor:
+        """Run the experts on the pairs in ``order``, ``counts`` per expert, and combine their outputs.
+
+        Everything here depends on the block sizes, which the dispatch's one host synchronisation
+        reads, so it runs eagerly, also in a compiled network: compiled code would be
+        specialised to the block sizes, such as which experts get no pairs, and compiled again
+        for most batches.
+        """
+
         # The one host synchronisation: block sizes, and which experts get no pairs
         counts_list = cast(list[int], counts.tolist())
 
@@ -644,13 +660,17 @@ class SparseTopKMoELayerNode(MoELayerNode):
         """Return the dtype in which grouped matrix multiplications would run on ``x``, or None.
 
         None when ``torch.nn.functional.grouped_mm`` is missing, global module hooks are
-        registered (the grouped path would skip them), or the device does not support it.
+        registered (the grouped path would skip them), forward-mode automatic differentiation
+        or a ``torch.func`` transform is active (the grouped path supports neither), or the
+        device does not support it.
         Under autocast the dtype is autocast's, which leaves float64 alone; otherwise it is the
         input's. Only bfloat16 qualifies: in float32 on CPU the grouped kernels are slower than
         the blocks.
         """
 
         if not hasattr(torch.nn.functional, "grouped_mm") or _global_module_hooks():
+            return None
+        if not torch.compiler.is_compiling() and _function_transforms_active():
             return None
         device_type = x.device.type
         if device_type == "cuda":
@@ -804,7 +824,8 @@ class _StackExpertWeights(torch.autograd.Function):
     per parameter. Backward hands each expert its slice of the gradient, cast to the weight's
     dtype, and no gradient to an expert that ``used`` does not mark, as when it runs on its
     own. The calls that share the stack mark ``used`` in their own backward (see
-    :class:`_MarkExpertsUsed`), which runs before this one.
+    :class:`_MarkExpertsUsed`), which runs before this one; this one clears the marks for the
+    next backward pass through the same graph.
     """
 
     @staticmethod
@@ -817,7 +838,6 @@ class _StackExpertWeights(torch.autograd.Function):
         return stack
 
     @staticmethod
-    @torch.autograd.function.once_differentiable
     def backward(ctx: Any, grad: Tensor) -> tuple[Tensor | None, ...]:
         grads = [
             grad[index].to(weight_dtype) if used and needs_grad else None
@@ -825,6 +845,7 @@ class _StackExpertWeights(torch.autograd.Function):
                 zip(ctx.used, ctx.weight_dtypes, ctx.needs_input_grad[2:], strict=True)
             )
         ]
+        ctx.used[:] = [False] * len(ctx.used)
         return (None, None, *grads)
 
 
@@ -843,7 +864,6 @@ class _MarkExpertsUsed(torch.autograd.Function):
         return stack.view_as(stack)
 
     @staticmethod
-    @torch.autograd.function.once_differentiable
     def backward(ctx: Any, grad: Tensor) -> tuple[Tensor | None, ...]:
         for index in ctx.experts:
             ctx.used[index] = True
@@ -855,31 +875,42 @@ def _stacked_expert_weights(weight_lists: list[list[Tensor]], counts: list[int],
     """Return each list of expert weights stacked as ``(num_experts, out_features, in_features)``.
 
     Within a forward pass of the outermost network the first call that needs a stack builds it,
-    and every later call with the same weights, dtype and gradient mode shares it, so a mixture
-    that several layers share keeps one stack for backward, not one per layer. Each call gets
-    the stack through :class:`_MarkExpertsUsed`, whose backward marks the experts the call routed
-    tokens to (``counts``). Outside a network every call builds its own stacks. This runs eagerly, also in a compiled network, where it splits the graph next to the
-    host synchronisation the dispatch has anyway: the stacks are built outside the compiled
-    graphs, and a network compiled in place shares them as well.
+    and later calls with the same weights, dtype and gradient mode share it, so a mixture that
+    several layers share keeps one stack for backward, not one per layer. The pass keeps a stack
+    that needs gradients, as backward does anyway; any other stack it keeps only while a call
+    uses it, until a second call with the same weights shows that later calls need it too, so
+    layers with their own experts free their stacks as they go in a pass without gradients.
+    Each call gets the stack through :class:`_MarkExpertsUsed`, whose backward marks the experts
+    the call routed tokens to (``counts``). Outside a network, and for weights that are
+    inference tensors (which have no version to tell changes by), every call builds its own
+    stacks. This runs eagerly, also in a compiled network, which a network compiled in place
+    then shares as well.
     """
 
     forward_pass = _FORWARD_PASS.get()
     stacks: list[Tensor] = []
     for weights in weight_lists:
-        key = (
-            "neubau.expert_stack",
-            dtype,
-            torch.is_grad_enabled(),
-            tuple((id(weight), weight._version, weight.requires_grad) for weight in weights),
-        )
-        entry = forward_pass.get(key) if forward_pass is not None else None
-        if entry is None:
+        key = None
+        if forward_pass is not None and not any(weight.is_inference() for weight in weights):
+            key = (
+                "neubau.expert_stack",
+                dtype,
+                torch.is_grad_enabled(),
+                tuple((id(weight), weight._version, weight.requires_grad) for weight in weights),
+            )
+        entry = None if forward_pass is None or key is None else forward_pass.get(key)
+        stack: Tensor | None = None
+        used: list[bool] = []
+        if entry is not None:
+            held, used, _ = entry
+            stack = held() if isinstance(held, weakref.ref) else held
+        if stack is None:
             used = [False] * len(weights)
-            # The entry keeps the weights, so their ids stay theirs for the pass
-            entry = (_StackExpertWeights.apply(dtype, used, *weights), used, weights)
-            if forward_pass is not None:
-                forward_pass[key] = entry
-        stack, used, _ = entry
+            stack = cast(Tensor, _StackExpertWeights.apply(dtype, used, *weights))
+            if forward_pass is not None and key is not None:
+                # The entry keeps the weights, so their ids stay theirs for the pass
+                kept = stack if stack.requires_grad or entry is not None else weakref.ref(stack)
+                forward_pass[key] = (kept, used, weights)
         stacks.append(_MarkExpertsUsed.apply(stack, used, counts) if stack.requires_grad else stack)
     return stacks
 
@@ -960,6 +991,12 @@ def _grouped_ffn_settings(module: Any) -> tuple[Any, ...] | None:
         float(dropout.p),
         bool(dropout.training),
     )
+
+
+def _function_transforms_active() -> bool:
+    """Return whether forward-mode automatic differentiation or a ``torch.func`` transform is active."""
+
+    return torch.autograd.forward_ad._current_level >= 0 or torch._C._functorch.peek_interpreter_stack() is not None
 
 
 def _global_module_hooks() -> bool:

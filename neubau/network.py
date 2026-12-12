@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 from collections import defaultdict, deque
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
+import contextlib
+import os
 import uuid
 import warnings
 
@@ -12,7 +14,7 @@ import torch
 
 from neubau.constants import WILDCARD_DIM
 from neubau.node_types import BaseNode, InputNode, OutputNode, format_device_mismatch
-from neubau.node_types.base_node import _FORWARD_PASS, _RUNNING_NETWORK
+from neubau.node_types.base_node import _FORWARD_PASS, _RUNNING_NETWORK, _RunKey
 from neubau.utils import (
     reset_node_graph_state,
     set_modules_training_mode,
@@ -96,6 +98,8 @@ class Network(torch.nn.Module):
         self._run_settings: dict[str, Any] = {}
         self._node_run_settings: dict[str, dict[str, Any]] = {}
         self._run_settings_plan: list[tuple[Any, str, Any]] | None = None
+        # Identifies this network in records that nodes keep per network; a copy gets its own
+        self._run_key = _RunKey()
         self._validate_unique_node_names()
         self._refresh_modules()
         if run_settings:
@@ -687,11 +691,18 @@ class Network(torch.nn.Module):
 
         if torch.compiler.is_compiling() or _RUNNING_NETWORK.get() is not None:
             return super().__call__(*args, **kwargs)
-        network_token = _RUNNING_NETWORK.set(id(self))
+        with self._outermost_pass():
+            return super().__call__(*args, **kwargs)
+
+    @contextlib.contextmanager
+    def _outermost_pass(self) -> Iterator[None]:
+        """Run as the outermost network: set the run settings and open a forward pass."""
+
+        network_token = _RUNNING_NETWORK.set(self)
         pass_token = _FORWARD_PASS.set({})
         try:
             self.apply_run_settings()
-            return super().__call__(*args, **kwargs)
+            yield
         finally:
             _FORWARD_PASS.reset(pass_token)
             _RUNNING_NETWORK.reset(network_token)
@@ -701,10 +712,14 @@ class Network(torch.nn.Module):
 
         In eager mode tensor inputs must be on the network's device. The check walks every
         node's parameters, so it is skipped while ``torch.compile`` traces the network,
-        which keeps the whole forward pass in one graph.
+        which keeps the whole forward pass in one graph. Called directly rather than through
+        the network's call, it prepares the forward pass as the call does.
         """
 
-        return self._run_graph(kwargs)
+        if torch.compiler.is_compiling() or _RUNNING_NETWORK.get() is not None:
+            return self._run_graph(kwargs)
+        with self._outermost_pass():
+            return self._run_graph(kwargs)
 
     def _run_graph(self, kwargs: dict[str, Any]) -> dict[str, Any]:
         """Run the graph's nodes in execution order on the keyword inputs of ``forward``."""
@@ -804,14 +819,22 @@ class Network(torch.nn.Module):
         each key needs at least one node there that takes it. Settings apply in the order of the
         calls, as assignments do.
 
-        The network sets them as attributes of its nodes now, when nodes are added, on loading
-        and whenever it runs as the outermost network, so a node that several networks share runs
-        with the settings of the network that runs it. A node keeps the values a network last
-        set; a node that no network sets a value on keeps its own, which the network saves
-        too. A network compiled in place with ``network.compile()`` sets them on every call. One
-        wrapped with ``torch.compile(network)`` runs with the settings its nodes had when it was
-        compiled, as Python code does not run on compiled calls; call :meth:`apply_run_settings`
-        before such a call if another network with other settings has run shared nodes since.
+        A node also has its own value of each setting it takes, from its constructor or an
+        assignment, which is validated. The network sets the values its nodes run with now, when
+        nodes are added, on loading and whenever it runs as the outermost network: its value
+        where it sets one, and otherwise the node's own value. So a node that several networks
+        share runs with the settings of the network that runs it, and a network that sets no
+        value runs a node with the node's own one, whichever network ran the node before. A
+        checkpointed layer recomputes in backward with the settings of its forward pass. The
+        network saves the nodes' own values that differ from what it would otherwise set, with
+        its own settings.
+
+        A network compiled in place with ``network.compile()`` sets them on every call. One
+        wrapped with ``torch.compile(network)`` does not run the network's Python code that sets
+        them, so its nodes run with the values they hold, which another network that shares them
+        may have set; call :meth:`apply_run_settings` before such a call in that case. Networks
+        that share nodes must not run at the same time in several threads, since the values a
+        node runs with belong to the node.
         """
 
         from neubau.run_settings import validate_run_setting
@@ -853,27 +876,26 @@ class Network(torch.nn.Module):
             warnings.warn(message, UserWarning, stacklevel=2)
 
     def apply_run_settings(self) -> None:
-        """Set this network's run settings on its nodes, where a node holds another value."""
+        """Set the values this network's nodes run with: its settings, else the nodes' own values."""
 
         if self._run_settings_plan is None:
             self._run_settings_plan = self._build_run_settings_plan()
         for node, name, value in self._run_settings_plan:
-            if getattr(node, name) != value:
-                setattr(node, name, value)
+            node._apply_run_setting(name, value)
 
     def _build_run_settings_plan(self) -> list[tuple[Any, str, Any]]:
-        """Return ``(node, setting, value)`` for every run setting this network sets on a node."""
+        """Return ``(node, setting, value)`` for every run setting of every node of this network.
+
+        The value is the network's, for the node or network-wide, or None where the node runs
+        with its own value.
+        """
 
         plan: list[tuple[Any, str, Any]] = []
-        if not self._run_settings and not self._node_run_settings:
-            return plan
         for visit in walk_child_nodes(self.nodes.values()):
             node = visit.node
-            own_record = self._node_run_settings.get(str(node.object_id), {})
+            record = self._node_run_settings.get(str(node.object_id), {})
             for name in getattr(node, "RUN_SETTINGS", {}):
-                value = own_record.get(name, self._run_settings.get(name))
-                if value is not None:
-                    plan.append((node, name, value))
+                plan.append((node, name, record.get(name, self._run_settings.get(name))))
         return plan
 
     def _run_settings_to_save(self) -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
@@ -881,7 +903,8 @@ class Network(torch.nn.Module):
 
         A node's value is saved when it differs from what the loaded network gives it: the
         network-wide value or, without one, the node type's default. Values set for single
-        nodes count, and so do the nodes' own values for settings the network does not set.
+        nodes count, and so do the nodes' own values (from their constructors or assignments,
+        not values other networks set) for settings the network does not set.
         """
 
         node_values: dict[str, dict[str, Any]] = {}
@@ -898,7 +921,7 @@ class Network(torch.nn.Module):
                 elif name in self._run_settings:
                     continue
                 else:
-                    value = getattr(node, name)
+                    value = node._own_run_setting(name)
                 if value != self._run_settings.get(name, default):
                     values[name] = value
             if values:
@@ -915,6 +938,18 @@ class Network(torch.nn.Module):
             str(object_id): validate_run_settings(values, context=f"Network '{self.name}' node {object_id!r}")
             for object_id, values in node_run_settings.items()
         }
+        # Every saved value must belong to a node of this network that takes the setting
+        taken: dict[str, set[str]] = {}
+        for visit in walk_child_nodes(self.nodes.values()):
+            taken.setdefault(str(visit.node.object_id), set()).update(getattr(visit.node, "RUN_SETTINGS", {}))
+        for object_id, values in self._node_run_settings.items():
+            if object_id not in taken:
+                raise ValueError(f"Network '{self.name}' saves run settings for node {object_id!r}, which it lacks")
+            refused = sorted(set(values) - taken[object_id])
+            if refused:
+                raise ValueError(
+                    f"Network '{self.name}' saves run settings {refused} for node {object_id!r}, which takes none of them"
+                )
         self._run_settings_plan = None
         self.apply_run_settings()
 
@@ -928,7 +963,7 @@ class Network(torch.nn.Module):
     def save(
         self,
         *,
-        parts_dir: Path | None = None,
+        parts_dir: str | os.PathLike[str] | None = None,
         overwrite: bool = True,
         metadata: dict[str, Any] | None = None,
     ) -> str:
@@ -950,7 +985,7 @@ class Network(torch.nn.Module):
         cls,
         object_id: str,
         *,
-        parts_dir: Path | None = None,
+        parts_dir: str | os.PathLike[str] | None = None,
         map_location: torch.device | str | None = "cpu",
     ) -> "Network":
         """Load a saved network."""
