@@ -1,14 +1,22 @@
 from __future__ import annotations
 
 import math
+from typing import Any
 
 import pytest
 import torch
 
 from neubau import Network
+from neubau.factories import ModelFactorySpec, build_default_lm
 from neubau.node_types import WILDCARD_DIM, EmbeddingNode, InputNode, OutputNode, PositionalEncodingNode
 
 D_MODEL, MAX_LEN = 8, 5
+GPT2_LAYOUT: dict[str, Any] = {
+    "norm_first": True,
+    "activation": "gelu_tanh",
+    "positional_encoding": "learned",
+    "embedding_scale": False,
+}
 
 
 def _positions_network(positions: PositionalEncodingNode, seq_len: int) -> Network:
@@ -148,6 +156,48 @@ def test_embedding_trains_every_token_by_default() -> None:
     node(torch.tensor([[0, 1, 0]]))[0].sum().backward()
     assert weight.grad is not None
     assert float(weight.grad[0].abs().sum()) > 0
+
+
+@pytest.mark.parametrize("scale", [True, False])
+@pytest.mark.parametrize("padding_idx", [None, 0])
+def test_embedding_starts_from_pytorchs_draw_divided_by_the_root_of_the_width(
+    scale: bool, padding_idx: int | None
+) -> None:
+    torch.manual_seed(0)
+    reference = torch.nn.Embedding(2000, 64, padding_idx=padding_idx)
+    next_draw = torch.rand(3)
+
+    torch.manual_seed(0)
+    node = EmbeddingNode(name="emb", vocab_size=2000, d_model=64, padding_idx=padding_idx, scale=scale)
+    assert torch.equal(torch.rand(3), next_draw)
+    assert isinstance(node.model, torch.nn.Embedding)
+    weight = node.model.weight.detach()
+    assert torch.equal(weight, reference.weight.detach() / 8.0)
+    assert float(weight[1:].std()) == pytest.approx(64**-0.5, rel=0.02)
+    assert node.model.weight.requires_grad
+
+
+@pytest.mark.parametrize("layout", [{}, GPT2_LAYOUT], ids=["default", "gpt2"])
+def test_the_first_loss_of_a_tied_language_model_stays_moderate(layout: dict[str, Any]) -> None:
+    vocab_size, seq_len, d_model = 1000, 16, 256
+    torch.manual_seed(0)
+    spec = ModelFactorySpec(
+        vocab_size=vocab_size, d_model=d_model, num_heads=4, d_ff=1024, max_seq_len=seq_len, **layout
+    )
+    network = build_default_lm(spec)
+    network.eval()
+    tokens = torch.randint(0, vocab_size, (8, seq_len + 1))
+    with torch.no_grad():
+        logits = network(
+            input_ids=tokens[:, :-1],
+            pad_mask=torch.zeros(8, seq_len, dtype=torch.bool),
+            causal_mask=torch.ones(seq_len, seq_len, dtype=torch.bool).triu(1),
+        )["logits"]
+    loss = torch.nn.functional.cross_entropy(logits.flatten(0, 1), tokens[:, 1:].flatten())
+    # The final norm's output has length sqrt(d_model) and a token's vector length 1, so the
+    # tied head scores the current token at most about sqrt(d_model) = 16 above the others.
+    # Vectors from a standard normal are sqrt(d_model) long and gave a loss of about 240.
+    assert float(loss) < math.sqrt(d_model) + 1.0
 
 
 def test_embedding_padding_token_starts_at_zero_and_gets_no_gradient() -> None:

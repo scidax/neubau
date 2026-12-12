@@ -22,6 +22,11 @@ class EmbeddingNode(Node):
     which attention and expert routing use, so a model needs no padding row; in many
     vocabularies token 0 is a real token. A negative ``padding_idx`` counts from the end, as
     in PyTorch. ``scale`` multiplies the vectors by ``sqrt(d_model)``.
+
+    The weights start from a normal distribution with std ``d_model ** -0.5``, so a token's
+    vector has length about 1, and about unit size per feature once ``scale`` multiplies it.
+    An output head tied to the embedding then starts with scores of moderate size; with the
+    standard normal of ``torch.nn.Embedding`` they would grow with ``d_model``.
     """
 
     def __init__(
@@ -51,6 +56,10 @@ class EmbeddingNode(Node):
         self.padding_idx = None if padding_idx is None else int(padding_idx)
         self.scale = bool(scale)
         self.model = torch.nn.Embedding(self.vocab_size, self.d_model, padding_idx=self.padding_idx)
+        # Scale PyTorch's standard normal draw instead of drawing again: the padding row stays
+        # zero, and the modules built after this one start from the same random numbers.
+        with torch.no_grad():
+            self.model.weight.div_(math.sqrt(self.d_model))
         self.trainable = True
 
     def to_persisted_config(self) -> dict[str, Any]:

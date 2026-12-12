@@ -29,6 +29,15 @@ version is below 1.0, minor versions may change the public API and the save form
   NEUBAU marks padding with the pad mask, so a model needs no padding row. Pass `padding_idx=0` for
   the previous behaviour. Saved embeddings record their `padding_idx`, so nodes saved by 0.1.0 load
   with 0.
+- New token embeddings start smaller. `EmbeddingNode` draws its weights with standard deviation
+  `d_model ** -0.5` instead of 1, so a token's vector starts with length about 1. The language
+  model factories tie their output head to the embedding, and its scores grew with `d_model`: with
+  GPT-2's vocabulary and `d_model=768`, the first loss of an untrained 4-layer `build_default_lm`
+  was 640, and is now 20 (a uniform guess costs 10.8). In the GPT-2 layout (see
+  `embedding_scale` under "New") it goes from 693 to 11.3. The random numbers drawn are the same,
+  so every other weight starts as before for a given seed. Saved weights load unchanged. Call
+  `torch.nn.init.normal_(node.model.weight)` for the previous start, and set a `padding_idx` row
+  back to zero after it.
 - `SparseTopKMoELayerNode` takes `dispatch`, which is validated also when set later. The new default
   `"grouped"` sorts the token-expert pairs by expert, so each expert's tokens form one block, and
   runs each expert's module on its block, with one host synchronisation per call instead of one per
