@@ -164,10 +164,23 @@ def test_link_to_missing_node_raises() -> None:
 def test_multi_device_network_raises_on_device_property() -> None:
     if not torch.cuda.is_available():
         pytest.skip("requires CUDA for a second device")
-    network = _linear_network()
-    network.nodes["fc"].to(torch.device("cuda"))
-    with pytest.raises(ValueError):
+    nodes = {
+        "x": InputNode(name="x", schema=[4]),
+        "fc1": FullyConnectedNode(name="fc1", in_features=4, out_features=4),
+        "fc2": FullyConnectedNode(name="fc2", in_features=4, out_features=2),
+        "out": OutputNode(name="out"),
+    }
+    network = Network(name="g", nodes=nodes)
+    network.link("x", "fc1")
+    network.link("fc1", "fc2")
+    network.link("fc2", "out")
+    assert network.device == torch.device("cpu")
+    network.nodes["fc2"].to(torch.device("cuda"))
+    with pytest.raises(ValueError, match="multiple devices"):
         _ = network.device
+    network.nodes["fc1"].to(torch.device("cuda"))
+    device = network.device
+    assert device is not None and device.type == "cuda"
 
 
 def test_structural_signature_is_weight_independent() -> None:
