@@ -352,9 +352,9 @@ class PopulationFactorySpec:
     network, selects how the mixture shared by the causal (text) population layers sends tokens to
     its experts, and ``capacity_factor`` caps how many
     tokens each of its experts takes; 0 turns the limit off (see
-    :class:`~neubau.node_types.SparseTopKMoELayerNode`). With ``"grouped"`` every layer keeps
-    its own bfloat16 copy of the whole pool's weights for backward; ``base.activation_checkpointing``
-    or ``dispatch="loop"`` keeps one.
+    :class:`~neubau.node_types.SparseTopKMoELayerNode`). With ``"grouped"`` the layers share one
+    bfloat16 copy of the pool's weights for backward in each forward pass, as ``"loop"`` does
+    under bfloat16 autocast.
     """
 
     base: ModelFactorySpec = field(default_factory=ModelFactorySpec)

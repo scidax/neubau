@@ -163,32 +163,54 @@ checkpoint loads with any setting of them. They are run settings, which the netw
 its nodes (see "Run settings" below).
 
 `SparseTopKMoELayerNode` sorts its token-expert pairs by expert (`dispatch="grouped"`, the
-default) and runs each expert's module on its contiguous block. In bfloat16, plain
-`FFNExpertNode` experts with equal settings, whose modules run their own `forward` without
-hooks, instead run in two grouped matrix multiplications on their weights, stacked for each
-call; the weights stay owned by the expert nodes, so the child-node contract above and per-node
-persistence are unchanged. `dispatch="loop"` runs the experts in turn, as 0.1.0 did.
+default), so each expert's pairs form a contiguous block. In bfloat16, plain `FFNExpertNode`
+experts whose modules run their own `forward` without hooks form classes by their settings:
+sizes, activation, dropout, and train or eval mode. The experts of a class with two or more
+members run in two grouped matrix multiplications on their stacked weights; every other expert
+runs its own module on its block. The weights stay owned by the expert nodes, so the child-node
+contract above and per-node persistence are unchanged. `dispatch="loop"` runs the experts in
+turn, as 0.1.0 did.
 
-The grouped path stacks the expert weights in every call and casts the stack to bfloat16; with
-float32 weights that reads and writes about 14 bytes per expert parameter. Backward keeps the
-stack: 2 × experts × `d_model` × expert `d_ff` × 2 bytes per call. Under autocast the loop
-keeps one bfloat16 copy of each expert's weights per forward pass, from autocast's cast cache,
-however many layers call the mixture. A mixture per layer keeps as much either way; a mixture
-that several layers share keeps one copy per layer with the grouped path and one in all with
-the loop. Measured with float32 weights under bfloat16 autocast:
+The grouped path stacks the weights of each class once per forward pass of the outermost
+network, casting them to bfloat16 as it copies them: with float32 weights that reads 4 and
+writes 2 bytes per expert parameter. The calls of the pass that run the same weights share
+the stack, and backward keeps it: 2 × experts × `d_model` × expert `d_ff` × 2 bytes per class
+and pass, however many layers call the mixture. Backward hands each expert its slice of the
+stack's gradient, so each expert's parameters keep their own gradients, and an expert that no
+call of the pass routed tokens to gets none. A shared stack sums the layers' gradients in
+bfloat16 before casting them to the weights' dtype, as autocast's cast cache does for the
+loop. Under autocast the loop likewise keeps one bfloat16 copy of each expert's weights per
+forward pass, from that cache. A mixture called outside a network stacks the weights in each
+call. Measured with float32 weights under bfloat16 autocast:
 
 | Mixture | Experts | `d_model` | Expert `d_ff` | Layers | One copy | Grouped keeps | Loop keeps |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | One per layer | 8 | 384 | 768 | 6 | 9.4 MB | 57 MB | 57 MB |
 | One per layer | 8 | 768 | 1536 | 12 | 37.7 MB | 453 MB | 453 MB |
-| Shared | 48 | 384 | 768 | 6 | 56.6 MB | 340 MB | 57 MB |
-| Shared | 96 | 768 | 1536 | 12 | 453 MB | 5.4 GB | 453 MB |
+| Shared | 48 | 384 | 768 | 6 | 56.6 MB | 57 MB | 57 MB |
+| Shared | 96 | 768 | 1536 | 12 | 453 MB | 453 MB | 453 MB |
 
 The copies live through one forward and backward pass, so gradient accumulation does not add
-to them. For a shared mixture, `activation_checkpointing=True` on its layers keeps one layer's
-copy at a time, at the cost of one more forward pass of those layers, stacking included;
-`dispatch="loop"` avoids both the copies and the stacking, at the speed of one call per
-expert.
+to them. With `activation_checkpointing=True` the layers drop the stack after the forward
+pass, and each layer builds its own again when backward recomputes it, so backward holds one
+at a time, at the cost of one more forward pass of those layers, stacking included.
+
+The stacking runs eagerly, also in a compiled network, next to the host synchronisation the
+grouped dispatch has anyway. A network compiled in place with `network.compile()` shares the
+stacks within a pass, as an eager one does; a network wrapped with `torch.compile(network)`
+stacks in each call, as outside a network, since the outermost network's Python code does not
+run on its compiled calls.
+
+Experts on several devices are not supported yet; the grouped dispatch leaves one place for
+them. `SparseTopKMoELayerNode._run_expert_class` is where a class of experts meets its tokens:
+it gets the class's experts, their rows as contiguous blocks in that order and the block
+sizes, and returns the outputs in the same order. An implementation that places experts on
+several devices replaces it, sends each block to the device that holds its expert, runs the
+experts there in the same way and sends the outputs back; routing, the capacity and the
+combination of outputs stay as they are. A test runs each class in two halves, as two devices
+would, and checks the outputs and gradients against one class. A sharded setup that gathers
+the weights for each forward pass and frees them afterwards would gather into the stack, which
+checkpointed layers already rebuild in backward.
 
 By default (`padding_side="any"`) causal layers merge the pad mask into the causal mask,
 which allows padding anywhere but keeps PyTorch's fused flash attention kernel out of

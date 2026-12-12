@@ -1,10 +1,11 @@
 from __future__ import annotations
 
 from typing import Any, ClassVar, Literal, cast
+import functools
 import torch
 from torch import Tensor
 
-from neubau.node_types.base_node import Node, Schema
+from neubau.node_types.base_node import _FORWARD_PASS, Node, Schema
 from neubau.utils import (
     ActivationName,
     ensure_int_list,
@@ -285,21 +286,22 @@ class SparseTopKMoELayerNode(MoELayerNode):
 
     - ``"grouped"`` (default): the token-expert pairs are sorted by expert, so each expert's
       tokens form one contiguous block, and each expert runs its own module on its block.
-      When every expert is a plain :class:`FFNExpertNode` with the same settings and the
-      computation runs in bfloat16 (CPU, or CUDA with compute capability 8.0 or newer, with
-      ``d_model`` and ``d_ff`` multiples of 8), all experts instead run in two grouped matrix
-      multiplications (``torch.nn.functional.grouped_mm``) on their weights stacked for the
-      call. Each expert keeps its own parameters, so persistence, freezing and adding experts
-      work as before. That path computes the experts' ``Linear``, activation, ``Dropout``,
-      ``Linear`` stack itself, so it is taken only while the experts' modules run their own
-      class's ``forward`` with no module hooks, and their activation and dropout (including
-      train or eval mode) agree; otherwise the experts run block by block. Each call stacks
-      the expert weights and keeps the bfloat16 stack for the backward pass,
-      ``2 * num_experts * d_model * d_ff * 2`` bytes, so a mixture that several layers share
-      keeps one copy per layer; under autocast ``"loop"`` keeps one copy per forward pass,
-      from autocast's cast cache (see the architecture notes for measured sizes). The grouped
-      dispatch synchronises with the host once per call, to read how many pairs each expert
-      received.
+      When the computation runs in bfloat16 (CPU, or CUDA with compute capability 8.0 or
+      newer), plain :class:`FFNExpertNode` experts with the same settings (``d_model`` and
+      ``d_ff`` multiples of 8, the same activation and dropout, train or eval mode included)
+      form a class, and the experts of each class of two or more instead run in two grouped
+      matrix multiplications (``torch.nn.functional.grouped_mm``) on their stacked weights.
+      That path computes the experts' ``Linear``, activation, ``Dropout``, ``Linear`` stack
+      itself, so it takes only experts whose modules run their own class's ``forward`` with no
+      module hooks. Each class's weights are stacked once per forward pass of the outermost
+      network, and every call of the pass shares the stack, which backward keeps:
+      ``2 * num_experts * d_model * d_ff * 2`` bytes, however many layers share the mixture,
+      as ``"loop"`` keeps one copy per forward pass under autocast, from autocast's cast cache
+      (see the architecture notes for measured sizes). Called outside a network, the layer
+      stacks in each call. Each expert keeps its own parameters, which receive their own
+      gradients, so persistence, freezing, adding experts and per-expert optimiser settings
+      work as before. The grouped dispatch synchronises with the host once per call, to read
+      how many pairs each expert received.
     - ``"loop"``: each expert gathers and runs its own tokens in turn, as in NEUBAU 0.1.0,
       with one host synchronisation per expert.
 
@@ -562,9 +564,20 @@ class SparseTopKMoELayerNode(MoELayerNode):
         keeps at capacity.
         """
 
-        # Flatten the top-k choices into token-expert pairs, token by token
+        # Order the experts by class, so the pairs of each class's experts form one run of blocks;
+        # from here on an expert is named by its position in that order
+        runs = self._expert_runs(routed_x)
+        expert_order = [index for members, _ in runs for index in members]
         num_tokens, k = flat_indices.shape
         expert_ids = flat_indices.reshape(-1)
+        if expert_order != list(range(len(expert_order))):
+            positions = [0] * len(expert_order)
+            for position, index in enumerate(expert_order):
+                positions[index] = position
+            position_of = torch.tensor(positions, dtype=expert_ids.dtype, device=expert_ids.device)
+            expert_ids = position_of.index_select(0, expert_ids)
+
+        # Flatten the top-k choices into token-expert pairs, token by token
         pair_weights = flat_values.reshape(-1)
         token_ids = torch.arange(num_tokens, device=routed_x.device).repeat_interleave(k)
 
@@ -594,11 +607,7 @@ class SparseTopKMoELayerNode(MoELayerNode):
         # Core computation
         token_ids = token_ids.index_select(0, order)
         expert_input = routed_x.index_select(0, token_ids)
-        compute_dtype = self._grouped_mm_dtype(routed_x)
-        if compute_dtype is None:
-            expert_output = self._run_expert_blocks(expert_input, counts_list)
-        else:
-            expert_output = self._run_experts_grouped(expert_input, counts, counts_list, compute_dtype)
+        expert_output = self._run_expert_runs(runs, expert_input, counts, counts_list)
 
         # Combine the weighted expert outputs per token
         weights = pair_weights.index_select(0, order).to(expert_output.dtype).unsqueeze(-1)
@@ -606,84 +615,115 @@ class SparseTopKMoELayerNode(MoELayerNode):
         routed_output.index_add_(0, token_ids, (expert_output * weights).to(routed_output.dtype))
         return routed_output
 
-    def _grouped_mm_dtype(self, x: Tensor) -> torch.dtype | None:
-        """Return the dtype for grouped matrix multiplications over the experts, or None.
+    def _expert_runs(self, x: Tensor) -> list[tuple[list[int], torch.dtype | None]]:
+        """Split the experts into runs that are computed together, in the order of their first expert.
 
-        None means the experts run one block at a time: they are not all plain
-        :class:`FFNExpertNode` with the same settings whose modules run their own forward
-        without hooks, the computation does not run in bfloat16, or the device or sizes are
-        not supported by ``torch.nn.functional.grouped_mm``.
+        A class is two or more plain :class:`FFNExpertNode` experts with the same settings (see
+        ``_grouped_ffn_settings``) whose computation runs in bfloat16 on a supported device and
+        with supported sizes; each class is one run, computed with grouped matrix
+        multiplications over its stacked weights in the run's dtype. Every other expert is a run
+        of its own (dtype ``None``) and runs its own module.
         """
 
-        # Every expert must be a plain two-layer FFN expert with the same settings
+        dtype = self._grouped_mm_dtype(x)
+        classes: dict[tuple[Any, ...], list[int]] = {}
+        runs: list[tuple[list[int], torch.dtype | None]] = []
+        for index, expert in enumerate(self.expert_nodes):
+            settings = _grouped_class(expert, x, dtype)
+            if settings is None:
+                runs.append(([index], None))
+            elif settings in classes:
+                classes[settings].append(index)
+            else:
+                classes[settings] = [index]
+                runs.append((classes[settings], dtype))
+        # An expert alone in its class runs its own module
+        return [(members, run_dtype if len(members) > 1 else None) for members, run_dtype in runs]
+
+    def _grouped_mm_dtype(self, x: Tensor) -> torch.dtype | None:
+        """Return the dtype in which grouped matrix multiplications would run on ``x``, or None.
+
+        None when ``torch.nn.functional.grouped_mm`` is missing, global module hooks are
+        registered (the grouped path would skip them), or the device does not support it.
+        Under autocast the dtype is autocast's, which leaves float64 alone; otherwise it is the
+        input's. Only bfloat16 qualifies: in float32 on CPU the grouped kernels are slower than
+        the blocks.
+        """
+
         if not hasattr(torch.nn.functional, "grouped_mm") or _global_module_hooks():
             return None
-        experts = self.expert_nodes
-        settings = {
-            _grouped_ffn_settings(expert.model) if type(expert) is FFNExpertNode else None for expert in experts
-        }
-        if len(settings) != 1 or None in settings:
-            return None
-
-        # The matrix multiplications run in the autocast dtype when autocast is on; autocast
-        # leaves float64 alone
         device_type = x.device.type
-        parameter_dtypes = {
-            parameter.dtype for expert in experts for parameter in cast(torch.nn.Module, expert.model).parameters()
-        }
-        if torch.is_autocast_enabled(device_type):
-            if torch.float64 in parameter_dtypes or x.dtype == torch.float64:
-                return None
-            dtype = torch.get_autocast_dtype(device_type)
-        elif parameter_dtypes == {x.dtype}:
-            dtype = x.dtype
-        else:
-            return None
-
-        # Grouped kernels run in bfloat16 only: in float32 on CPU they are slower than the blocks
-        if dtype != torch.bfloat16:
-            return None
         if device_type == "cuda":
             if torch.version.hip is not None or torch.cuda.get_device_capability(x.device) < (8, 0):
                 return None
         elif device_type != "cpu":
             return None
-        reference = cast(FFNExpertNode, experts[0])
-        if (reference.d_model * dtype.itemsize) % 16 or (reference.d_ff * dtype.itemsize) % 16:
-            return None
-        return dtype
+        if torch.is_autocast_enabled(device_type):
+            if x.dtype == torch.float64:
+                return None
+            dtype = torch.get_autocast_dtype(device_type)
+        else:
+            dtype = x.dtype
+        return dtype if dtype == torch.bfloat16 else None
 
-    def _run_expert_blocks(self, expert_input: Tensor, counts: list[int]) -> Tensor:
-        """Run each expert's own module on its contiguous block of rows, in expert order."""
+    def _run_expert_runs(
+        self,
+        runs: list[tuple[list[int], torch.dtype | None]],
+        expert_input: Tensor,
+        counts: Tensor,
+        counts_list: list[int],
+    ) -> Tensor:
+        """Run the experts on their contiguous blocks of rows, run by run, in the runs' order."""
 
-        blocks = torch.split(expert_input, counts)
-        outputs = [expert(block)[0] for expert, block in zip(self.expert_nodes, blocks, strict=True) if block.shape[0]]
+        outputs: list[Tensor] = []
+        start = row = 0
+        for members, dtype in runs:
+            stop = start + len(members)
+            run_counts = counts_list[start:stop]
+            rows = sum(run_counts)
+            if rows:
+                experts = [self.expert_nodes[index] for index in members]
+                run_input = expert_input.narrow(0, row, rows)
+                if dtype is None:
+                    outputs.append(_run_expert_blocks(experts, run_input, run_counts))
+                else:
+                    outputs.append(self._run_expert_class(experts, run_input, counts[start:stop], run_counts, dtype))
+            start, row = stop, row + rows
         if not outputs:
             return torch.zeros_like(expert_input)
-        return torch.cat(outputs, dim=0)
+        if len(outputs) == 1:
+            return outputs[0]
+        dtype = functools.reduce(torch.promote_types, [output.dtype for output in outputs])
+        return torch.cat([output.to(dtype) for output in outputs])
 
-    def _run_experts_grouped(
-        self, expert_input: Tensor, counts: Tensor, counts_list: list[int], dtype: torch.dtype
+    def _run_expert_class(
+        self,
+        experts: list[Node],
+        expert_input: Tensor,
+        counts: Tensor,
+        counts_list: list[int],
+        dtype: torch.dtype,
     ) -> Tensor:
-        """Run every expert at once: two grouped matrix multiplications over stacked weights.
+        """Run a class of equal experts: two grouped matrix multiplications over stacked weights.
 
-        ``expert_input`` holds each expert's rows as one contiguous block, in expert order, and
-        ``counts`` (``counts_list`` on the host) the size of each block. The weights are
-        stacked for this call only; each expert keeps its own parameters, which receive their
-        own gradients. An expert without rows enters the stack detached, so it gets no
-        gradient, as in the loop.
+        ``expert_input`` holds each expert's rows as one contiguous block, in the order of
+        ``experts``, and ``counts`` (``counts_list`` on the host) the size of each block. This is
+        the one place where a class of experts meets its tokens. An implementation that places
+        experts on several devices replaces it: it sends each block to the device that holds
+        its expert, runs the experts there in the same way and sends the outputs back; the
+        router, the capacity and the combination of outputs stay as they are.
+
+        The stacked weights come from ``_stacked_expert_weights``, once per forward pass of the
+        outermost network. Each expert keeps its own parameters, which receive their own
+        gradients; an expert that no call of the pass routed tokens to gets none, as in the loop.
         """
 
-        modules = [cast(torch.nn.Sequential, expert.model) for expert in self.expert_nodes]
+        modules = [cast(torch.nn.Sequential, expert.model) for expert in experts]
         first_layers = [cast(torch.nn.Linear, module[0]) for module in modules]
         second_layers = [cast(torch.nn.Linear, module[3]) for module in modules]
-
-        def used(tensor: Tensor, count: int) -> Tensor:
-            return tensor if count else tensor.detach()
-
-        # Stack the weights as (num_experts, out_features, in_features)
-        first_weight = torch.stack([used(layer.weight, n) for layer, n in zip(first_layers, counts_list)]).to(dtype)
-        second_weight = torch.stack([used(layer.weight, n) for layer, n in zip(second_layers, counts_list)]).to(dtype)
+        first_weight, second_weight = _stacked_expert_weights(
+            [[layer.weight for layer in first_layers], [layer.weight for layer in second_layers]], counts_list, dtype
+        )
 
         # Core computation: Linear, the experts' activation and dropout, Linear
         offsets = torch.cumsum(counts, dim=0, dtype=torch.int32)
@@ -719,6 +759,129 @@ class SparseTopKMoELayerNode(MoELayerNode):
         zero_scalar = x.reshape(-1)[:0].sum().float()
         zero_experts = torch.zeros(self.num_experts, dtype=torch.float32, device=x.device)
         return zero_experts, zero_experts.clone(), zero_scalar, zero_scalar.clone()
+
+
+def _grouped_class(expert: Node, x: Tensor, dtype: torch.dtype | None) -> tuple[Any, ...] | None:
+    """Return the class of ``expert`` for grouped matrix multiplications in ``dtype``, or None.
+
+    None unless ``expert`` is a plain :class:`FFNExpertNode` whose modules qualify (see
+    ``_grouped_ffn_settings``), whose parameters suit the computation (no float64 under
+    autocast, which leaves it alone; otherwise the input's dtype) and whose sizes the grouped
+    kernels take in ``dtype``.
+    """
+
+    if dtype is None or type(expert) is not FFNExpertNode:
+        return None
+    settings = _grouped_ffn_settings(expert.model)
+    if settings is None:
+        return None
+    parameter_dtypes = {parameter.dtype for parameter in cast(torch.nn.Module, expert.model).parameters()}
+    if torch.is_autocast_enabled(x.device.type):
+        if torch.float64 in parameter_dtypes:
+            return None
+    elif parameter_dtypes != {x.dtype}:
+        return None
+    in_features, out_features = int(settings[0]), int(settings[1])
+    if (in_features * dtype.itemsize) % 16 or (out_features * dtype.itemsize) % 16:
+        return None
+    return settings
+
+
+def _run_expert_blocks(experts: list[Node], expert_input: Tensor, counts: list[int]) -> Tensor:
+    """Run each expert's own module on its contiguous block of rows, in the order of ``experts``."""
+
+    blocks = torch.split(expert_input, counts)
+    outputs = [expert(block)[0] for expert, block in zip(experts, blocks, strict=True) if block.shape[0]]
+    if not outputs:
+        return torch.zeros_like(expert_input)
+    return torch.cat(outputs, dim=0)
+
+
+class _StackExpertWeights(torch.autograd.Function):
+    """Copy the weights of a class of experts into one tensor, cast to the computation's dtype.
+
+    Each weight is cast while it is copied, so float32 weights cost 6 bytes of memory traffic
+    per parameter. Backward hands each expert its slice of the gradient, cast to the weight's
+    dtype, and no gradient to an expert that ``used`` does not mark, as when it runs on its
+    own. The calls that share the stack mark ``used`` in their own backward (see
+    :class:`_MarkExpertsUsed`), which runs before this one.
+    """
+
+    @staticmethod
+    def forward(ctx: Any, dtype: torch.dtype, used: list[bool], *weights: Tensor) -> Tensor:
+        ctx.used = used
+        ctx.weight_dtypes = [weight.dtype for weight in weights]
+        stack = weights[0].new_empty((len(weights), *weights[0].shape), dtype=dtype)
+        for row, weight in zip(stack, weights, strict=True):
+            row.copy_(weight)
+        return stack
+
+    @staticmethod
+    @torch.autograd.function.once_differentiable
+    def backward(ctx: Any, grad: Tensor) -> tuple[Tensor | None, ...]:
+        grads = [
+            grad[index].to(weight_dtype) if used and needs_grad else None
+            for index, (used, weight_dtype, needs_grad) in enumerate(
+                zip(ctx.used, ctx.weight_dtypes, ctx.needs_input_grad[2:], strict=True)
+            )
+        ]
+        return (None, None, *grads)
+
+
+class _MarkExpertsUsed(torch.autograd.Function):
+    """Pass a stack of expert weights to one call unchanged; backward marks the call's experts.
+
+    Backward marks in ``used`` the experts that the call routed tokens to. It runs only for a
+    call whose output the loss depends on, so an expert gets a gradient exactly when such a
+    call routed tokens to it, as in the loop.
+    """
+
+    @staticmethod
+    def forward(ctx: Any, stack: Tensor, used: list[bool], counts: list[int]) -> Tensor:
+        ctx.used = used
+        ctx.experts = [index for index, count in enumerate(counts) if count]
+        return stack.view_as(stack)
+
+    @staticmethod
+    @torch.autograd.function.once_differentiable
+    def backward(ctx: Any, grad: Tensor) -> tuple[Tensor | None, ...]:
+        for index in ctx.experts:
+            ctx.used[index] = True
+        return grad, None, None
+
+
+@torch.compiler.disable
+def _stacked_expert_weights(weight_lists: list[list[Tensor]], counts: list[int], dtype: torch.dtype) -> list[Tensor]:
+    """Return each list of expert weights stacked as ``(num_experts, out_features, in_features)``.
+
+    Within a forward pass of the outermost network the first call that needs a stack builds it,
+    and every later call with the same weights, dtype and gradient mode shares it, so a mixture
+    that several layers share keeps one stack for backward, not one per layer. Each call gets
+    the stack through :class:`_MarkExpertsUsed`, whose backward marks the experts the call routed
+    tokens to (``counts``). Outside a network every call builds its own stacks. This runs eagerly, also in a compiled network, where it splits the graph next to the
+    host synchronisation the dispatch has anyway: the stacks are built outside the compiled
+    graphs, and a network compiled in place shares them as well.
+    """
+
+    forward_pass = _FORWARD_PASS.get()
+    stacks: list[Tensor] = []
+    for weights in weight_lists:
+        key = (
+            "neubau.expert_stack",
+            dtype,
+            torch.is_grad_enabled(),
+            tuple((id(weight), weight._version, weight.requires_grad) for weight in weights),
+        )
+        entry = forward_pass.get(key) if forward_pass is not None else None
+        if entry is None:
+            used = [False] * len(weights)
+            # The entry keeps the weights, so their ids stay theirs for the pass
+            entry = (_StackExpertWeights.apply(dtype, used, *weights), used, weights)
+            if forward_pass is not None:
+                forward_pass[key] = entry
+        stack, used, _ = entry
+        stacks.append(_MarkExpertsUsed.apply(stack, used, counts) if stack.requires_grad else stack)
+    return stacks
 
 
 def _capacity_order(combine_weights: Tensor, router_probs: Tensor) -> Tensor:

@@ -32,17 +32,21 @@ version is below 1.0, minor versions may change the public API and the save form
 - `SparseTopKMoELayerNode` takes `dispatch`, which is validated also when set later. The new default
   `"grouped"` sorts the token-expert pairs by expert, so each expert's tokens form one block, and
   runs each expert's module on its block, with one host synchronisation per call instead of one per
-  expert. When the computation runs in bfloat16 (CPU, or CUDA on compute capability 8.0 or newer)
-  and every expert is a plain `FFNExpertNode` with the same settings (`d_model` and `d_ff` multiples
-  of 8), all experts instead run in two grouped matrix multiplications
-  (`torch.nn.functional.grouped_mm`) on their weights stacked for the call. That path computes the
-  experts' layers itself, so it is taken only while their modules run their own class's `forward`
-  without module hooks and their activation and dropout, train or eval mode included, agree. Each
-  such call keeps its stacked bfloat16 copy of the expert weights for the backward pass, so a
-  mixture that several layers share keeps one copy per layer. Each expert keeps its own parameters,
-  so saving, loading, freezing and adding experts are unchanged. `"loop"` keeps 0.1.0's dispatch.
-  The two select the same pairs, also at capacity, and agree up to rounding; experts that receive no
-  tokens get no gradient in either. With dropout in training they draw different masks. `dispatch`
+  expert. When the computation runs in bfloat16 (CPU, or CUDA on compute capability 8.0 or newer),
+  plain `FFNExpertNode` experts with the same settings (`d_model` and `d_ff` multiples of 8, the
+  same activation and dropout, train or eval mode included) form a class, and the experts of each
+  class of two or more run in two grouped matrix multiplications (`torch.nn.functional.grouped_mm`)
+  on their stacked weights. That path computes the experts' layers itself, so it takes only experts
+  whose modules run their own class's `forward` without module hooks; the others run their own
+  modules. Each class's weights are stacked once per forward pass of the outermost network, cast to
+  bfloat16 as they are copied, and every call of the pass shares the stack, so a mixture that
+  several layers share keeps one bfloat16 copy for backward, as the loop does under autocast. A
+  network compiled in place with `network.compile()` shares the stacks too; a mixture called outside
+  a network, or in a network wrapped with `torch.compile`, stacks in each call. Each expert keeps
+  its own parameters and gradients, so saving, loading, freezing, adding experts and per-expert
+  optimiser settings are unchanged. `"loop"` keeps 0.1.0's dispatch. The two select the same pairs,
+  also at capacity, and agree up to rounding; experts that receive no tokens in a forward pass get
+  no gradient in either. With dropout in training they draw different masks. `dispatch`
   is a run setting; layers saved by 0.1.0 load with `"grouped"`. `build_sparse_top2_moe_ffn_node`,
   `build_sparse_top2_moe_ffn_nodes`, `build_sparse_topk_causal_encoder_population_nodes`,
   `SparseTopKCausalEncoderPopulationLayerNode`, `MoeFactorySpec` and `PopulationFactorySpec` take
@@ -237,7 +241,7 @@ version is below 1.0, minor versions may change the public API and the save form
   README.
 - `llms.txt` indexes the documentation for language models and coding agents.
 - The architecture notes give the memory the grouped expert dispatch keeps for backward,
-  measured, and what keeps it down for a mixture that several layers share.
+  measured, and the place where experts on several devices would plug into it.
 
 ## 0.1.0 (2026-12-09)
 
