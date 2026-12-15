@@ -4,8 +4,13 @@ import hashlib
 import json
 import math
 from numbers import Integral, Real
-from dataclasses import asdict, dataclass, field, is_dataclass
+from dataclasses import asdict, dataclass, field, fields, is_dataclass
 from typing import Any
+
+from neubau.node_types.embeddings import POSITIONAL_ENCODING_KINDS, PositionalEncodingKind
+from neubau.node_types.moe import DISPATCH_NAMES, DispatchName, RouterDType
+from neubau.node_types.transformer_blocks import PADDING_SIDES, RIGHT_PADDING_CHECKS, PaddingSide, RightPaddingCheck
+from neubau.utils import ACTIVATION_NAMES, ActivationName
 
 
 def spec_fingerprint(spec: Any) -> str:
@@ -26,6 +31,32 @@ def spec_fingerprint(spec: Any) -> str:
         allow_nan=False,
     )
     return hashlib.sha256(serialized.encode("utf-8")).hexdigest()
+
+
+def _builtin_numbers(value: Any) -> Any:
+    """Return ``value`` with other integer and real types, such as NumPy's, as ``int`` and ``float``.
+
+    Tuples and dict values are converted item by item; anything else is returned unchanged.
+    """
+
+    if value is None or isinstance(value, (bool, str)):
+        return value
+    if isinstance(value, Integral):
+        return int(value)
+    if isinstance(value, Real):
+        return float(value)
+    if isinstance(value, tuple):
+        return tuple(_builtin_numbers(item) for item in value)
+    if isinstance(value, dict):
+        return {key: _builtin_numbers(item) for key, item in value.items()}
+    return value
+
+
+def _use_builtin_numbers(spec: Any) -> None:
+    """Store the numbers of a frozen spec as Python numbers, so the spec serialises to JSON."""
+
+    for spec_field in fields(spec):
+        object.__setattr__(spec, spec_field.name, _builtin_numbers(getattr(spec, spec_field.name)))
 
 
 def _validate_int_at_least(spec_name: str, field_name: str, value: Any, minimum: int) -> None:
@@ -50,9 +81,20 @@ def _validate_probability(spec_name: str, field_name: str, value: Any) -> None:
 def _validate_choice(spec_name: str, field_name: str, value: Any, choices: set[Any]) -> None:
     """Validate one factory field against a finite set of choices."""
 
-    if value not in choices:
+    try:
+        valid = value in choices
+    except TypeError:  # unhashable values, such as lists
+        valid = False
+    if not valid:
         allowed = sorted(repr(choice) for choice in choices)
         raise ValueError(f"{spec_name}.{field_name} must be one of {allowed}; got {value!r}")
+
+
+def _validate_capacity_factor(spec_name: str, value: Any) -> None:
+    """Validate an expert capacity factor: a finite number >= 0, where 0 turns the limit off."""
+
+    if isinstance(value, bool) or not isinstance(value, Real) or not math.isfinite(float(value)) or value < 0:
+        raise ValueError(f"{spec_name}.capacity_factor must be finite and >= 0 (0 for no limit); got {value!r}")
 
 
 def _validate_layer_overrides(spec_name: str, field_name: str, overrides: Any) -> None:
@@ -73,7 +115,35 @@ def _validate_layer_overrides(spec_name: str, field_name: str, overrides: Any) -
 
 @dataclass(frozen=True, slots=True)
 class ModelFactorySpec:
-    """Configuration needed by core network factories."""
+    """Configuration needed by core network factories.
+
+    ``norm_first`` makes every Transformer encoder layer the factories build pre-norm
+    (GPT-2 style) instead of post-norm; each encoder body keeps its trailing layer norm.
+    ``activation`` is the FFN activation of the encoder layers of every family; the MoE and
+    population specs can set their own instead.
+    ``positional_encoding`` (``"sinusoidal"`` or ``"learned"``) and ``embedding_scale``
+    (multiply token embeddings by ``sqrt(d_model)``) configure the token inputs of every
+    family; vision inputs keep sinusoidal positions. ``padding_idx`` names a padding token
+    whose embedding starts at zero and is not trained; the default ``None`` trains every
+    token, since the pad mask already marks padding.
+
+    With ``norm_first=True``, ``activation="gelu_tanh"``, ``positional_encoding="learned"``,
+    ``embedding_scale=False`` and ``d_ff = 4 * d_model``, the default language model has
+    GPT-2's layout and parameter count: tied token embedding, learned positions, pre-norm
+    layers and a final layer norm. Its dropout differs from GPT-2's, and this spec has no
+    setting for it: 0.1 on the attention weights, on the residual branches and between the
+    feed-forward layers, none on the embeddings (GPT-2: 0.1 on the embeddings, none between
+    the feed-forward layers).
+
+    ``padding_side``, ``right_padding_check`` and ``activation_checkpointing`` are run
+    settings, which the factories set on each network they build where nodes of the network take
+    them (see :meth:`~neubau.network.Network.set_run_settings`). ``padding_side`` applies to the
+    causal encoder layers (text pathways); ``"right"`` requires right-padded batches and lets
+    attention use fused kernels; ``right_padding_check`` (``"first"``, ``"always"`` or ``"off"``)
+    says which batches those layers check for right padding. It matters only with
+    ``padding_side="right"``, and networks without a text pathway record neither.
+    ``activation_checkpointing`` applies to every Transformer encoder layer.
+    """
 
     vocab_size: int = 32
     d_model: int = 8
@@ -90,10 +160,19 @@ class ModelFactorySpec:
     mtp_head_offsets: tuple[int, ...] = (1, 2)
     mtp_adapter_type: str = "residual_linear"
     mtp_adapter_hidden_dim: int = 8
+    norm_first: bool = False
+    activation: ActivationName = "gelu"
+    positional_encoding: PositionalEncodingKind = "sinusoidal"
+    embedding_scale: bool = True
+    padding_idx: int | None = None
+    padding_side: PaddingSide = "any"
+    right_padding_check: RightPaddingCheck = "first"
+    activation_checkpointing: bool = False
 
     def __post_init__(self) -> None:
         """Validate shared model dimensions and task configuration."""
 
+        _use_builtin_numbers(self)
         spec_name = type(self).__name__
         for field_name in (
             "vocab_size",
@@ -146,6 +225,27 @@ class ModelFactorySpec:
             self.mtp_adapter_type,
             {"linear", "residual_linear"},
         )
+        if not isinstance(self.norm_first, bool):
+            raise ValueError(f"{spec_name}.norm_first must be bool; got {self.norm_first!r}")
+        _validate_choice(spec_name, "activation", self.activation, set(ACTIVATION_NAMES))
+        _validate_choice(spec_name, "positional_encoding", self.positional_encoding, set(POSITIONAL_ENCODING_KINDS))
+        if not isinstance(self.embedding_scale, bool):
+            raise ValueError(f"{spec_name}.embedding_scale must be bool; got {self.embedding_scale!r}")
+        if self.padding_idx is not None and (
+            isinstance(self.padding_idx, bool)
+            or not isinstance(self.padding_idx, Integral)
+            or not 0 <= self.padding_idx < self.vocab_size
+        ):
+            raise ValueError(
+                f"{spec_name}.padding_idx must be None or an int in [0, vocab_size={self.vocab_size}); "
+                f"got {self.padding_idx!r}"
+            )
+        _validate_choice(spec_name, "padding_side", self.padding_side, set(PADDING_SIDES))
+        _validate_choice(spec_name, "right_padding_check", self.right_padding_check, set(RIGHT_PADDING_CHECKS))
+        if not isinstance(self.activation_checkpointing, bool):
+            raise ValueError(
+                f"{spec_name}.activation_checkpointing must be bool; got {self.activation_checkpointing!r}"
+            )
 
 
 @dataclass(frozen=True, slots=True)
@@ -157,6 +257,14 @@ class MoeFactorySpec:
     encoder sections; ``core`` sections wrap one globally shared MoE FFN pool. Section
     depths default to :attr:`num_input_layers` / :attr:`num_shared_encoder_layers` /
     :attr:`num_output_layers`, with optional per-processing-name overrides.
+    ``capacity_factor`` caps how many tokens each expert takes (see
+    :class:`~neubau.node_types.SparseTopKMoELayerNode`); 0 turns the limit off.
+    ``residual_dropout_p`` is the encoder layers' dropout on attention and FFN outputs
+    before the residual addition; None uses ``ffn_dropout_p``. ``activation`` is the FFN
+    activation of the encoder layers and experts; None, the default, uses
+    ``base.activation`` (see :meth:`effective_activation`). ``dispatch``, a run setting the
+    factories set on each network, selects how the MoE layers send tokens to their experts (see
+    :class:`~neubau.node_types.SparseTopKMoELayerNode`).
     """
 
     base: ModelFactorySpec = field(default_factory=ModelFactorySpec)
@@ -164,8 +272,8 @@ class MoeFactorySpec:
     capacity_factor: float = 1.25
     ffn_dropout_p: float = 0.0
     attention_dropout_p: float = 0.0
-    activation: str = "gelu"
-    router_dtype: str | None = "fp32"
+    activation: ActivationName | None = None
+    router_dtype: RouterDType | None = "fp32"
     use_noisy_gating: bool = False
     input_jitter_eps: float | None = None
     num_input_layers: int = 1
@@ -173,10 +281,13 @@ class MoeFactorySpec:
     num_output_layers: int = 1
     input_layers: dict[str, int] = field(default_factory=dict)
     output_layers: dict[str, int] = field(default_factory=dict)
+    residual_dropout_p: float | None = None
+    dispatch: DispatchName = "grouped"
 
     def __post_init__(self) -> None:
         """Validate Top-2 MoE factory configuration."""
 
+        _use_builtin_numbers(self)
         spec_name = type(self).__name__
         if not isinstance(self.base, ModelFactorySpec):
             raise ValueError(f"{spec_name}.base must be a ModelFactorySpec; got {type(self.base)!r}")
@@ -189,17 +300,14 @@ class MoeFactorySpec:
             _validate_int_at_least(spec_name, field_name, getattr(self, field_name), 1)
         for field_name in ("ffn_dropout_p", "attention_dropout_p"):
             _validate_probability(spec_name, field_name, getattr(self, field_name))
-        _validate_choice(spec_name, "activation", self.activation, {"relu", "gelu"})
+        if self.activation is not None:
+            _validate_choice(spec_name, "activation", self.activation, set(ACTIVATION_NAMES))
         _validate_choice(spec_name, "router_dtype", self.router_dtype, {None, "fp32", "fp64"})
+        _validate_choice(spec_name, "dispatch", self.dispatch, set(DISPATCH_NAMES))
+        _validate_capacity_factor(spec_name, self.capacity_factor)
         if not isinstance(self.use_noisy_gating, bool):
             raise ValueError(f"{spec_name}.use_noisy_gating must be bool; got {self.use_noisy_gating!r}")
-        if (
-            isinstance(self.capacity_factor, bool)
-            or not isinstance(self.capacity_factor, Real)
-            or not math.isfinite(float(self.capacity_factor))
-            or self.capacity_factor <= 0
-        ):
-            raise ValueError(f"{spec_name}.capacity_factor must be finite and > 0; " f"got {self.capacity_factor!r}")
+        _validate_capacity_factor(spec_name, self.capacity_factor)
         if self.input_jitter_eps is not None and (
             isinstance(self.input_jitter_eps, bool)
             or not isinstance(self.input_jitter_eps, Real)
@@ -211,6 +319,13 @@ class MoeFactorySpec:
             )
         _validate_layer_overrides(spec_name, "input_layers", self.input_layers)
         _validate_layer_overrides(spec_name, "output_layers", self.output_layers)
+        if self.residual_dropout_p is not None:
+            _validate_probability(spec_name, "residual_dropout_p", self.residual_dropout_p)
+
+    def effective_activation(self) -> ActivationName:
+        """Return ``activation``, or ``base.activation`` when it is None."""
+
+        return self.base.activation if self.activation is None else self.activation
 
     def input_layers_for(self, processing_name: str) -> int:
         """Return the input-section layer count for a processing name."""
@@ -230,6 +345,16 @@ class PopulationFactorySpec:
     Wraps a :class:`ModelFactorySpec` for the shared transformer/vision/rl knobs and
     adds population-specific settings. Each pathway is one fixed-template body whose
     layers route over a shared pool of full encoder-layer experts.
+    ``residual_dropout_p`` is the layers' dropout on attention and FFN outputs before
+    the residual addition; None uses ``ffn_dropout_p``. ``activation`` is the FFN
+    activation of the expert layers; None, the default, uses ``base.activation`` (see
+    :meth:`effective_activation`). ``dispatch``, a run setting the factories set on each
+    network, selects how the mixture shared by the causal (text) population layers sends tokens to
+    its experts, and ``capacity_factor`` caps how many
+    tokens each of its experts takes; 0 turns the limit off (see
+    :class:`~neubau.node_types.SparseTopKMoELayerNode`). With ``"grouped"`` the layers share one
+    bfloat16 copy of the pool's weights for backward in each forward pass, as ``"loop"`` does
+    under bfloat16 autocast.
     """
 
     base: ModelFactorySpec = field(default_factory=ModelFactorySpec)
@@ -237,13 +362,17 @@ class PopulationFactorySpec:
     top_k: int = 2
     ffn_dropout_p: float = 0.0
     attention_dropout_p: float = 0.0
-    activation: str = "gelu"
-    router_dtype: str | None = "fp32"
+    activation: ActivationName | None = None
+    router_dtype: RouterDType | None = "fp32"
     use_noisy_gating: bool = False
+    residual_dropout_p: float | None = None
+    dispatch: DispatchName = "grouped"
+    capacity_factor: float = 1.25
 
     def __post_init__(self) -> None:
         """Validate sparse Top-K population factory configuration."""
 
+        _use_builtin_numbers(self)
         spec_name = type(self).__name__
         if not isinstance(self.base, ModelFactorySpec):
             raise ValueError(f"{spec_name}.base must be a ModelFactorySpec; got {type(self.base)!r}")
@@ -255,10 +384,20 @@ class PopulationFactorySpec:
             )
         for field_name in ("ffn_dropout_p", "attention_dropout_p"):
             _validate_probability(spec_name, field_name, getattr(self, field_name))
-        _validate_choice(spec_name, "activation", self.activation, {"relu", "gelu"})
+        if self.activation is not None:
+            _validate_choice(spec_name, "activation", self.activation, set(ACTIVATION_NAMES))
         _validate_choice(spec_name, "router_dtype", self.router_dtype, {None, "fp32", "fp64"})
+        _validate_choice(spec_name, "dispatch", self.dispatch, set(DISPATCH_NAMES))
+        _validate_capacity_factor(spec_name, self.capacity_factor)
         if not isinstance(self.use_noisy_gating, bool):
             raise ValueError(f"{spec_name}.use_noisy_gating must be bool; got {self.use_noisy_gating!r}")
+        if self.residual_dropout_p is not None:
+            _validate_probability(spec_name, "residual_dropout_p", self.residual_dropout_p)
+
+    def effective_activation(self) -> ActivationName:
+        """Return ``activation``, or ``base.activation`` when it is None."""
+
+        return self.base.activation if self.activation is None else self.activation
 
     def effective_top_k(self) -> int:
         """Return the validated sequence-level top-k expert count."""

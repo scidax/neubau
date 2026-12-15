@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 import importlib
+import os
 import json
 from pathlib import Path
 import shutil
@@ -127,7 +128,7 @@ def _weight_state(node: Any, *, save_context: SaveContext | None = None) -> dict
 def _weight_version_key(weight_state: dict[str, torch.Tensor]) -> tuple[Any, ...]:
     """Return a cheap version fingerprint of owned weights (no hashing/sync).
 
-    Uses each tensor's `_version`, which autograd and optimizers bump on
+    Uses each tensor's `_version`, which autograd and optimisers bump on
     in-place mutation, so any training step invalidates a cached digest.
     """
 
@@ -194,7 +195,7 @@ def _clean_config(config: dict[str, Any]) -> dict[str, Any]:
 
 
 def _interfaces(node: Any) -> dict[str, Any]:
-    """Serialize node interfaces."""
+    """Serialise node interfaces."""
 
     persisted = getattr(node, "schema_reuse", "strict") == "strict"
     return {
@@ -206,19 +207,19 @@ def _interfaces(node: Any) -> dict[str, Any]:
     }
 
 
-def nodes_dir(parts_dir: Path) -> Path:
+def nodes_dir(parts_dir: str | os.PathLike[str]) -> Path:
     """Return node storage root."""
 
     return store_dir(parts_dir, "nodes")
 
 
-def node_part_dir(parts_dir: Path, object_id: str) -> Path:
+def node_part_dir(parts_dir: str | os.PathLike[str], object_id: str) -> Path:
     """Return node object directory."""
 
     return object_dir(nodes_dir(parts_dir), object_id)
 
 
-def node_state_part_dir(parts_dir: Path, object_id: str, state_id: str) -> Path:
+def node_state_part_dir(parts_dir: str | os.PathLike[str], object_id: str, state_id: str) -> Path:
     """Return node state directory."""
 
     return state_dir(node_part_dir(parts_dir, object_id), state_id)
@@ -248,7 +249,9 @@ def _child_node_refs(node: Any) -> list[dict[str, str]]:
     refs: list[dict[str, str]] = []
     direct_children = node.child_nodes() if hasattr(node, "child_nodes") else []
     for child_node in direct_children:
-        state_id = child_node.last_saved_state_id or compute_node_state_id(child_node)
+        # The child's current state, which saving writes before its parent: the state it last
+        # saved is out of date once its weights have changed since
+        state_id = compute_node_state_id(child_node)
         refs.append(
             {
                 "name": str(child_node.name),
@@ -380,7 +383,7 @@ def _saved_state_complete(
 def save_node(
     node: Any,
     *,
-    parts_dir: Path = Path(".parts"),
+    parts_dir: str | os.PathLike[str] = Path(".parts"),
     overwrite: bool = True,
     metadata: dict[str, Any] | None = None,
     keep_n_previous_states: int = 2,
@@ -388,6 +391,7 @@ def save_node(
 ) -> str:
     """Save one node under a transaction spanning state, pointer, and pruning."""
 
+    parts_dir = Path(parts_dir)
     if _save_context is not None:
         return _save_node(
             node,
@@ -498,7 +502,7 @@ def _save_node(
 def load_node(
     object_id: str,
     *,
-    parts_dir: Path = Path(".parts"),
+    parts_dir: str | os.PathLike[str] = Path(".parts"),
     state_id: str | None = None,
     map_location: torch.device | str | None = "cpu",
     node_cache: dict[str, Any] | None = None,
@@ -506,6 +510,7 @@ def load_node(
 ) -> Any:
     """Load one node while preventing concurrent pruning of referenced state."""
 
+    parts_dir = Path(parts_dir)
     if _within_transaction:
         return _load_node(
             object_id,

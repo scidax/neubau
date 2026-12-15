@@ -12,6 +12,7 @@ from neubau.builders import (
     build_sparse_top2_moe_ffn_nodes,
 )
 from neubau.factories.common import (
+    set_spec_run_settings,
     build_contrastive_heads,
     build_contrastive_text_inputs,
     build_contrastive_vision_inputs,
@@ -73,7 +74,7 @@ def _build_moe_ffn_nodes(spec: MoeFactorySpec, *, prefix: str, num_layers: int) 
         num_experts=spec.num_experts,
         capacity_factor=spec.capacity_factor,
         ffn_dropout_p=spec.ffn_dropout_p,
-        activation=spec.activation,
+        activation=spec.effective_activation(),
         router_dtype=spec.router_dtype,
         use_noisy_gating=spec.use_noisy_gating,
         input_jitter_eps=spec.input_jitter_eps,
@@ -102,10 +103,12 @@ def _build_encoder_block(
             num_encoder_layers=num_layers,
             attention_dropout_p=spec.attention_dropout_p,
             ffn_dropout_p=spec.ffn_dropout_p,
-            activation=spec.activation,
+            activation=spec.effective_activation(),
             prefix=prefix,
             ffn_nodes=ffn_nodes,
             include_trailing_layer_norm=False,
+            norm_first=spec.base.norm_first,
+            residual_dropout_p=spec.residual_dropout_p,
         )
     elif encoder_kind == "encoder":
         nodes = build_shared_encoder_nodes(
@@ -115,10 +118,12 @@ def _build_encoder_block(
             num_encoder_layers=num_layers,
             attention_dropout_p=spec.attention_dropout_p,
             ffn_dropout_p=spec.ffn_dropout_p,
-            activation=spec.activation,
+            activation=spec.effective_activation(),
             prefix=prefix,
             ffn_nodes=ffn_nodes,
             include_trailing_layer_norm=False,
+            norm_first=spec.base.norm_first,
+            residual_dropout_p=spec.residual_dropout_p,
         )
     else:
         raise ValueError(f"encoder_kind must be 'causal' or 'encoder', got {encoder_kind!r}")
@@ -243,12 +248,13 @@ def build_moe_lm(spec: MoeFactorySpec, state: FactoryState | None = None) -> Net
     factory_state.shared_nodes[factory_state.cache_key("lm_body")] = body_nodes
     factory_state.shared_nodes[factory_state.cache_key("lm_children")] = child_nodes
     output_head_nodes = build_lm_head(spec.base, shared_text)
-    return build_lm_network(
+    network = build_lm_network(
         network_name="lm",
         input_nodes=shared_text,
         body_nodes=body_nodes,
         output_head_nodes=output_head_nodes,
     )
+    return set_spec_run_settings(network, spec.base, dispatch=spec.dispatch)
 
 
 def build_moe_image_classifier(spec: MoeFactorySpec, state: FactoryState | None = None) -> Network:
@@ -265,12 +271,13 @@ def build_moe_image_classifier(spec: MoeFactorySpec, state: FactoryState | None 
         output_processing_name="image",
     )
     output_head_nodes = build_image_classifier_head(spec.base)
-    return build_image_classification_network(
+    network = build_image_classification_network(
         network_name="image_cls",
         input_nodes=vision_nodes,
         body_nodes=body_nodes,
         output_head_nodes=output_head_nodes,
     )
+    return set_spec_run_settings(network, spec.base, dispatch=spec.dispatch)
 
 
 def build_moe_image_reconstruction(spec: MoeFactorySpec, state: FactoryState | None = None) -> Network:
@@ -287,12 +294,13 @@ def build_moe_image_reconstruction(spec: MoeFactorySpec, state: FactoryState | N
         output_processing_name="image",
     )
     output_head_nodes = build_image_reconstruction_head(spec.base)
-    return build_image_reconstruction_network(
+    network = build_image_reconstruction_network(
         network_name="image_recon",
         input_nodes=vision_nodes,
         body_nodes=body_nodes,
         output_head_nodes=output_head_nodes,
     )
+    return set_spec_run_settings(network, spec.base, dispatch=spec.dispatch)
 
 
 def build_moe_rl_policy(spec: MoeFactorySpec, state: FactoryState | None = None) -> Network:
@@ -328,17 +336,23 @@ def build_moe_rl_policy(spec: MoeFactorySpec, state: FactoryState | None = None)
         "log_softmax": LogSoftmaxNode(name="log_softmax", dim=1),
         "log_probs": OutputNode(name="log_probs"),
     }
-    return build_rl_policy_network(
+    network = build_rl_policy_network(
         network_name="rl_policy",
         input_nodes=input_nodes,
         body_nodes=body_nodes,
         output_head_nodes=output_head_nodes,
         pad_mask_name="rl_pad_mask",
     )
+    return set_spec_run_settings(network, spec.base, dispatch=spec.dispatch)
 
 
 def build_moe_image_text_contrastive(spec: MoeFactorySpec, state: FactoryState | None = None) -> Network:
-    """Build the MoE dual-encoder image/text contrastive network."""
+    """Build the MoE dual-encoder image/text contrastive network.
+
+    Its text encoder uses the text input and core sections kept in the factory state, which
+    the LM uses too, and an output section of its own; its text inputs (token embedding and
+    positions) are always its own.
+    """
 
     factory_state = _state(state, spec)
     text_nodes = build_contrastive_text_inputs(spec.base)
@@ -361,7 +375,7 @@ def build_moe_image_text_contrastive(spec: MoeFactorySpec, state: FactoryState |
         output_processing_name="itc_vision",
     )
     output_head_nodes = build_contrastive_heads(spec.base)
-    return build_image_text_contrastive_network(
+    network = build_image_text_contrastive_network(
         network_name="image_text_contrastive",
         text_input_nodes=text_nodes,
         text_body_nodes=text_body,
@@ -369,6 +383,7 @@ def build_moe_image_text_contrastive(spec: MoeFactorySpec, state: FactoryState |
         vision_body_nodes=vision_body,
         output_head_nodes=output_head_nodes,
     )
+    return set_spec_run_settings(network, spec.base, dispatch=spec.dispatch)
 
 
 def build_moe_multi_token_lm(spec: MoeFactorySpec, state: FactoryState | None = None) -> Network:
@@ -394,19 +409,23 @@ def build_moe_multi_token_lm(spec: MoeFactorySpec, state: FactoryState | None = 
 
     output_head_nodes = build_mtp_heads(spec.base, shared_text)
 
-    return build_multi_token_lm_network(
+    network = build_multi_token_lm_network(
         network_name="multi_token_lm",
         input_nodes=shared_text,
         body_nodes=body_nodes,
         output_head_nodes=output_head_nodes,
     )
+    return set_spec_run_settings(network, spec.base, dispatch=spec.dispatch)
 
 
 def build_moe_networks(spec: MoeFactorySpec, state: FactoryState | None = None) -> dict[str, Network]:
     """Build the full MoE network collection sharing one factory state.
 
-    Networks share text inputs, the LM body, and the global core MoE FFN pool. The
-    LM is built before the multi-token LM so the latter reuses the shared body.
+    All networks share the global core MoE FFN pool. The LM and the multi-token LM share
+    their text inputs and the LM body. The image-text contrastive network shares the input
+    and core sections of the LM body, but has its own output section and text inputs
+    (token embedding and positions). The LM is built before the multi-token LM so the
+    latter reuses the shared body.
     """
 
     factory_state = _state(state, spec)

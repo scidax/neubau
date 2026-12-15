@@ -150,7 +150,7 @@ def _unlock_file(lock_file: Any) -> None:
 
 @contextmanager
 def persistence_transaction(parts_dir: Path, *, read_only: bool = False) -> Iterator[None]:
-    """Serialize persistence saves and loads against pruning."""
+    """Serialise persistence saves and loads against pruning."""
 
     if not read_only:
         parts_dir.mkdir(parents=True, exist_ok=True)
@@ -184,7 +184,7 @@ def persistence_transaction(parts_dir: Path, *, read_only: bool = False) -> Iter
 
 
 def canonical_json_bytes(payload: Any) -> bytes:
-    """Serialize JSON in a canonical hash-stable form."""
+    """Serialise JSON in a canonical hash-stable form."""
 
     return json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
 
@@ -221,12 +221,12 @@ def resolve_contained_path(root: Path, *components: str) -> Path:
     return resolved_path
 
 
-def store_dir(parts_dir: Path, store_name: str) -> Path:
+def store_dir(parts_dir: str | os.PathLike[str], store_name: str) -> Path:
     """Return a named persistence store directory."""
 
     if _OBJECT_ID_PATTERN.fullmatch(store_name) is None:
         raise ValueError(f"Invalid persistence store name: {store_name!r}")
-    return resolve_contained_path(parts_dir, f".{store_name}")
+    return resolve_contained_path(Path(parts_dir), f".{store_name}")
 
 
 def object_dir(store_path: Path, object_id: str) -> Path:
@@ -246,7 +246,7 @@ def state_dir(object_path: Path, state_id: str) -> Path:
 
 
 def validate_keep_n_previous_states(keep_n_previous_states: int) -> int:
-    """Validate and normalize an object-local history retention count."""
+    """Validate and normalise an object-local history retention count."""
 
     value = int(keep_n_previous_states)
     if value < 0:

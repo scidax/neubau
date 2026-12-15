@@ -34,7 +34,7 @@ class MultitaskTrainingTask:
 class Seq2SeqTransformerNodeNames:
     """Semantic node names for a seq2seq Transformer network.
 
-    This lets callers restore or customize a network using descriptive node
+    This lets callers restore or customise a network using descriptive node
     names instead of the default builder-generated names.
     """
 
@@ -110,6 +110,7 @@ def _build_seq2seq_task_nodes(
     d_model: int,
     node_names: Seq2SeqTransformerNodeNames,
     task_nodes: dict[str, Node] | None = None,
+    padding_idx: int | None = None,
 ) -> dict[str, Node]:
     """Build task-local inputs, embeddings, projection, and output nodes."""
 
@@ -139,7 +140,7 @@ def _build_seq2seq_task_nodes(
                 name=node_names.src_emb,
                 vocab_size=int(src_vocab_size),
                 d_model=int(d_model),
-                padding_idx=0,
+                padding_idx=padding_idx,
             ),
         ),
         (
@@ -148,7 +149,7 @@ def _build_seq2seq_task_nodes(
                 name=node_names.tgt_emb,
                 vocab_size=int(tgt_vocab_size),
                 d_model=int(d_model),
-                padding_idx=0,
+                padding_idx=padding_idx,
             ),
         ),
         (
@@ -220,11 +221,14 @@ def build_seq2seq_transformer_network_from_body(
     node_names: Seq2SeqTransformerNodeNames | None = None,
     d_model: int = 32,
     max_len: int = 32,
+    padding_idx: int | None = None,
 ) -> Network:
     """Build a seq2seq Transformer network from a supplied body.
 
     Missing required non-trainable body nodes are recreated automatically;
-    trainable encoder and decoder layers must already be present.
+    trainable encoder and decoder layers must already be present. ``padding_idx`` is
+    passed to the source and target embeddings this function creates (default: no padding
+    token); embeddings given in ``task_nodes`` keep their own.
     """
 
     resolved_node_names = _resolve_seq2seq_node_names(
@@ -247,6 +251,7 @@ def build_seq2seq_transformer_network_from_body(
         d_model=int(d_model),
         node_names=resolved_node_names,
         task_nodes=task_nodes,
+        padding_idx=padding_idx,
     )
 
     nodes = {**completed_body, **resolved_task_nodes}
@@ -267,11 +272,13 @@ def build_seq2seq_transformer_network(
     num_encoder_layers: int = 1,
     num_decoder_layers: int = 1,
     max_len: int = 32,
+    padding_idx: int | None = None,
 ) -> Network:
     """Build an encoder-decoder Transformer network for seq2seq tasks.
 
     The returned network expects ``src_ids``, ``tgt_in_ids``, pad masks, and a
-    causal mask, and returns ``logits`` shaped ``(B, T, tgt_vocab_size)``.
+    causal mask, and returns ``logits`` shaped ``(B, T, tgt_vocab_size)``. ``padding_idx``
+    is passed to the source and target embeddings (default: no padding token).
     """
 
     body_nodes = build_transformer_body_nodes(
@@ -291,6 +298,7 @@ def build_seq2seq_transformer_network(
         body_nodes=body_nodes,
         d_model=int(d_model),
         max_len=int(max_len),
+        padding_idx=padding_idx,
     )
 
 
@@ -304,12 +312,14 @@ def build_multitask_seq2seq_transformer_networks(
     num_encoder_layers: int = 1,
     num_decoder_layers: int = 1,
     max_len: int = 32,
+    padding_idx: int | None = None,
 ) -> dict[str, Network]:
     """Build multiple seq2seq Transformer networks sharing one common body.
 
     All tasks share positional encodings plus encoder and decoder layers while
     keeping task-local inputs, embeddings, projection, and output nodes. Shared
-    body node objects are reused by identity across the returned networks.
+    body node objects are reused by identity across the returned networks. ``padding_idx``
+    is passed to every task's embeddings (default: no padding token).
     """
 
     if not tasks:
@@ -337,6 +347,7 @@ def build_multitask_seq2seq_transformer_networks(
             tgt_vocab_size=int(task.tgt_vocab_size),
             d_model=int(d_model),
             node_names=resolved_node_names,
+            padding_idx=padding_idx,
         )
 
         nodes = {

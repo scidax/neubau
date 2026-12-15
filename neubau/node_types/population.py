@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import Any, Literal, cast
+from typing import Any, ClassVar, cast
 
 import torch
 from torch import Tensor
@@ -13,16 +13,20 @@ from neubau.node_types.base_node import (
     validate_causal_mask,
 )
 from neubau.node_types.moe import (
+    DispatchName,
+    RouterDType,
     FFNExpertNode,
     SoftmaxGatingNode,
     SparseTopKMoELayerNode,
 )
-from neubau.node_types.transformer_blocks import CausalEncoderLayer, EncoderLayer
-from neubau.utils import ensure_int_list, resolve_router_dtype
-
-
-Activation = Literal["relu", "gelu"]
-RouterDType = Literal["fp32", "fp64"]
+from neubau.node_types.transformer_blocks import CausalEncoderLayer, EncoderLayer, PaddingSide, RightPaddingCheck
+from neubau.utils import (
+    ActivationName,
+    ensure_int_list,
+    resolve_router_dtype,
+    validate_activation_name,
+    validate_optional_probability,
+)
 
 
 def _masked_sequence_mean(x: Tensor, pad_mask: Tensor) -> Tensor:
@@ -38,8 +42,12 @@ class SparseTopKEncoderPopulationLayerNode(EncoderLayer):
 
     Each forward pass routes every sequence item to ``top_k`` full Transformer
     encoder experts. Experts process full sequences, and selected outputs are
-    mixed with normalized router probabilities.
+    mixed with normalised router probabilities.
+
+    Its experts take the run setting ``activation_checkpointing``; the layer itself takes none.
     """
+
+    RUN_SETTINGS: ClassVar[dict[str, Any]] = {}
 
     def __init__(
         self,
@@ -51,7 +59,7 @@ class SparseTopKEncoderPopulationLayerNode(EncoderLayer):
         num_experts: int,
         top_k: int = 2,
         dropout_p: float = 0.0,
-        activation: Activation = "gelu",
+        activation: ActivationName = "gelu",
         router_dtype: RouterDType | None = "fp32",
         use_noisy_gating: bool = False,
         gating_node: SoftmaxGatingNode | None = None,
@@ -68,7 +76,7 @@ class SparseTopKEncoderPopulationLayerNode(EncoderLayer):
         self.num_experts = int(num_experts)
         self.top_k = int(top_k)
         self.dropout_p = float(dropout_p)
-        self.activation: Activation = activation
+        self.activation: ActivationName = validate_activation_name(activation)
         self.router_dtype = router_dtype
         self.use_noisy_gating = bool(use_noisy_gating)
 
@@ -76,8 +84,6 @@ class SparseTopKEncoderPopulationLayerNode(EncoderLayer):
             raise ValueError(f"num_experts must be >= 2, got {self.num_experts}")
         if self.top_k <= 0 or self.top_k > self.num_experts:
             raise ValueError(f"top_k must be in [1, {self.num_experts}], got {self.top_k}")
-        if self.activation not in {"relu", "gelu"}:
-            raise ValueError(f"activation must be 'relu' or 'gelu', got {self.activation!r}")
 
         self.gating_node = gating_node or SoftmaxGatingNode(
             name=f"{name}_gate",
@@ -108,6 +114,52 @@ class SparseTopKEncoderPopulationLayerNode(EncoderLayer):
         if self.model is None:
             raise ValueError(f"Population layer {self.name!r} has no aggregate model")
         self.trainable = any(p.requires_grad for p in self.model.parameters())
+
+    # The coordinator has no attention, norms or FFN of its own. As an EncoderLayer it reports
+    # the layer options its experts share, so code that reads them from every encoder layer
+    # also works here; set them on the experts.
+    @property
+    def norm_first(self) -> bool:
+        """Whether the experts are pre-norm (see :class:`EncoderLayer`)."""
+
+        return cast(bool, self._shared_expert_option("norm_first"))
+
+    @norm_first.setter
+    def norm_first(self, value: bool) -> None:
+        self._refuse_expert_option("norm_first")
+
+    @property
+    def residual_dropout_p(self) -> float | None:
+        """The experts' residual dropout (see :class:`EncoderLayer`)."""
+
+        return cast("float | None", self._shared_expert_option("residual_dropout_p"))
+
+    @residual_dropout_p.setter
+    def residual_dropout_p(self, value: float | None) -> None:
+        self._refuse_expert_option("residual_dropout_p")
+
+    @property
+    def activation_checkpointing(self) -> bool:
+        """Whether the experts recompute their activations in backward (see :class:`EncoderLayer`)."""
+
+        return cast(bool, self._shared_expert_option("activation_checkpointing"))
+
+    @activation_checkpointing.setter
+    def activation_checkpointing(self, value: bool) -> None:
+        self._refuse_expert_option("activation_checkpointing")
+
+    def _shared_expert_option(self, option: str) -> Any:
+        """Return the value of a layer option that all experts share."""
+
+        values = {getattr(expert, option) for expert in self.expert_nodes}
+        if len(values) != 1:
+            raise ValueError(
+                f"The experts of population layer {self.name!r} differ in {option}: {sorted(map(repr, values))}"
+            )
+        return values.pop()
+
+    def _refuse_expert_option(self, option: str) -> None:
+        raise AttributeError(f"Population layer {self.name!r} takes {option} from its experts; set it on them")
 
     def _validate_population_children(self) -> None:
         """Validate router and expert dimensions against this coordinator."""
@@ -189,7 +241,7 @@ class SparseTopKEncoderPopulationLayerNode(EncoderLayer):
             num_experts=int(payload["num_experts"]),
             top_k=int(payload["top_k"]),
             dropout_p=float(payload["dropout_p"]),
-            activation=cast(Activation, str(payload["activation"])),
+            activation=validate_activation_name(payload["activation"]),
             router_dtype=payload.get("router_dtype"),
             use_noisy_gating=bool(payload.get("use_noisy_gating", False)),
             gating_node=gate,
@@ -271,6 +323,12 @@ class SparseTopKEncoderPopulationLayerNode(EncoderLayer):
             seq_len=int(x.shape[1]),
         )
 
+        if batch_size == 0:
+            # Means over no sequences would be NaN; return zero statistics instead.
+            zero_scalar = x.reshape(-1)[:0].sum().float()
+            zero_experts = torch.zeros(self.num_experts, dtype=torch.float32, device=x.device)
+            return torch.zeros_like(x), zero_experts, zero_experts.clone(), zero_scalar, zero_scalar.clone()
+
         router_input = _masked_sequence_mean(x, src_pad_mask)
         scores, logits = self._router_scores_and_logits(router_input)
         topk_probs, topk_indices = torch.topk(scores, k=self.top_k, dim=-1, sorted=True)
@@ -314,6 +372,18 @@ class SparseTopKCausalEncoderPopulationLayerNode(CausalEncoderLayer):
 
     Returns ``(output, importance, selected, z_loss, entropy)`` where the last
     four are router auxiliary statistics computed over the valid tokens.
+
+    ``norm_first`` selects post-norm (default) or pre-norm residual blocks as in
+    :class:`EncoderLayer`. ``dropout_p`` is the dropout inside newly built experts and,
+    while ``residual_dropout_p`` is None, the residual dropout on the attention and expert
+    outputs. ``attention_dropout_p`` is the attention-weight dropout; None, the default,
+    uses ``dropout_p``. ``padding_side="right"`` lets the shared
+    attention use fused kernels for right-padded batches, as in
+    :class:`CausalEncoderLayer`; routing still excludes padded tokens. ``right_padding_check``
+    says which batches such a layer checks for right padding, as in :class:`CausalEncoderLayer`.
+    ``activation_checkpointing`` recomputes attention, routing and experts in backward.
+    ``dispatch`` selects how a mixture the layer builds itself sends tokens to its experts (see
+    :class:`SparseTopKMoELayerNode`); a given ``moe_node`` keeps its own.
     """
 
     def __init__(
@@ -326,11 +396,18 @@ class SparseTopKCausalEncoderPopulationLayerNode(CausalEncoderLayer):
         num_experts: int,
         top_k: int = 2,
         dropout_p: float = 0.0,
-        activation: Activation = "gelu",
+        attention_dropout_p: float | None = None,
+        activation: ActivationName = "gelu",
         router_dtype: RouterDType | None = "fp32",
         use_noisy_gating: bool = False,
         capacity_factor: float = 1.25,
         moe_node: SparseTopKMoELayerNode | None = None,
+        norm_first: bool = False,
+        residual_dropout_p: float | None = None,
+        padding_side: PaddingSide = "any",
+        right_padding_check: RightPaddingCheck = "first",
+        activation_checkpointing: bool = False,
+        dispatch: DispatchName = "grouped",
     ) -> None:
         """Create a causal per-token routed FFN-expert population layer."""
 
@@ -341,8 +418,7 @@ class SparseTopKCausalEncoderPopulationLayerNode(CausalEncoderLayer):
             raise ValueError(f"num_experts must be >= 2, got {num_experts}")
         if top_k <= 0 or top_k > num_experts:
             raise ValueError(f"top_k must be in [1, {num_experts}], got {top_k}")
-        if activation not in {"relu", "gelu"}:
-            raise ValueError(f"activation must be 'relu' or 'gelu', got {activation!r}")
+        activation = validate_activation_name(activation)
 
         # Build or reuse the shared sparse FFN mixture-of-experts
         moe = (
@@ -359,6 +435,7 @@ class SparseTopKCausalEncoderPopulationLayerNode(CausalEncoderLayer):
                 router_dtype=router_dtype,
                 use_noisy_gating=bool(use_noisy_gating),
                 capacity_factor=float(capacity_factor),
+                dispatch=dispatch,
             )
         )
 
@@ -368,10 +445,19 @@ class SparseTopKCausalEncoderPopulationLayerNode(CausalEncoderLayer):
             d_model=int(d_model),
             num_heads=int(num_heads),
             d_ff=int(d_ff),
-            attention_dropout_p=float(dropout_p),
+            attention_dropout_p=float(
+                dropout_p
+                if attention_dropout_p is None
+                else cast(float, validate_optional_probability("attention_dropout_p", attention_dropout_p))
+            ),
             ffn_dropout_p=float(dropout_p),
             activation=activation,
             ffn_node=moe,
+            norm_first=norm_first,
+            residual_dropout_p=residual_dropout_p,
+            padding_side=padding_side,
+            right_padding_check=right_padding_check,
+            activation_checkpointing=activation_checkpointing,
         )
         self.type = "sparse_topk_causal_encoder_population_layer"
         self.schema_reuse = "tolerant"
@@ -391,10 +477,11 @@ class SparseTopKCausalEncoderPopulationLayerNode(CausalEncoderLayer):
         num_experts: int,
         top_k: int,
         dropout_p: float,
-        activation: Activation,
+        activation: ActivationName,
         router_dtype: RouterDType | None,
         use_noisy_gating: bool,
         capacity_factor: float,
+        dispatch: DispatchName = "grouped",
     ) -> SparseTopKMoELayerNode:
         """Construct the shared sparse FFN mixture-of-experts for this layer."""
 
@@ -426,6 +513,7 @@ class SparseTopKCausalEncoderPopulationLayerNode(CausalEncoderLayer):
             capacity_factor=capacity_factor,
             gating_node=gating_node,
             expert_nodes=expert_nodes,
+            dispatch=dispatch,
         )
 
     @property
@@ -456,10 +544,13 @@ class SparseTopKCausalEncoderPopulationLayerNode(CausalEncoderLayer):
             "num_experts": int(self.num_experts),
             "top_k": int(self.top_k),
             "dropout_p": float(self.dropout_p),
+            "attention_dropout_p": float(self.attention_dropout_p),
             "activation": str(self.activation),
             "router_dtype": self.router_dtype,
             "use_noisy_gating": bool(self.use_noisy_gating),
             "capacity_factor": float(self.capacity_factor),
+            "norm_first": self.norm_first,
+            "residual_dropout_p": self.residual_dropout_p,
         }
 
     @classmethod
@@ -474,10 +565,16 @@ class SparseTopKCausalEncoderPopulationLayerNode(CausalEncoderLayer):
             num_experts=int(payload["num_experts"]),
             top_k=int(payload["top_k"]),
             dropout_p=float(payload.get("dropout_p", 0.0)),
-            activation=cast(Activation, str(payload.get("activation", "gelu"))),
+            attention_dropout_p=payload.get("attention_dropout_p"),
+            activation=validate_activation_name(payload.get("activation", "gelu")),
             router_dtype=payload.get("router_dtype"),
             use_noisy_gating=bool(payload.get("use_noisy_gating", False)),
             capacity_factor=float(payload.get("capacity_factor", 1.25)),
+            norm_first=bool(payload.get("norm_first", False)),
+            residual_dropout_p=payload.get("residual_dropout_p"),
+            padding_side=payload.get("padding_side", "any"),
+            right_padding_check=payload.get("right_padding_check", "first"),
+            activation_checkpointing=bool(payload.get("activation_checkpointing", False)),
         )
 
     @classmethod
@@ -507,10 +604,16 @@ class SparseTopKCausalEncoderPopulationLayerNode(CausalEncoderLayer):
             num_experts=int(payload["num_experts"]),
             top_k=int(payload["top_k"]),
             dropout_p=float(payload.get("dropout_p", 0.0)),
-            activation=cast(Activation, str(payload.get("activation", "gelu"))),
+            attention_dropout_p=payload.get("attention_dropout_p"),
+            activation=validate_activation_name(payload.get("activation", "gelu")),
             router_dtype=payload.get("router_dtype"),
             use_noisy_gating=bool(payload.get("use_noisy_gating", False)),
             capacity_factor=float(payload.get("capacity_factor", 1.25)),
+            norm_first=bool(payload.get("norm_first", False)),
+            residual_dropout_p=payload.get("residual_dropout_p"),
+            padding_side=payload.get("padding_side", "any"),
+            right_padding_check=payload.get("right_padding_check", "first"),
+            activation_checkpointing=bool(payload.get("activation_checkpointing", False)),
             moe_node=moe,
         )
 
@@ -573,24 +676,27 @@ class SparseTopKCausalEncoderPopulationLayerNode(CausalEncoderLayer):
             batch_size=batch_size,
             seq_len=seq_len,
         )
-        validate_causal_mask(causal_mask, tgt_len=seq_len)
+        validate_causal_mask(causal_mask, tgt_len=seq_len, exact=self.padding_side == "right")
+        return self._run_sublayers(self._encode_with_router_stats, x, src_pad_mask, causal_mask)
+
+    def _encode_with_router_stats(self, x: Tensor, src_pad_mask: Tensor, causal_mask: Tensor) -> tuple[Tensor, ...]:
+        """Apply the attention and routed FFN sub-layers; return output and router statistics."""
 
         # Shared dense causal self-attention (run once over all tokens)
-        attn_out, _ = self.self_attn(
-            x,
-            x,
-            x,
-            key_padding_mask=src_pad_mask,
-            attn_mask=causal_mask,
-            need_weights=False,
-        )
-        hidden = self.norm1(x + self.dropout(attn_out))
+        if self.norm_first:
+            hidden = x + self.dropout(self._self_attention(self.norm1(x), src_pad_mask, causal_mask))
+            ffn_input = self.norm2(hidden)
+        else:
+            hidden = self.norm1(x + self.dropout(self._self_attention(x, src_pad_mask, causal_mask)))
+            ffn_input = hidden
 
         # Token-sparse FFN mixture-of-experts with router auxiliary statistics
         moe_output, importance, selected, z_loss, entropy = self.moe_node(
-            hidden, src_pad_mask, return_router_stats=True
+            ffn_input, src_pad_mask, return_router_stats=True
         )
-        output = self.norm2(hidden + self.dropout(moe_output))
+        output = hidden + self.dropout(moe_output)
+        if not self.norm_first:
+            output = self.norm2(output)
         # Zero padded positions so padding never contributes to downstream state
         output = output.masked_fill(src_pad_mask.unsqueeze(-1), 0.0)
         return output.to(dtype=x.dtype), importance, selected, z_loss, entropy

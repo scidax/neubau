@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, cast
 
 import torch
 from torch import Tensor
@@ -8,6 +8,8 @@ from torch import Tensor
 from neubau.node_types.base_node import (
     Node,
     Schemas,
+    _attend,
+    _empty_attention_output,
     validate_batch_sequence_hidden,
     validate_batch_sequence_mask,
 )
@@ -139,7 +141,10 @@ class MultiHeadAttentionNode(Node):
         key_padding_mask: Tensor,
         attn_mask: Tensor,
     ) -> tuple[Tensor, ...]:
-        """Run multi-head attention and return only attended values."""
+        """Run multi-head attention and return only attended values.
+
+        A query whose keys are all masked gets zeros, as on every attention path.
+        """
 
         if self.model is None:
             raise ValueError("MultiHeadAttentionNode has no model")
@@ -173,15 +178,19 @@ class MultiHeadAttentionNode(Node):
         if int(attn_mask.shape[0]) != int(query_len) or int(attn_mask.shape[1]) != int(key_len):
             raise ValueError(f"attn_mask must have shape ({query_len}, {key_len}), got {tuple(attn_mask.shape)}")
 
-        out, _weights = self.model(
-            query=query,
-            key=key,
-            value=value,
-            key_padding_mask=key_padding_mask,
-            attn_mask=attn_mask,
-            need_weights=False,
+        empty = _empty_attention_output(query, key)
+        if empty is not None:
+            return (empty,)
+        return (
+            _attend(
+                cast(torch.nn.MultiheadAttention, self.model),
+                query,
+                key,
+                value,
+                key_padding_mask=key_padding_mask,
+                attn_mask=attn_mask,
+            ),
         )
-        return (out,)
 
 
 class SelfAttentionNode(Node):
@@ -279,14 +288,10 @@ class SelfAttentionNode(Node):
         if self.model is None:
             raise ValueError(f"SelfAttentionNode '{self.name}' has no model")
 
-        out, _weights = self.model(
-            query=x,
-            key=x,
-            value=x,
-            key_padding_mask=pad_mask,
-            need_weights=False,
-        )
-        return (out,)
+        empty = _empty_attention_output(x, x)
+        if empty is not None:
+            return (empty,)
+        return (_attend(cast(torch.nn.MultiheadAttention, self.model), x, x, x, key_padding_mask=pad_mask),)
 
 
 class CrossAttentionNode(Node):
@@ -400,14 +405,12 @@ class CrossAttentionNode(Node):
         if self.model is None:
             raise ValueError(f"CrossAttentionNode '{self.name}' has no model")
 
-        out, _weights = self.model(
-            query=x,
-            key=memory,
-            value=memory,
-            key_padding_mask=memory_pad_mask,
-            need_weights=False,
+        empty = _empty_attention_output(x, memory)
+        if empty is not None:
+            return (empty,)
+        return (
+            _attend(cast(torch.nn.MultiheadAttention, self.model), x, memory, memory, key_padding_mask=memory_pad_mask),
         )
-        return (out,)
 
 
 __all__ = ["CrossAttentionNode", "MultiHeadAttentionNode", "SelfAttentionNode"]

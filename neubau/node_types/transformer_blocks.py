@@ -1,16 +1,62 @@
 from __future__ import annotations
 
-from typing import Any, Literal
+import functools
+import warnings
+import weakref
+from collections.abc import Callable
+from typing import Any, ClassVar, Literal, cast
 import torch
+import torch.utils.checkpoint
 from torch import Tensor
 
 from neubau.node_types.base_node import (
     Node,
     Schema,
     Schemas,
+    _empty_attention_output,
+    validate_batch_sequence_mask,
     validate_causal_mask,
+    validate_right_padded,
+    _NO_NETWORK,
+    _RUNNING_NETWORK,
+    _recompute_contexts,
+    _RunKey,
+    _attend,
+    run_setting,
 )
-from neubau.utils import ensure_int_list, get_activation_module, validate_activation_name
+from neubau.utils import (
+    ActivationName,
+    ensure_int_list,
+    get_activation_module,
+    validate_activation_name,
+    validate_flag,
+    validate_optional_probability,
+)
+
+PaddingSide = Literal["any", "right"]
+PADDING_SIDES: tuple[PaddingSide, ...] = ("any", "right")
+RightPaddingCheck = Literal["first", "always", "off"]
+RIGHT_PADDING_CHECKS: tuple[RightPaddingCheck, ...] = ("first", "always", "off")
+
+
+def validate_padding_side(value: Any) -> PaddingSide:
+    """Return ``value`` if it is a valid ``padding_side``."""
+
+    if value not in PADDING_SIDES:
+        raise ValueError(f"padding_side must be 'any' or 'right', got {value!r}")
+    return cast(PaddingSide, value)
+
+
+def validate_right_padding_check(value: Any) -> RightPaddingCheck:
+    """Return ``value`` if it is a valid ``right_padding_check``."""
+
+    if value not in RIGHT_PADDING_CHECKS:
+        raise ValueError(f"right_padding_check must be one of {list(RIGHT_PADDING_CHECKS)}, got {value!r}")
+    return cast(RightPaddingCheck, value)
+
+
+# With right_padding_check="first", the most batches without padding a layer checks per network and mode
+RIGHT_PADDING_BATCHES_WITHOUT_PADDING = 8
 
 
 class FeedForwardBlock(Node):
@@ -23,7 +69,7 @@ class FeedForwardBlock(Node):
         d_model: int,
         d_ff: int,
         dropout_p: float = 0.0,
-        activation: Literal["relu", "gelu"] = "relu",
+        activation: ActivationName = "relu",
     ) -> None:
         """Create a feed-forward block."""
 
@@ -80,7 +126,44 @@ class FeedForwardBlock(Node):
 
 
 class EncoderLayer(Node):
-    """Transformer encoder layer with residual attention and FFN blocks."""
+    """Transformer encoder layer with residual attention and FFN blocks.
+
+    With ``norm_first=False`` (the default) the layer is post-norm, as in the original
+    Transformer: ``x = norm1(x + dropout(attn(x)))``, then ``x = norm2(x + dropout(ffn(x)))``.
+    With ``norm_first=True`` it is pre-norm, as in GPT-2 and later models:
+    ``x = x + dropout(attn(norm1(x)))``, then ``x = x + dropout(ffn(norm2(x)))``. A stack of
+    pre-norm layers needs one final layer norm after the last layer; the encoder builders
+    add it as a trailing ``LayerNormNode``.
+
+    Dropout sites (PyTorch's ``TransformerEncoderLayer`` uses one ``dropout`` for all three;
+    GPT-2 calls them ``attn_pdrop`` and ``resid_pdrop`` and has no dropout inside its MLP):
+
+    - ``attention_dropout_p``: on the attention weights inside self-attention (``attn_pdrop``).
+    - ``residual_dropout_p``: on the attention output and on the FFN output, before each is
+      added to the residual stream (``resid_pdrop``; PyTorch's ``dropout1``/``dropout2``).
+      ``None`` uses ``ffn_dropout_p``.
+    - ``ffn_dropout_p``: on the hidden activation inside the dense FFN, between its two
+      linear layers (PyTorch's ``dropout``). An attached ``ffn_node`` uses its own dropout.
+
+    Input (embedding) dropout is not part of the layer; text inputs apply it in
+    ``PositionalEncodingNode`` (GPT-2's ``embd_pdrop``).
+
+    With ``activation_checkpointing=True`` the layer keeps no activations of its attention
+    and FFN sub-layers for backward and recomputes them there instead
+    (``torch.utils.checkpoint`` with ``use_reentrant=False``): one more forward pass per
+    layer for less activation memory. It applies in training mode with gradients enabled
+    and adds no weights. The recomputation restores the RNG state, so outputs, dropout
+    masks and gradients are the same as without it. It is a run setting: a network that sets
+    it (:meth:`~neubau.network.Network.set_run_settings`) saves it with the network, and it is
+    no part of the layer's state ID.
+    """
+
+    RUN_SETTINGS: ClassVar[dict[str, Any]] = {"activation_checkpointing": False}
+    activation_checkpointing = run_setting(
+        "activation_checkpointing",
+        lambda value: validate_flag("activation_checkpointing", value),
+        "Whether the layer recomputes its activations in backward instead of keeping them.",
+    )
 
     def __init__(
         self,
@@ -91,8 +174,11 @@ class EncoderLayer(Node):
         d_ff: int,
         attention_dropout_p: float = 0.0,
         ffn_dropout_p: float = 0.0,
-        activation: Literal["relu", "gelu"] = "relu",
+        activation: ActivationName = "relu",
         ffn_node: Node | None = None,
+        norm_first: bool = False,
+        residual_dropout_p: float | None = None,
+        activation_checkpointing: bool = False,
     ) -> None:
         """Create an encoder layer."""
 
@@ -108,6 +194,9 @@ class EncoderLayer(Node):
         self.ffn_dropout_p = float(ffn_dropout_p)
         self.activation = str(activation)
         self.ffn_node = ffn_node
+        self.norm_first = validate_flag("norm_first", norm_first)
+        self.residual_dropout_p = validate_optional_probability("residual_dropout_p", residual_dropout_p)
+        self.activation_checkpointing = activation_checkpointing
         self.self_attn = torch.nn.MultiheadAttention(
             self.d_model,
             self.num_heads,
@@ -116,7 +205,10 @@ class EncoderLayer(Node):
         )
         self.norm1 = torch.nn.LayerNorm(self.d_model)
         self.norm2 = torch.nn.LayerNorm(self.d_model)
-        self.dropout = torch.nn.Dropout(self.ffn_dropout_p)
+        # Residual dropout on both sub-layer outputs
+        self.dropout = torch.nn.Dropout(
+            self.ffn_dropout_p if self.residual_dropout_p is None else self.residual_dropout_p
+        )
         self.ffn = torch.nn.Sequential(
             torch.nn.Linear(self.d_model, self.d_ff),
             get_activation_module(self.activation),
@@ -175,16 +267,7 @@ class EncoderLayer(Node):
         _ = parts_dir, node_cache
         children = list(child_nodes or [])
         ffn_node = children[0] if children else None
-        return cls(
-            name=name,
-            d_model=int(payload["d_model"]),
-            num_heads=int(payload["num_heads"]),
-            d_ff=int(payload["d_ff"]),
-            attention_dropout_p=float(payload.get("attention_dropout_p", 0.0)),
-            ffn_dropout_p=float(payload.get("ffn_dropout_p", 0.0)),
-            activation=validate_activation_name(payload.get("activation", "relu")),
-            ffn_node=ffn_node,
-        )
+        return cls(name=name, ffn_node=ffn_node, **cls._options_from_payload(payload))
 
     def to_persisted_config(self) -> dict[str, Any]:
         """Return persisted encoder layer configuration."""
@@ -196,21 +279,36 @@ class EncoderLayer(Node):
             "attention_dropout_p": self.attention_dropout_p,
             "ffn_dropout_p": self.ffn_dropout_p,
             "activation": self.activation,
+            "norm_first": self.norm_first,
+            "residual_dropout_p": self.residual_dropout_p,
+        }
+
+    @classmethod
+    def _options_from_payload(cls, payload: dict[str, Any]) -> dict[str, Any]:
+        """Return constructor options from a persisted configuration.
+
+        Options added after 0.1.0 take their defaults when missing, so layers saved by
+        older versions load with the behaviour they were saved with. Run settings are saved
+        with the network; a configuration that holds one still sets it.
+        """
+
+        return {
+            "d_model": int(payload["d_model"]),
+            "num_heads": int(payload["num_heads"]),
+            "d_ff": int(payload["d_ff"]),
+            "attention_dropout_p": float(payload.get("attention_dropout_p", 0.0)),
+            "ffn_dropout_p": float(payload.get("ffn_dropout_p", 0.0)),
+            "activation": validate_activation_name(payload.get("activation", "relu")),
+            "norm_first": bool(payload.get("norm_first", False)),
+            "residual_dropout_p": payload.get("residual_dropout_p"),
+            "activation_checkpointing": bool(payload.get("activation_checkpointing", False)),
         }
 
     @classmethod
     def from_persisted_config(cls, *, name: str, payload: dict[str, Any]) -> EncoderLayer:
         """Create an encoder layer from persisted configuration."""
 
-        return cls(
-            name=name,
-            d_model=int(payload["d_model"]),
-            num_heads=int(payload["num_heads"]),
-            d_ff=int(payload["d_ff"]),
-            attention_dropout_p=float(payload.get("attention_dropout_p", 0.0)),
-            ffn_dropout_p=float(payload.get("ffn_dropout_p", 0.0)),
-            activation=validate_activation_name(payload.get("activation", "relu")),
-        )
+        return cls(name=name, **cls._options_from_payload(payload))
 
     def configure_from_schemas(self, input_schemas: Schemas) -> Schemas:
         """Configure from hidden states and an optional padding-mask schema."""
@@ -236,27 +334,258 @@ class EncoderLayer(Node):
             raise ValueError(f"EncoderLayer {self.name!r} expected [T, {self.d_model}], got {schema}")
         return super().configure_from_schema(schema)
 
+    def _self_attention(self, x: Tensor, pad_mask: Tensor | None, attn_mask: Tensor | None = None) -> Tensor:
+        """Apply self-attention; a query row with no visible key gets a zero output.
+
+        ``pad_mask`` is a boolean ``(B, T)`` mask (True marks padding) and ``attn_mask`` a
+        boolean ``(T, T)`` mask (True blocks a key). A query whose keys are all masked,
+        such as a padded position of a left-padded or fully padded sequence, would take
+        a softmax over only ``-inf``; the ``MultiheadAttention`` fast path (eval mode
+        without gradients) returns NaN for it.
+        Such rows attend to every key instead and their output is replaced by zeros (see
+        ``_attend``), so no path produces NaN and rows with a visible key get the same result
+        as before.
+        An input without positions, an empty batch or a zero-length sequence, gets an empty
+        output, which ``MultiheadAttention`` itself cannot produce.
+        """
+
+        # Validate inputs
+        if pad_mask is not None:
+            validate_batch_sequence_mask(
+                pad_mask,
+                name="pad_mask",
+                batch_size=int(x.shape[0]),
+                seq_len=int(x.shape[1]),
+            )
+        empty = _empty_attention_output(x, x)
+        if empty is not None:
+            return empty
+
+        return _attend(self.self_attn, x, x, x, key_padding_mask=pad_mask, attn_mask=attn_mask)
+
+    def _feed_forward(self, x: Tensor, pad_mask: Tensor | None) -> Tensor:
+        """Apply the attached ``ffn_node`` or, without one, the dense FFN."""
+
+        if self.ffn_node is None:
+            return self.ffn(x)
+        ffn_value = self.ffn_node(x, pad_mask)
+        return ffn_value[0] if isinstance(ffn_value, tuple) else ffn_value
+
+    def _encode(self, x: Tensor, pad_mask: Tensor | None, attn_mask: Tensor | None = None) -> Tensor:
+        """Apply the attention and FFN sub-layers with the configured norm placement."""
+
+        if self.norm_first:
+            x = x + self.dropout(self._self_attention(self.norm1(x), pad_mask, attn_mask))
+            return x + self.dropout(self._feed_forward(self.norm2(x), pad_mask))
+        x = self.norm1(x + self.dropout(self._self_attention(x, pad_mask, attn_mask)))
+        return self.norm2(x + self.dropout(self._feed_forward(x, pad_mask)))
+
+    def _run_sublayers(self, sublayers: Callable[..., Any], *args: Tensor | None) -> Any:
+        """Call ``sublayers(*args)``, checkpointed when activation checkpointing applies.
+
+        Checkpointing applies with ``activation_checkpointing`` set, in training mode and with
+        gradients enabled; the call is then recomputed in backward with the RNG state of the
+        forward pass.
+        """
+
+        if self.activation_checkpointing and self.self_attn.training and torch.is_grad_enabled():
+            if torch.compiler.is_compiling():
+                return torch.utils.checkpoint.checkpoint(sublayers, *args, use_reentrant=False)
+            # Recompute with the run settings of the forward pass, which a network that shares
+            # this layer may have changed by the time backward runs
+            return torch.utils.checkpoint.checkpoint(
+                sublayers, *args, use_reentrant=False, context_fn=functools.partial(_recompute_contexts, self)
+            )
+        return sublayers(*args)
+
     def __call__(self, x: Tensor, pad_mask: Tensor | None = None) -> tuple[Tensor, ...]:
         """Apply encoder self-attention and FFN."""
 
-        attn_out, _ = self.self_attn(x, x, x, key_padding_mask=pad_mask, need_weights=False)
-        x = self.norm1(x + self.dropout(attn_out))
-        if self.ffn_node is None:
-            ffn_out = self.ffn(x)
-        else:
-            ffn_value = self.ffn_node(x, pad_mask)
-            ffn_out = ffn_value[0] if isinstance(ffn_value, tuple) else ffn_value
-        return (self.norm2(x + self.dropout(ffn_out)),)
+        return (self._run_sublayers(self._encode, x, pad_mask),)
 
 
 class CausalEncoderLayer(EncoderLayer):
-    """Transformer encoder layer with causal self-attention masking."""
+    """Transformer encoder layer with causal self-attention masking.
 
-    def __init__(self, *args: Any, **kwargs: Any) -> None:
+    Takes the same options as :class:`EncoderLayer`, including ``norm_first``,
+    ``residual_dropout_p`` and ``activation_checkpointing``, and adds a required ``(T, T)``
+    causal-mask input port.
+
+    ``padding_side`` states where padding may be:
+
+    - ``"any"`` (default): anywhere, for example left padding. The layer merges the pad
+      mask into the causal mask, which gives a per-sample ``(batch * heads, T, T)`` mask,
+      so PyTorch cannot use its fused flash attention kernel.
+    - ``"right"``: every sequence is right-padded, with padding only after its last real
+      token, as in language-model training batches. Under the causal mask a real position
+      never sees a pad key then, so the layer leaves the pad mask out of attention and calls
+      ``scaled_dot_product_attention`` with ``is_causal=True`` and no mask tensor, which
+      lets PyTorch pick its flash and memory-efficient kernels. Real positions compute the
+      same values as with ``"any"``, up to rounding, in eval mode or in training without
+      dropout; in training with dropout they draw other dropout masks (the attention output
+      has another memory layout, which the residual dropout draws its mask in, and PyTorch's
+      fused CUDA kernels draw their own attention dropout masks). Padded positions get
+      other, finite values. An attached
+      ``ffn_node`` still receives the pad mask. The layer raises ``ValueError`` for a causal
+      mask that blocks more than the future positions, since it attends with
+      ``is_causal=True`` instead of that mask; the causal mask is usually the same tensor
+      in every step, so this is checked once.
+
+    ``right_padding_check`` says which batches a ``"right"`` layer checks for a real token
+    after padding (:func:`~neubau.node_types.base_node.validate_right_padded`), which costs
+    a host synchronisation:
+
+    - ``"first"`` (default): the first batches, until the check has seen right padding.
+      For each network that runs the layer (the outermost one called), separately in
+      training and evaluation mode, the layer checks batches until one with a partly padded
+      sequence has passed, and at most ``RIGHT_PADDING_BATCHES_WITHOUT_PADDING`` (8) batches
+      without one. The code that builds the batches decides how they are
+      padded, not the data, so this is a sanity check of that code at a cost of a few
+      synchronisations per run. The record is kept per layer and is not saved; a copy of
+      the layer starts afresh.
+    - ``"always"``: every batch, for example while changing a data pipeline.
+    - ``"off"``: none.
+
+    Both checks are skipped while ``torch.compile`` traces the layer, so a caller that
+    compiles the network can run ``validate_right_padded`` on a batch and
+    ``validate_causal_mask(..., exact=True)`` on its causal mask before the compiled calls.
+
+    Both padding sides use the same weights, so a checkpoint loads with either.
+    ``padding_side`` and ``right_padding_check`` are run settings, like
+    ``activation_checkpointing``.
+    """
+
+    RUN_SETTINGS: ClassVar[dict[str, Any]] = {
+        **EncoderLayer.RUN_SETTINGS,
+        "padding_side": "any",
+        "right_padding_check": "first",
+    }
+    padding_side = run_setting(
+        "padding_side", validate_padding_side, 'Where sequences may be padded, ``"any"`` or ``"right"``.'
+    )
+    right_padding_check = run_setting(
+        "right_padding_check",
+        validate_right_padding_check,
+        'Which batches the layer checks for right padding with ``padding_side="right"``.',
+    )
+
+    def __init__(
+        self,
+        *args: Any,
+        padding_side: PaddingSide = "any",
+        right_padding_check: RightPaddingCheck = "first",
+        **kwargs: Any,
+    ) -> None:
         """Create a causal encoder layer."""
 
+        validate_padding_side(padding_side)
+        validate_right_padding_check(right_padding_check)
         super().__init__(*args, **kwargs)
         self.type = "causal_encoder_layer"
+        self.padding_side = padding_side
+        self.right_padding_check = right_padding_check
+        message = self._run_settings_warning()
+        if message is not None:
+            warnings.warn(message, UserWarning, stacklevel=2)
+        # For right_padding_check="first": checked batches without a partly padded sequence
+        # per network and training mode; RIGHT_PADDING_BATCHES_WITHOUT_PADDING once a batch
+        # with one has passed. A network's records go when the network does.
+        self._right_padding_checks: weakref.WeakKeyDictionary[_RunKey, dict[bool, int]] | None = None
+
+    def __getstate__(self) -> dict[str, Any]:
+        """Return the state to copy or pickle; a copy checks its own first batches again."""
+
+        state = self.__dict__.copy()
+        state["_right_padding_checks"] = None
+        return state
+
+    def _run_settings_warning(self) -> str | None:
+        """Warn when ``right_padding_check`` is set but ``padding_side="any"`` runs no check."""
+
+        if self.padding_side == "any" and self.right_padding_check != "first":
+            return (
+                f"{type(self).__name__}: right_padding_check={self.right_padding_check!r} has no "
+                "effect with padding_side='any', which runs no right-padding check"
+            )
+        return None
+
+    @classmethod
+    def _options_from_payload(cls, payload: dict[str, Any]) -> dict[str, Any]:
+        """Return constructor options; layers saved without the options load as ``"any"`` and ``"first"``."""
+
+        return {
+            **super()._options_from_payload(payload),
+            "padding_side": payload.get("padding_side", "any"),
+            "right_padding_check": payload.get("right_padding_check", "first"),
+        }
+
+    def _self_attention(self, x: Tensor, pad_mask: Tensor | None, attn_mask: Tensor | None = None) -> Tensor:
+        """Apply self-attention as :class:`EncoderLayer` does, or causal-only for ``"right"``.
+
+        For ``padding_side="right"`` the causal mask has already been validated to block
+        exactly the future positions, so ``attn_mask`` is not used.
+        """
+
+        if self.padding_side == "any":
+            return super()._self_attention(x, pad_mask, attn_mask)
+        if pad_mask is not None:
+            validate_batch_sequence_mask(
+                pad_mask,
+                name="pad_mask",
+                batch_size=int(x.shape[0]),
+                seq_len=int(x.shape[1]),
+            )
+            self._check_right_padding(pad_mask)
+        empty = _empty_attention_output(x, x)
+        if empty is not None:
+            return empty
+        return self._causal_self_attention(x)
+
+    def _check_right_padding(self, pad_mask: Tensor) -> None:
+        """Check that ``pad_mask`` is right-padded, for the batches ``right_padding_check`` names."""
+
+        if self.right_padding_check == "off" or torch.compiler.is_compiling():
+            return
+        if self.right_padding_check == "always":
+            validate_right_padded(pad_mask)
+            return
+        if self._right_padding_checks is None:
+            self._right_padding_checks = weakref.WeakKeyDictionary()
+        running = _RUNNING_NETWORK.get()
+        records = self._right_padding_checks.setdefault(_NO_NETWORK if running is None else running._run_key, {})
+        training = bool(self.self_attn.training)
+        checked = records.get(training, 0)
+        if checked >= RIGHT_PADDING_BATCHES_WITHOUT_PADDING:
+            return
+        has_padding = validate_right_padded(pad_mask)
+        records[training] = RIGHT_PADDING_BATCHES_WITHOUT_PADDING if has_padding else checked + 1
+
+    def _causal_self_attention(self, x: Tensor) -> Tensor:
+        """Attend with ``is_causal=True`` and no mask tensor, using the ``self_attn`` weights.
+
+        Equivalent to ``self_attn`` with the causal mask (projection weights, head split,
+        attention dropout in training mode, output projection), but calls
+        ``scaled_dot_product_attention`` directly, so no mask reaches the kernel.
+        """
+
+        attention = self.self_attn
+        batch_size, seq_len, _ = x.shape
+        head_dim = self.d_model // self.num_heads
+
+        # (B, T, 3 * D) -> query, key and value, each (B, heads, T, head_dim)
+        packed = torch.nn.functional.linear(x, attention.in_proj_weight, attention.in_proj_bias)
+        query, key, value = (
+            packed.view(batch_size, seq_len, 3, self.num_heads, head_dim).permute(2, 0, 3, 1, 4).unbind(0)
+        )
+        attended = torch.nn.functional.scaled_dot_product_attention(
+            query,
+            key,
+            value,
+            dropout_p=attention.dropout if attention.training else 0.0,
+            is_causal=True,
+        )
+        attended = attended.transpose(1, 2).reshape(batch_size, seq_len, self.d_model)
+        return torch.nn.functional.linear(attended, attention.out_proj.weight, attention.out_proj.bias)
 
     def configure_from_schemas(self, input_schemas: Schemas) -> Schemas:
         """Configure from hidden states, padding mask, and causal mask."""
@@ -287,22 +616,8 @@ class CausalEncoderLayer(EncoderLayer):
     ) -> tuple[Tensor, ...]:
         """Apply causal self-attention and FFN."""
 
-        validate_causal_mask(causal_mask, tgt_len=int(x.shape[1]))
-        attn_out, _ = self.self_attn(
-            x,
-            x,
-            x,
-            key_padding_mask=pad_mask,
-            attn_mask=causal_mask,
-            need_weights=False,
-        )
-        x = self.norm1(x + self.dropout(attn_out))
-        if self.ffn_node is None:
-            ffn_out = self.ffn(x)
-        else:
-            ffn_value = self.ffn_node(x, pad_mask)
-            ffn_out = ffn_value[0] if isinstance(ffn_value, tuple) else ffn_value
-        return (self.norm2(x + self.dropout(ffn_out)),)
+        validate_causal_mask(causal_mask, tgt_len=int(x.shape[1]), exact=self.padding_side == "right")
+        return (self._run_sublayers(self._encode, x, pad_mask, causal_mask),)
 
 
 class DecoderLayer(Node):
@@ -317,7 +632,7 @@ class DecoderLayer(Node):
         d_ff: int,
         attention_dropout_p: float = 0.0,
         ffn_dropout_p: float = 0.0,
-        activation: Literal["relu", "gelu"] = "relu",
+        activation: ActivationName = "relu",
     ) -> None:
         """Create a decoder layer."""
 
@@ -457,24 +772,20 @@ class DecoderLayer(Node):
         memory_pad_mask: Tensor | None,
         causal_mask: Tensor | None,
     ) -> tuple[Tensor, ...]:
-        """Apply decoder attention and FFN."""
+        """Apply decoder attention and FFN.
 
-        attn_out, _ = self.self_attn(
-            x,
-            x,
-            x,
-            key_padding_mask=tgt_pad_mask,
-            attn_mask=causal_mask,
-            need_weights=False,
-        )
+        Attention without a query or without a key, an empty batch or a zero-length target
+        or memory, gives zeros, which ``MultiheadAttention`` itself cannot produce, and so does
+        a query whose keys are all masked (see ``_attend``).
+        """
+
+        attn_out = _empty_attention_output(x, x)
+        if attn_out is None:
+            attn_out = _attend(self.self_attn, x, x, x, key_padding_mask=tgt_pad_mask, attn_mask=causal_mask)
         x = self.norm1(x + self.dropout(attn_out))
-        cross_out, _ = self.cross_attn(
-            x,
-            memory,
-            memory,
-            key_padding_mask=memory_pad_mask,
-            need_weights=False,
-        )
+        cross_out = _empty_attention_output(x, memory)
+        if cross_out is None:
+            cross_out = _attend(self.cross_attn, x, memory, memory, key_padding_mask=memory_pad_mask)
         x = self.norm2(x + self.dropout(cross_out))
         return (self.norm3(x + self.dropout(self.ffn(x))),)
 

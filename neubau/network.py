@@ -1,14 +1,20 @@
 from __future__ import annotations
 
 from collections import defaultdict, deque
+from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
+import contextlib
+import os
 import uuid
+import warnings
 
 import torch
 
+from neubau.constants import WILDCARD_DIM
 from neubau.node_types import BaseNode, InputNode, OutputNode, format_device_mismatch
+from neubau.node_types.base_node import _FORWARD_PASS, _RUNNING_NETWORK, _RunKey
 from neubau.utils import (
     reset_node_graph_state,
     set_modules_training_mode,
@@ -17,6 +23,36 @@ from neubau.utils import (
 
 if TYPE_CHECKING:
     from neubau.node_types import CompositeNode
+
+
+def _saved_interface(state: dict[str, Any]) -> tuple[list[list[int]], list[list[int]]] | None:
+    """Return the ``(input_schemas, output_schemas)`` a captured schema state holds, if any."""
+
+    if state["input_schemas"] is None or state["output_schemas"] is None:
+        return None
+    return [list(schema) for schema in state["input_schemas"]], [list(schema) for schema in state["output_schemas"]]
+
+
+def _schemas_match_with_wildcards(previous: Any, current: Any) -> bool:
+    """Return whether two configured node interfaces agree up to wildcard lengths.
+
+    Each interface is an ``(input_schemas, output_schemas)`` pair. They match when they
+    have the same number of schemas of the same ranks, and every dimension is equal or
+    :data:`~neubau.constants.WILDCARD_DIM` on either side.
+    """
+
+    if len(previous) != len(current):
+        return False
+    for previous_schemas, current_schemas in zip(previous, current, strict=True):
+        if len(previous_schemas) != len(current_schemas):
+            return False
+        for previous_schema, current_schema in zip(previous_schemas, current_schemas, strict=True):
+            if len(previous_schema) != len(current_schema):
+                return False
+            for previous_dim, current_dim in zip(previous_schema, current_schema, strict=True):
+                if WILDCARD_DIM not in (previous_dim, current_dim) and previous_dim != current_dim:
+                    return False
+    return True
 
 
 @dataclass(frozen=True, slots=True)
@@ -32,8 +68,14 @@ class Connection:
 class Network(torch.nn.Module):
     """Explicit graph of named nodes, exposed as a PyTorch module."""
 
-    def __init__(self, name: str, nodes: dict[str, BaseNode] | None = None) -> None:
-        """Create a network over a plain node mapping."""
+    def __init__(
+        self,
+        name: str,
+        nodes: dict[str, BaseNode] | None = None,
+        *,
+        run_settings: Mapping[str, Any] | None = None,
+    ) -> None:
+        """Create a network over a plain node mapping, with optional network-wide run settings."""
 
         super().__init__()
         self.name = str(name)
@@ -46,9 +88,22 @@ class Network(torch.nn.Module):
         self.metadata: dict[str, Any] = {}
         # Set when the node/edge topology changes so forward() can lazily rebuild.
         self._structure_dirty = True
+        # Output schemas per node key as this network last configured them. A shared
+        # strict node keeps the interface of its first configuration, so its own
+        # schema attributes can hold another network's wildcard-compatible schemas.
+        self._output_schemas_by_node: dict[str, list[list[int]]] = {}
         self._node_modules = torch.nn.ModuleDict()
+        # Run settings: network-wide values, values by node object ID, and the cached list of
+        # (node, setting, value) the network sets (see set_run_settings).
+        self._run_settings: dict[str, Any] = {}
+        self._node_run_settings: dict[str, dict[str, Any]] = {}
+        self._run_settings_plan: list[tuple[Any, str, Any]] | None = None
+        # Identifies this network in records that nodes keep per network; a copy gets its own
+        self._run_key = _RunKey()
         self._validate_unique_node_names()
         self._refresh_modules()
+        if run_settings:
+            self.set_run_settings(**run_settings)
 
     def _validate_unique_node_names(self, nodes: dict[str, BaseNode] | None = None) -> None:
         """Raise if two nodes share a `name`, which would alias inputs/outputs."""
@@ -72,6 +127,7 @@ class Network(torch.nn.Module):
         self.nodes[normalized_key] = node
         self._structure_dirty = True
         self._refresh_modules()
+        self.apply_run_settings()
 
     def add_nodes(self, nodes: dict[str, BaseNode]) -> None:
         """Add multiple nodes."""
@@ -87,6 +143,7 @@ class Network(torch.nn.Module):
         self.nodes.update(normalized_nodes)
         self._structure_dirty = True
         self._refresh_modules()
+        self.apply_run_settings()
 
     @property
     def board(self) -> None:
@@ -221,6 +278,8 @@ class Network(torch.nn.Module):
                         safe_key = f"{safe_key}_{len(modules)}"
                     modules[safe_key] = model
         self._node_modules = modules
+        # The nodes may have changed, so the network works out anew which run settings it sets.
+        self._run_settings_plan = None
 
     def to(self, *args: Any, **kwargs: Any) -> "Network":
         """Move all node modules through PyTorch's module machinery."""
@@ -389,8 +448,9 @@ class Network(torch.nn.Module):
         for index, connection in enumerate(boundary_in):
             in_name = f"__in_{index}"
             input_node_names.append(in_name)
-            parent = self.nodes[connection.source]
-            parent_schemas = parent.output_schemas or []
+            # This network's schemas, not the parent's attributes, which a shared strict
+            # node keeps from the first network that configured it
+            parent_schemas = self._output_schemas_by_node.get(connection.source, [])
             if connection.output_index >= len(parent_schemas):
                 raise ValueError(
                     f"Network '{self.name}': cannot infer schema for locked input from "
@@ -556,21 +616,45 @@ class Network(torch.nn.Module):
                         )
                     input_schemas[connection.input_index] = parent_schemas[connection.output_index]
                 concrete_input_schemas = [list(schema) for schema in input_schemas if schema is not None]
+                strict_reuse = getattr(node, "schema_reuse", "strict") == "strict"
+                previous = schema_states[id(node)][1]["configured_schema"]
+                # A node loaded from a checkpoint has the interface it was saved with but no
+                # configured_schema, which is not saved
+                saved = _saved_interface(schema_states[id(node)][1]) if previous is None else None
+                states_before_reuse = (
+                    [(visit.node, visit.node._capture_schema_state()) for visit in walk_child_nodes([node])]
+                    if strict_reuse and (previous is not None or saved is not None)
+                    else []
+                )
                 output_schemas = node.configure_from_schemas(concrete_input_schemas)
                 output_schemas_by_node[node_key] = [list(schema) for schema in output_schemas]
                 configured = (
                     concrete_input_schemas,
                     [list(schema) for schema in output_schemas],
                 )
-                previous = schema_states[id(node)][1]["configured_schema"]
-                if getattr(node, "schema_reuse", "strict") == "strict":
-                    if previous is None:
+                if strict_reuse:
+                    if saved is not None and saved != configured and _schemas_match_with_wildcards(saved, configured):
+                        # A loaded node keeps its saved interface (and so its state id) when
+                        # this network matches it up to wildcard lengths, whichever of the
+                        # networks that share it is configured first. A loaded node used
+                        # with another interface is configured afresh, as a new node is.
+                        for reused_node, state in states_before_reuse:
+                            reused_node._restore_schema_state(state)
+                        node.configured_schema = saved
+                    elif previous is None:
                         node.configured_schema = configured
                     elif previous != configured:
-                        raise ValueError(
-                            f"Node {node.name!r} was reused with incompatible schemas: "
-                            f"previous={previous}, current={configured}"
-                        )
+                        if not _schemas_match_with_wildcards(previous, configured):
+                            raise ValueError(
+                                f"Node {node.name!r} was reused with incompatible schemas: "
+                                f"previous={previous}, current={configured}"
+                            )
+                        # The schemas differ only where one side has a wildcard length. The
+                        # node and its children keep the interface of their first
+                        # configuration, so the node persists with one state id in every
+                        # network; this network's schemas flow on in output_schemas_by_node.
+                        for reused_node, state in states_before_reuse:
+                            reused_node._restore_schema_state(state)
                 node.used_in_networks.add(self.name)
         except ValueError:
             for schema_node, state in schema_states.values():
@@ -582,6 +666,7 @@ class Network(torch.nn.Module):
             for schema_node, state in schema_states.values():
                 schema_node._restore_schema_state(state)
             raise
+        self._output_schemas_by_node = output_schemas_by_node
         return True
 
     def _required_input_names(self) -> set[str]:
@@ -593,8 +678,51 @@ class Network(torch.nn.Module):
             if isinstance(self.nodes[node_key], InputNode)
         }
 
+    def __call__(self, *args: Any, **kwargs: Any) -> Any:
+        """Run the network; the outermost running network first prepares the forward pass.
+
+        Outside a ``torch.compile`` trace the outermost network sets its run settings on its
+        nodes, records itself for nodes that keep per-network records, and opens a forward
+        pass, in which calls share data such as the stacked weights of a shared mixture. This
+        happens before PyTorch's module call, so a network compiled in place with
+        ``network.compile()`` does it on every call as well. A network run inside another one
+        keeps the outer network's.
+        """
+
+        if torch.compiler.is_compiling() or _RUNNING_NETWORK.get() is not None:
+            return super().__call__(*args, **kwargs)
+        with self._outermost_pass():
+            return super().__call__(*args, **kwargs)
+
+    @contextlib.contextmanager
+    def _outermost_pass(self) -> Iterator[None]:
+        """Run as the outermost network: set the run settings and open a forward pass."""
+
+        network_token = _RUNNING_NETWORK.set(self)
+        pass_token = _FORWARD_PASS.set({})
+        try:
+            self.apply_run_settings()
+            yield
+        finally:
+            _FORWARD_PASS.reset(pass_token)
+            _RUNNING_NETWORK.reset(network_token)
+
     def forward(self, **kwargs: Any) -> dict[str, Any]:
-        """Execute the graph with keyword tensors keyed by input node name."""
+        """Execute the graph with keyword tensors keyed by input node name.
+
+        In eager mode tensor inputs must be on the network's device. The check walks every
+        node's parameters, so it is skipped while ``torch.compile`` traces the network,
+        which keeps the whole forward pass in one graph. Called directly rather than through
+        the network's call, it prepares the forward pass as the call does.
+        """
+
+        if torch.compiler.is_compiling() or _RUNNING_NETWORK.get() is not None:
+            return self._run_graph(kwargs)
+        with self._outermost_pass():
+            return self._run_graph(kwargs)
+
+    def _run_graph(self, kwargs: dict[str, Any]) -> dict[str, Any]:
+        """Run the graph's nodes in execution order on the keyword inputs of ``forward``."""
 
         if self.execution_order is None or self.reverse_connections is None:
             raise ValueError(f"Network '{self.name}': link nodes before calling")
@@ -608,7 +736,7 @@ class Network(torch.nn.Module):
         if missing:
             raise ValueError(f"Network '{self.name}': missing required inputs {missing}; provided={sorted(kwargs)}")
 
-        network_device = self.device
+        network_device = None if torch.compiler.is_compiling() else self.device
         if network_device is not None:
             for input_name, input_value in kwargs.items():
                 if isinstance(input_value, torch.Tensor) and input_value.device != network_device:
@@ -666,6 +794,165 @@ class Network(torch.nn.Module):
             raise ValueError(f"Network '{self.name}': produced no outputs")
         return outputs
 
+    # ------------------------------------------------------------------
+    # Run settings
+    # ------------------------------------------------------------------
+
+    @property
+    def run_settings(self) -> dict[str, Any]:
+        """Return the run settings this network sets on all of its nodes that take them."""
+
+        return dict(self._run_settings)
+
+    def set_run_settings(self, nodes: str | Iterable[str] | None = None, **settings: Any) -> None:
+        """Set how this network runs its nodes.
+
+        Run settings choose how a node computes, not what it computes:
+        ``activation_checkpointing``, ``padding_side``, ``right_padding_check`` and
+        ``dispatch`` (see :mod:`neubau.run_settings`). They are no part of a node's state ID.
+        The network saves them in its own manifest, so changing one gives the network a new
+        state ID and leaves its nodes' state IDs as they are.
+
+        Without ``nodes``, each setting applies to every node of the network that takes it,
+        child nodes included, and replaces any value set for single nodes. With ``nodes``, one
+        or more node keys of this network, it applies to those nodes and their child nodes, and
+        each key needs at least one node there that takes it. Settings apply in the order of the
+        calls, as assignments do.
+
+        A node also has its own value of each setting it takes, from its constructor or an
+        assignment, which is validated. The network sets the values its nodes run with now, when
+        nodes are added, on loading and whenever it runs as the outermost network: its value
+        where it sets one, and otherwise the node's own value. So a node that several networks
+        share runs with the settings of the network that runs it, and a network that sets no
+        value runs a node with the node's own one, whichever network ran the node before. A
+        checkpointed layer recomputes in backward with the settings of its forward pass. The
+        network saves the nodes' own values that differ from what it would otherwise set, with
+        its own settings.
+
+        A network compiled in place with ``network.compile()`` sets them on every call. One
+        wrapped with ``torch.compile(network)`` does not run the network's Python code that sets
+        them, so its nodes run with the values they hold, which another network that shares them
+        may have set; call :meth:`apply_run_settings` before such a call in that case. Networks
+        that share nodes must not run at the same time in several threads, since the values a
+        node runs with belong to the node.
+        """
+
+        from neubau.run_settings import validate_run_setting
+
+        validated = {str(name): validate_run_setting(str(name), value) for name, value in settings.items()}
+        if nodes is None:
+            for name, value in validated.items():
+                self._run_settings[name] = value
+                for record in self._node_run_settings.values():
+                    record.pop(name, None)
+            self._node_run_settings = {key: record for key, record in self._node_run_settings.items() if record}
+        else:
+            node_keys = [nodes] if isinstance(nodes, str) else [str(key) for key in nodes]
+            missing = sorted(key for key in node_keys if key not in self.nodes)
+            if missing:
+                raise ValueError(f"Network '{self.name}' has no nodes {missing}")
+            # Check every node key before recording anything, so a failing call changes nothing.
+            updates: list[tuple[str, str, Any]] = []
+            for node_key in node_keys:
+                subtree = [visit.node for visit in walk_child_nodes([self.nodes[node_key]])]
+                for name, value in validated.items():
+                    takers = [node for node in subtree if name in getattr(node, "RUN_SETTINGS", {})]
+                    if not takers:
+                        raise ValueError(
+                            f"Network '{self.name}': no node at {node_key!r} or among its child nodes "
+                            f"takes the run setting {name!r}"
+                        )
+                    updates.extend((str(node.object_id), name, value) for node in takers)
+            for object_id, name, value in updates:
+                self._node_run_settings.setdefault(object_id, {})[name] = value
+        self._run_settings_plan = None
+        self.apply_run_settings()
+        messages: list[str] = []
+        for visit in walk_child_nodes(self.nodes.values()):
+            message = visit.node._run_settings_warning() if hasattr(visit.node, "_run_settings_warning") else None
+            if message is not None and message not in messages:
+                messages.append(message)
+        for message in messages:
+            warnings.warn(message, UserWarning, stacklevel=2)
+
+    def apply_run_settings(self) -> None:
+        """Set the values this network's nodes run with: its settings, else the nodes' own values."""
+
+        if self._run_settings_plan is None:
+            self._run_settings_plan = self._build_run_settings_plan()
+        for node, name, value in self._run_settings_plan:
+            node._apply_run_setting(name, value)
+
+    def _build_run_settings_plan(self) -> list[tuple[Any, str, Any]]:
+        """Return ``(node, setting, value)`` for every run setting of every node of this network.
+
+        The value is the network's, for the node or network-wide, or None where the node runs
+        with its own value.
+        """
+
+        plan: list[tuple[Any, str, Any]] = []
+        for visit in walk_child_nodes(self.nodes.values()):
+            node = visit.node
+            record = self._node_run_settings.get(str(node.object_id), {})
+            for name in getattr(node, "RUN_SETTINGS", {}):
+                plan.append((node, name, record.get(name, self._run_settings.get(name))))
+        return plan
+
+    def _run_settings_to_save(self) -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
+        """Return the network-wide run settings and, by node object ID, the other node values.
+
+        A node's value is saved when it differs from what the loaded network gives it: the
+        network-wide value or, without one, the node type's default. Values set for single
+        nodes count, and so do the nodes' own values (from their constructors or assignments,
+        not values other networks set) for settings the network does not set.
+        """
+
+        node_values: dict[str, dict[str, Any]] = {}
+        for visit in walk_child_nodes(self.nodes.values()):
+            node = visit.node
+            defaults = getattr(node, "RUN_SETTINGS", {})
+            if not defaults:
+                continue
+            own_record = self._node_run_settings.get(str(node.object_id), {})
+            values: dict[str, Any] = {}
+            for name, default in sorted(defaults.items()):
+                if name in own_record:
+                    value = own_record[name]
+                elif name in self._run_settings:
+                    continue
+                else:
+                    value = node._own_run_setting(name)
+                if value != self._run_settings.get(name, default):
+                    values[name] = value
+            if values:
+                node_values[str(node.object_id)] = values
+        return dict(sorted(self._run_settings.items())), dict(sorted(node_values.items()))
+
+    def _restore_run_settings(self, run_settings: dict[str, Any], node_run_settings: dict[str, dict[str, Any]]) -> None:
+        """Restore run settings a manifest holds and set them on the nodes."""
+
+        from neubau.run_settings import validate_run_settings
+
+        self._run_settings = validate_run_settings(run_settings, context=f"Network '{self.name}'")
+        self._node_run_settings = {
+            str(object_id): validate_run_settings(values, context=f"Network '{self.name}' node {object_id!r}")
+            for object_id, values in node_run_settings.items()
+        }
+        # Every saved value must belong to a node of this network that takes the setting
+        taken: dict[str, set[str]] = {}
+        for visit in walk_child_nodes(self.nodes.values()):
+            taken.setdefault(str(visit.node.object_id), set()).update(getattr(visit.node, "RUN_SETTINGS", {}))
+        for object_id, values in self._node_run_settings.items():
+            if object_id not in taken:
+                raise ValueError(f"Network '{self.name}' saves run settings for node {object_id!r}, which it lacks")
+            refused = sorted(set(values) - taken[object_id])
+            if refused:
+                raise ValueError(
+                    f"Network '{self.name}' saves run settings {refused} for node {object_id!r}, which takes none of them"
+                )
+        self._run_settings_plan = None
+        self.apply_run_settings()
+
     def export_graph_repr(self) -> dict[str, Any]:
         """Return a JSON-friendly graph representation."""
 
@@ -676,7 +963,7 @@ class Network(torch.nn.Module):
     def save(
         self,
         *,
-        parts_dir: Path | None = None,
+        parts_dir: str | os.PathLike[str] | None = None,
         overwrite: bool = True,
         metadata: dict[str, Any] | None = None,
     ) -> str:
@@ -698,7 +985,7 @@ class Network(torch.nn.Module):
         cls,
         object_id: str,
         *,
-        parts_dir: Path | None = None,
+        parts_dir: str | os.PathLike[str] | None = None,
         map_location: torch.device | str | None = "cpu",
     ) -> "Network":
         """Load a saved network."""

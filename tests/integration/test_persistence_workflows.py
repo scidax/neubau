@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import itertools
 from typing import Any
 
 import pytest
@@ -9,20 +10,25 @@ import torch
 from neubau import Network
 from neubau.builders import build_seq2seq_transformer_network
 from neubau.callables import register_callable
-from neubau.factories import build_default_lm
-from neubau.factories.specs import ModelFactorySpec
+from neubau.factories import build_default_lm, build_population_lm
+from neubau.factories.specs import ModelFactorySpec, PopulationFactorySpec
 from neubau.node_types import (
+    WILDCARD_DIM,
+    CausalEncoderLayer,
     EmbeddingNode,
     EncoderLayer,
     Dropout2dNode,
     DropoutNode,
     FullyConnectedNode,
     InputNode,
+    LayerNormNode,
     MaskedTokenMeanPoolNode,
     Node,
     OutputNode,
+    PositionalEncodingNode,
     PreprocessingNode,
     ReLUNode,
+    SparseTopKCausalEncoderPopulationLayerNode,
     TiedTokenProjectionNode,
     CompositeNode,
 )
@@ -306,6 +312,153 @@ def test_checkpoint_preserves_cross_network_shared_node(tmp_path) -> None:
     checkpoint_id = save_checkpoint(name="pair", networks={"a": net_a, "b": net_b}, parts_dir=tmp_path)
     loaded = load_checkpoint(checkpoint_id, parts_dir=tmp_path)
     assert loaded.networks["a"].nodes["shared"] is loaded.networks["b"].nodes["shared"]
+
+
+def _any_length_copy(network: Network, name: str) -> Network:
+    """Reuse every node of `network` behind inputs whose dimensions are all wildcards."""
+
+    nodes: dict[str, Node] = dict(network.nodes)
+    for key, node in network.nodes.items():
+        if isinstance(node, InputNode):
+            nodes[key] = InputNode(name=node.name, schema=[WILDCARD_DIM] * len(node.schema))
+    copy = Network(name=name, nodes=nodes)
+    for connections in network.connections.values():
+        for connection in connections:
+            copy.link(
+                connection.source,
+                connection.target,
+                output_index=connection.output_index,
+                input_index=connection.input_index,
+            )
+    return copy
+
+
+@pytest.mark.parametrize("first_len", [5, WILDCARD_DIM])
+def test_checkpoint_keeps_a_node_shared_by_fixed_and_wildcard_length_networks(tmp_path, first_len: int) -> None:
+    shared = FullyConnectedNode(name="shared", in_features=3, out_features=3)
+    networks: dict[str, Network] = {}
+    for name, seq_len in (("first", first_len), ("second", 5 if first_len == WILDCARD_DIM else WILDCARD_DIM)):
+        network = Network(
+            name=name,
+            nodes={
+                "x": InputNode(name="x", schema=[seq_len, 3]),
+                "shared": shared,
+                "out": OutputNode(name="out"),
+            },
+        )
+        network.link("x", "shared")
+        network.link("shared", "out")
+        networks[name] = network
+
+    checkpoint_id = save_checkpoint(name="lengths", networks=networks, parts_dir=tmp_path)
+    saved_state_id = shared.last_saved_state_id
+    assert shared.input_schemas == [[first_len, 3]]
+    loaded = load_checkpoint(checkpoint_id, parts_dir=tmp_path)
+
+    loaded_shared = loaded.networks["first"].nodes["shared"]
+    assert loaded.networks["second"].nodes["shared"] is loaded_shared
+    # Recomputed from the loaded node, not read back from the checkpoint
+    assert loaded_shared.state_id == saved_state_id
+    x = torch.randn(2, 5, 3)
+    for name in networks:
+        assert torch.allclose(loaded.networks[name](x=x)["out"], networks[name](x=x)["out"])
+
+
+@pytest.mark.parametrize(
+    "lengths",
+    list(itertools.permutations([WILDCARD_DIM, 5, 6])),
+    ids=lambda lengths: "-".join("any" if length == WILDCARD_DIM else str(length) for length in lengths),
+)
+def test_checkpoint_of_a_node_shared_by_any_length_and_two_fixed_lengths_loads(tmp_path, lengths) -> None:
+    # Loading rebuilds the networks in their saved order, which need not be the order in
+    # which they were built; the shared node must keep its interface either way.
+    shared = FullyConnectedNode(name="shared", in_features=3, out_features=3)
+    networks: dict[str, Network] = {}
+    built = [length for length in (WILDCARD_DIM, 5, 6) if length in lengths]
+    for seq_len in built:
+        name = "any" if seq_len == WILDCARD_DIM else f"len{seq_len}"
+        network = Network(
+            name=name,
+            nodes={"x": InputNode(name="x", schema=[seq_len, 3]), "shared": shared, "out": OutputNode(name="out")},
+        )
+        network.link("x", "shared")
+        network.link("shared", "out")
+        networks[name] = network
+    ordered = {("any" if length == WILDCARD_DIM else f"len{length}"): None for length in lengths}
+    saved_networks = {name: networks[name] for name in ordered}
+
+    checkpoint_id = save_checkpoint(name="lengths", networks=saved_networks, parts_dir=tmp_path)
+    saved_state_id = shared.last_saved_state_id
+    loaded = load_checkpoint(checkpoint_id, parts_dir=tmp_path)
+
+    loaded_shared = loaded.networks["any"].nodes["shared"]
+    assert all(network.nodes["shared"] is loaded_shared for network in loaded.networks.values())
+    assert loaded_shared.state_id == saved_state_id
+    assert loaded_shared.input_schemas == [[WILDCARD_DIM, 3]]
+    for name, network in saved_networks.items():
+        seq_len = 5 if name == "any" else int(name.removeprefix("len"))
+        x = torch.randn(2, seq_len, 3)
+        assert torch.allclose(loaded.networks[name](x=x)["out"], network(x=x)["out"])
+
+    # Saving the loaded networks again writes no new state for the shared node.
+    save_checkpoint(name="lengths-again", networks=loaded.networks, parts_dir=tmp_path)
+    assert loaded_shared.last_saved_state_id == saved_state_id
+
+
+def test_loaded_node_can_be_used_at_another_fixed_length(tmp_path) -> None:
+    # A node loaded on its own keeps its saved interface only where a network matches it
+    # up to wildcard lengths; another fixed length configures it afresh, as a new node.
+    node = FullyConnectedNode(name="shared", in_features=3, out_features=3)
+    network = Network(
+        name="len5",
+        nodes={"x": InputNode(name="x", schema=[5, 3]), "shared": node, "out": OutputNode(name="out")},
+    )
+    network.link("x", "shared")
+    network.link("shared", "out")
+    save_node(node, parts_dir=tmp_path)
+    loaded = load_node(node.object_id, parts_dir=tmp_path)
+    assert loaded.input_schemas == [[5, 3]]
+
+    other = Network(
+        name="len7",
+        nodes={"x": InputNode(name="x", schema=[7, 3]), "shared": loaded, "out": OutputNode(name="out")},
+    )
+    other.link("x", "shared")
+    other.link("shared", "out")
+    assert loaded.input_schemas == [[7, 3]]
+    assert other(x=torch.randn(2, 7, 3))["out"].shape == (2, 7, 3)
+
+
+def _lm_inputs(token_ids: torch.Tensor) -> dict[str, torch.Tensor]:
+    batch, seq_len = token_ids.shape
+    return {"input_ids": token_ids, "pad_mask": pad_mask(batch, seq_len), "causal_mask": causal_mask(seq_len)}
+
+
+def test_fixed_length_lm_nodes_run_any_length_in_a_wildcard_network_and_stay_shared(tmp_path) -> None:
+    spec = ModelFactorySpec(positional_encoding="learned")
+    lm = build_default_lm(spec)
+    any_length = _any_length_copy(lm, "any_length_lm")
+    lm.eval()
+    any_length.eval()
+
+    # Causal attention: a prefix computes what the same positions compute in the full sequence.
+    token_ids = torch.randint(1, spec.vocab_size, (2, spec.max_seq_len))
+    full_logits = lm(**_lm_inputs(token_ids))["logits"]
+    for seq_len in (1, 5, spec.max_seq_len):
+        prefix_logits = any_length(**_lm_inputs(token_ids[:, :seq_len]))["logits"]
+        assert torch.allclose(prefix_logits, full_logits[:, :seq_len], atol=1e-6)
+    with pytest.raises(ValueError, match="encodes at most max_len=8 positions, got an input of length 9"):
+        any_length(**_lm_inputs(torch.randint(1, spec.vocab_size, (2, spec.max_seq_len + 1))))
+
+    checkpoint_id = save_checkpoint(name="lengths", networks={"lm": lm, "any": any_length}, parts_dir=tmp_path)
+    loaded = load_checkpoint(checkpoint_id, parts_dir=tmp_path)
+    loaded_lm, loaded_any = loaded.networks["lm"], loaded.networks["any"]
+    for key, node in lm.nodes.items():
+        if not isinstance(node, InputNode):
+            assert loaded_any.nodes[key] is loaded_lm.nodes[key], key
+    loaded_lm.eval()
+    loaded_any.eval()
+    assert torch.allclose(loaded_any(**_lm_inputs(token_ids[:, :5]))["logits"], full_logits[:, :5], atol=1e-6)
 
 
 def test_loaded_network_duplicate_object_ids_preserves_internal_sharing(tmp_path) -> None:
@@ -650,3 +803,263 @@ def test_checkpoint_phase_changes_content_state_id(tmp_path) -> None:
     assert first_state_id != second_state_id
     assert load_checkpoint(checkpoint_id, parts_dir=tmp_path, state_id=first_state_id).phase == "in_progress"
     assert load_checkpoint(checkpoint_id, parts_dir=tmp_path, state_id=second_state_id).phase == "final"
+
+
+def _causal_layer_network(layer: Node) -> Network:
+    """Wire one causal encoder layer and a final layer norm between masked inputs."""
+
+    network = Network(
+        name="causal_layer",
+        nodes={
+            "x": InputNode(name="x", schema=[5, 8]),
+            "pad_mask": InputNode(name="pad_mask", schema=[5]),
+            "causal_mask": InputNode(name="causal_mask", schema=[5, 5]),
+            "layer": layer,
+            "final_ln": LayerNormNode(name="final_ln", normalized_shape=8),
+            "out": OutputNode(name="out"),
+        },
+    )
+    network.link("x", "layer", input_index=0)
+    network.link("pad_mask", "layer", input_index=1)
+    network.link("causal_mask", "layer", input_index=2)
+    network.link("layer", "final_ln")
+    network.link("final_ln", "out")
+    return network
+
+
+_LAYER_OPTIONS: dict[str, Any] = {
+    "norm_first": True,
+    "residual_dropout_p": 0.25,
+    "padding_side": "right",
+    "activation_checkpointing": True,
+}
+
+
+@pytest.mark.parametrize(
+    "layer",
+    [
+        CausalEncoderLayer(name="layer", d_model=8, num_heads=2, d_ff=16, **_LAYER_OPTIONS),
+        SparseTopKCausalEncoderPopulationLayerNode(
+            name="layer", d_model=8, num_heads=2, d_ff=16, num_experts=3, **_LAYER_OPTIONS
+        ),
+    ],
+    ids=["causal_encoder_layer", "causal_population_layer"],
+)
+def test_layer_options_survive_network_round_trip(tmp_path, layer: CausalEncoderLayer) -> None:
+    network = _causal_layer_network(layer)
+    save_network(network, parts_dir=tmp_path)
+    loaded = load_network(network.object_id, parts_dir=tmp_path)
+
+    loaded_layer = loaded.nodes["layer"]
+    assert isinstance(loaded_layer, type(layer))
+    assert loaded_layer.norm_first is True
+    assert loaded_layer.residual_dropout_p == pytest.approx(0.25)
+    assert loaded_layer.dropout.p == pytest.approx(0.25)
+    assert loaded_layer.padding_side == "right"
+    assert loaded_layer.activation_checkpointing is True
+    inputs = {"x": torch.randn(2, 5, 8), "pad_mask": pad_mask(2, 5), "causal_mask": causal_mask(5)}
+    inputs["pad_mask"][1, -2:] = True
+    assert_networks_behave_identically(network, loaded, inputs, output_key="out")
+
+
+@pytest.mark.parametrize(
+    "layer",
+    [
+        CausalEncoderLayer(name="layer", d_model=8, num_heads=2, d_ff=16, activation="gelu_tanh"),
+        SparseTopKCausalEncoderPopulationLayerNode(
+            name="layer", d_model=8, num_heads=2, d_ff=16, num_experts=3, activation="gelu_tanh"
+        ),
+    ],
+    ids=["causal_encoder_layer", "causal_population_layer"],
+)
+def test_gelu_tanh_activation_survives_network_round_trip(tmp_path, layer: CausalEncoderLayer) -> None:
+    network = _causal_layer_network(layer)
+    save_network(network, parts_dir=tmp_path)
+    loaded = load_network(network.object_id, parts_dir=tmp_path)
+
+    loaded_layer = loaded.nodes["layer"]
+    assert isinstance(loaded_layer, type(layer))
+    assert loaded_layer.activation == "gelu_tanh"
+    inputs = {"x": torch.randn(2, 5, 8), "pad_mask": pad_mask(2, 5), "causal_mask": causal_mask(5)}
+    assert_networks_behave_identically(network, loaded, inputs, output_key="out")
+
+
+# Layer configuration keys written by NEUBAU 0.1.0, and the keys added since.
+_POST_V0_1_LAYER_KEYS = {
+    "norm_first",
+    "residual_dropout_p",
+    "padding_side",
+    "right_padding_check",
+    "activation_checkpointing",
+}
+_V0_1_ENCODER_LAYER_KEYS = {"d_model", "num_heads", "d_ff", "attention_dropout_p", "ffn_dropout_p", "activation"}
+_V0_1_CAUSAL_POPULATION_KEYS = {
+    "d_model",
+    "num_heads",
+    "d_ff",
+    "num_experts",
+    "top_k",
+    "dropout_p",
+    "activation",
+    "router_dtype",
+    "use_noisy_gating",
+    "capacity_factor",
+}
+
+
+def test_layers_saved_without_new_options_load_as_in_0_1_0(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
+    networks = {
+        "default": build_default_lm(ModelFactorySpec()),
+        "population": build_population_lm(PopulationFactorySpec()),
+    }
+
+    # Save the way NEUBAU 0.1.0 did: the layer configuration lacks the new fields. Encoder
+    # layers saved attention_dropout_p in 0.1.0; the causal population layer did not.
+    for layer_cls, new_keys in (
+        (EncoderLayer, _POST_V0_1_LAYER_KEYS),
+        (CausalEncoderLayer, _POST_V0_1_LAYER_KEYS),
+        (SparseTopKCausalEncoderPopulationLayerNode, _POST_V0_1_LAYER_KEYS | {"attention_dropout_p"}),
+    ):
+        current_config = layer_cls.to_persisted_config
+
+        def old_config(self: Node, _current: Any = current_config, _new_keys: set[str] = new_keys) -> dict[str, Any]:
+            config = _current(self)
+            return {key: value for key, value in config.items() if key not in _new_keys}
+
+        monkeypatch.setattr(layer_cls, "to_persisted_config", old_config)
+    for network in networks.values():
+        save_network(network, parts_dir=tmp_path)
+    monkeypatch.undo()
+
+    seq_len = ModelFactorySpec().max_seq_len
+    inputs = {
+        "input_ids": torch.randint(1, ModelFactorySpec().vocab_size, (2, seq_len)),
+        "pad_mask": pad_mask(2, seq_len),
+        "causal_mask": causal_mask(seq_len),
+    }
+    for network in networks.values():
+        layers = [node for node in network.nodes.values() if isinstance(node, CausalEncoderLayer)]
+        assert layers
+        for layer in layers:
+            manifest_path = node_state_part_dir(tmp_path, layer.object_id, str(layer.last_saved_state_id)) / "node.json"
+            saved_keys = set(DEFAULT_BACKEND.read_manifest(path=manifest_path)["config"]) - {"child_node_refs"}
+            assert saved_keys in (_V0_1_ENCODER_LAYER_KEYS, _V0_1_CAUSAL_POPULATION_KEYS)
+
+        loaded = load_network(network.object_id, parts_dir=tmp_path)
+        for layer in layers:
+            loaded_layer = loaded.nodes[layer.name]
+            assert isinstance(loaded_layer, CausalEncoderLayer)
+            assert loaded_layer.norm_first is False
+            assert loaded_layer.residual_dropout_p is None
+            assert loaded_layer.dropout.p == pytest.approx(layer.dropout.p)
+            assert loaded_layer.padding_side == "any"
+            assert loaded_layer.right_padding_check == "first"
+            assert loaded_layer.activation_checkpointing is False
+        assert_networks_behave_identically(network, loaded, inputs, output_key="logits")
+
+
+def _saved_node_manifest(parts_dir: Path, node: Node) -> dict[str, Any]:
+    """Read the manifest of a node's last saved state."""
+
+    return DEFAULT_BACKEND.read_manifest(
+        path=node_state_part_dir(parts_dir, node.object_id, str(node.last_saved_state_id)) / "node.json"
+    )
+
+
+def test_learned_positions_survive_network_round_trip(tmp_path) -> None:
+    positions = PositionalEncodingNode(name="pos", d_model=8, max_len=6, dropout_p=0.1, encoding="learned")
+    network = Network(
+        name="learned_positions",
+        nodes={"x": InputNode(name="x", schema=[5, 8]), "pos": positions, "out": OutputNode(name="out")},
+    )
+    network.link("x", "pos")
+    network.link("pos", "out")
+    with torch.no_grad():
+        assert isinstance(positions.model, torch.nn.ModuleDict)
+        positions.model["position_embedding"].weight.add_(torch.randn(6, 8))
+
+    save_network(network, parts_dir=tmp_path)
+    assert _saved_node_manifest(tmp_path, positions)["weights"]["num_params"] == 6 * 8
+    loaded = load_network(network.object_id, parts_dir=tmp_path)
+
+    loaded_positions = loaded.nodes["pos"]
+    assert isinstance(loaded_positions, PositionalEncodingNode)
+    assert loaded_positions.encoding == "learned"
+    assert isinstance(loaded_positions.model, torch.nn.ModuleDict)
+    assert torch.equal(
+        loaded_positions.model["position_embedding"].weight, positions.model["position_embedding"].weight
+    )
+    assert_networks_behave_identically(network, loaded, {"x": torch.randn(2, 5, 8)}, output_key="out")
+
+
+def test_positional_encodings_saved_without_encoding_load_as_sinusoidal(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    network = build_default_lm(ModelFactorySpec())
+    positions = network.nodes["text_pos"]
+    assert isinstance(positions, PositionalEncodingNode)
+
+    # Save the way NEUBAU 0.1.0 did: the configuration has no encoding field.
+    current_config = PositionalEncodingNode.to_persisted_config
+
+    def old_config(self: PositionalEncodingNode) -> dict[str, Any]:
+        config = current_config(self)
+        config.pop("encoding")
+        return config
+
+    monkeypatch.setattr(PositionalEncodingNode, "to_persisted_config", old_config)
+    save_network(network, parts_dir=tmp_path)
+    monkeypatch.undo()
+    old_manifest = _saved_node_manifest(tmp_path, positions)
+    assert set(old_manifest["config"]) == {"d_model", "max_len", "dropout_p"}
+    assert old_manifest["weights"]["num_params"] == 0
+
+    loaded = load_network(network.object_id, parts_dir=tmp_path)
+    loaded_positions = loaded.nodes["text_pos"]
+    assert isinstance(loaded_positions, PositionalEncodingNode)
+    assert loaded_positions.encoding == "sinusoidal"
+    assert loaded_positions.model is not None and loaded_positions.model.state_dict() == {}
+    seq_len = ModelFactorySpec().max_seq_len
+    inputs = {
+        "input_ids": torch.randint(1, ModelFactorySpec().vocab_size, (2, seq_len)),
+        "pad_mask": pad_mask(2, seq_len),
+        "causal_mask": causal_mask(seq_len),
+    }
+    assert_networks_behave_identically(network, loaded, inputs, output_key="logits")
+
+    # Saved again, the sinusoidal node records its encoding and still saves no weights.
+    save_network(loaded, parts_dir=tmp_path)
+    new_manifest = _saved_node_manifest(tmp_path, loaded_positions)
+    assert new_manifest["config"]["encoding"] == "sinusoidal"
+    assert new_manifest["weights"]["num_params"] == 0
+
+
+class _PartsDir:
+    """An os.PathLike that is neither a str nor a Path."""
+
+    def __init__(self, path: Path) -> None:
+        self._path = path
+
+    def __fspath__(self) -> str:
+        return str(self._path)
+
+
+@pytest.mark.parametrize("as_parts_dir", [str, _PartsDir], ids=["str", "pathlike"])
+def test_persistence_takes_parts_dir_as_str_or_pathlike(tmp_path, as_parts_dir) -> None:
+    node = FullyConnectedNode(name="fc", in_features=3, out_features=2)
+    network = Network(name="n", nodes={"x": InputNode(name="x", schema=[3]), "fc": node, "out": OutputNode(name="out")})
+    network.link("x", "fc")
+    network.link("fc", "out")
+    parts_dir = as_parts_dir(tmp_path / "parts")
+
+    save_node(node, parts_dir=parts_dir)
+    assert load_node(node.object_id, parts_dir=parts_dir).state_id == node.state_id
+    save_network(network, parts_dir=parts_dir)
+    assert load_network(network.object_id, parts_dir=parts_dir).nodes["fc"].state_id == node.state_id
+    checkpoint_id = save_checkpoint(name="c", networks={"n": network}, parts_dir=parts_dir)
+    x = torch.randn(2, 3)
+    loaded = load_checkpoint(checkpoint_id, parts_dir=parts_dir)
+    assert torch.equal(loaded.networks["n"](x=x)["out"], network(x=x)["out"])
+
+    assert node_part_dir(parts_dir, node.object_id) == node_part_dir(tmp_path / "parts", node.object_id)
+    assert checkpoint_part_dir(parts_dir, checkpoint_id).is_dir()

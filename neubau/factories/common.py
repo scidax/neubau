@@ -1,12 +1,13 @@
 from __future__ import annotations
 
-from typing import cast
+from typing import Any, cast
 
 from neubau.builders import (
     build_text_input_group,
     build_vision_input_group,
 )
 from neubau.factories.specs import FactoryState, ModelFactorySpec
+from neubau.network import Network
 from neubau.node_types import (
     FullyConnectedNode,
     InputNode,
@@ -20,6 +21,27 @@ from neubau.node_types import (
     TiedTokenProjectionNode,
 )
 from neubau.node_types.embeddings import EmbeddingNode
+from neubau.node_types.moe import DispatchName
+from neubau.utils import walk_child_nodes
+
+
+def set_spec_run_settings(network: Network, spec: ModelFactorySpec, *, dispatch: DispatchName | None = None) -> Network:
+    """Set the spec's run settings on a factory network and return it.
+
+    Only settings that a node of the network takes are set, so a network without causal
+    layers records no padding settings, for example.
+    """
+
+    settings: dict[str, Any] = {
+        "activation_checkpointing": spec.activation_checkpointing,
+        "padding_side": spec.padding_side,
+        "right_padding_check": spec.right_padding_check,
+    }
+    if dispatch is not None:
+        settings["dispatch"] = dispatch
+    taken = {name for visit in walk_child_nodes(network.nodes.values()) for name in visit.node.RUN_SETTINGS}
+    network.set_run_settings(**{name: value for name, value in settings.items() if name in taken})
+    return network
 
 
 def get_or_build_text_inputs(spec: ModelFactorySpec, state: FactoryState) -> dict[str, Node]:
@@ -32,6 +54,9 @@ def get_or_build_text_inputs(spec: ModelFactorySpec, state: FactoryState) -> dic
             vocab_size=spec.vocab_size,
             d_model=spec.d_model,
             max_seq_len=spec.max_seq_len,
+            positional_encoding=spec.positional_encoding,
+            embedding_scale=spec.embedding_scale,
+            padding_idx=spec.padding_idx,
         )
         state.shared_nodes[cache_key] = shared_text
     return shared_text
@@ -138,6 +163,9 @@ def build_contrastive_text_inputs(spec: ModelFactorySpec) -> dict[str, Node]:
         d_model=spec.d_model,
         max_seq_len=spec.max_seq_len,
         seq_len=text_seq_len,
+        positional_encoding=spec.positional_encoding,
+        embedding_scale=spec.embedding_scale,
+        padding_idx=spec.padding_idx,
     )
     text_nodes.pop("pad_mask")
     text_nodes.pop("causal_mask")

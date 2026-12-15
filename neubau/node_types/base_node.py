@@ -1,12 +1,16 @@
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, ClassVar, Literal
+import contextlib
+import contextvars
 import copy
 import hashlib
+import os
 import secrets
 import uuid
+import weakref
 
 import torch
 
@@ -50,17 +54,91 @@ def validate_batch_sequence_mask(
         raise ValueError(f"{name} must have shape ({batch_size}, {seq_len}), got {tuple(mask.shape)}")
 
 
-# Bounded cache of causal masks whose triangle-content check already passed.
-# Keyed by (id(mask), mask._version, tgt_len, device) so a mask reused across
-# an N-layer stack is content-validated once, avoiding a GPU->CPU sync per
-# layer per step. A mutated or newly-allocated mask misses the cache and is
-# re-validated. Bounded to prevent unbounded growth under changing masks.
-_CAUSAL_MASK_VALIDATED: set[tuple[int, int, int, str]] = set()
-_CAUSAL_MASK_CACHE_LIMIT = 1024
+# Bounded caches of masks whose content check already passed, keyed by
+# (id(mask), mask._version, ...) so a mask reused across an N-layer stack is
+# content-validated once, avoiding a GPU->CPU sync per layer per step. A
+# mutated mask misses the cache and is re-validated. Each entry keeps a weak
+# reference to its mask, so a new mask that reuses a freed mask's id misses
+# too. Bounded to prevent unbounded growth under changing masks.
+# The outermost Network whose forward pass is running (None outside one), so that nodes
+# shared by several networks can keep per-network records such as the right-padding check's,
+# keyed by the network's ``_run_key``
+_RUNNING_NETWORK: contextvars.ContextVar[Any] = contextvars.ContextVar("neubau_running_network", default=None)
 
 
-def validate_causal_mask(causal_mask: torch.Tensor, *, tgt_len: int) -> None:
-    """Validate `(T, T)` boolean causal attention masks."""
+class _RunKey:
+    """Identifies a network in records that nodes keep per network, which hold it weakly."""
+
+    __slots__ = ("__weakref__",)
+
+
+# Stands for running outside any network in those records
+_NO_NETWORK = _RunKey()
+
+# Data that the calls of one forward pass of the outermost network share, keyed by the node code
+# that keeps it (None outside a forward pass); a shared mixture keeps its stacked expert weights here
+_FORWARD_PASS: contextvars.ContextVar[dict[Any, Any] | None] = contextvars.ContextVar(
+    "neubau_forward_pass", default=None
+)
+
+# Masks that passed a content check, keyed by mask tensor and version, with the check's result
+_CAUSAL_MASK_VALIDATED: dict[tuple[Any, ...], tuple[weakref.ref[torch.Tensor], bool]] = {}
+_RIGHT_PADDED_VALIDATED: dict[tuple[Any, ...], tuple[weakref.ref[torch.Tensor], bool]] = {}
+_MASK_CACHE_LIMIT = 1024
+
+
+def _mask_cache_key(mask: torch.Tensor, *extra: Any) -> tuple[Any, ...] | None:
+    """Return the cache key of a mask's content check, or None for a mask that is not cached.
+
+    Inference tensors (created under ``torch.inference_mode``) have no version counter, so
+    an in-place change cannot be detected and their checks are not cached.
+    """
+
+    if mask.is_inference():
+        return None
+    return (id(mask), mask._version, str(mask.device), *extra)
+
+
+def _cached_mask_check(
+    cache: dict[tuple[Any, ...], tuple[weakref.ref[torch.Tensor], bool]],
+    key: tuple[Any, ...] | None,
+    mask: torch.Tensor,
+) -> bool | None:
+    """Return the cached result of `mask`'s content check under `key`, or None if there is none."""
+
+    entry = None if key is None else cache.get(key)
+    if entry is None or entry[0]() is not mask:
+        return None
+    return entry[1]
+
+
+def _cache_mask_check(
+    cache: dict[tuple[Any, ...], tuple[weakref.ref[torch.Tensor], bool]],
+    key: tuple[Any, ...] | None,
+    mask: torch.Tensor,
+    result: bool,
+) -> None:
+    """Remember that `mask` passed a content check in its current version, with its result."""
+
+    if key is None:
+        return
+    if len(cache) >= _MASK_CACHE_LIMIT:
+        cache.clear()
+    cache[key] = (weakref.ref(mask), result)
+
+
+def validate_causal_mask(causal_mask: torch.Tensor, *, tgt_len: int, exact: bool = False) -> None:
+    """Validate `(T, T)` boolean causal attention masks; True blocks a key.
+
+    The mask must block every future position. With ``exact=True`` it must block only
+    those, as layers that attend with ``is_causal=True`` instead of the mask need. The
+    content check costs a host sync, so it runs once per mask tensor and version (every
+    time for a tensor created under ``torch.inference_mode``, which has no version; a change that bypasses the version
+    counter, as through ``.data``, goes unnoticed), and
+    it is skipped for a mask on the meta device and while ``torch.compile`` traces the
+    caller, which keeps the traced graph whole. A caller that compiles a network can run
+    this check on its causal mask once, before the compiled calls.
+    """
 
     # Cheap structural checks always run; no allocation, no host sync.
     if not isinstance(causal_mask, torch.Tensor):
@@ -71,25 +149,145 @@ def validate_causal_mask(causal_mask: torch.Tensor, *, tgt_len: int) -> None:
         raise ValueError(f"causal_mask must be dtype=bool, got {causal_mask.dtype}")
     if int(causal_mask.shape[0]) != int(tgt_len) or int(causal_mask.shape[1]) != int(tgt_len):
         raise ValueError(f"causal_mask must have shape ({tgt_len}, {tgt_len}), got {tuple(causal_mask.shape)}")
+    if torch.compiler.is_compiling() or causal_mask.is_meta:
+        return
 
     # Skip the expensive triangle-content check (triu + gather + host sync)
     # for masks already validated in their current version.
-    cache_key = (
-        id(causal_mask),
-        causal_mask._version,
-        int(tgt_len),
-        str(causal_mask.device),
-    )
-    if cache_key in _CAUSAL_MASK_VALIDATED:
+    cache_key = _mask_cache_key(causal_mask, int(tgt_len), bool(exact))
+    if _cached_mask_check(_CAUSAL_MASK_VALIDATED, cache_key, causal_mask) is not None:
         return
 
     future_positions = torch.triu(torch.ones_like(causal_mask, dtype=torch.bool), diagonal=1)
     if not bool(causal_mask[future_positions].all()):
         raise ValueError("causal_mask must block every future sequence position")
+    if exact:
+        blocked_other = int(causal_mask[~future_positions].sum())
+        if blocked_other:
+            raise ValueError(
+                "causal_mask must block only future sequence positions for a layer that attends "
+                f"with is_causal=True, but it blocks {blocked_other} past or current positions"
+            )
 
-    if len(_CAUSAL_MASK_VALIDATED) >= _CAUSAL_MASK_CACHE_LIMIT:
-        _CAUSAL_MASK_VALIDATED.clear()
-    _CAUSAL_MASK_VALIDATED.add(cache_key)
+    _cache_mask_check(_CAUSAL_MASK_VALIDATED, cache_key, causal_mask, True)
+
+
+def _empty_attention_output(query: torch.Tensor, key: torch.Tensor) -> torch.Tensor | None:
+    """Return the output of attention without a query or without a key, else None.
+
+    ``torch.nn.MultiheadAttention`` cannot reshape a tensor that has no elements, so it fails
+    on an empty batch or a zero-length sequence. Such an input gets what a query that sees no
+    key gets in NEUBAU: zeros, shaped like ``query``. The empty reduction keeps an autograd
+    edge to ``query`` without reading any of its values.
+    """
+
+    if query.shape[0] and query.shape[1] and key.shape[1]:
+        return None
+    return torch.zeros_like(query) + query.reshape(-1)[:0].sum()
+
+
+def _attend(
+    attention: torch.nn.MultiheadAttention,
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    *,
+    key_padding_mask: torch.Tensor | None = None,
+    attn_mask: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Apply batch-first ``attention``; a query row with no visible key gets a zero output.
+
+    ``key_padding_mask`` is a boolean ``(B, S)`` mask and ``attn_mask`` a boolean ``(T, S)``
+    mask, True blocking a key. A query whose keys are all masked, such as a padded position of
+    a left-padded or fully padded sequence, would take a softmax over only ``-inf``: the
+    ``MultiheadAttention`` fast path (self-attention in eval mode without gradients) returns
+    NaN for it, which the next layer spreads to the whole sequence, and the other paths the
+    output projection's bias. Such rows attend to every key instead and their output is
+    replaced by zeros, so rows with a visible key get the same result, up to rounding. Masks of
+    other dtypes or shapes go to ``attention`` as they are.
+    """
+
+    masks = [mask for mask in (key_padding_mask, attn_mask) if mask is not None]
+    if not masks or any(mask.dtype != torch.bool for mask in masks) or (attn_mask is not None and attn_mask.ndim != 2):
+        output, _ = attention(
+            query, key, value, key_padding_mask=key_padding_mask, attn_mask=attn_mask, need_weights=False
+        )
+        return output
+
+    # Unmask every key for query rows that would otherwise see none
+    merged_mask: torch.Tensor | None = None
+    if attn_mask is None:
+        assert key_padding_mask is not None
+        empty_rows = key_padding_mask.all(dim=-1, keepdim=True)  # (B, 1): fully padded sequences
+        key_padding_mask = key_padding_mask & ~empty_rows
+    else:
+        blocked = attn_mask.unsqueeze(0)
+        if key_padding_mask is not None:
+            blocked = blocked | key_padding_mask.unsqueeze(1)  # (B, T, S)
+        empty_rows = blocked.all(dim=-1)  # (B, T), or (1, T) without a pad mask
+        blocked = blocked & ~empty_rows.unsqueeze(-1)
+        # MultiheadAttention takes a per-sample mask as (B * num_heads, T, S); it builds a mask
+        # of that size itself when it merges a pad mask with an attention mask.
+        merged_mask = blocked[0] if key_padding_mask is None else blocked.repeat_interleave(attention.num_heads, dim=0)
+        key_padding_mask = None
+
+    # Core computation
+    output, _ = attention(
+        query, key, value, key_padding_mask=key_padding_mask, attn_mask=merged_mask, need_weights=False
+    )
+    # The rows were unmasked above, so they hold no NaN and a product zeroes them. Unlike
+    # masked_fill, which returns a contiguous copy, the product keeps MultiheadAttention's
+    # memory layout in eager and compiled code, so the dropout that follows draws the same
+    # mask for the same seed as NEUBAU 0.1.0 and as a compiled network.
+    return output * (~empty_rows).unsqueeze(-1).to(output.dtype)
+
+
+def validate_right_padded(pad_mask: torch.Tensor) -> bool:
+    """Validate that a boolean `(B, S)` pad mask (True marks padding) is right-padded.
+
+    Right-padded means no real token follows padding in any row; unpadded and fully
+    padded rows qualify. Returns whether a row holds both real tokens and padding, read with
+    the same host sync, since only such a row tells the padding side: a mask without one
+    passes whatever side a collator pads.
+    The content check runs once per mask tensor and version (every time for a tensor
+    created under ``torch.inference_mode``, which has no version; a change that bypasses the version
+    counter, as through ``.data``, goes unnoticed), and it is skipped,
+    returning False, for a mask on the meta device and while ``torch.compile`` traces the
+    caller, which keeps the traced graph whole. A caller that compiles a network with
+    ``padding_side="right"`` layers can run this check on a batch before the compiled call.
+    """
+
+    # Cheap structural checks always run; no allocation, no host sync.
+    if not isinstance(pad_mask, torch.Tensor):
+        raise ValueError(f"pad_mask must be a torch.Tensor, got {type(pad_mask)!r}")
+    if pad_mask.ndim != 2:
+        raise ValueError(f"pad_mask must have shape (batch, seq_len), got {tuple(pad_mask.shape)}")
+    if pad_mask.dtype != torch.bool:
+        raise ValueError(f"pad_mask must be dtype=bool, got {pad_mask.dtype}")
+    if torch.compiler.is_compiling() or pad_mask.is_meta:
+        return False
+
+    cache_key = _mask_cache_key(pad_mask)
+    cached = _cached_mask_check(_RIGHT_PADDED_VALIDATED, cache_key, pad_mask)
+    if cached is not None:
+        return cached
+
+    # A real position right after a padded one breaks right padding; one host sync reads
+    # that and whether a row holds both real tokens and padding.
+    real_after_padding = (pad_mask[:, :-1] & ~pad_mask[:, 1:]).any(dim=1)
+    partly_padded = (pad_mask.any(dim=1) & ~pad_mask.all(dim=1)).any()
+    violated, has_padding = torch.stack((real_after_padding.any(), partly_padded)).tolist()
+    if violated:
+        rows = real_after_padding.nonzero().flatten().tolist()
+        shown_rows = f"{rows[:8]} and {len(rows) - 8} more" if len(rows) > 8 else f"{rows}"
+        raise ValueError(
+            "pad_mask must be right-padded (no real token after padding), but rows "
+            f"{shown_rows} have a real token after padding; left-padded or packed sequences "
+            "need padding_side='any'"
+        )
+
+    _cache_mask_check(_RIGHT_PADDED_VALIDATED, cache_key, pad_mask, bool(has_padding))
+    return bool(has_padding)
 
 
 def format_device_mismatch(
@@ -108,11 +306,72 @@ def format_device_mismatch(
     return f"{prefix}{entity} is on {actual}, expected {expected}"
 
 
+def run_setting(name: str, validate: Callable[[Any], Any], doc: str) -> Any:
+    """Return a property for the run setting ``name`` of a node type that lists it in ``RUN_SETTINGS``.
+
+    Assigning to it, in the constructor or later, validates the value and makes it the node's own
+    value. The outermost network that runs the node sets the value it runs with: the network's
+    value, or the node's own value where the network sets none (see
+    ``Network.set_run_settings``). Reading it returns the value the node runs with.
+    """
+
+    def get(node: Any) -> Any:
+        return node._run_setting_values[name]
+
+    def set_value(node: Any, value: Any) -> None:
+        value = validate(value)
+        node.__dict__.setdefault("_own_run_settings", {})[name] = value
+        node.__dict__.setdefault("_run_setting_values", dict(type(node).RUN_SETTINGS))[name] = value
+
+    return property(get, set_value, doc=doc)
+
+
+def _recompute_contexts(
+    node: Any,
+) -> tuple[contextlib.AbstractContextManager[None], contextlib.AbstractContextManager[None]]:
+    """Return the contexts in which ``torch.utils.checkpoint`` runs ``node`` and recomputes it.
+
+    Backward recomputes a checkpointed node later, when another network that shares it may have
+    set other run settings on it and its child nodes since. The recomputation runs with the run
+    settings and the outermost network of the forward pass.
+    """
+
+    values = [
+        (visit.node, name, visit.node._run_setting_values[name])
+        for visit in walk_child_nodes([node])
+        for name in getattr(visit.node, "RUN_SETTINGS", {})
+    ]
+    return contextlib.nullcontext(), _forward_run_settings(values, _RUNNING_NETWORK.get())
+
+
+@contextlib.contextmanager
+def _forward_run_settings(values: list[tuple[Any, str, Any]], running: Any) -> Iterator[None]:
+    """Run with the given run-setting values and outermost network, restoring both afterwards."""
+
+    previous = [(owner, name, owner._run_setting_values[name]) for owner, name, _ in values]
+    token = _RUNNING_NETWORK.set(running)
+    try:
+        for owner, name, value in values:
+            owner._run_setting_values[name] = value
+        yield
+    finally:
+        for owner, name, value in previous:
+            owner._run_setting_values[name] = value
+        _RUNNING_NETWORK.reset(token)
+
+
 class Node:
     """Reusable computation unit wrapping a callable or `torch.nn.Module`."""
 
+    # The run settings this node type takes, with their defaults: properties of these names made
+    # with `run_setting`, which a network sets (see `Network.set_run_settings`). They are no part
+    # of the state ID.
+    RUN_SETTINGS: ClassVar[dict[str, Any]] = {}
+    _own_run_settings: dict[str, Any]
+    _run_setting_values: dict[str, Any]
+
     def __init__(self, name: str, func: Callable[..., Any] | None = None) -> None:
-        """Create a node with optional callable behavior."""
+        """Create a node with optional callable behaviour."""
 
         self.name = str(name)
         self.object_id = uuid.uuid4().hex
@@ -138,6 +397,11 @@ class Node:
         # so training steps transparently force a recompute on next save.
         self._weight_digest_cache: str | None = None
         self._weight_digest_key: tuple[Any, ...] | None = None
+        # Run settings: the values this node got from its constructor or an assignment, and the
+        # values it runs with, which the running network sets (see `run_setting`). A subclass
+        # may assign a run setting before calling this constructor.
+        self.__dict__.setdefault("_own_run_settings", {})
+        self.__dict__.setdefault("_run_setting_values", dict(type(self).RUN_SETTINGS))
 
     @property
     def device(self) -> torch.device | None:
@@ -167,6 +431,21 @@ class Node:
 
         return []
 
+    def _run_settings_warning(self) -> str | None:
+        """Return a warning about run settings of this node that have no effect together, if any."""
+
+        return None
+
+    def _own_run_setting(self, name: str) -> Any:
+        """Return the value of run setting ``name`` from this node's constructor or an assignment."""
+
+        return self._own_run_settings.get(name, type(self).RUN_SETTINGS[name])
+
+    def _apply_run_setting(self, name: str, value: Any) -> None:
+        """Run with ``value`` for run setting ``name``, as a network sets it; None runs with the own value."""
+
+        self._run_setting_values[name] = self._own_run_setting(name) if value is None else value
+
     def include_own_parameters_with_children(self) -> bool:
         """Return whether own parameters should be collected with children."""
 
@@ -178,7 +457,7 @@ class Node:
         return {}
 
     def to_persisted_config(self) -> dict[str, Any]:
-        """Return JSON-serializable configuration for this node."""
+        """Return JSON-serialisable configuration for this node."""
 
         return self.persisted_config_base()
 
@@ -200,7 +479,7 @@ class Node:
 
         return compute_node_state_id(self)
 
-    def save(self, *, parts_dir: Path | None = None, overwrite: bool = True) -> str:
+    def save(self, *, parts_dir: str | os.PathLike[str] | None = None, overwrite: bool = True) -> str:
         """Save this node through core persistence and return its object id."""
 
         from neubau.persistence.nodes import save_node
@@ -218,7 +497,7 @@ class Node:
         cls,
         object_id: str,
         *,
-        parts_dir: Path | None = None,
+        parts_dir: str | os.PathLike[str] | None = None,
         map_location: torch.device | str | None = "cpu",
     ) -> Node:
         """Load a node through core persistence."""
@@ -356,4 +635,5 @@ __all__ = [
     "validate_batch_sequence_hidden",
     "validate_batch_sequence_mask",
     "validate_causal_mask",
+    "validate_right_padded",
 ]

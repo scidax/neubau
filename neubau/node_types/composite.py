@@ -3,6 +3,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any
 import torch
 
+from neubau.constants import WILDCARD_DIM
 from neubau.node_types.base_node import Node, Schemas
 
 if TYPE_CHECKING:
@@ -10,7 +11,14 @@ if TYPE_CHECKING:
 
 
 class CompositeNode(Node):
-    """Wrap an internal core network as a reusable node."""
+    """Wrap an internal core network as a reusable node.
+
+    Each outer input schema must fit the schema of its internal input node: the same rank,
+    and every dimension equal, or a wildcard (``WILDCARD_DIM``) in the internal schema,
+    which accepts any concrete size. A wildcard in the outer schema needs a wildcard inside
+    too, since an internal fixed size cannot take every size. The output schemas are those
+    of the internal network, wildcards included.
+    """
 
     def __init__(
         self,
@@ -133,10 +141,10 @@ class CompositeNode(Node):
             if getattr(node, "type", None) != "input_node":
                 raise ValueError(f"Internal node {node_key!r} is not an input node")
             expected_schema = list(getattr(node, "schema", []))
-            if expected_schema != list(schema):
+            if not _schema_fits(list(schema), expected_schema):
                 raise ValueError(
                     f"CompositeNode {self.name!r} schema mismatch for {node_key!r}: "
-                    f"expected {expected_schema}, got {list(schema)}"
+                    f"expected {expected_schema} ({WILDCARD_DIM} accepts any size), got {list(schema)}"
                 )
         output_schemas: Schemas = []
         for node_key in self.output_node_names:
@@ -167,6 +175,14 @@ class CompositeNode(Node):
         }
         outputs = self.network(**kwargs)
         return tuple(outputs[self.network.nodes[output_key].name] for output_key in self.output_node_names)
+
+
+def _schema_fits(outer: list[int], internal: list[int]) -> bool:
+    """Return whether an outer schema fits an internal input schema (see ``CompositeNode``)."""
+
+    if len(outer) != len(internal):
+        return False
+    return all(inner_dim in (WILDCARD_DIM, outer_dim) for outer_dim, inner_dim in zip(outer, internal, strict=True))
 
 
 __all__ = ["CompositeNode"]

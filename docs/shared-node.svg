@@ -1,0 +1,67 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="860" height="300" viewBox="0 0 860 300" role="img" aria-labelledby="title description">
+  <title id="title">Two networks sharing one encoder node</title>
+  <desc id="description">The classifier and the regressor network each have their own features, relu, head and output nodes. Both route through the same encoder node object. save_checkpoint stores the encoder once, and load_checkpoint gives both networks the same encoder object again.</desc>
+  <defs>
+    <marker id="arrow-classifier" viewBox="0 0 10 10" refX="10" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M0,0 L10,5 L0,10 z" fill="#2563eb"/>
+    </marker>
+    <marker id="arrow-regressor" viewBox="0 0 10 10" refX="10" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M0,0 L10,5 L0,10 z" fill="#059669"/>
+    </marker>
+  </defs>
+  <style>
+    .card { fill: #ffffff; stroke: #d1d5db; }
+    .node { fill: #f3f4f6; stroke: #9ca3af; stroke-width: 1.5; }
+    .shared { fill: #fef3c7; stroke: #d97706; stroke-width: 2.5; }
+    .label { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 14px; fill: #111827; text-anchor: middle; }
+    .network { font-family: -apple-system, "Segoe UI", Helvetica, Arial, sans-serif; font-size: 14px; font-weight: 600; }
+    .note { font-family: -apple-system, "Segoe UI", Helvetica, Arial, sans-serif; font-size: 13px; fill: #374151; text-anchor: middle; }
+    .classifier { stroke: #2563eb; stroke-width: 2; fill: none; }
+    .regressor { stroke: #059669; stroke-width: 2; fill: none; }
+  </style>
+
+  <rect class="card" x="0.5" y="0.5" width="859" height="299" rx="12"/>
+
+  <!-- Network names -->
+  <text class="network" x="20" y="65" fill="#2563eb">classifier</text>
+  <text class="network" x="20" y="225" fill="#059669">regressor</text>
+
+  <!-- Edges of the classifier -->
+  <path class="classifier" d="M210,60 C240,60 240,132 270,132" marker-end="url(#arrow-classifier)"/>
+  <path class="classifier" d="M390,132 C420,132 420,60 450,60" marker-end="url(#arrow-classifier)"/>
+  <path class="classifier" d="M550,60 H590" marker-end="url(#arrow-classifier)"/>
+  <path class="classifier" d="M690,60 H730" marker-end="url(#arrow-classifier)"/>
+
+  <!-- Edges of the regressor -->
+  <path class="regressor" d="M210,220 C240,220 240,148 270,148" marker-end="url(#arrow-regressor)"/>
+  <path class="regressor" d="M390,148 C420,148 420,220 450,220" marker-end="url(#arrow-regressor)"/>
+  <path class="regressor" d="M550,220 H590" marker-end="url(#arrow-regressor)"/>
+  <path class="regressor" d="M690,220 H730" marker-end="url(#arrow-regressor)"/>
+
+  <!-- Nodes of the classifier -->
+  <rect class="node" x="110" y="40" width="100" height="40" rx="8"/>
+  <text class="label" x="160" y="65">features</text>
+  <rect class="node" x="450" y="40" width="100" height="40" rx="8"/>
+  <text class="label" x="500" y="65">relu</text>
+  <rect class="node" x="590" y="40" width="100" height="40" rx="8"/>
+  <text class="label" x="640" y="65">head (10)</text>
+  <rect class="node" x="730" y="40" width="100" height="40" rx="8"/>
+  <text class="label" x="780" y="65">output</text>
+
+  <!-- The shared encoder -->
+  <rect class="shared" x="270" y="120" width="120" height="40" rx="8"/>
+  <text class="label" x="330" y="145">encoder</text>
+  <text class="note" x="330" y="180" style="fill: #b45309">one node object</text>
+
+  <!-- Nodes of the regressor -->
+  <rect class="node" x="110" y="200" width="100" height="40" rx="8"/>
+  <text class="label" x="160" y="225">features</text>
+  <rect class="node" x="450" y="200" width="100" height="40" rx="8"/>
+  <text class="label" x="500" y="225">relu</text>
+  <rect class="node" x="590" y="200" width="100" height="40" rx="8"/>
+  <text class="label" x="640" y="225">head (1)</text>
+  <rect class="node" x="730" y="200" width="100" height="40" rx="8"/>
+  <text class="label" x="780" y="225">output</text>
+
+  <text class="note" x="430" y="276">save_checkpoint stores the encoder once; load_checkpoint gives both networks the same encoder again.</text>
+</svg>

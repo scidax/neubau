@@ -1,6 +1,6 @@
 [project]
 name = "neubau"
-version = "0.1.0"
+version = "0.2.0"
 description = "PyTorch-native framework for building neural networks as explicit graphs of reusable, persistable nodes."
 authors = [{ name = "scidax", email = "306265593+scidax@users.noreply.github.com" }]
 license = "MIT"
@@ -22,10 +22,14 @@ classifiers = [
     "Programming Language :: Python :: 3.13",
     "Programming Language :: Python :: 3.14",
     "Topic :: Scientific/Engineering :: Artificial Intelligence",
+    "Typing :: Typed",
 ]
 
 [project.urls]
+Homepage = "https://github.com/scidax/neubau"
 Repository = "https://github.com/scidax/neubau"
+Changelog = "https://github.com/scidax/neubau/blob/main/CHANGELOG.md"
+Issues = "https://github.com/scidax/neubau/issues"
 
 [tool.poetry.group.dev.dependencies]
 ruff = "^0.8.1"

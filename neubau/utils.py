@@ -4,14 +4,19 @@ import copy
 import uuid
 from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass
-from typing import Any, Literal, cast
+from numbers import Real
+from typing import Any, Literal, cast, get_args
 
 import torch
 from torch import Tensor
 
+# Feed-forward activations: "gelu" is exact GELU, "gelu_tanh" its tanh approximation (GPT-2).
+ActivationName = Literal["relu", "gelu", "gelu_tanh"]
+ACTIVATION_NAMES: tuple[ActivationName, ...] = get_args(ActivationName)
+
 
 def get_value_pair(value: int | tuple[int, int] | list[int]) -> tuple[int, int]:
-    """Normalize a scalar or length-2 value to a pair."""
+    """Normalise a scalar or length-2 value to a pair."""
 
     if isinstance(value, (tuple, list)):
         return int(value[0]), int(value[1])
@@ -19,22 +24,46 @@ def get_value_pair(value: int | tuple[int, int] | list[int]) -> tuple[int, int]:
 
 
 def get_activation_module(name: str) -> torch.nn.Module:
-    """Return a supported activation module."""
+    """Return the activation module for a name in :data:`ACTIVATION_NAMES`."""
 
     if name == "relu":
         return torch.nn.ReLU()
     if name == "gelu":
         return torch.nn.GELU()
-    raise ValueError(f"activation must be 'relu' or 'gelu', got {name!r}")
+    if name == "gelu_tanh":
+        return torch.nn.GELU(approximate="tanh")
+    raise ValueError(f"activation must be one of {list(ACTIVATION_NAMES)}, got {name!r}")
 
 
-def validate_activation_name(name: Any) -> Literal["relu", "gelu"]:
+def validate_activation_name(name: Any) -> ActivationName:
     """Validate and return a supported activation name."""
 
     value = str(name)
-    if value not in {"relu", "gelu"}:
-        raise ValueError(f"activation must be 'relu' or 'gelu', got {value!r}")
-    return cast(Literal["relu", "gelu"], value)
+    if value not in ACTIVATION_NAMES:
+        raise ValueError(f"activation must be one of {list(ACTIVATION_NAMES)}, got {value!r}")
+    return cast(ActivationName, value)
+
+
+def validate_flag(name: str, value: Any) -> bool:
+    """Return ``value`` if it is a bool.
+
+    Options are not passed through ``bool()``, which would read the string ``"false"`` or
+    the number 2 as True.
+    """
+
+    if not isinstance(value, bool):
+        raise ValueError(f"{name} must be True or False, got {value!r}")
+    return value
+
+
+def validate_optional_probability(name: str, value: Any) -> float | None:
+    """Return ``value`` as a float if it is None or a number in [0, 1]; a bool is refused."""
+
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, Real) or not 0.0 <= float(value) <= 1.0:
+        raise ValueError(f"{name} must be None or a number in [0, 1], got {value!r}")
+    return float(value)
 
 
 def ensure_int_list(values: Sequence[int]) -> list[int]:
@@ -78,7 +107,7 @@ def snapshot_params(model: torch.nn.Module | None) -> dict[str, torch.Tensor]:
 
 
 def normalize_device(device: torch.device | str | None) -> torch.device | None:
-    """Normalize an optional device value."""
+    """Normalise an optional device value."""
 
     if device is None:
         return None
@@ -89,8 +118,8 @@ def make_causal_mask(tgt_len: int, *, device: torch.device | str | None = None) 
     """Return a boolean `(tgt_len, tgt_len)` causal attention mask."""
 
     length = int(tgt_len)
-    if length <= 0:
-        raise ValueError(f"tgt_len must be > 0, got {tgt_len}")
+    if length < 0:
+        raise ValueError(f"tgt_len must be >= 0, got {tgt_len}")
     return torch.triu(torch.ones((length, length), dtype=torch.bool, device=device), diagonal=1)
 
 
@@ -318,9 +347,22 @@ def duplicate_network_object_ids(network: Any, node_cache: dict[str, Any] | None
     network.last_saved_state_id = None
     for node_key, node in list(network.nodes.items()):
         network.nodes[node_key] = duplicate_node_object_ids(node, node_cache)
+    # Run settings set for single nodes follow the nodes to their new object ids
+    _rename_node_run_settings(
+        network, {old: str(node.object_id) for old, node in node_cache.items() if str(node.object_id) != old}
+    )
     if hasattr(network, "_refresh_modules"):
         network._refresh_modules()
     return network
+
+
+def _rename_node_run_settings(network: Any, new_object_ids: dict[str, str]) -> None:
+    """Key a network's run settings for single nodes by the nodes' new object ids."""
+
+    records = getattr(network, "_node_run_settings", None)
+    if records:
+        network._node_run_settings = {new_object_ids.get(key, key): values for key, values in records.items()}
+        network._run_settings_plan = None
 
 
 def duplicate_loaded_checkpoint_objects(networks: Iterable[Any]) -> None:
@@ -381,16 +423,21 @@ def clone_node_mapping(nodes: dict[str, Any]) -> dict[str, Any]:
         setattr(cloned_owner, attr_name, cloned_value)
 
     visits = list(walk_child_nodes(cloned_nodes.values()))
+    new_object_ids: dict[str, str] = {}
+    composite_networks: list[Any] = []
     for visit in visits:
         node = visit.node
         if id(node) in original_node_ids:
             continue
-        node.object_id = uuid.uuid4().hex
+        new_object_ids[str(node.object_id)] = node.object_id = uuid.uuid4().hex
         node.last_saved_state_id = None
         reset_node_graph_state(node)
         if getattr(node, "type", None) == "composite_node" and hasattr(node, "network"):
             node.network.object_id = uuid.uuid4().hex
             node.network.last_saved_state_id = None
+            composite_networks.append(node.network)
+    for network in composite_networks:
+        _rename_node_run_settings(network, new_object_ids)
 
     for visit in reversed(visits):
         node = visit.node

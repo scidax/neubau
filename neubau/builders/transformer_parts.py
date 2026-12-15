@@ -1,7 +1,7 @@
 from __future__ import annotations
 
-from typing import Literal
-
+from neubau.node_types.moe import DispatchName, RouterDType
+from neubau.node_types.transformer_blocks import PaddingSide, RightPaddingCheck
 from neubau.node_types import (
     CausalEncoderLayer,
     DecoderLayer,
@@ -15,8 +15,7 @@ from neubau.node_types import (
     SparseTopKCausalEncoderPopulationLayerNode,
     SparseTopKEncoderPopulationLayerNode,
 )
-
-Activation = Literal["relu", "gelu"]
+from neubau.utils import ActivationName, validate_activation_name
 
 
 def build_shared_encoder_nodes(
@@ -27,18 +26,25 @@ def build_shared_encoder_nodes(
     num_encoder_layers: int,
     attention_dropout_p: float = 0.1,
     ffn_dropout_p: float = 0.1,
-    activation: str = "gelu",
+    activation: ActivationName = "gelu",
     prefix: str = "",
     ffn_nodes: list[Node] | None = None,
     include_trailing_layer_norm: bool = True,
+    norm_first: bool = False,
+    residual_dropout_p: float | None = None,
+    activation_checkpointing: bool = False,
 ) -> dict[str, Node]:
-    """Create a non-causal Transformer encoder stack and optional trailing norm."""
+    """Create a non-causal Transformer encoder stack and optional trailing norm.
+
+    ``norm_first``, ``residual_dropout_p`` and ``activation_checkpointing`` are passed to
+    every :class:`EncoderLayer`. A pre-norm stack needs the trailing norm unless the caller
+    appends its own.
+    """
 
     # Validate inputs
     if num_encoder_layers <= 0:
         raise ValueError(f"num_encoder_layers must be > 0, got {num_encoder_layers}")
-    if activation not in {"relu", "gelu"}:
-        raise ValueError(f"activation must be 'relu' or 'gelu', got {activation!r}")
+    validate_activation_name(activation)
     if ffn_nodes is not None and len(ffn_nodes) != int(num_encoder_layers):
         raise ValueError(
             "ffn_nodes must contain exactly one node per encoder layer; "
@@ -63,8 +69,11 @@ def build_shared_encoder_nodes(
             d_ff=int(d_ff),
             attention_dropout_p=float(attention_dropout_p),
             ffn_dropout_p=float(ffn_dropout_p),
-            activation=activation,  # type: ignore[arg-type]
+            activation=activation,
             ffn_node=None if ffn_nodes is None else ffn_nodes[layer_index],
+            norm_first=norm_first,
+            residual_dropout_p=residual_dropout_p,
+            activation_checkpointing=activation_checkpointing,
         )
 
     # Assemble outputs
@@ -82,18 +91,27 @@ def build_causal_encoder_nodes(
     num_encoder_layers: int,
     attention_dropout_p: float = 0.1,
     ffn_dropout_p: float = 0.1,
-    activation: str = "gelu",
+    activation: ActivationName = "gelu",
     prefix: str = "",
     ffn_nodes: list[Node] | None = None,
     include_trailing_layer_norm: bool = True,
+    norm_first: bool = False,
+    residual_dropout_p: float | None = None,
+    padding_side: PaddingSide = "any",
+    right_padding_check: RightPaddingCheck = "first",
+    activation_checkpointing: bool = False,
 ) -> dict[str, Node]:
-    """Create a causal Transformer encoder stack and optional trailing norm."""
+    """Create a causal Transformer encoder stack and optional trailing norm.
+
+    ``norm_first``, ``residual_dropout_p``, ``padding_side``,
+    ``right_padding_check`` and ``activation_checkpointing`` are passed to every :class:`CausalEncoderLayer`.
+    A pre-norm stack needs the trailing norm unless the caller appends its own.
+    """
 
     # Validate inputs
     if num_encoder_layers <= 0:
         raise ValueError(f"num_encoder_layers must be > 0, got {num_encoder_layers}")
-    if activation not in {"relu", "gelu"}:
-        raise ValueError(f"activation must be 'relu' or 'gelu', got {activation!r}")
+    validate_activation_name(activation)
     if ffn_nodes is not None and len(ffn_nodes) != int(num_encoder_layers):
         raise ValueError(
             "ffn_nodes must contain exactly one node per encoder layer; "
@@ -118,8 +136,13 @@ def build_causal_encoder_nodes(
             d_ff=int(d_ff),
             attention_dropout_p=float(attention_dropout_p),
             ffn_dropout_p=float(ffn_dropout_p),
-            activation=activation,  # type: ignore[arg-type]
+            activation=activation,
             ffn_node=None if ffn_nodes is None else ffn_nodes[layer_index],
+            norm_first=norm_first,
+            residual_dropout_p=residual_dropout_p,
+            padding_side=padding_side,
+            right_padding_check=right_padding_check,
+            activation_checkpointing=activation_checkpointing,
         )
 
     # Assemble outputs
@@ -138,27 +161,28 @@ def build_sparse_top2_moe_ffn_node(
     top_k: int = 2,
     capacity_factor: float = 1.25,
     ffn_dropout_p: float = 0.0,
-    activation: str = "gelu",
-    router_dtype: str | None = "fp32",
+    activation: ActivationName = "gelu",
+    router_dtype: RouterDType | None = "fp32",
     use_noisy_gating: bool = False,
     input_jitter_eps: float | None = None,
+    dispatch: DispatchName = "grouped",
 ) -> SparseTopKMoELayerNode:
     """Create a node-centric sparse top-k MoE FFN layer.
 
     The returned `SparseTopKMoELayerNode` coordinates one child
     `SoftmaxGatingNode` and `num_experts` child `FFNExpertNode` instances. The
     children remain accessible via `node.gating_node` and `node.expert_nodes`.
+    `dispatch` selects how tokens reach the experts; see `SparseTopKMoELayerNode`.
     """
 
-    if activation not in {"relu", "gelu"}:
-        raise ValueError(f"activation must be 'relu' or 'gelu', got {activation!r}")
+    validate_activation_name(activation)
     if router_dtype not in {None, "fp32", "fp64"}:
         raise ValueError(f"router_dtype must be None, 'fp32', or 'fp64', got {router_dtype!r}")
     gating_node = SoftmaxGatingNode(
         name=f"{name}_gate",
         d_model=int(d_model),
         num_experts=int(num_experts),
-        router_dtype=router_dtype,  # type: ignore[arg-type]
+        router_dtype=router_dtype,
         use_noisy_gating=bool(use_noisy_gating),
     )
     expert_nodes: list[Node] = [
@@ -167,7 +191,7 @@ def build_sparse_top2_moe_ffn_node(
             d_model=int(d_model),
             d_ff=int(d_ff),
             dropout_p=float(ffn_dropout_p),
-            activation=activation,  # type: ignore[arg-type]
+            activation=activation,
         )
         for expert_index in range(int(num_experts))
     ]
@@ -180,6 +204,7 @@ def build_sparse_top2_moe_ffn_node(
         input_jitter_eps=input_jitter_eps,
         gating_node=gating_node,
         expert_nodes=expert_nodes,
+        dispatch=dispatch,
     )
 
 
@@ -192,16 +217,17 @@ def build_sparse_top2_moe_ffn_nodes(
     num_experts: int,
     capacity_factor: float = 1.25,
     ffn_dropout_p: float = 0.0,
-    activation: str = "gelu",
-    router_dtype: str | None = "fp32",
+    activation: ActivationName = "gelu",
+    router_dtype: RouterDType | None = "fp32",
     use_noisy_gating: bool = False,
     input_jitter_eps: float | None = None,
+    dispatch: DispatchName = "grouped",
 ) -> list[Node]:
     """Build one `SparseTopKMoELayerNode` per encoder layer.
 
     Produces ``num_layers`` independent MoE FFN nodes named
     ``f"{prefix}moe_ffn_{i}"`` for use with the ``ffn_nodes`` argument of the
-    encoder builders.
+    encoder builders. ``dispatch`` is passed to every node.
     """
 
     if num_layers <= 0:
@@ -218,6 +244,7 @@ def build_sparse_top2_moe_ffn_nodes(
             router_dtype=router_dtype,
             use_noisy_gating=bool(use_noisy_gating),
             input_jitter_eps=input_jitter_eps,
+            dispatch=dispatch,
         )
         for layer_index in range(int(num_layers))
     ]
@@ -234,16 +261,22 @@ def build_sparse_topk_encoder_population_nodes(
     top_k: int = 2,
     attention_dropout_p: float = 0.0,
     ffn_dropout_p: float = 0.0,
-    activation: str = "gelu",
-    router_dtype: str | None = "fp32",
+    activation: ActivationName = "gelu",
+    router_dtype: RouterDType | None = "fp32",
     use_noisy_gating: bool = False,
+    norm_first: bool = False,
+    residual_dropout_p: float | None = None,
+    activation_checkpointing: bool = False,
 ) -> tuple[list[Node], list[Node]]:
-    """Build non-causal population layers sharing one global expert pool."""
+    """Build non-causal population layers sharing one global expert pool.
+
+    ``norm_first``, ``residual_dropout_p`` and ``activation_checkpointing`` configure the
+    encoder-layer experts.
+    """
 
     if num_layers <= 0:
         raise ValueError(f"num_layers must be > 0, got {num_layers}")
-    if activation not in {"relu", "gelu"}:
-        raise ValueError(f"activation must be 'relu' or 'gelu', got {activation!r}")
+    validate_activation_name(activation)
     expert_nodes: list[EncoderLayer] = [
         EncoderLayer(
             name=f"{prefix}population_expert_{expert_index}",
@@ -252,7 +285,10 @@ def build_sparse_topk_encoder_population_nodes(
             d_ff=int(d_ff),
             attention_dropout_p=float(attention_dropout_p),
             ffn_dropout_p=float(ffn_dropout_p),
-            activation=activation,  # type: ignore[arg-type]
+            activation=activation,
+            norm_first=norm_first,
+            residual_dropout_p=residual_dropout_p,
+            activation_checkpointing=activation_checkpointing,
         )
         for expert_index in range(int(num_experts))
     ]
@@ -265,8 +301,8 @@ def build_sparse_topk_encoder_population_nodes(
             num_experts=int(num_experts),
             top_k=int(top_k),
             dropout_p=float(ffn_dropout_p),
-            activation=activation,  # type: ignore[arg-type]
-            router_dtype=router_dtype,  # type: ignore[arg-type]
+            activation=activation,
+            router_dtype=router_dtype,
             use_noisy_gating=bool(use_noisy_gating),
             expert_nodes=expert_nodes,
         )
@@ -287,20 +323,29 @@ def build_sparse_topk_causal_encoder_population_nodes(
     top_k: int = 2,
     attention_dropout_p: float = 0.0,
     ffn_dropout_p: float = 0.0,
-    activation: str = "gelu",
-    router_dtype: str | None = "fp32",
+    activation: ActivationName = "gelu",
+    router_dtype: RouterDType | None = "fp32",
     use_noisy_gating: bool = False,
+    norm_first: bool = False,
+    residual_dropout_p: float | None = None,
+    padding_side: PaddingSide = "any",
+    right_padding_check: RightPaddingCheck = "first",
+    activation_checkpointing: bool = False,
+    dispatch: DispatchName = "grouped",
+    capacity_factor: float = 1.25,
 ) -> tuple[list[Node], list[Node]]:
     """Build causal population layers sharing one global FFN expert pool.
 
     Self-attention is per layer; the sparse FFN mixture-of-experts (router and
-    experts) is shared across all layers.
+    experts) is shared across all layers. ``norm_first``, ``residual_dropout_p``,
+    ``padding_side``, ``right_padding_check`` and ``activation_checkpointing`` are passed to every layer.
+    ``dispatch`` selects how the shared mixture sends tokens to its experts, and
+    ``capacity_factor`` how many tokens each expert takes; 0 turns the limit off.
     """
 
     if num_layers <= 0:
         raise ValueError(f"num_layers must be > 0, got {num_layers}")
-    if activation not in {"relu", "gelu"}:
-        raise ValueError(f"activation must be 'relu' or 'gelu', got {activation!r}")
+    validate_activation_name(activation)
     shared_moe = SparseTopKCausalEncoderPopulationLayerNode._build_moe(
         name=f"{prefix}population",
         d_model=int(d_model),
@@ -308,10 +353,11 @@ def build_sparse_topk_causal_encoder_population_nodes(
         num_experts=int(num_experts),
         top_k=int(top_k),
         dropout_p=float(ffn_dropout_p),
-        activation=activation,  # type: ignore[arg-type]
-        router_dtype=router_dtype,  # type: ignore[arg-type]
+        activation=activation,
+        router_dtype=router_dtype,
         use_noisy_gating=bool(use_noisy_gating),
-        capacity_factor=1.25,
+        capacity_factor=float(capacity_factor),
+        dispatch=dispatch,
     )
     body_nodes: list[Node] = [
         SparseTopKCausalEncoderPopulationLayerNode(
@@ -322,10 +368,16 @@ def build_sparse_topk_causal_encoder_population_nodes(
             num_experts=int(num_experts),
             top_k=int(top_k),
             dropout_p=float(ffn_dropout_p),
-            activation=activation,  # type: ignore[arg-type]
-            router_dtype=router_dtype,  # type: ignore[arg-type]
+            attention_dropout_p=float(attention_dropout_p),
+            activation=activation,
+            router_dtype=router_dtype,
             use_noisy_gating=bool(use_noisy_gating),
             moe_node=shared_moe,
+            norm_first=norm_first,
+            residual_dropout_p=residual_dropout_p,
+            padding_side=padding_side,
+            right_padding_check=right_padding_check,
+            activation_checkpointing=activation_checkpointing,
         )
         for layer_index in range(int(num_layers))
     ]
@@ -445,10 +497,20 @@ def build_causal_body(
     num_encoder_layers: int,
     attention_dropout_p: float = 0.1,
     ffn_dropout_p: float = 0.1,
-    activation: str = "gelu",
+    activation: ActivationName = "gelu",
     prefix: str = "text_",
+    norm_first: bool = False,
+    residual_dropout_p: float | None = None,
+    padding_side: PaddingSide = "any",
+    right_padding_check: RightPaddingCheck = "first",
+    activation_checkpointing: bool = False,
 ) -> list[Node]:
-    """Build an ordered list of causal-encoder body nodes with trailing norm."""
+    """Build an ordered list of causal-encoder body nodes with trailing norm.
+
+    The trailing ``{prefix}encoder_ln`` is kept for both norm placements; with
+    ``norm_first=True`` it is the final norm a pre-norm stack needs. The layer options
+    are passed to :func:`build_causal_encoder_nodes`.
+    """
 
     return list(
         build_causal_encoder_nodes(
@@ -460,6 +522,11 @@ def build_causal_body(
             ffn_dropout_p=ffn_dropout_p,
             activation=activation,
             prefix=prefix,
+            norm_first=norm_first,
+            residual_dropout_p=residual_dropout_p,
+            padding_side=padding_side,
+            right_padding_check=right_padding_check,
+            activation_checkpointing=activation_checkpointing,
         ).values()
     )
 
@@ -472,10 +539,16 @@ def build_encoder_body(
     num_encoder_layers: int,
     attention_dropout_p: float = 0.1,
     ffn_dropout_p: float = 0.1,
-    activation: str = "gelu",
+    activation: ActivationName = "gelu",
     prefix: str = "image_",
+    norm_first: bool = False,
+    residual_dropout_p: float | None = None,
+    activation_checkpointing: bool = False,
 ) -> list[Node]:
-    """Build an ordered list of non-causal encoder body nodes with trailing norm."""
+    """Build an ordered list of non-causal encoder body nodes with trailing norm.
+
+    The trailing ``{prefix}encoder_ln`` is kept for both norm placements.
+    """
 
     return list(
         build_shared_encoder_nodes(
@@ -487,6 +560,9 @@ def build_encoder_body(
             ffn_dropout_p=ffn_dropout_p,
             activation=activation,
             prefix=prefix,
+            norm_first=norm_first,
+            residual_dropout_p=residual_dropout_p,
+            activation_checkpointing=activation_checkpointing,
         ).values()
     )
 

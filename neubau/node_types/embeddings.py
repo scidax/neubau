@@ -1,16 +1,33 @@
 from __future__ import annotations
 
-from typing import Any, cast
+from typing import Any, Literal, cast, get_args
 import math
+from numbers import Integral
 import torch
 from torch import Tensor
 
 from neubau.node_types.base_node import Node, Schema
 from neubau.utils import ensure_int_list
 
+PositionalEncodingKind = Literal["sinusoidal", "learned"]
+POSITIONAL_ENCODING_KINDS: tuple[PositionalEncodingKind, ...] = get_args(PositionalEncodingKind)
+
 
 class EmbeddingNode(Node):
-    """Embed token ids shaped `(batch, seq_len)` into dense vectors."""
+    """Embed token ids shaped `(batch, seq_len)` into dense vectors.
+
+    ``padding_idx`` names a padding token: its vector starts at zero and the lookup gives it
+    no gradient, as with ``torch.nn.Embedding(padding_idx=...)``. The default ``None`` treats
+    every token id as an ordinary token, as GPT-2 does. NEUBAU marks padding with a pad mask,
+    which attention and expert routing use, so a model needs no padding row; in many
+    vocabularies token 0 is a real token. A negative ``padding_idx`` counts from the end, as
+    in PyTorch. ``scale`` multiplies the vectors by ``sqrt(d_model)``.
+
+    The weights start from a normal distribution with std ``d_model ** -0.5``, so a token's
+    vector has length about 1, and about unit size per feature once ``scale`` multiplies it.
+    An output head tied to the embedding then starts with scores of moderate size; with the
+    standard normal of ``torch.nn.Embedding`` they would grow with ``d_model``.
+    """
 
     def __init__(
         self,
@@ -18,7 +35,7 @@ class EmbeddingNode(Node):
         *,
         vocab_size: int,
         d_model: int,
-        padding_idx: int = 0,
+        padding_idx: int | None = None,
         scale: bool = True,
     ) -> None:
         """Create a token embedding node."""
@@ -27,9 +44,22 @@ class EmbeddingNode(Node):
         self.type = "embedding"
         self.vocab_size = int(vocab_size)
         self.d_model = int(d_model)
-        self.padding_idx = int(padding_idx)
+        if padding_idx is not None and (
+            isinstance(padding_idx, bool)
+            or not isinstance(padding_idx, Integral)
+            or not -self.vocab_size <= padding_idx < self.vocab_size
+        ):
+            raise ValueError(
+                f"EmbeddingNode {self.name!r} padding_idx must be None or an int in "
+                f"[-{self.vocab_size}, {self.vocab_size}), got {padding_idx!r}"
+            )
+        self.padding_idx = None if padding_idx is None else int(padding_idx)
         self.scale = bool(scale)
         self.model = torch.nn.Embedding(self.vocab_size, self.d_model, padding_idx=self.padding_idx)
+        # Scale PyTorch's standard normal draw instead of drawing again: the padding row stays
+        # zero, and the modules built after this one start from the same random numbers.
+        with torch.no_grad():
+            self.model.weight.div_(math.sqrt(self.d_model))
         self.trainable = True
 
     def to_persisted_config(self) -> dict[str, Any]:
@@ -44,7 +74,11 @@ class EmbeddingNode(Node):
 
     @classmethod
     def from_persisted_config(cls, *, name: str, payload: dict[str, Any]) -> EmbeddingNode:
-        """Create an embedding node from persisted configuration."""
+        """Create an embedding node from persisted configuration.
+
+        Every saved embedding records its ``padding_idx``, so nodes saved by 0.1.0, whose
+        default was 0, load with 0.
+        """
 
         for key in ("vocab_size", "d_model", "padding_idx", "scale"):
             if key not in payload:
@@ -53,7 +87,7 @@ class EmbeddingNode(Node):
             name=name,
             vocab_size=int(payload["vocab_size"]),
             d_model=int(payload["d_model"]),
-            padding_idx=int(payload["padding_idx"]),
+            padding_idx=None if payload["padding_idx"] is None else int(payload["padding_idx"]),
             scale=bool(payload["scale"]),
         )
 
@@ -85,9 +119,29 @@ class EmbeddingNode(Node):
 
 
 class PositionalEncodingNode(Node):
-    """Add sinusoidal positional encodings to token embeddings."""
+    """Add positional encodings to token embeddings shaped `(batch, seq_len, d_model)`.
 
-    def __init__(self, name: str, *, d_model: int, max_len: int = 5000, dropout_p: float = 0.0) -> None:
+    ``encoding="sinusoidal"`` (the default) adds the fixed sine/cosine table of the original
+    Transformer. It has no parameters, and its table is a non-persistent buffer, so the node
+    saves no weights. ``encoding="learned"`` adds a trainable ``(max_len, d_model)`` table,
+    looked up by position like GPT-2's ``wpe`` and initialised as GPT-2 does, from a normal
+    distribution with std 0.02; its weights are saved with the node. In both cases dropout
+    with ``dropout_p`` follows the addition (GPT-2's ``embd_pdrop``).
+
+    An input longer than ``max_len`` raises a ``ValueError``. Under
+    ``torch.compile(..., fullgraph=True)`` PyTorch raises ``torch._dynamo.exc.Unsupported``
+    with that error inside instead.
+    """
+
+    def __init__(
+        self,
+        name: str,
+        *,
+        d_model: int,
+        max_len: int = 5000,
+        dropout_p: float = 0.0,
+        encoding: PositionalEncodingKind = "sinusoidal",
+    ) -> None:
         """Create a positional encoding node."""
 
         super().__init__(name=name)
@@ -95,25 +149,49 @@ class PositionalEncodingNode(Node):
         self.d_model = int(d_model)
         self.max_len = int(max_len)
         self.dropout_p = float(dropout_p)
+        if encoding not in POSITIONAL_ENCODING_KINDS:
+            raise ValueError(
+                f"PositionalEncodingNode {self.name!r} encoding must be one of "
+                f"{list(POSITIONAL_ENCODING_KINDS)}, got {encoding!r}"
+            )
+        self.encoding: PositionalEncodingKind = encoding
+
+        if self.encoding == "learned":
+            position_embedding = torch.nn.Embedding(self.max_len, self.d_model)
+            torch.nn.init.normal_(position_embedding.weight, mean=0.0, std=0.02)
+            self.model = torch.nn.ModuleDict(
+                {"position_embedding": position_embedding, "dropout": torch.nn.Dropout(p=self.dropout_p)}
+            )
+            self.trainable = True
+            return
+
         position = torch.arange(self.max_len, dtype=torch.float32).unsqueeze(1)
         div_term = torch.exp(
             torch.arange(0, self.d_model, 2, dtype=torch.float32) * (-math.log(10000.0) / self.d_model)
         )
-        encoding = torch.zeros(self.max_len, self.d_model)
-        encoding[:, 0::2] = torch.sin(position * div_term)
+        encoding_table = torch.zeros(self.max_len, self.d_model)
+        encoding_table[:, 0::2] = torch.sin(position * div_term)
         if self.d_model > 1:
-            encoding[:, 1::2] = torch.cos(position * div_term[: encoding[:, 1::2].shape[1]])
+            encoding_table[:, 1::2] = torch.cos(position * div_term[: encoding_table[:, 1::2].shape[1]])
         self.model = torch.nn.Dropout(p=self.dropout_p)
-        self.model.register_buffer("pe", encoding.unsqueeze(0), persistent=False)
+        self.model.register_buffer("pe", encoding_table.unsqueeze(0), persistent=False)
 
     def to_persisted_config(self) -> dict[str, Any]:
         """Return persisted positional encoding configuration."""
 
-        return {"d_model": self.d_model, "max_len": self.max_len, "dropout_p": self.dropout_p}
+        return {
+            "d_model": self.d_model,
+            "max_len": self.max_len,
+            "dropout_p": self.dropout_p,
+            "encoding": self.encoding,
+        }
 
     @classmethod
     def from_persisted_config(cls, *, name: str, payload: dict[str, Any]) -> PositionalEncodingNode:
-        """Create positional encoding from persisted configuration."""
+        """Create positional encoding from persisted configuration.
+
+        Payloads saved by NEUBAU 0.1.0 have no ``encoding`` and load as sinusoidal.
+        """
 
         for key in ("d_model", "max_len", "dropout_p"):
             if key not in payload:
@@ -123,6 +201,7 @@ class PositionalEncodingNode(Node):
             d_model=int(payload["d_model"]),
             max_len=int(payload["max_len"]),
             dropout_p=float(payload["dropout_p"]),
+            encoding=payload.get("encoding", "sinusoidal"),
         )
 
     def configure_from_schema(self, input_schema: Schema) -> Schema:
@@ -133,15 +212,31 @@ class PositionalEncodingNode(Node):
             raise ValueError(
                 f"PositionalEncodingNode {self.name!r} expected [seq_len, {self.d_model}], " f"got {schema}"
             )
-        if schema[0] > self.max_len:
-            raise ValueError(f"PositionalEncodingNode {self.name!r} max_len {self.max_len} < {schema[0]}")
+        self._validate_length(schema[0])
         return super().configure_from_schema(schema)
 
+    def _validate_length(self, seq_len: int) -> None:
+        """Raise if an input has more positions than the encoding holds (``max_len``)."""
+
+        if seq_len > self.max_len:
+            raise ValueError(
+                f"PositionalEncodingNode {self.name!r} encodes at most max_len={self.max_len} positions, "
+                f"got an input of length {seq_len}"
+            )
+
     def __call__(self, x: Tensor) -> tuple[Tensor, ...]:
-        """Add positional encodings."""
+        """Add positional encodings to `x` shaped `(batch, seq_len, d_model)`."""
 
         if self.model is None:
             raise ValueError(f"PositionalEncodingNode {self.name!r} has no model")
+        # A plain comparison, so torch.compile guards on the length instead of specialising it
+        self._validate_length(x.shape[1])
+        if self.encoding == "learned":
+            # Look up one learned vector per position, as GPT-2 does with wpe(arange(seq_len))
+            layers = cast(torch.nn.ModuleDict, self.model)
+            positions = torch.arange(x.shape[1], device=x.device)
+            position_embeddings = layers["position_embedding"](positions).to(dtype=x.dtype)
+            return (layers["dropout"](x + position_embeddings),)
         pe = getattr(self.model, "pe")
         return (self.model(x + pe[:, : x.shape[1], :].to(device=x.device, dtype=x.dtype)),)
 
@@ -235,4 +330,10 @@ class TiedTokenProjectionNode(Node):
         return (torch.nn.functional.linear(x, embedding.weight),)
 
 
-__all__ = ["EmbeddingNode", "PositionalEncodingNode", "TiedTokenProjectionNode"]
+__all__ = [
+    "POSITIONAL_ENCODING_KINDS",
+    "EmbeddingNode",
+    "PositionalEncodingKind",
+    "PositionalEncodingNode",
+    "TiedTokenProjectionNode",
+]

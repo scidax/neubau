@@ -16,11 +16,31 @@ Node
 
 Builders assemble repeatable node groups and graph templates. Factories apply user-provided specifications to those builders and coordinate sharing across complete network families.
 
+## Design principles
+
+NEUBAU stands for *Neuronaler Baukasten*, German for "neural construction kit". It applies the
+idea of a construction kit to model architecture: small, understandable components should
+combine into larger systems without losing their identity. These principles shape the design,
+and the [architectural invariants](#architectural-invariants) at the end of this document keep
+changes in line with them:
+
+- **PyTorch-native:** parameters, devices, training mode, forward execution, and optimisers use
+  standard PyTorch behaviour.
+- **Node-centric:** computation and parameter ownership live in self-contained nodes.
+- **Explicit graphs:** connections, input ports, output ports, and execution order are
+  inspectable rather than hidden in a monolithic forward method.
+- **Composition over duplication:** nodes and subgraphs can be shared or nested to build larger
+  architectures from existing parts.
+- **Persistence by ownership:** each node stores its own configuration and weights; networks
+  and checkpoints reference those persisted components.
+- **Small reusable construction tools:** builders standardise graph assembly, while factories
+  turn user-facing specifications into complete model families.
+
 ## Nodes
 
 ### Foundational building block
 
-`Node` in `neubau.node_types.base_node` is the foundational computation unit ; every core node type extends this contract.
+`Node` in `neubau.node_types.base_node` is the foundational computation unit; every core node type extends this contract.
 
 A node has:
 
@@ -29,7 +49,7 @@ A node has:
 - An optional `torch.nn.Module` in `model`.
 - A `trainable` flag describing whether the node owns trainable computation.
 - Input and output schemas for graph validation.
-- Optional callable behavior or an overridden `__call__` implementation.
+- Optional callable behaviour or an overridden `__call__` implementation.
 - Persistence configuration, metadata, and a content-derived state identity.
 - Optional child nodes for hierarchical ownership.
 
@@ -45,7 +65,7 @@ layer. Its scope can range from a small operation to a complete subsystem.
 Common forms include:
 
 - A wrapper around one PyTorch module, such as `FullyConnectedNode`.
-- A larger module composed from attention, normalization, and feed-forward layers, such
+- A larger module composed from attention, normalisation, and feed-forward layers, such
   as `EncoderLayer`.
 - A parameter-free tensor transformation, such as `FlattenNode`.
 - A plain function wrapped by `Node(name=..., func=...)`.
@@ -72,6 +92,13 @@ Core nodes default to strict schema reuse. Reusing one node in incompatible grap
 positions raises rather than silently reconfiguring it. This protects shared parameters
 from being applied with conflicting interfaces.
 
+A wildcard dimension (`WILDCARD_DIM`, `-1`) matches any size in this comparison, in
+either direction: a node first configured with `[8, 16]` can be reused where its input is
+`[-1, 16]`, and the other way round, so a fixed-length training network and an
+any-length network can share the same nodes. Concrete sizes and ranks must still agree.
+The node keeps the interface of its first configuration, so it persists with one state
+ID in every network, and each network passes its own schemas downstream.
+
 Schema propagation is transactional across each node hierarchy. Validation computes a
 candidate interface and restores every affected node and child when configuration fails,
 so rejected shared-node reuse cannot alter an already-valid network.
@@ -89,9 +116,14 @@ Examples include:
 - `CompositeNode` exposing the nodes of an internal network as children.
 
 Causal encoder layers require explicit padding and causal-mask ports. Causal population
-layers route each valid token independently, then run selected full-sequence experts with
-the causal mask. Routing and expert execution therefore cannot use future token state for
-an earlier output.
+layers attend with the causal mask, then route each valid token on its own to feed-forward
+experts of their shared pool, which see one token at a time. Routing and expert execution
+therefore cannot use future token state for an earlier output, with one exception that
+all token-routed mixtures share: with a capacity limit, an expert that is offered more
+tokens than it takes drops those with the lowest combine weights in the whole batch, so a
+later token can decide whether an earlier one is dropped. With `capacity_factor=0` a mixture
+has no limit, and causality holds without exception; the builders, `MoeFactorySpec` and
+`PopulationFactorySpec` take it (default 1.25).
 
 The child-node contract consists of two methods:
 
@@ -101,7 +133,7 @@ The child-node contract consists of two methods:
 
 This distinction prevents double-counting when a coordinator's `model` is only an
 aggregate view over child modules. Recursive module registration, parameter collection,
-freezing, device inspection, cloning, identity duplication, visualization, and
+freezing, device inspection, cloning, identity duplication, visualisation, and
 persistence all depend on the same hierarchy. Runtime consumers use the shared,
 identity-deduplicated `walk_child_nodes` traversal so shared or cyclic references do not
 recurse indefinitely.
@@ -124,6 +156,134 @@ derives boundary ports, creates the internal network, and rewires the outer grap
 Locked nodes are cloned as one group, preserving identity sharing between nodes in the
 group. References to nodes outside the locked group remain shared with the outer graph.
 
+### Attention, expert and memory options
+
+These options choose how a layer computes. They leave its weights unchanged, so a
+checkpoint loads with any setting of them. They are run settings, which the network sets on
+its nodes (see "Run settings" below).
+
+`SparseTopKMoELayerNode` sorts its token-expert pairs by expert (`dispatch="grouped"`, the
+default), so each expert's pairs form a contiguous block. In bfloat16, plain `FFNExpertNode`
+experts whose modules run their own `forward` without hooks form classes by their settings:
+sizes, activation, dropout, and train or eval mode. The experts of a class with two or more
+members run in two grouped matrix multiplications on their stacked weights; every other expert
+runs its own module on its block. The weights stay owned by the expert nodes, so the child-node
+contract above and per-node persistence are unchanged. `dispatch="loop"` runs the experts in
+turn, as 0.1.0 did.
+
+The grouped path stacks the weights of each class once per forward pass of the outermost
+network, casting them to bfloat16 as it copies them: with float32 weights that reads 4 and
+writes 2 bytes per expert parameter. The calls of the pass that run the same weights share
+the stack, and backward keeps it: 2 × experts × `d_model` × expert `d_ff` × 2 bytes per class
+and pass, however many layers call the mixture. Backward hands each expert its slice of the
+stack's gradient, so each expert's parameters keep their own gradients, and an expert that no
+call of the pass routed tokens to gets none. A shared stack sums the layers' gradients in
+bfloat16 before casting them to the weights' dtype, as autocast's cast cache does for the
+loop. Under autocast the loop likewise keeps one bfloat16 copy of each expert's weights per
+forward pass, from that cache. A mixture called outside a network stacks the weights in each
+call. Measured with float32 weights under bfloat16 autocast:
+
+| Mixture | Experts | `d_model` | Expert `d_ff` | Layers | One copy | Grouped keeps | Loop keeps |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| One per layer | 8 | 384 | 768 | 6 | 9.4 MB | 57 MB | 57 MB |
+| One per layer | 8 | 768 | 1536 | 12 | 37.7 MB | 453 MB | 453 MB |
+| Shared | 48 | 384 | 768 | 6 | 56.6 MB | 57 MB | 57 MB |
+| Shared | 96 | 768 | 1536 | 12 | 453 MB | 453 MB | 453 MB |
+
+The copies live through one forward and backward pass, so gradient accumulation does not add
+to them. With `activation_checkpointing=True` the layers drop the stack after the forward
+pass, and each layer builds its own again when backward recomputes it, so backward holds one
+at a time, at the cost of one more forward pass of those layers, stacking included.
+
+Everything that depends on the block sizes, from the grouped dispatch's one host
+synchronisation on, runs eagerly, also in a compiled network: the experts, their stacking and
+the combination of their outputs. Compiled code would be specialised to the block sizes, such
+as which experts get no pairs, and compiled again for most batches. A network compiled in place
+with `network.compile()` shares the stacks within a pass, as an eager one does; a network
+wrapped with `torch.compile(network)` stacks in each call, as outside a network, since the
+outermost network's Python code does not run on its compiled calls.
+
+A pass without gradients keeps a stack only while a call uses it, until a second call with the
+same weights shows that later calls need it too, so layers with experts of their own free their
+stacks as they go. Experts whose weights are inference tensors, which have no version to tell
+changes by, stack in each call. Under forward-mode automatic differentiation or a `torch.func`
+transform, which the grouped path does not support, every expert runs its own module.
+
+Experts on several devices are not supported yet. Distributed computation, which includes
+them, is on the [roadmap](roadmap.md) for an upcoming release, and the grouped dispatch
+already leaves one place for it. `SparseTopKMoELayerNode._run_expert_class` is where a class
+of experts meets its tokens: it gets the class's experts, their rows as contiguous blocks in
+that order and the block sizes, and returns the outputs in the same order. An implementation
+that places experts on several devices replaces it, sends each block to the device that holds
+its expert, runs the experts there in the same way and sends the outputs back; routing, the
+capacity and the combination of outputs stay as they are. A test runs each class in two
+halves, as two devices would, and checks the outputs and gradients against one class. A
+sharded setup that gathers the weights for each forward pass and frees them afterwards would
+gather into the stack, which checkpointed layers already rebuild in backward.
+
+By default (`padding_side="any"`) causal layers merge the pad mask into the causal mask,
+which allows padding anywhere but keeps PyTorch's fused flash attention kernel out of
+reach. With `padding_side="right"` they assume right-padded sequences, in which no real
+position can see a pad key under the causal mask, and attend with
+`scaled_dot_product_attention(..., is_causal=True)` and no mask tensor. Attached FFN
+children still receive the pad mask. In eager mode the layers check the causal mask once
+per mask tensor and version. By default (`right_padding_check="first"`) they check the
+right padding of the first batches only: for each network that runs the layer, in
+training and in evaluation mode, until a batch with padding has passed, and at most eight
+batches without padding. The code that builds the batches decides the padding, so a few
+batches test that code without a host sync in every step. `"always"` checks every batch,
+`"off"` none. This path calls `scaled_dot_product_attention` with the `self_attn`
+projection weights directly, so forward hooks on `self_attn` and wrappers that replace
+its forward, such as LoRA adapters or quantised attention, are bypassed; layers that use
+them need `padding_side="any"`.
+
+Encoder layers with `activation_checkpointing=True` run their sub-layers (attention, the
+FFN or MoE child, and for population layers the routing) under non-reentrant
+`torch.utils.checkpoint` in training mode with gradients enabled. Backward recomputes them
+with the forward pass's RNG state, so the option changes memory and compute but not
+outputs, gradients or weights. Input checks run again in the recomputation; the mask
+checks reuse their cached results there, so the repeat costs no host sync.
+
+### Run settings
+
+`activation_checkpointing`, `padding_side`, `right_padding_check` and `dispatch` are run
+settings: they choose how a node computes, not what it computes, so they describe how a
+network runs rather than what a node is. They are no part of a node's state ID; the network
+saves them in its own manifest. A node type lists the run settings it takes, with their
+defaults, in its `RUN_SETTINGS` class attribute, and makes each a property with
+`base_node.run_setting`. A node keeps two values of each: its own, from its constructor or an
+assignment to the property, which validates it, and the value it runs with, which the property
+returns.
+
+`Network.set_run_settings(**settings)` sets a value network-wide: for every node that takes the
+setting, child nodes included, replacing values set for single nodes.
+`Network.set_run_settings(nodes=[...], **settings)` sets it for the nodes with those keys and
+their children. Calls apply in order, as assignments do. The network sets the values its nodes
+run with when they are set, when nodes are added, on loading, and whenever it runs as the
+outermost network: its value for the node or network-wide, and otherwise the node's own value.
+A node that several networks share therefore runs with the settings of the network that runs
+it, whichever network ran it before. The network does this in `Network.__call__`, before
+PyTorch's module call, and in `Network.forward` called directly, so a network compiled in place
+with `network.compile()` does it on every call. A network wrapped with `torch.compile(network)`
+does not run that Python code on its compiled calls, so its nodes run with the values they
+hold, which another network that shares them may have set; `apply_run_settings()` sets them
+again. As the values a node runs with belong to the node, networks that share nodes must not
+run in several threads at once. The [roadmap](roadmap.md) plans to lift both limits.
+
+A checkpointed layer recomputes its activations in backward, possibly after another network
+that shares it has set other values. `torch.utils.checkpoint` then runs it with the values of
+its forward pass, inside the same outermost network, so its records per network, such as those
+of the right-padding check, stay that network's. Those records hold the network weakly and go
+with it.
+
+Saving writes the network-wide values and, keyed by node object ID, every node value that
+differs from what loading would give that node: the network-wide value, or the node type's
+default where there is none. This covers values set for single nodes and the nodes' own
+values, not values that other networks set. Loading refuses values for nodes the network lacks
+and settings a node does not take. Copies made with `deepcopy_network` or by cloning nodes keep
+the values set for single nodes, under the copies' object IDs. A network that sets no run
+settings and whose nodes keep the defaults saves none, and its state ID is computed as in 0.1.0.
+
 ### Adding a node type
 
 A new persisted library node should normally provide:
@@ -133,11 +293,11 @@ A new persisted library node should normally provide:
 3. `configure_from_schema` or `configure_from_schemas` when it changes or validates
    shapes.
 4. `__call__` returning a tuple with one value per output port.
-5. `to_persisted_config` containing JSON-serializable constructor state.
+5. `to_persisted_config` containing JSON-serialisable constructor state.
 6. `from_persisted_config`, or `from_persisted_storage` when reconstruction needs child
    nodes or other persisted objects.
-7. `child_nodes` and ownership behavior when it composes nodes hierarchically.
-8. Unit tests for schema behavior and integration tests for graph execution and
+7. `child_nodes` and ownership behaviour when it composes nodes hierarchically.
+8. Unit tests for schema behaviour and integration tests for graph execution and
    persistence round trips.
 
 Function-backed nodes must register persistence-safe callables through
@@ -161,7 +321,7 @@ configuration, and PyTorch module registration.
 At runtime, `Network.forward(**kwargs)`:
 
 1. Resolves required inputs from `InputNode.name`.
-2. Validates that tensor inputs use the network device.
+2. Validates that tensor inputs use the network device (eager mode only, see below).
 3. Executes nodes in topological order.
 4. Routes tuple outputs through explicit connection ports.
 5. Returns a dictionary keyed by `OutputNode.name`.
@@ -173,27 +333,28 @@ contracts.
 ### Node sharing between networks
 
 Sharing is based on Python object identity. If the same node instance is inserted into
-multiple networks, those networks use the same module and parameters. An optimizer
+multiple networks, those networks use the same module and parameters. An optimiser
 update through one network is immediately visible through every other network that
 references the node.
 
-When optimizing several networks together, use `collect_unique_parameters` rather than
+When optimising several networks together, use `collect_unique_parameters` rather than
 concatenating each network's parameter iterator. This prevents shared parameters from
-appearing in multiple optimizer groups.
+appearing in multiple optimiser groups.
 
 Factories use `FactoryState.shared_nodes` to cache and intentionally reuse node groups.
 Default, MoE, and population factory families use this mechanism for shared embeddings,
 encoder bodies, experts, and core processing sections.
 
 Schema reuse remains part of sharing safety. One strict node instance cannot be reused
-with incompatible inferred schemas.
+with incompatible inferred schemas; schemas that differ only where one side has a
+wildcard dimension are compatible.
 
 ### PyTorch module integration
 
 `Network` extends `torch.nn.Module`. It recursively registers unique modules owned by
 graph nodes and child nodes. Consequently:
 
-- `network.parameters()` exposes trainable tensors to PyTorch optimizers.
+- `network.parameters()` exposes trainable tensors to PyTorch optimisers.
 - `network.to(device)` moves the complete registered hierarchy.
 - `network.train()` and `network.eval()` propagate module mode.
 - Autograd traverses node execution normally.
@@ -201,8 +362,19 @@ graph nodes and child nodes. Consequently:
   on the network where their normal custom-module constraints are satisfied.
 
 Mode propagation also traverses the complete node hierarchy. Coordinator aggregate
-modules and disconnected nodes inside composites therefore stay synchronized with
+modules and disconnected nodes inside composites therefore stay synchronised with
 `Network.train()` and `Network.eval()` even when only their child modules are registered.
+
+Under `torch.compile` the executor and the nodes skip checks that read tensor contents
+or walk the node hierarchy: the network's input-device check, the causal-mask content
+check and the right-padding check of `padding_side="right"` layers. Structural checks of
+shapes and dtypes still run, and in eager mode all checks run. Without these checks
+a dense network such as the one `build_default_lm` builds compiles to a single graph,
+forward and backward, with either padding side and with activation checkpointing. A
+caller that compiles a network can run `validate_causal_mask` and
+`validate_right_padded` itself before the compiled calls. Token-routed MoE and
+population layers gather a data-dependent number of tokens per expert, so they still
+break the graph.
 
 Training-time snapshots use the network's flat PyTorch `state_dict`, which covers every
 registered root and child parameter or buffer and restores through strict
@@ -214,7 +386,7 @@ a tensor-only output may need a small batch/output adapter because core networks
 keyword inputs and dictionary outputs.
 
 The framework deliberately does not own a training loop. Training policy, losses,
-optimizers, schedulers, mixed precision, and metric collection remain external PyTorch
+optimisers, schedulers, mixed precision, and metric collection remain external PyTorch
 concerns.
 
 ## Persistence
@@ -230,7 +402,7 @@ Each object directory contains content-addressed state directories plus `current
 which points to the active state. Save operations retain the current state and a bounded
 number of previous states.
 
-`persistence.backend` centralizes state hashing, paths, current pointers, and retention.
+`persistence.backend` centralises state hashing, paths, current pointers, and retention.
 Pruning keeps recent states plus anything reachable through checkpoint, network, child,
 or composite references.
 
@@ -275,6 +447,8 @@ contains:
 - Node keys mapped to exact node object/state references.
 - Directed edges and port indices.
 - User metadata.
+- Run settings: the network-wide values and, by node object ID, node values that differ from
+  them (see "Run settings" above).
 
 Saving a network first saves its reachable nodes. Loading reconstructs referenced nodes,
 then rebuilds connections, execution order, schemas, and module registration.
@@ -299,7 +473,7 @@ Garbage collection validates manifests preventing partial pruning from corrupted
 
 ### Builders
 
-Builders are standardized construction tools parameterized by explicit function
+Builders are standardised construction tools parameterised by explicit function
 arguments. They operate close to graph structure and generally do one of two things:
 
 - Create a reusable group or sequence of nodes, such as vision inputs, text inputs,
@@ -309,7 +483,7 @@ arguments. They operate close to graph structure and generally do one of two thi
 
 Builders should remain focused. They should validate structural assumptions, use
 existing node types, assign deterministic names, and return nodes or networks without
-introducing hidden training behavior.
+introducing hidden training behaviour.
 
 ### Factories
 
@@ -320,7 +494,7 @@ builders according to a user-provided specification. Public specifications inclu
 - `MoeFactorySpec` for sparse Top-2 expert routing and processing sections.
 - `PopulationFactorySpec` for sparse Top-K population architectures.
 
-Factory families currently produce language modeling, multi-token language modeling,
+Factory families currently produce language modelling, multi-token language modelling,
 image classification, image reconstruction, reinforcement-learning policy, and
 image-text contrastive networks.
 
@@ -344,7 +518,7 @@ updated across factory call sites, examples, and persistence tests.
 
 Factory-family-specific code selects and builds default, MoE, or population bodies.
 Common input and output-head assembly lives in `factories.common`, preventing task-head
-and multimodal-input behavior from diverging between families.
+and multimodal-input behaviour from diverging between families.
 
 ## Architectural invariants
 
@@ -358,5 +532,5 @@ Changes to core code should preserve these invariants:
 - Parent weight files never duplicate child-owned tensors.
 - Network manifests reference node states rather than owning node weights.
 - Checkpoint reload restores cross-network sharing.
-- Builders remain structural; training behavior remains outside the graph core.
+- Builders remain structural; training behaviour remains outside the graph core.
 - Factories express repeatable architecture policy through explicit specifications.

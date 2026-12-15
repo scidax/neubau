@@ -1,10 +1,15 @@
 from __future__ import annotations
 
+import re
+import weakref
+
 import pytest
 import torch
 
 from neubau import Network
-from neubau.node_types import FullyConnectedNode, InputNode, Node, OutputNode, ReLUNode
+from neubau.node_types import WILDCARD_DIM, FullyConnectedNode, InputNode, Node, OutputNode, ReLUNode, base_node
+from neubau.node_types.base_node import validate_causal_mask
+from neubau.utils import make_causal_mask
 
 
 def _linear_network(name: str = "g") -> Network:
@@ -159,10 +164,23 @@ def test_link_to_missing_node_raises() -> None:
 def test_multi_device_network_raises_on_device_property() -> None:
     if not torch.cuda.is_available():
         pytest.skip("requires CUDA for a second device")
-    network = _linear_network()
-    network.nodes["fc"].to(torch.device("cuda"))
-    with pytest.raises(ValueError):
+    nodes = {
+        "x": InputNode(name="x", schema=[4]),
+        "fc1": FullyConnectedNode(name="fc1", in_features=4, out_features=4),
+        "fc2": FullyConnectedNode(name="fc2", in_features=4, out_features=2),
+        "out": OutputNode(name="out"),
+    }
+    network = Network(name="g", nodes=nodes)
+    network.link("x", "fc1")
+    network.link("fc1", "fc2")
+    network.link("fc2", "out")
+    assert network.device == torch.device("cpu")
+    network.nodes["fc2"].to(torch.device("cuda"))
+    with pytest.raises(ValueError, match="multiple devices"):
         _ = network.device
+    network.nodes["fc1"].to(torch.device("cuda"))
+    device = network.device
+    assert device is not None and device.type == "cuda"
 
 
 def test_structural_signature_is_weight_independent() -> None:
@@ -210,8 +228,6 @@ def test_input_node_wildcard_dim_matches_any_size() -> None:
 
 
 def test_causal_mask_schema_matches_square_mask() -> None:
-    from neubau.utils import make_causal_mask
-
     node = InputNode(name="causal_mask", schema=[5, 5])
     output = OutputNode(name="output", schema=[5, 5])
     mask = make_causal_mask(5)
@@ -219,6 +235,33 @@ def test_causal_mask_schema_matches_square_mask() -> None:
     assert output(mask)[0] is mask
     with pytest.raises(ValueError, match="does not match schema"):
         node(make_causal_mask(6))
+
+
+def test_causal_mask_content_check_runs_once_per_mask_version() -> None:
+    mask = make_causal_mask(5)
+    validate_causal_mask(mask, tgt_len=5)
+
+    # A write through .data keeps the version counter, so the cached result still applies.
+    mask.data[0, 4] = False
+    validate_causal_mask(mask, tgt_len=5)
+
+    # A tracked in-place write bumps the version, and the mask is checked again.
+    mask[0, 3] = False
+    with pytest.raises(ValueError, match="must block every future sequence position"):
+        validate_causal_mask(mask, tgt_len=5)
+
+
+def test_causal_mask_check_cache_ignores_entries_of_other_masks(monkeypatch: pytest.MonkeyPatch) -> None:
+    checked = make_causal_mask(4)
+    validate_causal_mask(checked, tgt_len=4)
+    unchecked = torch.zeros(4, 4, dtype=torch.bool)
+
+    # A mask allocated where a freed mask lived gets that mask's id and version 0; a cache
+    # entry under its key that refers to another tensor must not skip its check.
+    reused_key = (id(unchecked), unchecked._version, 4, str(unchecked.device), False)
+    monkeypatch.setitem(base_node._CAUSAL_MASK_VALIDATED, reused_key, weakref.ref(checked))
+    with pytest.raises(ValueError, match="must block every future sequence position"):
+        validate_causal_mask(unchecked, tgt_len=4)
 
 
 def test_duplicate_node_names_rejected() -> None:
@@ -296,6 +339,81 @@ def test_rejected_shared_schema_reuse_restores_original_node_state() -> None:
     assert shared._capture_schema_state() == original_state
     assert shared.state_id == original_state_id
     assert first(first_x=torch.randn(2, 4))["first_out"].shape == (2, 4)
+
+
+def _shared_relu_network(name: str, shared: Node, schema: list[int]) -> Network:
+    network = Network(
+        name=name,
+        nodes={
+            "x": InputNode(name=f"{name}_x", schema=schema),
+            "shared": shared,
+            "after": ReLUNode(name=f"{name}_after"),
+            "out": OutputNode(name=f"{name}_out"),
+        },
+    )
+    network.link("x", "shared")
+    network.link("shared", "after")
+    network.link("after", "out")
+    return network
+
+
+@pytest.mark.parametrize(("first_len", "second_len"), [(5, WILDCARD_DIM), (WILDCARD_DIM, 5)])
+def test_shared_strict_node_reuse_treats_wildcard_lengths_as_matching(first_len: int, second_len: int) -> None:
+    shared = ReLUNode(name="shared")
+    first = _shared_relu_network("first", shared, [first_len, 4])
+    first_state = shared._capture_schema_state()
+    first_state_id = shared.state_id
+
+    second = _shared_relu_network("second", shared, [second_len, 4])
+    assert second(second_x=torch.randn(2, 5, 4))["second_out"].shape == (2, 5, 4)
+    assert first(first_x=torch.randn(2, 5, 4))["first_out"].shape == (2, 5, 4)
+
+    # The node keeps the interface of its first configuration, so it persists with one state id.
+    assert shared.configured_schema == first_state["configured_schema"] == ([[first_len, 4]], [[first_len, 4]])
+    assert shared.input_schemas == [[first_len, 4]]
+    assert shared.output_schemas == [[first_len, 4]]
+    assert shared.state_id == first_state_id
+    assert shared.used_in_networks == {"first", "second"}
+    # Each network passes its own schemas downstream.
+    assert first.nodes["after"].input_schemas == [[first_len, 4]]
+    assert second.nodes["after"].input_schemas == [[second_len, 4]]
+
+
+@pytest.mark.parametrize(
+    ("first_schema", "second_schema"),
+    [
+        ([5, 4], [6, 4]),  # concrete lengths differ
+        ([WILDCARD_DIM, 4], [5, 3]),  # a wildcard length does not excuse a concrete mismatch
+        ([5, 4], [WILDCARD_DIM]),  # ranks differ
+    ],
+)
+def test_shared_strict_node_reuse_still_rejects_concrete_mismatches(
+    first_schema: list[int], second_schema: list[int]
+) -> None:
+    shared = ReLUNode(name="shared")
+    first = _shared_relu_network("first", shared, first_schema)
+    original_state = shared._capture_schema_state()
+    second = _shared_relu_network("second", shared, second_schema)
+
+    expected = (
+        f"Node 'shared' was reused with incompatible schemas: previous=([{first_schema}], [{first_schema}]), "
+        f"current=([{second_schema}], [{second_schema}])"
+    )
+    with pytest.raises(ValueError, match=re.escape(expected)):
+        second(second_x=torch.randn(2, *[3 if dim == WILDCARD_DIM else dim for dim in second_schema]))
+    assert shared._capture_schema_state() == original_state
+    assert first.nodes["shared"] is shared
+
+
+def test_lock_uses_this_networks_schemas_downstream_of_a_wildcard_reused_node() -> None:
+    shared = ReLUNode(name="shared")
+    _shared_relu_network("fixed", shared, [5, 4])
+    any_length = _shared_relu_network("any_length", shared, [WILDCARD_DIM, 4])
+
+    composite = any_length.lock("block", ["after"])
+
+    assert composite.input_schemas == [[WILDCARD_DIM, 4]]
+    assert any_length(any_length_x=torch.randn(2, 3, 4))["any_length_out"].shape == (2, 3, 4)
 
 
 @pytest.mark.parametrize("selection", [[], ["x"], ["out"], ["x", "fc"]])

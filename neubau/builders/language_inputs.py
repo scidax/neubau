@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from neubau.node_types import EmbeddingNode, InputNode, Node, PositionalEncodingNode
+from neubau.node_types.embeddings import PositionalEncodingKind
 
 
 def build_text_input_nodes(
@@ -9,10 +10,17 @@ def build_text_input_nodes(
     d_model: int,
     max_seq_len: int,
     dropout_p: float = 0.0,
-    padding_idx: int = 0,
+    padding_idx: int | None = None,
     prefix: str = "text_",
+    positional_encoding: PositionalEncodingKind = "sinusoidal",
+    embedding_scale: bool = True,
 ) -> dict[str, Node]:
-    """Build embedding and positional-encoding nodes for token inputs."""
+    """Build embedding and positional-encoding nodes for token inputs.
+
+    ``positional_encoding`` selects sinusoidal or learned positions; ``embedding_scale``
+    multiplies token embeddings by ``sqrt(d_model)`` (GPT-2 does not); ``padding_idx`` names
+    a padding token whose embedding starts at zero and is not trained (default: none).
+    """
 
     return {
         f"{prefix}embed": EmbeddingNode(
@@ -20,12 +28,14 @@ def build_text_input_nodes(
             vocab_size=vocab_size,
             d_model=d_model,
             padding_idx=padding_idx,
+            scale=embedding_scale,
         ),
         f"{prefix}pos": PositionalEncodingNode(
             name=f"{prefix}pos",
             d_model=d_model,
             max_len=max_seq_len,
             dropout_p=dropout_p,
+            encoding=positional_encoding,
         ),
     }
 
@@ -37,8 +47,10 @@ def build_text_input_group(
     max_seq_len: int,
     seq_len: int | None = None,
     dropout_p: float = 0.0,
-    padding_idx: int = 0,
+    padding_idx: int | None = None,
     prefix: str = "text_",
+    positional_encoding: PositionalEncodingKind = "sinusoidal",
+    embedding_scale: bool = True,
 ) -> dict[str, Node]:
     """Build raw token `InputNode`s plus embedding/positional-encoding nodes.
 
@@ -61,6 +73,8 @@ def build_text_input_group(
             dropout_p=dropout_p,
             padding_idx=padding_idx,
             prefix=prefix,
+            positional_encoding=positional_encoding,
+            embedding_scale=embedding_scale,
         )
     )
     return nodes

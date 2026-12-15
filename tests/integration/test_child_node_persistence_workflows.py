@@ -8,6 +8,7 @@ import torch
 
 from neubau import Network
 from neubau.builders import build_sparse_top2_moe_ffn_node
+from neubau.factories import ModelFactorySpec, PopulationFactorySpec, build_population_lm
 from neubau.node_types import (
     CompositeNode,
     FFNExpertNode,
@@ -35,7 +36,7 @@ import neubau.persistence.gc as persistence_gc
 from neubau.persistence.gc import SaveContext
 from neubau.persistence.networks import network_part_dir
 from neubau.persistence.nodes import build_node_spec, node_part_dir
-from neubau.utils import prepare_for_inference
+from neubau.utils import prepare_for_inference, walk_child_nodes
 
 from helpers import assert_networks_behave_identically, causal_mask, pad_mask
 
@@ -199,7 +200,7 @@ def test_child_node_shared_across_networks_after_load(tmp_path) -> None:
 def test_moe_constructor_shared_expert_persists_weights(tmp_path) -> None:
     moe_a = build_sparse_top2_moe_ffn_node(name="moe_a", d_model=8, d_ff=16, num_experts=2)
     shared_expert = moe_a.expert_nodes[0]
-    # Give the shared expert a recognizable weight signature.
+    # Give the shared expert a recognisable weight signature.
     with torch.no_grad():
         assert shared_expert.model is not None
         next(shared_expert.model.parameters()).fill_(3.14)
@@ -373,3 +374,20 @@ def test_checkpoint_records_phase_and_written_at(tmp_path) -> None:
     spec = json.loads((checkpoint_state_part_dir(tmp_path, checkpoint_id, state_id) / "checkpoint.json").read_text())
     assert spec["phase"] == "in_progress"
     assert isinstance(spec["written_at"], str) and spec["written_at"]
+
+
+def test_a_parent_state_id_follows_its_children_between_saves(tmp_path: Path) -> None:
+    base = ModelFactorySpec(vocab_size=32, d_model=16, num_heads=2, d_ff=32, num_encoder_layers=1, max_seq_len=8)
+    network = build_population_lm(PopulationFactorySpec(base=base))
+    expert = next(
+        visit.node for visit in walk_child_nodes(network.nodes.values()) if isinstance(visit.node, FFNExpertNode)
+    )
+    saved = save_network(network, parts_dir=tmp_path)
+    assert network.state_id == saved
+    assert expert.model is not None
+    with torch.no_grad():
+        for parameter in expert.model.parameters():
+            parameter.add_(1.0)
+    changed = network.state_id
+    assert changed != saved
+    assert save_network(network, parts_dir=tmp_path) == changed

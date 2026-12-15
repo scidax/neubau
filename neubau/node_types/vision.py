@@ -99,10 +99,10 @@ class PatchEmbeddingNode(Node):
 
 
 class LayerNormNode(Node):
-    """Apply layer normalization over the last dimension."""
+    """Apply layer normalisation over the last dimension."""
 
     def __init__(self, name: str, *, normalized_shape: int, eps: float = 1e-5) -> None:
-        """Create a layer normalization node."""
+        """Create a layer normalisation node."""
 
         super().__init__(name=name)
         self.type = "layer_norm"
@@ -141,7 +141,7 @@ class LayerNormNode(Node):
         return super().configure_from_schema(schema)
 
     def __call__(self, x: Tensor) -> tuple[Tensor, ...]:
-        """Apply layer normalization."""
+        """Apply layer normalisation."""
 
         if self.model is None:
             raise ValueError(f"LayerNormNode {self.name!r} has no model")

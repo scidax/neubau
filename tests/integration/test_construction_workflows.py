@@ -7,20 +7,31 @@ import torch
 
 from neubau import Network
 from neubau.builders import (
+    build_causal_body,
+    build_encoder_body,
     build_multitask_seq2seq_transformer_networks,
     build_seq2seq_transformer_network,
     build_shared_encoder_nodes,
     build_sparse_top2_moe_ffn_node,
+    build_text_input_group,
+    build_text_input_nodes,
     MultitaskTrainingTask,
 )
 from neubau.factories import (
     ModelFactorySpec,
+    MoeFactorySpec,
+    PopulationFactorySpec,
     build_default_image_classifier,
     build_default_multi_token_lm,
+    build_default_networks,
     build_default_rl_policy,
+    build_moe_networks,
+    build_population_networks,
 )
+from neubau.constants import WILDCARD_DIM
 from neubau.node_types import (
     CausalEncoderLayer,
+    CompositeNode,
     CrossAttentionNode,
     DecoderLayer,
     EmbeddingNode,
@@ -29,6 +40,7 @@ from neubau.node_types import (
     InputNode,
     LayerNormNode,
     MultiHeadAttentionNode,
+    Node,
     OutputNode,
     PositionalEncodingNode,
     PreprocessingNode,
@@ -74,6 +86,53 @@ def test_transformer_encoder_stack_with_masks_forward() -> None:
     network.link(previous, "output")
     out = network(x=torch.randn(2, 5, 8), pad_mask=pad_mask(2, 5))["output"]
     assert out.shape == (2, 5, 8)
+
+
+@pytest.mark.parametrize("norm_first", [False, True])
+def test_encoder_bodies_pass_layer_options_and_keep_trailing_norm(norm_first: bool) -> None:
+    for build_body, layer_cls, prefix in (
+        (build_causal_body, CausalEncoderLayer, "text_"),
+        (build_encoder_body, EncoderLayer, "image_"),
+    ):
+        body = build_body(
+            d_model=8,
+            num_heads=2,
+            d_ff=16,
+            num_encoder_layers=2,
+            ffn_dropout_p=0.1,
+            norm_first=norm_first,
+            residual_dropout_p=0.2,
+        )
+        *layers, final_norm = body
+        assert [type(layer) for layer in layers] == [layer_cls, layer_cls]
+        for layer in layers:
+            assert isinstance(layer, EncoderLayer)
+            assert layer.norm_first is norm_first
+            assert layer.dropout.p == pytest.approx(0.2)
+            assert layer.ffn[2].p == pytest.approx(0.1)
+        assert isinstance(final_norm, LayerNormNode)
+        assert final_norm.name == f"{prefix}encoder_ln"
+
+
+def test_text_input_builders_pass_position_and_embedding_scale_options() -> None:
+    sizes = {"vocab_size": 11, "d_model": 8, "max_seq_len": 6}
+    default_nodes = build_text_input_group(**sizes)
+    default_embed, default_pos = default_nodes["text_embed"], default_nodes["text_pos"]
+    assert isinstance(default_embed, EmbeddingNode) and default_embed.scale is True
+    assert isinstance(default_pos, PositionalEncodingNode) and default_pos.encoding == "sinusoidal"
+
+    for nodes, prefix in (
+        (build_text_input_group(positional_encoding="learned", embedding_scale=False, **sizes), "text_"),
+        (build_text_input_nodes(positional_encoding="learned", embedding_scale=False, prefix="src_", **sizes), "src_"),
+    ):
+        embed, positions = nodes[f"{prefix}embed"], nodes[f"{prefix}pos"]
+        assert isinstance(embed, EmbeddingNode) and embed.scale is False
+        assert isinstance(positions, PositionalEncodingNode) and positions.encoding == "learned"
+        assert positions.max_len == 6
+        # Without the sqrt(d_model) scale the node returns PyTorch's embedding lookup unchanged.
+        token_ids = torch.randint(0, 11, (2, 6))
+        assert isinstance(embed.model, torch.nn.Embedding)
+        assert torch.equal(embed(token_ids)[0], embed.model(token_ids))
 
 
 def test_multi_head_attention_variants_forward() -> None:
@@ -480,3 +539,112 @@ def test_lock_rejects_name_colliding_with_existing_node_name() -> None:
 
     with pytest.raises(ValueError, match="duplicates existing node name"):
         network.lock("shared", ["fc1"])
+
+
+@pytest.mark.parametrize("padding_idx", [None, 0])
+def test_seq2seq_builders_pass_padding_idx_to_their_embeddings(padding_idx: int | None) -> None:
+    single = build_seq2seq_transformer_network(
+        name="translate", src_vocab_size=7, tgt_vocab_size=9, padding_idx=padding_idx
+    )
+    multitask = build_multitask_seq2seq_transformer_networks(
+        tasks=[MultitaskTrainingTask(task_name="a", src_vocab_size=7, tgt_vocab_size=9)],
+        padding_idx=padding_idx,
+    )
+    for network in (single, *multitask.values()):
+        embeddings = [node for node in network.nodes.values() if isinstance(node, EmbeddingNode)]
+        assert len(embeddings) == 2
+        assert {node.padding_idx for node in embeddings} == {padding_idx}
+
+
+def _composite_of_any_length() -> CompositeNode:
+    inner = Network(
+        name="inner",
+        nodes={
+            "x": InputNode(name="x", schema=[WILDCARD_DIM, 3]),
+            "fc": FullyConnectedNode(name="fc", in_features=3, out_features=4),
+            "out": OutputNode(name="out"),
+        },
+    )
+    inner.link("x", "fc")
+    inner.link("fc", "out")
+    return CompositeNode(name="composite", network=inner, input_node_names=["x"], output_node_names=["out"])
+
+
+def _outer_network(name: str, node: Node, schema: list[int]) -> Network:
+    outer = Network(
+        name=name,
+        nodes={"x": InputNode(name="x", schema=schema), "composite": node, "out": OutputNode(name="out")},
+    )
+    outer.link("x", "composite")
+    outer.link("composite", "out")
+    return outer
+
+
+def test_composite_with_a_wildcard_input_takes_any_concrete_length() -> None:
+    for schema in ([5, 3], [7, 3], [WILDCARD_DIM, 3]):
+        outer = _outer_network("outer", _composite_of_any_length(), schema)
+        seq_len = 6 if schema[0] == WILDCARD_DIM else schema[0]
+        assert outer(x=torch.randn(2, seq_len, 3))["out"].shape == (2, seq_len, 4)
+
+    # Shared like any other node: an any-length network configured first lets the
+    # composite serve several fixed lengths.
+    shared = _composite_of_any_length()
+    for name, seq_len in (("any", WILDCARD_DIM), ("len5", 5), ("len7", 7)):
+        outer = _outer_network(name, shared, [seq_len, 3])
+        length = 6 if seq_len == WILDCARD_DIM else seq_len
+        assert outer(x=torch.randn(2, length, 3))["out"].shape == (2, length, 4)
+
+    with pytest.raises(ValueError, match="schema mismatch"):
+        _outer_network("wrong_width", _composite_of_any_length(), [5, 2])(x=torch.randn(2, 5, 2))
+
+
+def test_composite_with_a_fixed_input_refuses_other_and_wildcard_lengths() -> None:
+    for schema in ([6, 3], [WILDCARD_DIM, 3]):
+        inner = Network(
+            name="inner",
+            nodes={
+                "x": InputNode(name="x", schema=[5, 3]),
+                "fc": FullyConnectedNode(name="fc", in_features=3, out_features=4),
+                "out": OutputNode(name="out"),
+            },
+        )
+        inner.link("x", "fc")
+        inner.link("fc", "out")
+        composite = CompositeNode(name="composite", network=inner, input_node_names=["x"], output_node_names=["out"])
+        with pytest.raises(ValueError, match="schema mismatch"):
+            _outer_network("outer", composite, schema)(x=torch.randn(2, 6, 3))
+
+
+@pytest.mark.parametrize(
+    ("build_networks", "spec", "shared_text_body"),
+    [
+        (build_default_networks, ModelFactorySpec(), {"text_encoder_0", "text_encoder_ln"}),
+        (
+            build_moe_networks,
+            MoeFactorySpec(),
+            {
+                "text_input_processing_encoder_encoder_0",
+                "text_input_processing_ln",
+                "text_core_processing_encoder_encoder_0",
+                "text_core_processing_ln",
+            },
+        ),
+        (
+            build_population_networks,
+            PopulationFactorySpec(),
+            {"text_causal_population_population_layer_0", "text_causal_population_ln"},
+        ),
+    ],
+    ids=["default", "moe", "population"],
+)
+def test_network_sets_share_what_their_docstrings_say(build_networks, spec, shared_text_body) -> None:
+    networks = build_networks(spec)
+    lm = networks["lm"].nodes
+
+    def shared_with_lm(name: str) -> set[str]:
+        return {key for key, node in networks[name].nodes.items() if key in lm and lm[key] is node}
+
+    text_inputs = {"input_ids", "pad_mask", "causal_mask", "text_embed", "text_pos"}
+    assert text_inputs | shared_text_body <= shared_with_lm("multi_token_lm")
+    # The contrastive network shares the text body, not the text inputs.
+    assert shared_with_lm("image_text_contrastive") == shared_text_body

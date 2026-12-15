@@ -4,12 +4,16 @@ on:
   push:
   pull_request:
   workflow_dispatch:
+  # The Release workflow runs these checks before it publishes.
+  workflow_call:
 
 permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.ref }}
+  # Called from the Release workflow, github.workflow names that workflow, so the run of a pushed
+  # tag does not cancel the checks of its release.
+  group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -22,10 +26,10 @@ jobs:
       matrix:
         python-version: ["3.12", "3.13", "3.14"]
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
 
       - id: setup-python
-        uses: actions/setup-python@v6
+        uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python-version }}
 
@@ -33,7 +37,7 @@ jobs:
         run: pipx install poetry==2.4.3
 
       - name: Cache virtual environment
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: .venv
           key: venv-${{ runner.os }}-py${{ steps.setup-python.outputs.python-version }}-${{ hashFiles('poetry.lock') }}
@@ -55,3 +59,73 @@ jobs:
 
       - name: Test
         run: poetry run pytest -q
+
+  oldest-versions:
+    # The checks job tests the locked versions. This job tests the oldest PyTorch and NumPy that
+    # pyproject.toml allows, on the oldest supported Python, so that code which needs a newer
+    # release fails here. Raise the versions below together with the lower bounds there.
+    # Same rule as the checks job: own-branch pull requests are covered by the push run.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Install PyTorch 2.10.0, NumPy 2.5.1 and pytest
+        run: |
+          # CPU-only PyTorch keeps the download small; pytest as in the dev dependencies.
+          python -m pip install "torch==2.10.0" --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install "numpy==2.5.1" "pytest==8.4.2"
+
+      - name: Install the package without its dependencies
+        run: python -m pip install --no-deps .
+
+      - name: Test
+        run: python -m pytest -q
+
+  package:
+    # Same rule as the checks job: own-branch pull requests are covered by the push run.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          # The lowest supported version, so installing the wheel also checks requires-python.
+          python-version: "3.12"
+
+      - name: Install build tools
+        run: python -m pip install build==1.6.1 twine==7.0.0
+
+      - name: Build wheel and sdist
+        run: python -m build
+
+      - name: Check distribution metadata
+        run: python -m twine check --strict dist/*
+
+      - name: Install the wheel into a fresh virtual environment
+        run: |
+          python -m venv "$RUNNER_TEMP/smoke-venv"
+          # CPU-only PyTorch keeps the download small; pip then installs the other dependencies from PyPI.
+          "$RUNNER_TEMP/smoke-venv/bin/python" -m pip install torch --index-url https://download.pytorch.org/whl/cpu
+          "$RUNNER_TEMP/smoke-venv/bin/python" -m pip install dist/*.whl
+
+      - name: Import the installed package
+        # Run outside the checkout so that Python imports the installed wheel, not the source tree.
+        working-directory: ${{ runner.temp }}
+        run: |
+          "$RUNNER_TEMP/smoke-venv/bin/python" - <<'EOF'
+          from importlib.metadata import version
+          from pathlib import Path
+
+          import neubau
+
+          package_dir = Path(neubau.__file__).parent
+          assert "site-packages" in package_dir.parts, f"imported from {package_dir}, not the installed wheel"
+          assert (package_dir / "py.typed").is_file(), "py.typed is missing from the installed package"
+          print(f"neubau {version('neubau')} imported from {package_dir}")
+          EOF
