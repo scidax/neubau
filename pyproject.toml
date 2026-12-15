@@ -33,7 +33,7 @@ Issues = "https://github.com/scidax/neubau/issues"
 
 [tool.poetry.group.dev.dependencies]
 ruff = "^0.8.1"
-pytest = "8.4.2"
+pytest = "9.0.3"
 pytest-cov = "^7.0.0"
 mypy = "^2.0.0"
 
