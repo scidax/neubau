@@ -36,6 +36,12 @@ ruff = "^0.8.1"
 pytest = "9.0.3"
 pytest-cov = "^7.0.0"
 mypy = "^2.0.0"
+# torch's CUDA dependencies ask for cuBLAS and NVRTC under two spellings of Linux
+# (sys_platform and platform_system). Poetry treats them as different platforms, so
+# without these pins it locks two versions of each and installs both into the same
+# folder. Keep them at the versions that torch's cuda-toolkit requires.
+nvidia-cublas = { version = "13.1.1.3", markers = "platform_system == 'Linux'" }
+nvidia-cuda-nvrtc = { version = "13.0.88", markers = "platform_system == 'Linux'" }
 
 [tool.poetry.group.examples]
 optional = true
