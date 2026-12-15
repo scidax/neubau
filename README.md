@@ -455,6 +455,7 @@ MNIST data is cached in `.data/` and the saved parts go to `.parts/mnist_example
 - [Architecture](https://github.com/scidax/neubau/blob/main/docs/architecture.md): design principles, and the
   internals and invariants of nodes, networks, persistence, builders and factories.
 - [Changelog](https://github.com/scidax/neubau/blob/main/CHANGELOG.md): notable changes per version.
+- [Roadmap](https://github.com/scidax/neubau/blob/main/docs/roadmap.md): work planned after this release.
 - [Contributing](https://github.com/scidax/neubau/blob/main/CONTRIBUTING.md): development setup, checks, tests and
   how to propose changes.
 - [llms.txt](https://github.com/scidax/neubau/blob/main/llms.txt): an index of these documents and the key

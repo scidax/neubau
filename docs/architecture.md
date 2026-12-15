@@ -210,16 +210,16 @@ changes by, stack in each call. Under forward-mode automatic differentiation or 
 transform, which the grouped path does not support, every expert runs its own module.
 
 Experts on several devices are not supported yet. Distributed computation, which includes
-them, is on the roadmap for an upcoming release, and the grouped dispatch already leaves one
-place for it. `SparseTopKMoELayerNode._run_expert_class` is where a class of experts meets its
-tokens: it gets the class's experts, their rows as contiguous blocks in that order and the
-block sizes, and returns the outputs in the same order. An implementation that places experts
-on several devices replaces it, sends each block to the device that holds its expert, runs the
-experts there in the same way and sends the outputs back; routing, the capacity and the
-combination of outputs stay as they are. A test runs each class in two halves, as two devices
-would, and checks the outputs and gradients against one class. A sharded setup that gathers
-the weights for each forward pass and frees them afterwards would gather into the stack, which
-checkpointed layers already rebuild in backward.
+them, is on the [roadmap](roadmap.md) for an upcoming release, and the grouped dispatch
+already leaves one place for it. `SparseTopKMoELayerNode._run_expert_class` is where a class
+of experts meets its tokens: it gets the class's experts, their rows as contiguous blocks in
+that order and the block sizes, and returns the outputs in the same order. An implementation
+that places experts on several devices replaces it, sends each block to the device that holds
+its expert, runs the experts there in the same way and sends the outputs back; routing, the
+capacity and the combination of outputs stay as they are. A test runs each class in two
+halves, as two devices would, and checks the outputs and gradients against one class. A
+sharded setup that gathers the weights for each forward pass and frees them afterwards would
+gather into the stack, which checkpointed layers already rebuild in backward.
 
 By default (`padding_side="any"`) causal layers merge the pad mask into the causal mask,
 which allows padding anywhere but keeps PyTorch's fused flash attention kernel out of
@@ -268,7 +268,7 @@ with `network.compile()` does it on every call. A network wrapped with `torch.co
 does not run that Python code on its compiled calls, so its nodes run with the values they
 hold, which another network that shares them may have set; `apply_run_settings()` sets them
 again. As the values a node runs with belong to the node, networks that share nodes must not
-run in several threads at once.
+run in several threads at once. The [roadmap](roadmap.md) plans to lift both limits.
 
 A checkpointed layer recomputes its activations in backward, possibly after another network
 that shares it has set other values. `torch.utils.checkpoint` then runs it with the values of

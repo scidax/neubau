@@ -23,6 +23,7 @@ Conventions for code that uses NEUBAU, explained in the README's key conventions
 - [Custom nodes](https://github.com/scidax/neubau/blob/main/README.md#custom-nodes): writing a node class or wrapping a function
 - [Architecture](https://github.com/scidax/neubau/blob/main/docs/architecture.md): design principles, and the internals and invariants of nodes, networks, persistence, builders and factories ([plain Markdown](https://raw.githubusercontent.com/scidax/neubau/main/docs/architecture.md))
 - [Changelog](https://github.com/scidax/neubau/blob/main/CHANGELOG.md): notable changes per version ([plain Markdown](https://raw.githubusercontent.com/scidax/neubau/main/CHANGELOG.md))
+- [Roadmap](https://github.com/scidax/neubau/blob/main/docs/roadmap.md): work planned after this release ([plain Markdown](https://raw.githubusercontent.com/scidax/neubau/main/docs/roadmap.md))
 
 ## Examples
 

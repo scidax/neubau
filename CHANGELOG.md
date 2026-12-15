@@ -265,6 +265,7 @@ version is below 1.0, minor versions may change the public API and the save form
 - The architecture notes moved to `docs/architecture.md`. They give the memory the grouped expert
   dispatch keeps for backward, measured, and the place where experts on several devices would plug
   into it.
+- `docs/roadmap.md` lists the work planned after this release.
 
 ## 0.1.0 (2026-12-09)
 
