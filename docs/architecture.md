@@ -209,11 +209,12 @@ stacks as they go. Experts whose weights are inference tensors, which have no ve
 changes by, stack in each call. Under forward-mode automatic differentiation or a `torch.func`
 transform, which the grouped path does not support, every expert runs its own module.
 
-Experts on several devices are not supported yet; the grouped dispatch leaves one place for
-them. `SparseTopKMoELayerNode._run_expert_class` is where a class of experts meets its tokens:
-it gets the class's experts, their rows as contiguous blocks in that order and the block
-sizes, and returns the outputs in the same order. An implementation that places experts on
-several devices replaces it, sends each block to the device that holds its expert, runs the
+Experts on several devices are not supported yet. Distributed computation, which includes
+them, is on the roadmap for an upcoming release, and the grouped dispatch already leaves one
+place for it. `SparseTopKMoELayerNode._run_expert_class` is where a class of experts meets its
+tokens: it gets the class's experts, their rows as contiguous blocks in that order and the
+block sizes, and returns the outputs in the same order. An implementation that places experts
+on several devices replaces it, sends each block to the device that holds its expert, runs the
 experts there in the same way and sends the outputs back; routing, the capacity and the
 combination of outputs stay as they are. A test runs each class in two halves, as two devices
 would, and checks the outputs and gradients against one class. A sharded setup that gathers
