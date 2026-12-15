@@ -63,7 +63,7 @@ repository around it.
 [AGENTS.md](https://github.com/scidax/neubau/blob/main/AGENTS.md) holds the style guide for people and coding
 agents: type hints on new signatures, a docstring on every library class, function and method, `ValueError` with
 the actual and expected values for invalid input, and the import order.
-[architecture_docs.md](https://github.com/scidax/neubau/blob/main/architecture_docs.md) describes the design and
+[docs/architecture.md](https://github.com/scidax/neubau/blob/main/docs/architecture.md) describes the design and
 the invariants that changes to the core must keep.
 
 ## Proposing changes
@@ -73,7 +73,7 @@ the invariants that changes to the core must keep.
 - Open an issue before a larger change, such as a new dependency, a new design pattern like a plugin system or a
   base-class hierarchy, or a refactor that touches unrelated subsystems.
 - Keep pull requests small and focused. When behaviour or a signature changes, update the call sites, tests,
-  examples, the README and `architecture_docs.md` in the same pull request.
+  examples, the README and `docs/architecture.md` in the same pull request.
 - Add a line for each notable change at the end of the `## Unreleased` list in
   [CHANGELOG.md](https://github.com/scidax/neubau/blob/main/CHANGELOG.md).
 - CI must pass before a pull request is merged.

@@ -397,7 +397,7 @@ tensor([2., 2., 2.])
 `ScaleNode` keeps the shape of its input, so the inherited `configure_from_schema` is enough; a node that changes
 the shape overrides it and returns the output schema. A trainable node assigns its module to `self.model` and sets
 `self.trainable = True`. Saved nodes record their class by module and name, so a persistable class must live in an
-importable module. The [architecture docs](https://github.com/scidax/neubau/blob/main/architecture_docs.md#adding-a-node-type)
+importable module. The [architecture docs](https://github.com/scidax/neubau/blob/main/docs/architecture.md#adding-a-node-type)
 list everything a library node type provides.
 
 A plain function becomes a node with `Node(name=..., func=...)`. Saved files refer to the function by the ID given
@@ -452,7 +452,7 @@ MNIST data is cached in `.data/` and the saved parts go to `.parts/mnist_example
 
 ## Documentation
 
-- [Architecture](https://github.com/scidax/neubau/blob/main/architecture_docs.md): design principles, and the
+- [Architecture](https://github.com/scidax/neubau/blob/main/docs/architecture.md): design principles, and the
   internals and invariants of nodes, networks, persistence, builders and factories.
 - [Changelog](https://github.com/scidax/neubau/blob/main/CHANGELOG.md): notable changes per version.
 - [Contributing](https://github.com/scidax/neubau/blob/main/CONTRIBUTING.md): development setup, checks, tests and
