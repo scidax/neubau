@@ -3,7 +3,7 @@
 Notable changes to NEUBAU. Versions follow [semantic versioning](https://semver.org/); while the
 version is below 1.0, minor versions may change the public API and the save format.
 
-## Unreleased
+## 0.2.0 (2026-12-15)
 
 ### Upgrading from 0.1.0
 
