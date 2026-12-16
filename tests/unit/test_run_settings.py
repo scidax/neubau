@@ -79,7 +79,13 @@ def _inputs() -> dict[str, torch.Tensor]:
 
 
 def test_run_setting_names() -> None:
-    assert RUN_SETTING_NAMES == ("activation_checkpointing", "padding_side", "right_padding_check", "dispatch")
+    assert RUN_SETTING_NAMES == (
+        "activation_checkpointing",
+        "padding_side",
+        "right_padding_check",
+        "dispatch",
+        "kv_cache",
+    )
 
 
 @pytest.mark.parametrize(

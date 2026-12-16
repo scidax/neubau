@@ -6,7 +6,7 @@ import weakref
 import torch
 from torch import Tensor
 
-from neubau.node_types.base_node import _FORWARD_PASS, Node, Schema, run_setting
+from neubau.node_types.base_node import _FORWARD_PASS, Node, Schema, run_setting, validate_kv_cache
 from neubau.utils import (
     ActivationName,
     ensure_int_list,
@@ -329,13 +329,24 @@ class SparseTopKMoELayerNode(MoELayerNode):
     ``dispatch`` is a run setting: a network that sets it
     (:meth:`~neubau.network.Network.set_run_settings`) saves it with the network, and it is no
     part of the layer's state ID.
+
+    While a network runs the layer with a :class:`~neubau.generation.KVCache` (the run setting
+    ``kv_cache``), the layer applies no capacity limit, whatever ``capacity_factor`` says. The
+    limit counts the tokens of one call, so at capacity later tokens and the other sequences of
+    the batch decide which tokens are dropped: a step of one token per sequence would drop
+    other tokens than the whole sequence does, and the cached keys and values of earlier
+    positions would no longer match. Cached generation therefore computes what the whole
+    sequence computes with ``capacity_factor=0``, for every batch and prompt length.
     """
 
-    RUN_SETTINGS: ClassVar[dict[str, Any]] = {"dispatch": "grouped"}
+    RUN_SETTINGS: ClassVar[dict[str, Any]] = {"dispatch": "grouped", "kv_cache": None}
     dispatch = run_setting(
         "dispatch",
         validate_dispatch,
         'How tokens reach their experts, ``"grouped"``, ``"loop"`` or ``"fixed"``; see above.',
+    )
+    kv_cache = run_setting(
+        "kv_cache", validate_kv_cache, "The key-value cache the layer runs with, or None; see above."
     )
 
     def __init__(
@@ -496,10 +507,10 @@ class SparseTopKMoELayerNode(MoELayerNode):
         flat_values = top_values.reshape(num_tokens, k)
         flat_probs = top_probs.reshape(num_tokens, k)
 
-        # Per-expert capacity: 0 or negative disables dropping
+        # Per-expert capacity: 0 or negative disables dropping, and so does a key-value cache
         capacity = (
             int((self.capacity_factor * num_tokens * k) // max(num_experts, 1) + 1)
-            if self.capacity_factor > 0
+            if self.capacity_factor > 0 and self.kv_cache is None
             else None
         )
 

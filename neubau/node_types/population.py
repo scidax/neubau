@@ -676,7 +676,8 @@ class SparseTopKCausalEncoderPopulationLayerNode(CausalEncoderLayer):
             batch_size=batch_size,
             seq_len=seq_len,
         )
-        validate_causal_mask(causal_mask, tgt_len=seq_len, exact=self.padding_side == "right")
+        exact = self.padding_side == "right" or self.kv_cache is not None
+        validate_causal_mask(causal_mask, tgt_len=seq_len, exact=exact)
         return self._run_sublayers(self._encode_with_router_stats, x, src_pad_mask, causal_mask)
 
     def _encode_with_router_stats(self, x: Tensor, src_pad_mask: Tensor, causal_mask: Tensor) -> tuple[Tensor, ...]:

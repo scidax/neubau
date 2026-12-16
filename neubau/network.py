@@ -808,10 +808,11 @@ class Network(torch.nn.Module):
         """Set how this network runs its nodes.
 
         Run settings choose how a node computes, not what it computes:
-        ``activation_checkpointing``, ``padding_side``, ``right_padding_check`` and
-        ``dispatch`` (see :mod:`neubau.run_settings`). They are no part of a node's state ID.
-        The network saves them in its own manifest, so changing one gives the network a new
-        state ID and leaves its nodes' state IDs as they are.
+        ``activation_checkpointing``, ``padding_side``, ``right_padding_check``, ``dispatch``
+        and ``kv_cache`` (see :mod:`neubau.run_settings`). They are no part of a node's state
+        ID. The network saves them in its own manifest, so changing one gives the network a new
+        state ID and leaves its nodes' state IDs as they are; ``kv_cache``, which holds a
+        :class:`~neubau.generation.KVCache`, is never saved.
 
         Without ``nodes``, each setting applies to every node of the network that takes it,
         child nodes included, and replaces any value set for single nodes. With ``nodes``, one
@@ -904,8 +905,11 @@ class Network(torch.nn.Module):
         A node's value is saved when it differs from what the loaded network gives it: the
         network-wide value or, without one, the node type's default. Values set for single
         nodes count, and so do the nodes' own values (from their constructors or assignments,
-        not values other networks set) for settings the network does not set.
+        not values other networks set) for settings the network does not set. Settings in
+        ``UNSAVED_RUN_SETTINGS``, such as ``kv_cache``, are left out.
         """
+
+        from neubau.run_settings import UNSAVED_RUN_SETTINGS
 
         node_values: dict[str, dict[str, Any]] = {}
         for visit in walk_child_nodes(self.nodes.values()):
@@ -916,6 +920,8 @@ class Network(torch.nn.Module):
             own_record = self._node_run_settings.get(str(node.object_id), {})
             values: dict[str, Any] = {}
             for name, default in sorted(defaults.items()):
+                if name in UNSAVED_RUN_SETTINGS:
+                    continue
                 if name in own_record:
                     value = own_record[name]
                 elif name in self._run_settings:
@@ -926,7 +932,8 @@ class Network(torch.nn.Module):
                     values[name] = value
             if values:
                 node_values[str(node.object_id)] = values
-        return dict(sorted(self._run_settings.items())), dict(sorted(node_values.items()))
+        network_values = {name: value for name, value in self._run_settings.items() if name not in UNSAVED_RUN_SETTINGS}
+        return dict(sorted(network_values.items())), dict(sorted(node_values.items()))
 
     def _restore_run_settings(self, run_settings: dict[str, Any], node_run_settings: dict[str, dict[str, Any]]) -> None:
         """Restore run settings a manifest holds and set them on the nodes."""

@@ -455,7 +455,7 @@ def test_sparse_moe_dispatch_is_a_run_setting_and_defaults_to_grouped() -> None:
 
     payload = layer.to_persisted_config()
     assert "dispatch" not in payload
-    assert SparseTopKMoELayerNode.RUN_SETTINGS == {"dispatch": "grouped"}
+    assert SparseTopKMoELayerNode.RUN_SETTINGS == {"dispatch": "grouped", "kv_cache": None}
     restored = SparseTopKMoELayerNode.from_persisted_storage(name="moe", payload=payload, child_nodes=[gate, *experts])
     assert restored.dispatch == "grouped"
 

@@ -326,6 +326,16 @@ def run_setting(name: str, validate: Callable[[Any], Any], doc: str) -> Any:
     return property(get, set_value, doc=doc)
 
 
+def validate_kv_cache(value: Any) -> Any:
+    """Return ``value`` if it is a valid ``kv_cache`` run setting: None or a :class:`~neubau.generation.KVCache`."""
+
+    from neubau.generation import KVCache
+
+    if value is not None and not isinstance(value, KVCache):
+        raise ValueError(f"kv_cache must be None or a KVCache, got {type(value).__name__}")
+    return value
+
+
 def _recompute_contexts(
     node: Any,
 ) -> tuple[contextlib.AbstractContextManager[None], contextlib.AbstractContextManager[None]]:
@@ -635,5 +645,6 @@ __all__ = [
     "validate_batch_sequence_hidden",
     "validate_batch_sequence_mask",
     "validate_causal_mask",
+    "validate_kv_cache",
     "validate_right_padded",
 ]

@@ -1,12 +1,12 @@
 from __future__ import annotations
 
-from typing import Any, Literal, cast, get_args
+from typing import Any, ClassVar, Literal, cast, get_args
 import math
 from numbers import Integral
 import torch
 from torch import Tensor
 
-from neubau.node_types.base_node import Node, Schema
+from neubau.node_types.base_node import Node, Schema, run_setting, validate_kv_cache
 from neubau.utils import ensure_int_list
 
 PositionalEncodingKind = Literal["sinusoidal", "learned"]
@@ -131,7 +131,16 @@ class PositionalEncodingNode(Node):
     An input longer than ``max_len`` raises a ``ValueError``. Under
     ``torch.compile(..., fullgraph=True)`` PyTorch raises ``torch._dynamo.exc.Unsupported``
     with that error inside instead.
+
+    While a network runs the node with a :class:`~neubau.generation.KVCache` (the run setting
+    ``kv_cache``), the positions of each sequence continue from the number of positions the
+    cache holds for it, instead of starting at 0.
     """
+
+    RUN_SETTINGS: ClassVar[dict[str, Any]] = {"kv_cache": None}
+    kv_cache = run_setting(
+        "kv_cache", validate_kv_cache, "The key-value cache whose lengths the positions continue from, or None."
+    )
 
     def __init__(
         self,
@@ -231,14 +240,17 @@ class PositionalEncodingNode(Node):
             raise ValueError(f"PositionalEncodingNode {self.name!r} has no model")
         # A plain comparison, so torch.compile guards on the length instead of specialising it
         self._validate_length(x.shape[1])
+        # With a key-value cache, positions (batch, seq_len) after those each sequence holds
+        cached_positions = None if self.kv_cache is None else self.kv_cache.positions(x)
         if self.encoding == "learned":
             # Look up one learned vector per position, as GPT-2 does with wpe(arange(seq_len))
             layers = cast(torch.nn.ModuleDict, self.model)
-            positions = torch.arange(x.shape[1], device=x.device)
+            positions = torch.arange(x.shape[1], device=x.device) if cached_positions is None else cached_positions
             position_embeddings = layers["position_embedding"](positions).to(dtype=x.dtype)
             return (layers["dropout"](x + position_embeddings),)
         pe = getattr(self.model, "pe")
-        return (self.model(x + pe[:, : x.shape[1], :].to(device=x.device, dtype=x.dtype)),)
+        table = pe[:, : x.shape[1], :] if cached_positions is None else pe[0][cached_positions]
+        return (self.model(x + table.to(device=x.device, dtype=x.dtype)),)
 
 
 class TiedTokenProjectionNode(Node):

@@ -4,7 +4,7 @@ import functools
 import warnings
 import weakref
 from collections.abc import Callable
-from typing import Any, ClassVar, Literal, cast
+from typing import TYPE_CHECKING, Any, ClassVar, Literal, cast
 import torch
 import torch.utils.checkpoint
 from torch import Tensor
@@ -16,6 +16,7 @@ from neubau.node_types.base_node import (
     _empty_attention_output,
     validate_batch_sequence_mask,
     validate_causal_mask,
+    validate_kv_cache,
     validate_right_padded,
     _NO_NETWORK,
     _RUNNING_NETWORK,
@@ -32,6 +33,9 @@ from neubau.utils import (
     validate_flag,
     validate_optional_probability,
 )
+
+if TYPE_CHECKING:
+    from neubau.generation import KVCache
 
 PaddingSide = Literal["any", "right"]
 PADDING_SIDES: tuple[PaddingSide, ...] = ("any", "right")
@@ -453,12 +457,20 @@ class CausalEncoderLayer(EncoderLayer):
     Both padding sides use the same weights, so a checkpoint loads with either.
     ``padding_side`` and ``right_padding_check`` are run settings, like
     ``activation_checkpointing``.
+
+    While a network runs the layer with a :class:`~neubau.generation.KVCache` (the run setting
+    ``kv_cache``), the layer computes queries, keys and values for the new tokens of the call
+    only, writes the keys and values into the cache at the tokens' positions, and attends from
+    each new token to the cached positions up to its own, whatever ``padding_side`` says. Padding
+    must then be on the right, and the causal mask must block exactly the future positions, as
+    with ``"right"``.
     """
 
     RUN_SETTINGS: ClassVar[dict[str, Any]] = {
         **EncoderLayer.RUN_SETTINGS,
         "padding_side": "any",
         "right_padding_check": "first",
+        "kv_cache": None,
     }
     padding_side = run_setting(
         "padding_side", validate_padding_side, 'Where sequences may be padded, ``"any"`` or ``"right"``.'
@@ -467,6 +479,9 @@ class CausalEncoderLayer(EncoderLayer):
         "right_padding_check",
         validate_right_padding_check,
         'Which batches the layer checks for right padding with ``padding_side="right"``.',
+    )
+    kv_cache = run_setting(
+        "kv_cache", validate_kv_cache, "The key-value cache the layer attends with, or None; see above."
     )
 
     def __init__(
@@ -520,12 +535,14 @@ class CausalEncoderLayer(EncoderLayer):
         }
 
     def _self_attention(self, x: Tensor, pad_mask: Tensor | None, attn_mask: Tensor | None = None) -> Tensor:
-        """Apply self-attention as :class:`EncoderLayer` does, or causal-only for ``"right"``.
+        """Apply self-attention as :class:`EncoderLayer` does, or causal-only for ``"right"`` or a cache.
 
-        For ``padding_side="right"`` the causal mask has already been validated to block
-        exactly the future positions, so ``attn_mask`` is not used.
+        For ``padding_side="right"`` and with a key-value cache the causal mask has already
+        been validated to block exactly the future positions, so ``attn_mask`` is not used.
         """
 
+        if self.kv_cache is not None:
+            return self._cached_self_attention(x, pad_mask)
         if self.padding_side == "any":
             return super()._self_attention(x, pad_mask, attn_mask)
         if pad_mask is not None:
@@ -568,24 +585,62 @@ class CausalEncoderLayer(EncoderLayer):
         ``scaled_dot_product_attention`` directly, so no mask reaches the kernel.
         """
 
+        query, key, value = self._project_qkv(x)
+        attended = torch.nn.functional.scaled_dot_product_attention(
+            query,
+            key,
+            value,
+            dropout_p=self.self_attn.dropout if self.self_attn.training else 0.0,
+            is_causal=True,
+        )
+        return self._project_output(attended)
+
+    def _cached_self_attention(self, x: Tensor, pad_mask: Tensor | None) -> Tensor:
+        """Attend from the new tokens ``x`` to the cached positions up to each one's own.
+
+        Writes the keys and values of ``x`` into the layer's buffers of the key-value cache
+        first (see :class:`~neubau.generation.KVCache`).
+        """
+
+        if pad_mask is not None:
+            validate_batch_sequence_mask(
+                pad_mask,
+                name="pad_mask",
+                batch_size=int(x.shape[0]),
+                seq_len=int(x.shape[1]),
+            )
+        cache: KVCache = self.kv_cache
+        query, key, value = self._project_qkv(x)
+        keys, values, visible = cache.append(self, key, value, pad_mask)
+        attended = torch.nn.functional.scaled_dot_product_attention(
+            query,
+            keys.to(dtype=query.dtype),
+            values.to(dtype=query.dtype),
+            attn_mask=visible,
+            dropout_p=self.self_attn.dropout if self.self_attn.training else 0.0,
+        )
+        return self._project_output(attended)
+
+    def _project_qkv(self, x: Tensor) -> tuple[Tensor, Tensor, Tensor]:
+        """Return the query, key and value of ``x``, each ``(B, heads, T, head_dim)``, with ``self_attn``'s weights."""
+
         attention = self.self_attn
         batch_size, seq_len, _ = x.shape
         head_dim = self.d_model // self.num_heads
-
         # (B, T, 3 * D) -> query, key and value, each (B, heads, T, head_dim)
         packed = torch.nn.functional.linear(x, attention.in_proj_weight, attention.in_proj_bias)
         query, key, value = (
             packed.view(batch_size, seq_len, 3, self.num_heads, head_dim).permute(2, 0, 3, 1, 4).unbind(0)
         )
-        attended = torch.nn.functional.scaled_dot_product_attention(
-            query,
-            key,
-            value,
-            dropout_p=attention.dropout if attention.training else 0.0,
-            is_causal=True,
-        )
-        attended = attended.transpose(1, 2).reshape(batch_size, seq_len, self.d_model)
-        return torch.nn.functional.linear(attended, attention.out_proj.weight, attention.out_proj.bias)
+        return query, key, value
+
+    def _project_output(self, attended: Tensor) -> Tensor:
+        """Merge the heads of ``attended``, ``(B, heads, T, head_dim)``, and apply ``self_attn``'s output projection."""
+
+        attention = self.self_attn
+        batch_size, _, seq_len, _ = attended.shape
+        merged = attended.transpose(1, 2).reshape(batch_size, seq_len, self.d_model)
+        return torch.nn.functional.linear(merged, attention.out_proj.weight, attention.out_proj.bias)
 
     def configure_from_schemas(self, input_schemas: Schemas) -> Schemas:
         """Configure from hidden states, padding mask, and causal mask."""
@@ -616,7 +671,8 @@ class CausalEncoderLayer(EncoderLayer):
     ) -> tuple[Tensor, ...]:
         """Apply causal self-attention and FFN."""
 
-        validate_causal_mask(causal_mask, tgt_len=int(x.shape[1]), exact=self.padding_side == "right")
+        exact = self.padding_side == "right" or self.kv_cache is not None
+        validate_causal_mask(causal_mask, tgt_len=int(x.shape[1]), exact=exact)
         return (self._run_sublayers(self._encode, x, pad_mask, causal_mask),)
 
 

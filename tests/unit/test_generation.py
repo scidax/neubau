@@ -1,0 +1,393 @@
+"""Key-value cache and generation: cached calls compute what the whole sequence computes."""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Iterator
+from dataclasses import replace
+import contextlib
+import copy
+
+import pytest
+import torch
+
+from neubau import KVCache, Network
+from neubau.factories import (
+    FactoryState,
+    ModelFactorySpec,
+    MoeFactorySpec,
+    PopulationFactorySpec,
+    build_default_image_classifier,
+    build_default_lm,
+    build_default_multi_token_lm,
+    build_moe_lm,
+    build_population_lm,
+)
+from neubau.node_types import (
+    CausalEncoderLayer,
+    CompositeNode,
+    EncoderLayer,
+    InputNode,
+    Node,
+    OutputNode,
+    SparseTopKCausalEncoderPopulationLayerNode,
+    SparseTopKMoELayerNode,
+)
+from neubau.persistence.nodes import compute_node_state_id
+from neubau.run_settings import RUN_SETTING_NAMES, UNSAVED_RUN_SETTINGS, validate_run_setting, validate_run_settings
+from neubau.utils import make_causal_mask, walk_child_nodes
+from neubau.visualization import render_network_summary, summarize_network
+
+VOCAB = 40
+SPEC = ModelFactorySpec(vocab_size=VOCAB, d_model=16, num_heads=4, d_ff=32, max_seq_len=12, num_encoder_layers=2)
+MAX_SEQ_LEN = SPEC.max_seq_len
+
+LAYOUTS: dict[str, Callable[[], Network]] = {
+    "dense_post_norm_sinusoidal": lambda: build_default_lm(SPEC),
+    "dense_pre_norm_learned_unscaled": lambda: build_default_lm(
+        replace(SPEC, norm_first=True, positional_encoding="learned", embedding_scale=False)
+    ),
+    "dense_right_padding_gelu_tanh": lambda: build_default_lm(
+        replace(SPEC, padding_side="right", activation="gelu_tanh")
+    ),
+    "moe_post_norm_sinusoidal": lambda: build_moe_lm(MoeFactorySpec(base=SPEC, num_experts=4, capacity_factor=0.5)),
+    "moe_pre_norm_learned_unscaled": lambda: build_moe_lm(
+        MoeFactorySpec(
+            base=replace(SPEC, norm_first=True, positional_encoding="learned", embedding_scale=False), num_experts=4
+        )
+    ),
+    "population_post_norm_sinusoidal": lambda: build_population_lm(
+        PopulationFactorySpec(base=SPEC, num_experts=4, top_k=2, capacity_factor=0.5)
+    ),
+    "population_pre_norm_learned_unscaled": lambda: build_population_lm(
+        PopulationFactorySpec(
+            base=replace(SPEC, norm_first=True, positional_encoding="learned", embedding_scale=False),
+            num_experts=4,
+            top_k=2,
+        )
+    ),
+}
+
+
+def _lm(layout: str = "dense_post_norm_sinusoidal") -> Network:
+    torch.manual_seed(0)
+    return LAYOUTS[layout]().eval()
+
+
+def _mixtures(network: Network) -> list[SparseTopKMoELayerNode]:
+    return [
+        visit.node
+        for visit in walk_child_nodes(network.nodes.values())
+        if isinstance(visit.node, SparseTopKMoELayerNode)
+    ]
+
+
+@contextlib.contextmanager
+def _capacity_factor(network: Network, value: float) -> Iterator[None]:
+    mixtures = _mixtures(network)
+    previous = [mixture.capacity_factor for mixture in mixtures]
+    for mixture in mixtures:
+        mixture.capacity_factor = value
+    try:
+        yield
+    finally:
+        for mixture, factor in zip(mixtures, previous, strict=True):
+            mixture.capacity_factor = factor
+
+
+def _full_logits(lm: Network, sequences: torch.Tensor) -> torch.Tensor:
+    """Logits of whole sequences, right-padded to the network's length, without a capacity limit."""
+
+    batch_size, length = sequences.shape
+    input_ids = torch.zeros(batch_size, MAX_SEQ_LEN, dtype=torch.long)
+    input_ids[:, :length] = sequences
+    pad_mask = torch.ones(batch_size, MAX_SEQ_LEN, dtype=torch.bool)
+    pad_mask[:, :length] = False
+    with torch.no_grad(), _capacity_factor(lm, 0.0):
+        logits = lm(input_ids=input_ids, pad_mask=pad_mask, causal_mask=make_causal_mask(MAX_SEQ_LEN))["logits"]
+    return logits[:, :length]
+
+
+def _cached_logits(cache: KVCache, sequences: torch.Tensor, prompt_lengths: list[int]) -> torch.Tensor:
+    """Logits of every position: the prompts in one right-padded call, then one token per call."""
+
+    batch_size, length = sequences.shape
+    logits = torch.full((batch_size, length, VOCAB), float("nan"))
+    prompt_len = max(prompt_lengths)
+    prompts = torch.zeros(batch_size, prompt_len, dtype=torch.long)
+    prompt_pad_mask = torch.ones(batch_size, prompt_len, dtype=torch.bool)
+    for row, count in enumerate(prompt_lengths):
+        prompts[row, :count] = sequences[row, :count]
+        prompt_pad_mask[row, :count] = False
+    with torch.no_grad():
+        output = cache.network(input_ids=prompts, pad_mask=prompt_pad_mask, causal_mask=make_causal_mask(prompt_len))[
+            "logits"
+        ]
+        for row, count in enumerate(prompt_lengths):
+            logits[row, :count] = output[row, :count]
+        for step in range(length - min(prompt_lengths)):
+            # A sequence that is complete feeds padding, which its length does not count
+            tokens = torch.zeros(batch_size, 1, dtype=torch.long)
+            pad_mask = torch.ones(batch_size, 1, dtype=torch.bool)
+            for row, count in enumerate(prompt_lengths):
+                if count + step < length:
+                    tokens[row, 0] = sequences[row, count + step]
+                    pad_mask[row, 0] = False
+            output = cache.network(input_ids=tokens, pad_mask=pad_mask, causal_mask=make_causal_mask(1))["logits"]
+            for row, count in enumerate(prompt_lengths):
+                if count + step < length:
+                    logits[row, count + step] = output[row, 0]
+    return logits
+
+
+def _chain(name: str, layers: dict[str, Node], seq_len: int = 4) -> Network:
+    """Chain encoder layers or composites of them on hidden states of 8 features."""
+
+    network = Network(
+        name=name,
+        nodes={
+            "x": InputNode(name="x", schema=[seq_len, 8]),
+            "pad_mask": InputNode(name="pad_mask", schema=[seq_len]),
+            "causal_mask": InputNode(name="causal_mask", schema=[seq_len, seq_len]),
+            **layers,
+            "out": OutputNode(name="out"),
+        },
+    )
+    previous = "x"
+    for key, layer in layers.items():
+        network.link(previous, key)
+        network.link("pad_mask", key, input_index=1)
+        if not isinstance(layer, EncoderLayer) or isinstance(layer, CausalEncoderLayer):
+            network.link("causal_mask", key, input_index=2)
+        previous = key
+    network.link(previous, "out")
+    return network
+
+
+@pytest.mark.parametrize("layout", list(LAYOUTS))
+def test_cached_calls_compute_what_the_whole_sequence_computes(layout: str) -> None:
+    lm = _lm(layout)
+    sequences = torch.randint(0, VOCAB, (3, 9))
+    # Prompts of three lengths in one batch; the cache holds one more position than the longest
+    # sequence, where a complete sequence writes the padding of the later calls.
+    cache = KVCache(lm, batch_size=3, max_len=10)
+
+    cached = _cached_logits(cache, sequences, prompt_lengths=[5, 2, 7])
+
+    torch.testing.assert_close(cached, _full_logits(lm, sequences), rtol=1e-4, atol=1e-5)
+    assert cache.lengths.tolist() == [9, 9, 9]
+
+
+def test_calls_of_any_length_continue_the_sequence() -> None:
+    lm = _lm("dense_pre_norm_learned_unscaled")
+    sequence = torch.randint(0, VOCAB, (1, 8))
+    cache = KVCache(lm, batch_size=1, max_len=8)
+    logits = []
+    with torch.no_grad():
+        for start, stop in ((0, 3), (3, 4), (4, 8)):
+            chunk = sequence[:, start:stop]
+            output = cache.network(
+                input_ids=chunk,
+                pad_mask=torch.zeros_like(chunk, dtype=torch.bool),
+                causal_mask=make_causal_mask(stop - start),
+            )
+            logits.append(output["logits"])
+
+    torch.testing.assert_close(torch.cat(logits, dim=1), _full_logits(lm, sequence), rtol=1e-4, atol=1e-5)
+
+
+def test_networks_with_inputs_of_hidden_states_run_with_a_cache() -> None:
+    torch.manual_seed(0)
+    network = _chain(
+        "hidden",
+        {
+            "causal": CausalEncoderLayer(name="causal", d_model=8, num_heads=2, d_ff=16, norm_first=True),
+            "population": SparseTopKCausalEncoderPopulationLayerNode(
+                name="population", d_model=8, num_heads=2, d_ff=16, num_experts=3
+            ),
+        },
+    ).eval()
+    x = torch.randn(2, 4, 8)
+    no_padding = torch.zeros(2, 4, dtype=torch.bool)
+    with torch.no_grad(), _capacity_factor(network, 0.0):
+        expected = network(x=x, pad_mask=no_padding, causal_mask=make_causal_mask(4))["out"]
+    cache = KVCache(network, batch_size=2, max_len=4)
+    # Only the sequence dimension takes any length
+    assert [node.schema for node in cache.network.nodes.values() if isinstance(node, InputNode)] == [
+        [-1, 8],
+        [-1],
+        [-1, -1],
+    ]
+    with torch.no_grad():
+        outputs = [
+            cache.network(
+                x=x[:, start:stop], pad_mask=no_padding[:, start:stop], causal_mask=make_causal_mask(stop - start)
+            )["out"]
+            for start, stop in ((0, 2), (2, 3), (3, 4))
+        ]
+
+    torch.testing.assert_close(torch.cat(outputs, dim=1), expected, rtol=1e-4, atol=1e-5)
+
+
+@pytest.mark.parametrize("layout", ["moe_post_norm_sinusoidal", "population_post_norm_sinusoidal"])
+def test_mixtures_apply_no_capacity_limit_with_a_cache(layout: str) -> None:
+    lm = _lm(layout)
+    assert {mixture.capacity_factor for mixture in _mixtures(lm)} == {0.5}
+    sequences = torch.randint(0, VOCAB, (3, 9))
+    cached = _cached_logits(KVCache(lm, batch_size=3, max_len=10), sequences, prompt_lengths=[5, 2, 7])
+    alone = _cached_logits(KVCache(lm, batch_size=1, max_len=9), sequences[:1], prompt_lengths=[5])
+
+    # The whole sequence without a limit: what the cache computes, whatever the batch
+    torch.testing.assert_close(cached, _full_logits(lm, sequences), rtol=1e-4, atol=1e-5)
+    torch.testing.assert_close(alone, cached[:1], rtol=1e-4, atol=1e-5)
+    # The limit of 0.5 drops tokens in the whole sequence, so the rule changes the outputs
+    input_ids = torch.zeros(3, MAX_SEQ_LEN, dtype=torch.long)
+    input_ids[:, :9] = sequences
+    pad_mask = torch.ones(3, MAX_SEQ_LEN, dtype=torch.bool)
+    pad_mask[:, :9] = False
+    with torch.no_grad():
+        limited = lm(input_ids=input_ids, pad_mask=pad_mask, causal_mask=make_causal_mask(MAX_SEQ_LEN))["logits"]
+    assert not torch.allclose(limited[:, :9], cached, rtol=1e-4, atol=1e-5)
+
+
+def test_cache_raises_when_full_and_keeps_its_contents() -> None:
+    lm = _lm()
+    cache = KVCache(lm, batch_size=1, max_len=4)
+    tokens = torch.randint(0, VOCAB, (1, 5))
+
+    def call(chunk: torch.Tensor) -> torch.Tensor:
+        with torch.no_grad():
+            return cache.network(
+                input_ids=chunk,
+                pad_mask=torch.zeros_like(chunk, dtype=torch.bool),
+                causal_mask=make_causal_mask(chunk.shape[1]),
+            )["logits"]
+
+    with pytest.raises(ValueError, match=r"KVCache is full: a sequence holds 0 of max_len=4 positions, so 5 new"):
+        call(tokens)
+    call(tokens[:, :3])
+    last = call(tokens[:, 3:4])
+    with pytest.raises(ValueError, match="KVCache is full: a sequence holds 4 of max_len=4 positions, so 1 new"):
+        call(tokens[:, 4:5])
+    assert cache.lengths.tolist() == [4]
+    torch.testing.assert_close(last, _full_logits(lm, tokens[:, :4])[:, 3:], rtol=1e-4, atol=1e-5)
+
+    cache.reset()
+    assert cache.lengths.tolist() == [0]
+    torch.testing.assert_close(call(tokens[:, :4]), _full_logits(lm, tokens[:, :4]), rtol=1e-4, atol=1e-5)
+
+
+def test_cache_refuses_calls_it_cannot_run() -> None:
+    lm = _lm()
+    cache = KVCache(lm, batch_size=2, max_len=6)
+    tokens = torch.randint(0, VOCAB, (2, 3))
+    no_padding = torch.zeros(2, 3, dtype=torch.bool)
+
+    with torch.no_grad(), pytest.raises(ValueError, match="KVCache holds batch_size=2 sequences, got a batch of 1"):
+        cache.network(input_ids=tokens[:1], pad_mask=no_padding[:1], causal_mask=make_causal_mask(3))
+    left_padded = torch.tensor([[False, False, False], [True, False, False]])
+    with torch.no_grad(), pytest.raises(ValueError, match="pad_mask must be right-padded"):
+        cache.network(input_ids=tokens, pad_mask=left_padded, causal_mask=make_causal_mask(3))
+    with pytest.raises(ValueError, match="computes gradients; run cached calls under torch.no_grad"):
+        cache.network(input_ids=tokens, pad_mask=no_padding, causal_mask=make_causal_mask(3))
+    # A cache attends to every earlier position, so it needs the plain causal mask
+    window = make_causal_mask(3)
+    window[2, 0] = True
+    with torch.no_grad(), pytest.raises(ValueError, match="must block only future sequence positions"):
+        cache.network(input_ids=tokens, pad_mask=no_padding, causal_mask=window)
+    assert cache.lengths.tolist() == [0, 0]
+
+
+def test_cache_refuses_networks_it_cannot_run() -> None:
+    lm = _lm()
+    positions = lm.nodes["text_pos"]
+    with pytest.raises(ValueError, match=f"encodes at most max_len={positions.max_len} positions"):
+        KVCache(lm, batch_size=1, max_len=positions.max_len + 1)
+    with pytest.raises(ValueError, match="batch_size must be an integer >= 1"):
+        KVCache(lm, batch_size=0, max_len=4)
+    with pytest.raises(ValueError, match=r"\(EncoderLayer\) of network 'image_cls' combines positions"):
+        KVCache(build_default_image_classifier(SPEC), batch_size=1, max_len=4)
+
+    causal = CausalEncoderLayer(name="causal", d_model=8, num_heads=2, d_ff=16)
+    encoder = EncoderLayer(name="encoder", d_model=8, num_heads=2, d_ff=16)
+    with pytest.raises(ValueError, match=r"node 'encoder' \(EncoderLayer\) .* combines positions without a cache"):
+        KVCache(_chain("mixed", {"causal": causal, "encoder": encoder}), batch_size=1, max_len=4)
+    with pytest.raises(ValueError, match="network 'plain' has no causal encoder layer"):
+        KVCache(_chain("plain", {}), batch_size=1, max_len=4)
+    # Names are unique in a network, so a layer runs twice only inside a composite as well
+    block = CompositeNode(
+        name="block",
+        network=_chain("inner", {"causal": causal}, seq_len=-1),
+        input_node_names=["x", "pad_mask", "causal_mask"],
+        output_node_names=["out"],
+    )
+    with pytest.raises(ValueError, match="runs the causal layer 'causal' more than once"):
+        KVCache(_chain("twice", {"causal": causal, "block": block}), batch_size=1, max_len=4)
+    # Once, the composite's layer runs with the cache
+    cache = KVCache(_chain("once", {"block": block}), batch_size=1, max_len=4)
+    with torch.no_grad():
+        cache.network(
+            x=torch.randn(1, 3, 8), pad_mask=torch.zeros(1, 3, dtype=torch.bool), causal_mask=make_causal_mask(3)
+        )
+    assert cache.lengths.tolist() == [3]
+
+
+@pytest.mark.parametrize("layout", ["dense_right_padding_gelu_tanh", "population_post_norm_sinusoidal"])
+def test_cache_leaves_its_network_and_saved_state_unchanged(layout: str) -> None:
+    lm = _lm(layout)
+    nodes = [visit.node for visit in walk_child_nodes(lm.nodes.values())]
+
+    def snapshot() -> tuple[object, ...]:
+        return (
+            lm.state_id,
+            [compute_node_state_id(node) for node in nodes],
+            [dict(node._run_setting_values) for node in nodes],
+            [node._capture_schema_state() for node in nodes],
+            render_network_summary(summarize_network(lm)),
+        )
+
+    before = snapshot()
+    cache = KVCache(lm, batch_size=2, max_len=7)
+    _cached_logits(cache, torch.randint(0, VOCAB, (2, 6)), prompt_lengths=[3, 2])
+
+    assert snapshot() == before
+    assert all(node.kv_cache is None for node in nodes if "kv_cache" in type(node).RUN_SETTINGS)
+    # The cache network runs with the source's run settings and the cache, and saves no cache
+    assert cache.network.run_settings == {**lm.run_settings, "kv_cache": cache}
+    run_settings, node_run_settings = cache.network._run_settings_to_save()
+    assert run_settings == lm._run_settings_to_save()[0]
+    assert not any("kv_cache" in values for values in node_run_settings.values())
+    # Copies share the cache instead of copying its buffers
+    assert copy.deepcopy(cache) is cache
+
+
+def test_networks_that_share_nodes_run_as_before_after_cached_calls() -> None:
+    state = FactoryState()
+    lm = build_default_lm(SPEC, state).eval()
+    multi_token_lm = build_default_multi_token_lm(SPEC, state).eval()
+    inputs = {
+        "input_ids": torch.randint(0, VOCAB, (2, MAX_SEQ_LEN)),
+        "pad_mask": torch.zeros(2, MAX_SEQ_LEN, dtype=torch.bool),
+        "causal_mask": make_causal_mask(MAX_SEQ_LEN),
+    }
+    with torch.no_grad():
+        before = (lm(**inputs), multi_token_lm(**inputs))
+        _cached_logits(KVCache(lm, batch_size=2, max_len=6), inputs["input_ids"][:, :6], prompt_lengths=[4, 4])
+        after = (lm(**inputs), multi_token_lm(**inputs))
+    for expected, actual in zip(before, after, strict=True):
+        torch.testing.assert_close(actual, expected)
+
+
+def test_kv_cache_is_a_run_setting_that_is_never_saved() -> None:
+    lm = _lm()
+    cache = KVCache(lm, batch_size=1, max_len=4)
+    assert "kv_cache" in RUN_SETTING_NAMES and UNSAVED_RUN_SETTINGS == ("kv_cache",)
+    assert validate_run_setting("kv_cache", cache) is cache
+    assert validate_run_setting("kv_cache", None) is None
+    with pytest.raises(ValueError, match="kv_cache must be None or a KVCache, got dict"):
+        validate_run_setting("kv_cache", {})
+    with pytest.raises(ValueError, match="network 'lm': the run setting 'kv_cache' is never saved"):
+        validate_run_settings({"kv_cache": None}, context="network 'lm'")
+    state_id = lm.state_id
+    lm.set_run_settings(kv_cache=cache)
+    assert lm.state_id == state_id
+    lm.set_run_settings(kv_cache=None)

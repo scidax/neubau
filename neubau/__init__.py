@@ -1,4 +1,5 @@
 from neubau.callables import callable_id_for, register_callable, resolve_callable
+from neubau.generation import KVCache
 from neubau.network import Connection, Network
 from neubau.node_types import (
     BaseNode,
@@ -88,6 +89,7 @@ __all__ = [
     "SparseTopKCausalEncoderPopulationLayerNode",
     "SparseTopKEncoderPopulationLayerNode",
     "TiedTokenProjectionNode",
+    "KVCache",
     "LoadedCheckpoint",
     "callable_id_for",
     "format_device_mismatch",
