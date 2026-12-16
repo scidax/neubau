@@ -64,6 +64,10 @@ version is below 1.0, minor versions may change the public API and the save form
 
 ### Packaging, CI and documentation
 
+- A CI job installs Transformers, pinned, and compares NEUBAU's GPT-2 with `GPT2LMHeadModel`: the
+  logits, with and without padding, and where the dropout acts. Transformers is no dependency of
+  NEUBAU, not even a development one, so the other jobs skip that comparison; they check the
+  logits against GPT-2's forward pass written out in plain PyTorch in the tests.
 - The README shows how to load GPT-2's weights. The architecture notes map GPT-2's parameter
   names to NEUBAU's nodes.
 

@@ -86,6 +86,32 @@ jobs:
       - name: Test
         run: python -m pytest -q
 
+  transformers:
+    # Compares NEUBAU's GPT-2 with GPT2LMHeadModel from Hugging Face Transformers. Transformers is
+    # no dependency of NEUBAU, not even a development one, so the other jobs skip that comparison.
+    # Raise the pinned version from time to time.
+    # Same rule as the checks job: own-branch pull requests are covered by the push run.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.14"
+
+      - name: Install PyTorch, Transformers, pytest and the package
+        run: |
+          # CPU-only PyTorch keeps the download small; pip then installs the other dependencies from PyPI.
+          python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install "transformers==5.27.1" "pytest==9.0.3" .
+
+      - name: Test GPT-2 against Transformers
+        run: |
+          # Fail here, not with a skipped comparison, if Transformers does not import
+          python -c "import transformers"
+          python -m pytest -q tests/integration/test_gpt2_transformers.py tests/integration/test_gpt2_weights.py
+
   package:
     # Same rule as the checks job: own-branch pull requests are covered by the push run.
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
