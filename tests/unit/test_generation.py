@@ -10,7 +10,7 @@ import copy
 import pytest
 import torch
 
-from neubau import KVCache, Network
+from neubau import KVCache, Network, generate
 from neubau.factories import (
     FactoryState,
     ModelFactorySpec,
@@ -391,3 +391,117 @@ def test_kv_cache_is_a_run_setting_that_is_never_saved() -> None:
     lm.set_run_settings(kv_cache=cache)
     assert lm.state_id == state_id
     lm.set_run_settings(kv_cache=None)
+
+
+def _greedy_by_recomputation(lm: Network, prompts: list[list[int]], max_new_tokens: int) -> torch.Tensor:
+    generated = []
+    for prompt in prompts:
+        sequence = list(prompt)
+        for _ in range(max_new_tokens):
+            logits = _full_logits(lm, torch.tensor([sequence]))
+            sequence.append(int(logits[0, -1].argmax()))
+        generated.append(sequence[len(prompt) :])
+    return torch.tensor(generated)
+
+
+@pytest.mark.parametrize("layout", ["dense_pre_norm_learned_unscaled", "moe_post_norm_sinusoidal"])
+def test_generate_greedily_extends_prompts_of_different_lengths(layout: str) -> None:
+    lm = _lm(layout)
+    prompts = [[3, 14, 15, 9, 2], [6, 5], [35, 8, 9]]
+    input_ids = torch.zeros(3, 5, dtype=torch.long)
+    pad_mask = torch.ones(3, 5, dtype=torch.bool)
+    for row, prompt in enumerate(prompts):
+        input_ids[row, : len(prompt)] = torch.tensor(prompt)
+        pad_mask[row, : len(prompt)] = False
+
+    tokens, stopped = generate(lm, input_ids, pad_mask=pad_mask, max_new_tokens=6)
+
+    assert torch.equal(tokens, _greedy_by_recomputation(lm, prompts, 6))
+    assert not stopped.any()
+
+
+def test_generate_stops_each_sequence_at_the_stop_token() -> None:
+    lm = _lm()
+    input_ids = torch.randint(0, VOCAB, (2, 3))
+    free, _ = generate(lm, input_ids, max_new_tokens=6)
+    stop_token = int(free[0, 1])
+    stop_at = [int((row == stop_token).nonzero()[0]) if (row == stop_token).any() else None for row in free]
+
+    tokens, stopped = generate(lm, input_ids, max_new_tokens=6, stop_token=stop_token)
+
+    for row, position in enumerate(stop_at):
+        if position is None:
+            assert torch.equal(tokens[row], free[row, : tokens.shape[1]]) and not stopped[row].any()
+        else:
+            assert torch.equal(tokens[row, : position + 1], free[row, : position + 1])
+            assert not stopped[row, : position + 1].any() and stopped[row, position + 1 :].all()
+            assert (tokens[row, position + 1 :] == stop_token).all()
+    # Generation ends once every sequence has stopped
+    alone, alone_stopped = generate(lm, input_ids[:1], max_new_tokens=6, stop_token=stop_token)
+    assert torch.equal(alone, free[:1, : stop_at[0] + 1]) and not alone_stopped.any()
+
+
+def test_generate_samples_with_temperature_and_top_k() -> None:
+    lm = _lm()
+    input_ids = torch.randint(0, VOCAB, (2, 3))
+    greedy, _ = generate(lm, input_ids, max_new_tokens=5)
+
+    def sample(seed: int, **options: float) -> torch.Tensor:
+        return generate(lm, input_ids, max_new_tokens=5, generator=torch.Generator().manual_seed(seed), **options)[0]
+
+    assert torch.equal(sample(0, temperature=1.0, top_k=1), greedy)
+    assert torch.equal(sample(1, temperature=2.0, top_k=5), sample(1, temperature=2.0, top_k=5))
+    many = torch.cat([sample(seed, temperature=5.0) for seed in range(8)])
+    assert len(many.unique()) > 5 and int(many.min()) >= 0 and int(many.max()) < VOCAB
+    # Top-k sampling picks the first token from the k most likely ones
+    first_logits = _full_logits(lm, input_ids)[:, -1]
+    top3 = first_logits.topk(3, dim=-1).indices
+    for seed in range(8):
+        first = sample(seed, temperature=5.0, top_k=3)[:, 0]
+        assert (top3 == first[:, None]).any(dim=1).all()
+
+
+def test_generate_reuses_a_given_cache() -> None:
+    lm = _lm()
+    input_ids = torch.randint(0, VOCAB, (2, 4))
+    expected, _ = generate(lm, input_ids, max_new_tokens=5)
+    cache = KVCache(lm, batch_size=2, max_len=MAX_SEQ_LEN)
+
+    for _ in range(2):
+        assert torch.equal(generate(lm, input_ids, max_new_tokens=5, cache=cache)[0], expected)
+    assert cache.lengths.tolist() == [8, 8]
+    with pytest.raises(ValueError, match="generate needs a KVCache for 2 sequences of 13 positions"):
+        generate(lm, input_ids, max_new_tokens=10, cache=cache)
+    with pytest.raises(ValueError, match="generate got a KVCache made from another network"):
+        generate(_lm(), input_ids, max_new_tokens=2, cache=cache)
+    with pytest.raises(ValueError, match="encodes at most max_len=12 positions"):
+        generate(lm, input_ids, max_new_tokens=10)
+    empty, empty_stopped = generate(lm, input_ids, max_new_tokens=0)
+    assert empty.shape == empty_stopped.shape == (2, 0)
+
+
+@pytest.mark.parametrize(
+    ("options", "message"),
+    [
+        ({"max_new_tokens": -1}, "max_new_tokens must be an integer >= 0"),
+        ({"max_new_tokens": 2, "temperature": -0.5}, "temperature must be a finite number >= 0"),
+        ({"max_new_tokens": 2, "temperature": float("nan")}, "temperature must be a finite number >= 0"),
+        ({"max_new_tokens": 2, "top_k": 0}, "top_k must be an integer >= 1"),
+        ({"max_new_tokens": 2, "stop_token": -1}, "stop_token must be an integer >= 0"),
+        ({"max_new_tokens": 2, "output_name": "scores"}, "the network has no output 'scores'"),
+        (
+            {"max_new_tokens": 2, "pad_mask": torch.tensor([[False, False], [True, True]])},
+            "at least one token in every prompt",
+        ),
+        (
+            {"max_new_tokens": 2, "pad_mask": torch.tensor([[False, False], [True, False]])},
+            "pad_mask must be right-padded",
+        ),
+        ({"max_new_tokens": 2, "pad_mask": torch.zeros(2, 2)}, "needs pad_mask as a boolean tensor"),
+    ],
+)
+def test_generate_validates_its_arguments(options: dict[str, object], message: str) -> None:
+    with pytest.raises(ValueError, match=message):
+        generate(_lm(), torch.randint(0, VOCAB, (2, 2)), **options)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="needs input_ids as a"):
+        generate(_lm(), torch.zeros(2, 2), max_new_tokens=2)

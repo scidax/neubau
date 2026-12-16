@@ -1,5 +1,5 @@
 from neubau.callables import callable_id_for, register_callable, resolve_callable
-from neubau.generation import KVCache
+from neubau.generation import KVCache, generate
 from neubau.network import Connection, Network
 from neubau.node_types import (
     BaseNode,
@@ -93,6 +93,7 @@ __all__ = [
     "LoadedCheckpoint",
     "callable_id_for",
     "format_device_mismatch",
+    "generate",
     "load_checkpoint",
     "load_network",
     "load_node",

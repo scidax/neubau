@@ -7,7 +7,7 @@ from unittest import mock
 import pytest
 import torch
 
-from neubau import Network
+from neubau import KVCache, Network, generate
 from neubau.factories import (
     ModelFactorySpec,
     MoeFactorySpec,
@@ -194,3 +194,31 @@ def test_network_checks_input_devices_only_in_eager_mode(compiling: bool) -> Non
         lm(**_inputs((0, 3)))
 
     assert device.called is not compiling
+
+
+@pytest.mark.parametrize("backend", ["counting", "aot_eager"])
+def test_cached_generation_compiles_one_step_for_every_token(backend: str) -> None:
+    spec = ModelFactorySpec(num_encoder_layers=2, max_seq_len=16)
+    torch.manual_seed(0)
+    lm = build_default_lm(spec).eval()
+    graphs: list[torch.fx.GraphModule] = []
+
+    def counting(graph_module: torch.fx.GraphModule, example_inputs: list[torch.Tensor]) -> Callable[..., Any]:
+        graphs.append(graph_module)
+        return graph_module.forward
+
+    prompts = torch.randint(0, spec.vocab_size, (2, 5))
+    pad_mask = torch.tensor([[False] * 5, [False, False, True, True, True]])
+    cache = KVCache(lm, batch_size=2, max_len=spec.max_seq_len)
+    # fullgraph=True raises on any graph break, so the step is one graph.
+    cache.compile(backend=counting if backend == "counting" else backend, fullgraph=True)
+
+    tokens, _ = generate(lm, prompts, pad_mask=pad_mask, max_new_tokens=6, cache=cache)
+    assert torch.equal(tokens, generate(lm, prompts, pad_mask=pad_mask, max_new_tokens=6)[0])
+    # The prompts run eagerly, so prompts of another length reuse the compiled step too.
+    shorter, shorter_pad_mask = prompts[:, :3], pad_mask[:, :3]
+    with torch.compiler.set_stance("fail_on_recompile"):
+        tokens, _ = generate(lm, shorter, pad_mask=shorter_pad_mask, max_new_tokens=8, cache=cache)
+    assert torch.equal(tokens, generate(lm, shorter, pad_mask=shorter_pad_mask, max_new_tokens=8)[0])
+    if backend == "counting":
+        assert len(graphs) == 1

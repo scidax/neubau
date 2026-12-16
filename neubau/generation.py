@@ -2,12 +2,14 @@
 
 A :class:`KVCache` keeps the keys and values that the causal attention layers of a network
 computed for earlier positions, so that the network runs on new tokens only: a batch of
-prompts once, then one token per sequence and call.
+prompts once, then one token per sequence and call. :func:`generate` extends a batch of
+prompts with a cache, greedily or by sampling.
 """
 
 from __future__ import annotations
 
-from numbers import Integral
+import math
+from numbers import Integral, Real
 from typing import Any
 
 import torch
@@ -21,7 +23,7 @@ from neubau.node_types.embeddings import PositionalEncodingNode
 from neubau.node_types.io import InputNode
 from neubau.node_types.pooling import MaskedTokenMeanPoolNode
 from neubau.node_types.transformer_blocks import CausalEncoderLayer, DecoderLayer, EncoderLayer
-from neubau.utils import walk_child_nodes
+from neubau.utils import make_causal_mask, walk_child_nodes
 
 # Node types that combine positions without a cache; a network with one cannot run with a cache.
 # Causal encoder layers, population layers included, are encoder layers that take the cache.
@@ -71,7 +73,7 @@ class KVCache:
     call that does not fit into ``max_len`` raises ``ValueError``, and so does a prompt with a
     real token after padding. Both checks read tensors on the host, so they are skipped while
     ``torch.compile`` traces the network, as NEUBAU's other content checks are: a compiled
-    call is not checked.
+    call is not checked. :func:`generate` sizes its cache so that every call fits.
 
     Cached calls must not compute gradients: run them under ``torch.no_grad()``, otherwise a
     layer raises ``ValueError``. Dropout acts in training mode, so call ``network.eval()``
@@ -180,8 +182,8 @@ class KVCache:
 
         A network compiled in place still sets its run settings before every call. Every
         one-token call has the same shapes, so the steps compile once; calls of other
-        lengths, such as a prompt, compile again unless they run eagerly, for example under
-        ``torch.compiler.set_stance("force_eager")``. Other options,
+        lengths, such as a prompt, compile again unless they run eagerly, as :func:`generate`
+        runs the prompts (under ``torch.compiler.set_stance("force_eager")``). Other options,
         such as ``backend``, ``mode`` and ``fullgraph``, go to ``torch.compile``.
         """
 
@@ -332,6 +334,137 @@ def _any_length_schema(schema: list[int], seq_len: int | None) -> list[int]:
     return [WILDCARD_DIM if dim == seq_len else dim for dim in schema]
 
 
+def generate(
+    network: Network,
+    input_ids: Tensor,
+    *,
+    max_new_tokens: int,
+    pad_mask: Tensor | None = None,
+    temperature: float = 0.0,
+    top_k: int | None = None,
+    stop_token: int | None = None,
+    generator: torch.Generator | None = None,
+    cache: KVCache | None = None,
+    output_name: str = "logits",
+) -> tuple[Tensor, Tensor]:
+    """Extend a batch of prompts by up to ``max_new_tokens`` tokens each, with a :class:`KVCache`.
+
+    ``network`` is a causal language model with the inputs and output of
+    :func:`~neubau.builders.build_lm_network`: ``input_ids``, ``pad_mask`` and ``causal_mask``
+    in, logits ``(batch, seq_len, vocab)`` out under ``output_name``. ``input_ids`` holds the
+    prompts, ``(batch, prompt_len)``, right-padded where their lengths differ, and ``pad_mask``
+    marks the padding with True; every prompt needs a token. The prompts run in one eager call,
+    then each new token in a call of one token per sequence.
+
+    ``temperature=0`` (the default) picks the most likely token. A positive temperature samples
+    from the softmax of the logits divided by it, from the ``top_k`` most likely tokens if
+    ``top_k`` is given, with ``generator``. A sequence stops after it produces ``stop_token``,
+    and generation ends when every sequence has stopped or after ``max_new_tokens`` tokens.
+
+    Returns ``(tokens, pad_mask)``, both ``(batch, n)`` with ``n <= max_new_tokens``: the new
+    tokens, and True where a sequence had already stopped, where ``tokens`` holds
+    ``stop_token``. Runs without gradients and leaves the training mode as it is, so call
+    ``network.eval()`` first unless dropout is wanted. Without ``cache`` it makes one of
+    ``prompt_len + max_new_tokens - 1`` positions. A cache made from ``network`` for this batch
+    size and large enough is reset and reused instead, with its compiled network if
+    :meth:`KVCache.compile` was called, so that later calls do not compile again.
+    """
+
+    if not isinstance(input_ids, Tensor) or input_ids.ndim != 2 or input_ids.dtype != torch.long:
+        raise ValueError("generate needs input_ids as a (batch, prompt_len) tensor of token ids (torch.long)")
+    batch_size, prompt_len = (int(size) for size in input_ids.shape)
+    max_new_tokens = _validate_count("max_new_tokens", max_new_tokens, minimum=0)
+    if isinstance(temperature, bool) or not isinstance(temperature, Real) or not math.isfinite(temperature):
+        raise ValueError(f"temperature must be a finite number >= 0, got {temperature!r}")
+    temperature = float(temperature)
+    if temperature < 0:
+        raise ValueError(f"temperature must be a finite number >= 0, got {temperature!r}")
+    if top_k is not None:
+        top_k = _validate_count("top_k", top_k, minimum=1)
+    if stop_token is not None:
+        stop_token = _validate_count("stop_token", stop_token, minimum=0)
+    if pad_mask is None:
+        pad_mask = torch.zeros_like(input_ids, dtype=torch.bool)
+    elif pad_mask.dtype != torch.bool or tuple(pad_mask.shape) != tuple(input_ids.shape):
+        raise ValueError(
+            f"generate needs pad_mask as a boolean tensor shaped like input_ids {list(input_ids.shape)}, "
+            f"got {pad_mask.dtype} {list(pad_mask.shape)}"
+        )
+    if prompt_len == 0 or bool(pad_mask.all(dim=1).any()):
+        raise ValueError("generate needs at least one token in every prompt")
+    validate_right_padded(pad_mask)
+    if max_new_tokens == 0:
+        return input_ids.new_empty((batch_size, 0)), pad_mask.new_empty((batch_size, 0))
+
+    needed = prompt_len + max_new_tokens - 1
+    if cache is None:
+        cache = KVCache(network, batch_size=batch_size, max_len=needed)
+    else:
+        if cache.source is not network:
+            raise ValueError("generate got a KVCache made from another network")
+        if cache.batch_size != batch_size or cache.max_len < needed:
+            raise ValueError(
+                f"generate needs a KVCache for {batch_size} sequences of {needed} positions, got {cache!r}"
+            )
+        cache.reset()
+
+    device = cache.lengths.device
+    tokens: list[Tensor] = []
+    padding: list[Tensor] = []
+    with torch.no_grad():
+        # The prompts run eagerly, so a compiled cache network compiles only the one-token step
+        with torch.compiler.set_stance("force_eager"):
+            outputs = cache.network(
+                input_ids=input_ids,
+                pad_mask=pad_mask,
+                causal_mask=make_causal_mask(prompt_len, device=device),
+            )
+        rows = torch.arange(batch_size, device=device)
+        next_logits = _output(outputs, output_name)[rows, cache.lengths - 1]
+        step_causal_mask = make_causal_mask(1, device=device)
+        stopped = torch.zeros(batch_size, dtype=torch.bool, device=device)
+        for step in range(max_new_tokens):
+            token = _choose_tokens(next_logits, temperature=temperature, top_k=top_k, generator=generator)
+            if stop_token is not None:
+                token = token.masked_fill(stopped, stop_token)
+            tokens.append(token)
+            padding.append(stopped)
+            if stop_token is not None:
+                stopped = stopped | (token == stop_token)
+            if step + 1 == max_new_tokens or (stop_token is not None and bool(stopped.all())):
+                break
+            # A sequence that has stopped feeds padding, which its length does not count
+            outputs = cache.network(input_ids=token[:, None], pad_mask=stopped[:, None], causal_mask=step_causal_mask)
+            next_logits = _output(outputs, output_name)[:, -1]
+    return torch.stack(tokens, dim=1), torch.stack(padding, dim=1)
+
+
+def _choose_tokens(
+    logits: Tensor, *, temperature: float, top_k: int | None, generator: torch.Generator | None
+) -> Tensor:
+    """Return the next token of every sequence from its logits ``(batch, vocab)``."""
+
+    if temperature == 0.0:
+        return logits.argmax(dim=-1)
+    scores = logits.float() / temperature
+    if top_k is not None and top_k < scores.shape[-1]:
+        threshold = torch.topk(scores, top_k, dim=-1).values[:, -1:]
+        scores = scores.masked_fill(scores < threshold, float("-inf"))
+    probabilities = torch.softmax(scores, dim=-1)
+    return torch.multinomial(probabilities, 1, generator=generator).squeeze(-1)
+
+
+def _output(outputs: dict[str, Any], output_name: str) -> Tensor:
+    """Return the logits a network produced under ``output_name``."""
+
+    if output_name not in outputs:
+        raise ValueError(f"generate: the network has no output {output_name!r}; it has {sorted(outputs)}")
+    logits = outputs[output_name]
+    if not isinstance(logits, Tensor) or logits.ndim != 3:
+        raise ValueError(f"generate needs logits shaped (batch, seq_len, vocab) under {output_name!r}")
+    return logits
+
+
 def _validate_count(name: str, value: Any, *, minimum: int) -> int:
     """Return ``value`` as an ``int`` if it is an integer of at least ``minimum``."""
 
@@ -340,4 +473,4 @@ def _validate_count(name: str, value: Any, *, minimum: int) -> int:
     return int(value)
 
 
-__all__ = ["KVCache"]
+__all__ = ["KVCache", "generate"]
