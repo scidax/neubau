@@ -242,6 +242,23 @@ def test_networks_with_inputs_of_hidden_states_run_with_a_cache() -> None:
     torch.testing.assert_close(_cached_outputs(cache, x, (0, 2, 3, 4)), expected, rtol=1e-4, atol=1e-5)
 
 
+def test_feature_dimensions_keep_their_size_when_it_equals_the_sequence_length() -> None:
+    torch.manual_seed(0)
+    layer = CausalEncoderLayer(name="causal", d_model=8, num_heads=2, d_ff=16)
+    network = _chain("square", {"causal": layer}, seq_len=8).eval()
+    x = torch.randn(1, 8, 8)
+    with torch.no_grad():
+        expected = network(x=x, pad_mask=torch.zeros(1, 8, dtype=torch.bool), causal_mask=make_causal_mask(8))["out"]
+    cache = KVCache(network, batch_size=1, max_len=8)
+
+    assert [node.schema for node in cache.network.nodes.values() if isinstance(node, InputNode)] == [
+        [-1, 8],
+        [-1],
+        [-1, -1],
+    ]
+    torch.testing.assert_close(_cached_outputs(cache, x, (0, 5, 6, 8)), expected, rtol=1e-4, atol=1e-5)
+
+
 @pytest.mark.parametrize("compiled", [False, True], ids=["eager", "compiled"])
 def test_cache_follows_the_run_order_of_a_loaded_composite(compiled: bool, tmp_path: Path) -> None:
     torch.manual_seed(0)

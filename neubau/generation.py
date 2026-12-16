@@ -262,15 +262,17 @@ class KVCache:
 class _CachedNetwork(Network):
     """A network over the nodes of another, with inputs of any length, that runs them with a cache.
 
-    Its inputs have a wildcard wherever the source's inputs have the source's sequence length
-    (see ``_sequence_length``), or, where that is unknown, in the first dimension.
+    Its inputs have wildcards in their sequence dimensions: both dimensions of a causal mask,
+    and the first dimension of every other input whose first dimension has the source's
+    sequence length (see ``_sequence_length``), or of every input where that is unknown.
     """
 
     def __init__(self, source: Network, cache: KVCache) -> None:
         seq_len = _sequence_length(source)
+        masks = _causal_mask_inputs(source)
         nodes: dict[str, Any] = {
             key: (
-                InputNode(name=node.name, schema=_any_length_schema(node.schema, seq_len))
+                InputNode(name=node.name, schema=_any_length_schema(node.schema, seq_len, causal_mask=key in masks))
                 if isinstance(node, InputNode)
                 else node
             )
@@ -326,12 +328,41 @@ def _sequence_length(network: Network) -> int | None:
     return None
 
 
-def _any_length_schema(schema: list[int], seq_len: int | None) -> list[int]:
-    """Return ``schema`` with a wildcard for every dimension of length ``seq_len``, or for the first one."""
+def _causal_mask_inputs(network: Network) -> set[str]:
+    """Return the keys of the input nodes that give a causal layer its causal mask.
 
-    if seq_len is None:
-        return [WILDCARD_DIM, *schema[1:]] if schema else []
-    return [WILDCARD_DIM if dim == seq_len else dim for dim in schema]
+    Counts inputs linked to the layer's third port directly, or through composite nodes.
+    """
+
+    keys: set[str] = set()
+    for target, connections in (network.reverse_connections or {}).items():
+        node = network.nodes[target]
+        for connection in connections:
+            if not isinstance(network.nodes[connection.source], InputNode):
+                continue
+            if isinstance(node, CausalEncoderLayer) and connection.input_index == 2:
+                keys.add(connection.source)
+            elif isinstance(node, CompositeNode) and connection.input_index < len(node.input_node_names):
+                if node.input_node_names[connection.input_index] in _causal_mask_inputs(node.network):
+                    keys.add(connection.source)
+    return keys
+
+
+def _any_length_schema(schema: list[int], seq_len: int | None, *, causal_mask: bool) -> list[int]:
+    """Return ``schema`` with wildcards in its sequence dimensions.
+
+    These are both dimensions of a causal mask, and otherwise the first dimension if its
+    length is ``seq_len`` or ``seq_len`` is unknown. Feature dimensions keep their size, also
+    when it equals the sequence length.
+    """
+
+    if not schema:
+        return []
+    if causal_mask:
+        return [WILDCARD_DIM for _ in schema]
+    if seq_len is None or schema[0] == seq_len:
+        return [WILDCARD_DIM, *schema[1:]]
+    return list(schema)
 
 
 def _nodes_in_run_order(node: Node) -> Iterator[Node]:
