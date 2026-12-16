@@ -127,13 +127,20 @@ class ModelFactorySpec:
     whose embedding starts at zero and is not trained; the default ``None`` trains every
     token, since the pad mask already marks padding.
 
+    Dropout: ``embedding_dropout_p`` acts on the sum of token and position embeddings of the
+    token inputs of every family (GPT-2's ``embd_pdrop``; default 0). ``attention_dropout_p``
+    (on the attention weights), ``ffn_dropout_p`` (between the two feed-forward layers) and
+    ``residual_dropout_p`` (on the attention and feed-forward outputs before they are added to
+    the residual stream; ``None`` uses ``ffn_dropout_p``) configure the encoder layers of the
+    default family, text and vision (defaults 0.1, 0.1 and ``None``); the MoE and population
+    families take these three from their own specs.
+
     With ``norm_first=True``, ``activation="gelu_tanh"``, ``positional_encoding="learned"``,
-    ``embedding_scale=False`` and ``d_ff = 4 * d_model``, the default language model has
-    GPT-2's layout and parameter count: tied token embedding, learned positions, pre-norm
-    layers and a final layer norm. Its dropout differs from GPT-2's, and this spec has no
-    setting for it: 0.1 on the attention weights, on the residual branches and between the
-    feed-forward layers, none on the embeddings (GPT-2: 0.1 on the embeddings, none between
-    the feed-forward layers).
+    ``embedding_scale=False``, ``d_ff = 4 * d_model``, ``embedding_dropout_p=0.1``,
+    ``ffn_dropout_p=0.0`` and ``residual_dropout_p=0.1``, the default language model has GPT-2's
+    layout, parameter count and dropout: tied token embedding, learned positions, pre-norm
+    layers, a final layer norm, and 0.1 dropout on the embeddings, the attention weights and the
+    residual branches but none between the feed-forward layers.
 
     ``padding_side``, ``right_padding_check`` and ``activation_checkpointing`` are run
     settings, which the factories set on each network they build where nodes of the network take
@@ -165,6 +172,10 @@ class ModelFactorySpec:
     positional_encoding: PositionalEncodingKind = "sinusoidal"
     embedding_scale: bool = True
     padding_idx: int | None = None
+    embedding_dropout_p: float = 0.0
+    attention_dropout_p: float = 0.1
+    ffn_dropout_p: float = 0.1
+    residual_dropout_p: float | None = None
     padding_side: PaddingSide = "any"
     right_padding_check: RightPaddingCheck = "first"
     activation_checkpointing: bool = False
@@ -240,6 +251,10 @@ class ModelFactorySpec:
                 f"{spec_name}.padding_idx must be None or an int in [0, vocab_size={self.vocab_size}); "
                 f"got {self.padding_idx!r}"
             )
+        for field_name in ("embedding_dropout_p", "attention_dropout_p", "ffn_dropout_p"):
+            _validate_probability(spec_name, field_name, getattr(self, field_name))
+        if self.residual_dropout_p is not None:
+            _validate_probability(spec_name, "residual_dropout_p", self.residual_dropout_p)
         _validate_choice(spec_name, "padding_side", self.padding_side, set(PADDING_SIDES))
         _validate_choice(spec_name, "right_padding_check", self.right_padding_check, set(RIGHT_PADDING_CHECKS))
         if not isinstance(self.activation_checkpointing, bool):

@@ -31,6 +31,18 @@ version is below 1.0, minor versions may change the public API and the save form
   unchanged; NEUBAU 0.2.0 refuses to load a network saved with `"fixed"`. The builders, layers
   and factory specs that take `dispatch` take `"fixed"` too. The architecture notes describe the
   dispatch and its costs.
+- `ModelFactorySpec` takes the dropout of the models it describes. `embedding_dropout_p` acts on
+  the sum of token and position embeddings of the token inputs of every family (GPT-2's
+  `embd_pdrop`). `attention_dropout_p`, `ffn_dropout_p` and `residual_dropout_p` configure the
+  encoder layers of the default family, text and vision; the MoE and population families keep
+  taking theirs from `MoeFactorySpec` and `PopulationFactorySpec`. The defaults, 0, 0.1, 0.1 and
+  `None` (which uses `ffn_dropout_p`), are the values the factories used without a way to change
+  them, so default models are unchanged. With `embedding_dropout_p=0.1`, `ffn_dropout_p=0.0` and
+  `residual_dropout_p=0.1` next to 0.2.0's GPT-2 options, `build_default_lm` builds GPT-2's
+  dropout as well as its layout: 0.1 on the embeddings, on the attention weights and on each
+  residual branch, none between the two feed-forward layers. The layers and builders already took
+  these rates and saved them with each node, so no saved option is new: files saved by 0.2.0
+  load, and their nodes keep their state IDs.
 
 ## 0.2.0 (2026-12-15)
 

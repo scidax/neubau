@@ -20,6 +20,8 @@ def build_text_input_nodes(
     ``positional_encoding`` selects sinusoidal or learned positions; ``embedding_scale``
     multiplies token embeddings by ``sqrt(d_model)`` (GPT-2 does not); ``padding_idx`` names
     a padding token whose embedding starts at zero and is not trained (default: none).
+    ``dropout_p`` is the dropout on the sum of token and position embeddings, which the
+    positional-encoding node applies (GPT-2's ``embd_pdrop``).
     """
 
     return {

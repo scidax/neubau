@@ -23,6 +23,11 @@ from neubau.factories.specs import spec_fingerprint
         (lambda: ModelFactorySpec(activation="silu"), "activation"),
         (lambda: ModelFactorySpec(positional_encoding="rotary"), "positional_encoding"),
         (lambda: ModelFactorySpec(embedding_scale=0), "embedding_scale"),
+        (lambda: ModelFactorySpec(embedding_dropout_p=1.5), "embedding_dropout_p"),
+        (lambda: ModelFactorySpec(attention_dropout_p=-0.1), "attention_dropout_p"),
+        (lambda: ModelFactorySpec(ffn_dropout_p=True), "ffn_dropout_p"),
+        (lambda: ModelFactorySpec(residual_dropout_p="0.1"), "residual_dropout_p"),
+        (lambda: ModelFactorySpec(residual_dropout_p=float("nan")), "residual_dropout_p"),
         (lambda: MoeFactorySpec(num_experts=1), "num_experts"),
         (lambda: MoeFactorySpec(attention_dropout_p=1.1), "attention_dropout_p"),
         (lambda: MoeFactorySpec(input_layers={"text": 0}), "input_layers"),
@@ -66,6 +71,14 @@ def test_model_factory_spec_token_and_activation_options_default_to_previous_beh
         "learned",
         False,
     )
+
+
+def test_model_factory_spec_dropout_defaults_to_previous_behaviour() -> None:
+    spec = ModelFactorySpec()
+    assert spec.embedding_dropout_p == 0.0
+    assert (spec.attention_dropout_p, spec.ffn_dropout_p, spec.residual_dropout_p) == (0.1, 0.1, None)
+    # The fingerprint holds the new fields, so specs that differ only in dropout share no cached nodes
+    assert spec_fingerprint(spec) != spec_fingerprint(ModelFactorySpec(embedding_dropout_p=0.1))
 
 
 @pytest.mark.parametrize("builder", [build_vision_input_nodes, build_vision_input_group])

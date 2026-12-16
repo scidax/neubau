@@ -48,9 +48,12 @@ def _shared_causal_body(spec: ModelFactorySpec, state: FactoryState) -> list[Nod
         num_heads=spec.num_heads,
         d_ff=spec.d_ff,
         num_encoder_layers=spec.num_encoder_layers,
+        attention_dropout_p=spec.attention_dropout_p,
+        ffn_dropout_p=spec.ffn_dropout_p,
         activation=spec.activation,
         prefix="text_",
         norm_first=spec.norm_first,
+        residual_dropout_p=spec.residual_dropout_p,
     )
     state.shared_nodes[cache_key] = body
     return body
@@ -68,9 +71,12 @@ def _shared_vision_body(spec: ModelFactorySpec, state: FactoryState, *, processi
         num_heads=spec.num_heads,
         d_ff=spec.d_ff,
         num_encoder_layers=spec.num_encoder_layers,
+        attention_dropout_p=spec.attention_dropout_p,
+        ffn_dropout_p=spec.ffn_dropout_p,
         activation=spec.activation,
         prefix=f"{processing_name}_",
         norm_first=spec.norm_first,
+        residual_dropout_p=spec.residual_dropout_p,
     )
     state.shared_nodes[cache_key] = body
     return body
