@@ -3,6 +3,35 @@
 Notable changes to NEUBAU. Versions follow [semantic versioning](https://semver.org/); while the
 version is below 1.0, minor versions may change the public API and the save format.
 
+## Unreleased
+
+### New
+
+- `SparseTopKMoELayerNode` takes `dispatch="fixed"`, which compiles into the graph around the
+  layer: `torch.compile(network, fullgraph=True)` traces a language model with mixture or causal
+  population layers into one graph, forward and backward, and batches of the same shape reuse
+  it. Each expert runs on a block of a fixed size, the capacity limit for all rows of the input,
+  which the pairs it keeps fill in the order in which it keeps them and zero rows of filler
+  complete. No shape depends on the data and nothing is read on the host, also with a pad mask.
+  `"fixed"` keeps the same pairs as `"grouped"` and `"loop"`, at capacity too, and gives the same
+  outputs and gradients up to rounding, except that every expert gets a gradient: zero for an
+  expert without tokens, where the other dispatches give none, so optimisers such as AdamW still
+  update it, as in a dense model. The filler costs compute and activation memory: the experts
+  compute about `capacity_factor` times the rows of the routed pairs, more with padding, whose
+  rows count towards the block size but not towards the limit. Without a limit
+  (`capacity_factor=0`) a block has one row per input row, so the experts compute as much as a
+  dense mixture of all experts, `num_experts / top_k` times the routed work. Plain
+  `FFNExpertNode` experts with the same settings, parameter dtype and device, in any dtype and
+  size, run in two batched matrix multiplications over their weights, which each call stacks, so
+  a mixture that several layers share keeps one copy per layer for backward. Every other expert,
+  such as one whose modules have hooks, runs its own module on its whole block, and its hooks see
+  the filler rows after the expert's own ones. With a pad mask, input jitter and noisy gating draw
+  other noise than in the other dispatches, as dropout does. The default stays `"grouped"`, which
+  computes no filler. `dispatch` is a run setting, so saved nodes and their state IDs are
+  unchanged; NEUBAU 0.2.0 refuses to load a network saved with `"fixed"`. The builders, layers
+  and factory specs that take `dispatch` take `"fixed"` too. The architecture notes describe the
+  dispatch and its costs.
+
 ## 0.2.0 (2026-12-15)
 
 ### Upgrading from 0.1.0

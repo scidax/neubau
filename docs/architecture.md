@@ -221,6 +221,44 @@ halves, as two devices would, and checks the outputs and gradients against one c
 sharded setup that gathers the weights for each forward pass and frees them afterwards would
 gather into the stack, which checkpointed layers already rebuild in backward.
 
+`dispatch="fixed"` compiles into the graph around the layer. Each expert runs on a block of a
+fixed size: the capacity limit for all rows of the input, padded ones included, or one row per
+input row without a limit, and never more rows than the input has, since an expert takes at
+most one pair per row. The pairs an expert keeps fill its block in the order in which it keeps
+them, and zero rows with combine weight 0, the filler, complete it. Padded rows stay in place:
+their pairs take no capacity, and the limit, which the dispatch compares with each pair's rank
+on the device, counts the tokens alone, so the three dispatches keep the same pairs. No shape
+depends on the data and nothing is read on the host, also with a pad mask, so
+`torch.compile(network, fullgraph=True)` traces a language model with mixture or causal
+population layers into one graph, forward and backward, which batches of the same shape reuse.
+The plain `FFNExpertNode` experts of a class, with the same settings, parameter dtype and
+device, in any dtype and size, run in two batched matrix multiplications (`torch.baddbmm`) over
+their weights, stacked in each call. Every other expert runs its own module on its whole block:
+one that is not a plain `FFNExpertNode`, one whose modules have hooks or run another `forward`,
+and every expert while global module hooks are registered. Such an expert's hooks fire once per
+call and see the filler rows after the expert's own ones; a hook that works on each row alone,
+such as one that casts the output to another dtype, works as with the other dispatches, while
+one that counts or summarises rows counts the filler too.
+
+Each expert keeps its own parameters, so persistence, freezing, adding experts and per-expert
+optimiser settings work as with the grouped dispatch. Since every expert computes in every call,
+every expert gets a gradient, zero for an expert without tokens, where the grouped and loop
+dispatches give none. Optimisers that skip parameters without a gradient, such as Adam and AdamW
+for their moments and weight decay, then update such an expert as in a dense model.
+
+The filler costs compute and activation memory. The experts compute `num_experts` times the
+block size in rows, where the other dispatches compute one row per kept pair, at most `top_k`
+per token: with a `capacity_factor` of c and no padding, about c times as many (1.25 by
+default), plus one row per expert, and more with padding, which counts towards the block size
+but not towards the limit. Without a limit, `capacity_factor=0`, a block has one row per input row, so the experts
+compute as much as a dense mixture of all experts, `num_experts / top_k` times the routed work;
+that is the price of a compiled mixture whose causality holds without exception (see
+"Hierarchical composition" above). Each call stacks its classes' weights, so a mixture that
+several layers share keeps one copy per layer for backward, not one per forward pass as the
+grouped dispatch does. Because of the filler, these copies and the different gradients of
+experts without tokens, `"grouped"` stays the default; `"fixed"` is for networks that are
+compiled whole.
+
 By default (`padding_side="any"`) causal layers merge the pad mask into the causal mask,
 which allows padding anywhere but keeps PyTorch's fused flash attention kernel out of
 reach. With `padding_side="right"` they assume right-padded sequences, in which no real
@@ -372,9 +410,12 @@ shapes and dtypes still run, and in eager mode all checks run. Without these che
 a dense network such as the one `build_default_lm` builds compiles to a single graph,
 forward and backward, with either padding side and with activation checkpointing. A
 caller that compiles a network can run `validate_causal_mask` and
-`validate_right_padded` itself before the compiled calls. Token-routed MoE and
-population layers gather a data-dependent number of tokens per expert, so they still
-break the graph.
+`validate_right_padded` itself before the compiled calls. With the grouped and loop
+dispatches, token-routed MoE and causal population layers gather a data-dependent number of
+tokens per expert, so they break the graph; with `dispatch="fixed"` they compile into it
+(see "Attention, expert and memory options"). The sequence-routed
+`SparseTopKEncoderPopulationLayerNode` gathers a data-dependent number of sequences per expert
+and still breaks it.
 
 Training-time snapshots use the network's flat PyTorch `state_dict`, which covers every
 registered root and child parameter or buffer and restores through strict
