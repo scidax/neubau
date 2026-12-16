@@ -1,0 +1,300 @@
+from __future__ import annotations
+
+from collections.abc import Callable, Iterator
+import contextlib
+from typing import Any
+from unittest import mock
+
+import pytest
+import torch
+
+from neubau.node_types import FFNExpertNode, SoftmaxGatingNode, SparseTopKMoELayerNode
+from neubau.node_types.moe import DISPATCH_NAMES
+
+Grads = dict[str, torch.Tensor | None]
+
+
+@pytest.fixture(autouse=True)
+def _fresh_compiler_caches() -> Iterator[None]:
+    torch.compiler.reset()
+    yield
+    torch.compiler.reset()
+
+
+def _experts(
+    num_experts: int = 4, d_model: int = 16, d_ff: int = 32, activations: list[str] | None = None
+) -> list[FFNExpertNode]:
+    names = activations or ["gelu"] * num_experts
+    return [
+        FFNExpertNode(name=f"expert_{index}", d_model=d_model, d_ff=d_ff, activation=names[index])  # type: ignore[arg-type]
+        for index in range(num_experts)
+    ]
+
+
+def _layers(experts: list[FFNExpertNode], **layer_options: Any) -> dict[str, SparseTopKMoELayerNode]:
+    """Return a layer for each dispatch, all over the same router and experts."""
+
+    gate = SoftmaxGatingNode(name="gate", d_model=experts[0].d_model, num_experts=len(experts))
+    return {
+        dispatch: SparseTopKMoELayerNode(
+            name=f"moe_{dispatch}",
+            d_model=experts[0].d_model,
+            num_experts=len(experts),
+            gating_node=gate,
+            expert_nodes=list(experts),
+            dispatch=dispatch,
+            **layer_options,
+        )
+        for dispatch in DISPATCH_NAMES
+    }
+
+
+def _inputs(batch: int, seq_len: int, d_model: int) -> tuple[torch.Tensor, torch.Tensor]:
+    x = torch.randn(batch, seq_len, d_model)
+    pad_mask = torch.zeros(batch, seq_len, dtype=torch.bool)
+    pad_mask[-1, seq_len // 2 :] = True
+    return x, pad_mask
+
+
+def _gradients(
+    layer: SparseTopKMoELayerNode,
+    x: torch.Tensor,
+    pad_mask: torch.Tensor | None,
+    upstream: torch.Tensor,
+    context: Callable[[], Any] = contextlib.nullcontext,
+    call: Callable[..., tuple[torch.Tensor, ...]] | None = None,
+) -> Grads:
+    """Return the gradients of the input and of every router and expert parameter."""
+
+    for node in layer.child_nodes():
+        assert node.model is not None
+        node.model.zero_grad(set_to_none=True)
+    x = x.detach().clone().requires_grad_(True)
+    with context():
+        output = (call or layer)(x, pad_mask)[0]
+    (output.float() * upstream).sum().backward()
+    grads: Grads = {"input": x.grad}
+    for node in layer.child_nodes():
+        assert node.model is not None
+        for name, parameter in node.model.named_parameters():
+            grads[f"{node.name}.{name}"] = parameter.grad
+    return grads
+
+
+def _assert_same_gradients(fixed: Grads, reference: Grads, **tolerance: float) -> None:
+    """Assert equal gradients, where the fixed dispatch gives zeros for the reference's missing ones."""
+
+    assert fixed.keys() == reference.keys()
+    for name, expected in reference.items():
+        actual = fixed[name]
+        assert actual is not None, name
+        torch.testing.assert_close(
+            actual, torch.zeros_like(actual) if expected is None else expected, msg=name, **tolerance
+        )
+
+
+@contextlib.contextmanager
+def _count_baddbmm() -> Iterator[Any]:
+    with mock.patch.object(torch, "baddbmm", side_effect=torch.baddbmm) as baddbmm:
+        yield baddbmm
+
+
+def _bf16_autocast() -> Any:
+    return torch.autocast("cpu", dtype=torch.bfloat16)
+
+
+@pytest.mark.parametrize("training", [True, False], ids=["train", "eval"])
+@pytest.mark.parametrize("top_k", [1, 2])
+@pytest.mark.parametrize("capacity_factor", [0.0, 1.25, 0.5])
+def test_fixed_dispatch_keeps_the_pairs_of_the_other_dispatches(
+    capacity_factor: float, top_k: int, training: bool
+) -> None:
+    torch.manual_seed(0)
+    layers = _layers(_experts(), capacity_factor=capacity_factor, top_k=top_k)
+    assert layers["fixed"].model is not None
+    layers["fixed"].model.train(training)
+    x, pad_mask = _inputs(3, 14, 16)
+
+    results = {dispatch: layer(x, pad_mask, return_router_stats=True) for dispatch, layer in layers.items()}
+    if capacity_factor == 0.5:
+        # The limit counts the 35 tokens, not the 42 rows, and drops pairs
+        capacity = int(capacity_factor * 35 * top_k // 4 + 1)
+        assert capacity < int(capacity_factor * 42 * top_k // 4 + 1)
+        assert float(results["loop"][2].max()) > capacity
+    upstream = torch.randn(3, 14, 16)
+    fixed_grads = _gradients(layers["fixed"], x, pad_mask, upstream)
+    for reference in ("loop", "grouped"):
+        for actual, expected in zip(results["fixed"], results[reference], strict=True):
+            torch.testing.assert_close(actual, expected)
+        _assert_same_gradients(fixed_grads, _gradients(layers[reference], x, pad_mask, upstream))
+
+
+def test_input_jitter_without_padding_draws_the_same_noise() -> None:
+    torch.manual_seed(1)
+    layers = _layers(_experts(), input_jitter_eps=0.5)
+    assert layers["fixed"].model is not None
+    layers["fixed"].model.train()
+    x = torch.randn(2, 9, 16)
+    outputs = []
+    for dispatch in ("fixed", "loop"):
+        torch.manual_seed(2)
+        outputs.append(layers[dispatch](x)[0])
+    torch.testing.assert_close(outputs[0], outputs[1])
+
+
+@pytest.mark.parametrize("capacity_factor", [0.0, 1.25])
+def test_fixed_dispatch_runs_a_class_in_batched_matrix_multiplications_under_autocast(capacity_factor: float) -> None:
+    torch.manual_seed(3)
+    layers = _layers(_experts(), capacity_factor=capacity_factor)
+    x, pad_mask = _inputs(3, 20, 16)
+
+    with _bf16_autocast(), _count_baddbmm() as baddbmm:
+        fixed_output = layers["fixed"](x, pad_mask)[0]
+    assert baddbmm.call_count == 2
+    assert fixed_output.dtype == torch.float32
+    upstream = torch.randn(3, 20, 16)
+    fixed_grads = _gradients(layers["fixed"], x, pad_mask, upstream, _bf16_autocast)
+    for reference in ("loop", "grouped"):
+        with _bf16_autocast():
+            torch.testing.assert_close(fixed_output, layers[reference](x, pad_mask)[0], rtol=2e-2, atol=2e-2)
+        _assert_same_gradients(
+            fixed_grads, _gradients(layers[reference], x, pad_mask, upstream, _bf16_autocast), rtol=5e-2, atol=5e-2
+        )
+
+
+def test_experts_of_different_classes_run_in_batched_multiplications_each() -> None:
+    # The two activations make two classes, [0, 2] and [1, 3]; expert 4 is alone in its class
+    # and runs its own module.
+    torch.manual_seed(4)
+    experts = _experts(num_experts=5, activations=["gelu", "relu", "gelu", "relu", "relu"])
+    experts[4] = FFNExpertNode(name="expert_4", d_model=16, d_ff=64, activation="relu")
+    layers = _layers(experts, capacity_factor=0.5)
+    x, pad_mask = _inputs(2, 9, 16)
+
+    with _count_baddbmm() as baddbmm:
+        fixed_output = layers["fixed"](x, pad_mask)[0]
+    assert baddbmm.call_count == 4
+    torch.testing.assert_close(fixed_output, layers["loop"](x, pad_mask)[0])
+    upstream = torch.randn(2, 9, 16)
+    _assert_same_gradients(
+        _gradients(layers["fixed"], x, pad_mask, upstream), _gradients(layers["loop"], x, pad_mask, upstream)
+    )
+
+
+def test_experts_with_hooks_run_their_own_modules_on_their_blocks() -> None:
+    # neubau-lm returns each expert's output in its input's dtype with a forward hook.
+    torch.manual_seed(5)
+    layers = _layers(_experts(), capacity_factor=1.25)
+    x, pad_mask = _inputs(2, 12, 16)
+    seen_rows: list[int] = []
+
+    def in_input_dtype(module: torch.nn.Module, inputs: tuple[Any, ...], output: torch.Tensor) -> torch.Tensor:
+        seen_rows.append(int(inputs[0].shape[0]))
+        return output.to(inputs[0].dtype)
+
+    expert_model = layers["fixed"].expert_nodes[0].model
+    assert expert_model is not None
+    handle = expert_model.register_forward_hook(in_input_dtype)
+    with _bf16_autocast(), _count_baddbmm() as baddbmm:
+        fixed_output = layers["fixed"](x, pad_mask)[0]
+    assert baddbmm.call_count == 2
+    # The hook fires once and sees the whole block, filler included: the capacity for all 24 rows
+    assert seen_rows == [int(1.25 * 24 * 2 // 4 + 1)]
+    with _bf16_autocast():
+        torch.testing.assert_close(fixed_output, layers["loop"](x, pad_mask)[0], rtol=2e-2, atol=2e-2)
+    handle.remove()
+
+    handle = torch.nn.modules.module.register_module_forward_hook(lambda *_: None)
+    try:
+        with _count_baddbmm() as baddbmm:
+            torch.testing.assert_close(layers["fixed"](x, pad_mask)[0], layers["loop"](x, pad_mask)[0])
+        assert baddbmm.call_count == 0
+    finally:
+        handle.remove()
+
+
+def test_experts_without_tokens_get_a_zero_gradient() -> None:
+    torch.manual_seed(6)
+    layers = _layers(_experts())
+    gate_model = layers["fixed"].gating_node.model
+    assert isinstance(gate_model, torch.nn.Linear)
+    with torch.no_grad():
+        gate_model.bias[3] = -1e4
+    x, pad_mask = _inputs(2, 10, 16)
+    upstream = torch.randn(2, 10, 16)
+
+    grouped_grads = _gradients(layers["grouped"], x, pad_mask, upstream)
+    fixed_grads = _gradients(layers["fixed"], x, pad_mask, upstream)
+    assert grouped_grads["expert_3.0.weight"] is None
+    expert_grad = fixed_grads["expert_3.0.weight"]
+    assert expert_grad is not None and torch.count_nonzero(expert_grad) == 0
+    _assert_same_gradients(fixed_grads, grouped_grads)
+
+
+def test_padded_rows_reach_neither_the_output_nor_a_gradient() -> None:
+    torch.manual_seed(7)
+    layers = _layers(_experts(), capacity_factor=1.0)
+    x, pad_mask = _inputs(2, 10, 16)
+    x[pad_mask] = float("nan")
+
+    results = {dispatch: layers[dispatch](x, pad_mask, return_router_stats=True) for dispatch in ("fixed", "loop")}
+    for actual, expected in zip(results["fixed"], results["loop"], strict=True):
+        torch.testing.assert_close(actual, expected)
+    upstream = torch.randn(2, 10, 16)
+    fixed_grads = _gradients(layers["fixed"], x, pad_mask, upstream)
+    assert all(grad is not None and torch.isfinite(grad).all() for grad in fixed_grads.values())
+    _assert_same_gradients(fixed_grads, _gradients(layers["loop"], x, pad_mask, upstream))
+
+
+def test_a_fully_padded_input_gives_zero_output_and_statistics() -> None:
+    # The fixed dispatch keeps the padded rows, so it routes them and then masks them all.
+    layer = _layers(_experts(num_experts=3, d_model=8, d_ff=16))["fixed"]
+    x = torch.randn(2, 4, 8, requires_grad=True)
+    result = layer(x, torch.ones(2, 4, dtype=torch.bool), return_router_stats=True)
+
+    assert result[0].shape == x.shape
+    for value in result:
+        assert torch.isfinite(value).all()
+        assert torch.count_nonzero(value) == 0
+    sum(value.sum() for value in result).backward()
+
+
+@pytest.mark.parametrize("context", [contextlib.nullcontext, _bf16_autocast], ids=["float32", "bf16-autocast"])
+def test_fixed_dispatch_compiles_to_one_graph_that_is_not_compiled_again(context: Callable[[], Any]) -> None:
+    torch.manual_seed(8)
+    layers = _layers(_experts(), capacity_factor=1.0)
+    fixed = layers["fixed"]
+    x, pad_mask = _inputs(2, 8, 16)
+    # fullgraph=True raises on any graph break
+    compiled = torch.compile(fixed, backend="aot_eager", fullgraph=True)
+
+    def compiled_call(x: torch.Tensor, pad_mask: torch.Tensor | None) -> tuple[torch.Tensor, ...]:
+        return compiled(x, pad_mask, return_router_stats=True)
+
+    upstream = torch.randn(2, 8, 16)
+    _assert_same_gradients(
+        _gradients(fixed, x, pad_mask, upstream, context, compiled_call),
+        _gradients(layers["loop"], x, pad_mask, upstream, context),
+        rtol=5e-2,
+        atol=5e-2,
+    )
+    # Batches of the same shape reuse the graph, whatever their routing and padding.
+    other_padding = torch.zeros_like(pad_mask)
+    other_padding[0, 3:] = True
+    for padding in (pad_mask, other_padding):
+        other_x = torch.randn_like(x).requires_grad_(True)
+        with torch.compiler.set_stance("fail_on_recompile"), context():
+            compiled_result = compiled_call(other_x, padding)
+        with context():
+            eager_result = fixed(other_x, padding, return_router_stats=True)
+        for actual, expected in zip(compiled_result, eager_result, strict=True):
+            torch.testing.assert_close(actual, expected, rtol=2e-2, atol=2e-2)
+
+
+def test_dispatch_accepts_fixed() -> None:
+    layer = _layers(_experts(num_experts=2, d_model=8, d_ff=16))["grouped"]
+    layer.dispatch = "fixed"
+    assert layer.dispatch == "fixed"
+    assert "dispatch" not in layer.to_persisted_config()
+    with pytest.raises(ValueError, match="dispatch must be 'grouped', 'loop' or 'fixed', got 'static'"):
+        layer.dispatch = "static"  # type: ignore[assignment]

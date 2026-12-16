@@ -111,7 +111,7 @@ def test_run_settings_are_validated_and_a_failing_call_changes_nothing() -> None
         network.set_run_settings(activation_checkpointing="yes")
     with pytest.raises(ValueError, match="padding_side must be 'any' or 'right'"):
         network.set_run_settings(padding_side="left")
-    with pytest.raises(ValueError, match="dispatch must be 'grouped' or 'loop'"):
+    with pytest.raises(ValueError, match="dispatch must be 'grouped', 'loop' or 'fixed'"):
         network.set_run_settings(dispatch="sorted")
     with pytest.raises(ValueError, match=r"has no nodes \['missing'\]"):
         network.set_run_settings(nodes=["missing"], padding_side="right")
@@ -253,7 +253,7 @@ def test_run_settings_assigned_to_a_node_are_validated(name: str, value: Any) ->
         setattr(layer, name, value)
     assert getattr(layer, name) == CausalEncoderLayer.RUN_SETTINGS[name]
     moe = _moe(_population_layer("population"))
-    with pytest.raises(ValueError, match="dispatch must be 'grouped' or 'loop'"):
+    with pytest.raises(ValueError, match="dispatch must be 'grouped', 'loop' or 'fixed'"):
         moe.dispatch = "sorted"  # type: ignore[assignment]
     assert moe.dispatch == "grouped"
 

@@ -268,15 +268,15 @@ class MoELayerNode(Node):
 
 
 RouterDType = Literal["fp32", "fp64"]
-DispatchName = Literal["grouped", "loop"]
-DISPATCH_NAMES: tuple[DispatchName, ...] = ("grouped", "loop")
+DispatchName = Literal["grouped", "loop", "fixed"]
+DISPATCH_NAMES: tuple[DispatchName, ...] = ("grouped", "loop", "fixed")
 
 
 def validate_dispatch(dispatch: Any) -> DispatchName:
     """Return ``dispatch`` if it names an expert dispatch of :class:`SparseTopKMoELayerNode`."""
 
     if dispatch not in DISPATCH_NAMES:
-        raise ValueError(f"dispatch must be 'grouped' or 'loop', got {dispatch!r}")
+        raise ValueError(f"dispatch must be 'grouped', 'loop' or 'fixed', got {dispatch!r}")
     return cast(DispatchName, dispatch)
 
 
@@ -305,11 +305,26 @@ class SparseTopKMoELayerNode(MoELayerNode):
       how many pairs each expert received.
     - ``"loop"``: each expert gathers and runs its own tokens in turn, as in NEUBAU 0.1.0,
       with one host synchronisation per expert.
+    - ``"fixed"``: each expert runs on a block of a fixed size, the capacity limit, which the
+      pairs it keeps fill in the order in which it keeps them and zero rows of filler complete.
+      No shape depends on the data and nothing is read on the host, so ``torch.compile``
+      traces the layer into the graph around it (``fullgraph=True`` works) and compiles it once
+      per input shape. Padded rows stay in place but take no capacity: the limit counts the
+      tokens alone, as in the other dispatches, while the block size counts every row. Without
+      a limit (``capacity_factor=0``) a block has one row per row of the input, so the experts
+      compute as many rows as a dense mixture of all experts. Plain :class:`FFNExpertNode`
+      experts with the same settings, parameter dtype and device form a class, as in
+      ``"grouped"`` but in any dtype and size, and run in two batched matrix multiplications
+      over their weights, stacked in each call; every other expert, such as one whose modules
+      have hooks, runs its own module on its whole block, filler included. Every expert gets a
+      gradient, zero for an expert without tokens.
 
-    Both select the same pairs, also at capacity, and give the same outputs and gradients up
-    to rounding; experts that receive no tokens get no gradient in either. With dropout in
-    training the two draw different masks, so their outputs and the random state after the
-    layer differ. A pad mask adds one host synchronisation to either.
+    All three select the same pairs, also at capacity, and give the same outputs and gradients
+    up to rounding; experts that receive no tokens get no gradient in ``"grouped"`` and
+    ``"loop"`` and a zero gradient in ``"fixed"``. With dropout in training they draw different
+    masks, so their outputs and the random state after the layer differ; with a pad mask,
+    ``"fixed"`` also draws other input jitter and gating noise. A pad mask adds one host
+    synchronisation to ``"grouped"`` and ``"loop"``.
 
     ``dispatch`` is a run setting: a network that sets it
     (:meth:`~neubau.network.Network.set_run_settings`) saves it with the network, and it is no
@@ -318,7 +333,9 @@ class SparseTopKMoELayerNode(MoELayerNode):
 
     RUN_SETTINGS: ClassVar[dict[str, Any]] = {"dispatch": "grouped"}
     dispatch = run_setting(
-        "dispatch", validate_dispatch, 'How tokens reach their experts, ``"grouped"`` or ``"loop"``; see above.'
+        "dispatch",
+        validate_dispatch,
+        'How tokens reach their experts, ``"grouped"``, ``"loop"`` or ``"fixed"``; see above.',
     )
 
     def __init__(
@@ -434,11 +451,18 @@ class SparseTopKMoELayerNode(MoELayerNode):
                     f"SparseTopKMoELayerNode {self.name!r} pad_mask is on " f"{pad_mask.device}, expected {x.device}"
                 )
 
-        # Gather first so padding cannot consume random jitter or expert capacity.
+        # Gather first so padding cannot consume random jitter or expert capacity. The fixed
+        # dispatch keeps every row instead, as the number of tokens depends on the data, and marks
+        # the tokens; it zeroes the padded rows, so what they hold reaches no output or gradient.
+        dispatch = self.dispatch
         lead_shape = x.shape[:-1]
         flat_x = x.reshape(-1, x.shape[-1])
         routed_x = flat_x
-        if pad_mask is not None:
+        valid: Tensor | None = None
+        if pad_mask is not None and dispatch == "fixed":
+            valid = ~pad_mask.reshape(-1)
+            routed_x = torch.where(valid.unsqueeze(-1), flat_x, 0)
+        elif pad_mask is not None:
             valid_rows = (~pad_mask.reshape(-1)).nonzero(as_tuple=False).flatten()
             routed_x = flat_x.index_select(0, valid_rows)
         if routed_x.shape[0] == 0:
@@ -479,7 +503,9 @@ class SparseTopKMoELayerNode(MoELayerNode):
             else None
         )
 
-        if self.dispatch == "grouped":
+        if dispatch == "fixed":
+            routed_output = self._dispatch_fixed(routed_x, flat_indices, flat_values, flat_probs, capacity, valid)
+        elif dispatch == "grouped":
             routed_output = self._dispatch_grouped(routed_x, flat_indices, flat_values, flat_probs, capacity)
         else:
             routed_output = self._dispatch_loop(routed_x, flat_indices, flat_values, flat_probs, capacity)
@@ -487,7 +513,7 @@ class SparseTopKMoELayerNode(MoELayerNode):
         # Assemble router auxiliary statistics over the valid tokens
         stats: tuple[Tensor, ...] = ()
         if return_router_stats:
-            stats = self._router_stats(scores=weights, logits=logits, top_indices=top_indices)
+            stats = self._router_stats(scores=weights, logits=logits, top_indices=top_indices, valid=valid)
 
         if valid_rows is None:
             output = routed_output.reshape(*lead_shape, x.shape[-1])
@@ -753,16 +779,151 @@ class SparseTopKMoELayerNode(MoELayerNode):
         output = torch.nn.functional.grouped_mm(hidden, second_weight.transpose(-2, -1), offs=offsets)
         return output + _block_bias(second_layers, counts_list, dtype)
 
+    def _dispatch_fixed(
+        self,
+        routed_x: Tensor,
+        flat_indices: Tensor,
+        flat_values: Tensor,
+        flat_probs: Tensor,
+        capacity: int | None,
+        valid: Tensor | None,
+    ) -> Tensor:
+        """Run each expert on a block of a fixed size, completed with filler, and combine the outputs.
+
+        Same inputs and result as :meth:`_dispatch_loop`, including which pairs each expert keeps
+        at capacity; ``valid`` marks the rows that are tokens rather than padding (None: every
+        row), and ``capacity`` is the limit for all rows. Each expert's block has ``capacity``
+        rows, or one per row without a limit, but never more rows than ``routed_x``, as an expert
+        takes at most one pair per row. The pairs it keeps fill the block in the order in which
+        it keeps them; zero rows with combine weight 0 complete it. Every shape depends only on
+        the input's shape and nothing is read on the host, so ``torch.compile`` traces this into
+        the graph around it.
+        """
+
+        # Name the pairs token by token; padded rows' pairs go to a bucket after the last expert,
+        # where they take no capacity and fill no block
+        num_tokens, k = flat_indices.shape
+        num_experts = len(self.expert_nodes)
+        block_size = num_tokens if capacity is None else min(capacity, num_tokens)
+        expert_ids = flat_indices.reshape(-1)
+        pair_weights = flat_values.reshape(-1)
+        if valid is not None:
+            expert_ids = torch.where(valid.unsqueeze(-1).expand(-1, k).reshape(-1), expert_ids, num_experts)
+
+        # Order the pairs by expert, keeping token order (or, with a capacity, rank order) within one
+        if capacity is None:
+            order = torch.argsort(expert_ids, stable=True)
+        else:
+            by_rank = _capacity_order(pair_weights, flat_probs.reshape(-1))
+            order = by_rank.index_select(0, torch.argsort(expert_ids.index_select(0, by_rank), stable=True))
+        counts = torch.zeros(num_experts + 1, dtype=torch.long, device=expert_ids.device)
+        counts.scatter_add_(0, expert_ids, torch.ones_like(expert_ids))
+        block_starts = (torch.cumsum(counts, dim=0) - counts)[:num_experts]
+        kept = counts[:num_experts]
+        if capacity is not None and valid is not None:
+            # The limit counts the tokens, as the other dispatches, which see only them, do
+            kept = torch.minimum(kept, self._token_capacity(valid, k, num_experts))
+
+        # Fill each expert's block with the first pairs it keeps, then with filler
+        block_rows = torch.arange(block_size, device=expert_ids.device)
+        slot_used = (block_rows < kept.unsqueeze(-1)).reshape(-1)
+        sorted_positions = (block_starts.unsqueeze(-1) + block_rows).reshape(-1).clamp(max=order.numel() - 1)
+        slot_pairs = order.index_select(0, sorted_positions)
+        slot_tokens = torch.div(slot_pairs, k, rounding_mode="floor")
+        expert_input = torch.where(slot_used.unsqueeze(-1), routed_x.index_select(0, slot_tokens), 0)
+
+        # Core computation
+        expert_output = self._run_fixed_blocks(expert_input.view(num_experts, block_size, -1))
+
+        # Combine the weighted expert outputs per token; filler adds zeros
+        slot_weights = torch.where(slot_used, pair_weights.index_select(0, slot_pairs), 0).to(expert_output.dtype)
+        weighted = expert_output.reshape(num_experts * block_size, -1) * slot_weights.unsqueeze(-1)
+        routed_output = torch.zeros_like(routed_x)
+        routed_output.index_add_(0, slot_tokens, weighted.to(routed_output.dtype))
+        return routed_output
+
+    def _token_capacity(self, valid: Tensor, k: int, num_experts: int) -> Tensor:
+        """Return the capacity limit for the rows that ``valid`` marks, as a tensor on their device.
+
+        It is the limit the other dispatches compute on the host from the number of tokens, in
+        the same float64 operations, so it keeps the same pairs.
+        """
+
+        num_tokens = valid.sum(dtype=torch.float64)
+        return torch.div(self.capacity_factor * num_tokens * k, max(num_experts, 1), rounding_mode="floor").long() + 1
+
+    def _run_fixed_blocks(self, expert_input: Tensor) -> Tensor:
+        """Run every expert on its block of ``expert_input``, ``(num_experts, block_size, d_model)``.
+
+        The experts of each class (see ``_stack_class``) run together in batched matrix
+        multiplications over their stacked weights; every other expert runs its own module on
+        its block, filler included. Returns the outputs in the same layout.
+        """
+
+        num_experts = len(self.expert_nodes)
+        output_of: dict[int, Tensor] = {}
+        for members in self._stack_classes(expert_input):
+            if len(members) == 1:
+                output_of[members[0]] = self.expert_nodes[members[0]](expert_input[members[0]])[0]
+                continue
+            if members == list(range(members[0], members[-1] + 1)):
+                class_input = expert_input[members[0] : members[-1] + 1]
+            else:
+                class_input = torch.stack([expert_input[index] for index in members])
+            class_output = _run_expert_stack([self.expert_nodes[index] for index in members], class_input)
+            if len(members) == num_experts:
+                return class_output
+            output_of.update(zip(members, class_output.unbind(0), strict=True))
+        outputs = [output_of[index] for index in range(num_experts)]
+        dtype = functools.reduce(torch.promote_types, [output.dtype for output in outputs])
+        return torch.stack([output.to(dtype) for output in outputs])
+
+    def _stack_classes(self, x: Tensor) -> list[list[int]]:
+        """Split the experts into classes that run together, in the order of their first expert.
+
+        A class of the fixed dispatch is two or more plain :class:`FFNExpertNode` experts with
+        the same settings, parameter dtype and device (see ``_stack_class``). Every other expert,
+        and every expert while global module hooks are registered, is a class of its own.
+        """
+
+        if _global_module_hooks():
+            return [[index] for index in range(len(self.expert_nodes))]
+        classes: dict[tuple[Any, ...], list[int]] = {}
+        runs: list[list[int]] = []
+        for index, expert in enumerate(self.expert_nodes):
+            settings = _stack_class(expert, x)
+            if settings is None:
+                runs.append([index])
+            elif settings in classes:
+                classes[settings].append(index)
+            else:
+                classes[settings] = [index]
+                runs.append(classes[settings])
+        return runs
+
     def _router_stats(
-        self, *, scores: Tensor, logits: Tensor, top_indices: Tensor
+        self, *, scores: Tensor, logits: Tensor, top_indices: Tensor, valid: Tensor | None = None
     ) -> tuple[Tensor, Tensor, Tensor, Tensor]:
         """Compute (importance, selected, z_loss, entropy) over routed tokens.
 
         ``scores`` are the full softmax probabilities ``[num_tokens, num_experts]``
-        and ``logits`` the matching raw router logits.
+        and ``logits`` the matching raw router logits. ``valid`` marks the rows that are
+        tokens, which the statistics then cover alone (None: every row).
         """
 
         device = scores.device
+        if valid is not None:
+            # Statistics over the marked rows, with masks instead of a gather of a data-dependent size
+            row_weights = valid.to(torch.float32)
+            num_tokens = row_weights.sum().clamp(min=1.0)
+            importance = torch.where(valid.unsqueeze(-1), scores, 0).sum(dim=0).to(dtype=torch.float32)
+            selected = torch.zeros(self.num_experts, dtype=torch.float32, device=device).scatter_add_(
+                0, top_indices.reshape(-1), row_weights.unsqueeze(-1).expand_as(top_indices).reshape(-1)
+            )
+            z_loss = torch.where(valid, torch.square(torch.logsumexp(logits.float(), dim=-1)), 0).sum() / num_tokens
+            token_entropy = -(scores * scores.clamp(min=1e-20).log()).sum(dim=-1)
+            entropy = torch.where(valid, token_entropy, 0).sum() / num_tokens.to(token_entropy.dtype)
+            return importance, selected, z_loss, entropy
         importance = scores.sum(dim=0).to(dtype=torch.float32)
         selected = torch.zeros(self.num_experts, dtype=torch.float32, device=device).scatter_add_(
             0,
@@ -805,6 +966,55 @@ def _grouped_class(expert: Node, x: Tensor, dtype: torch.dtype | None) -> tuple[
     if (in_features * dtype.itemsize) % 16 or (out_features * dtype.itemsize) % 16:
         return None
     return settings
+
+
+def _stack_class(expert: Node, x: Tensor) -> tuple[Any, ...] | None:
+    """Return the class of ``expert`` for batched matrix multiplications on ``x``, or None.
+
+    None unless ``expert`` is a plain :class:`FFNExpertNode` whose modules qualify (see
+    ``_grouped_ffn_settings``) and whose parameters share one dtype and device that suit the
+    computation: no float64 under autocast, which leaves it alone, and otherwise the input's
+    dtype. Unlike the grouped kernels, batched matrix multiplications take any dtype and size.
+    """
+
+    if type(expert) is not FFNExpertNode:
+        return None
+    settings = _grouped_ffn_settings(expert.model)
+    if settings is None:
+        return None
+    parameters = list(cast(torch.nn.Module, expert.model).parameters())
+    dtype, device = parameters[0].dtype, parameters[0].device
+    if any(parameter.dtype != dtype or parameter.device != device for parameter in parameters):
+        return None
+    autocast = torch.is_autocast_enabled(x.device.type)
+    if (autocast and dtype == torch.float64) or (not autocast and dtype != x.dtype):
+        return None
+    return (*settings, dtype, device)
+
+
+def _run_expert_stack(experts: list[Node], expert_input: Tensor) -> Tensor:
+    """Run a class of equal experts on their blocks, ``(experts, rows, d_model)``, in two ``baddbmm`` calls.
+
+    The weights are stacked in each call. Each expert keeps its own parameters, which receive
+    their slices of the gradient: zero for an expert whose block holds only filler.
+    """
+
+    modules = [cast(torch.nn.Sequential, expert.model) for expert in experts]
+    first_layers = [cast(torch.nn.Linear, module[0]) for module in modules]
+    second_layers = [cast(torch.nn.Linear, module[3]) for module in modules]
+
+    # Core computation: Linear, the experts' activation and dropout, Linear
+    hidden = torch.baddbmm(
+        torch.stack([cast(Tensor, layer.bias) for layer in first_layers]).unsqueeze(1),
+        expert_input,
+        torch.stack([layer.weight for layer in first_layers]).transpose(1, 2),
+    )
+    hidden = modules[0][2](modules[0][1](hidden))
+    return torch.baddbmm(
+        torch.stack([cast(Tensor, layer.bias) for layer in second_layers]).unsqueeze(1),
+        hidden,
+        torch.stack([layer.weight for layer in second_layers]).transpose(1, 2),
+    )
 
 
 def _run_expert_blocks(experts: list[Node], expert_input: Tensor, counts: list[int]) -> Tensor:

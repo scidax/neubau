@@ -439,7 +439,7 @@ def test_grouped_dispatch_keeps_expert_identity_when_an_expert_is_added() -> Non
 def test_sparse_moe_rejects_unknown_dispatch() -> None:
     experts = _experts(num_experts=2, d_model=8, d_ff=16)
     gate = SoftmaxGatingNode(name="gate", d_model=8, num_experts=2)
-    with pytest.raises(ValueError, match="dispatch must be 'grouped' or 'loop', got 'sorted'"):
+    with pytest.raises(ValueError, match="dispatch must be 'grouped', 'loop' or 'fixed', got 'sorted'"):
         _layer(experts, gate=gate, dispatch="sorted")  # type: ignore[arg-type]
     layer = _layer(experts, gate=gate, dispatch="grouped")
     with pytest.raises(ValueError, match="got 'Grouped'"):
@@ -496,11 +496,11 @@ def test_grouped_dispatch_on_cuda_in_bfloat16_matches_the_loop(capacity_factor: 
     )
 
 
-@pytest.mark.parametrize("dispatch", ["grouped", "loop"])
+@pytest.mark.parametrize("dispatch", ["grouped", "loop", "fixed"])
 @pytest.mark.parametrize("shape", [(0, 4, 8), (2, 0, 8)])
 @pytest.mark.parametrize("with_pad_mask", [False, True])
 def test_input_without_tokens_gives_zero_output_and_statistics(
-    dispatch: Literal["grouped", "loop"], shape: tuple[int, int, int], with_pad_mask: bool
+    dispatch: Literal["grouped", "loop", "fixed"], shape: tuple[int, int, int], with_pad_mask: bool
 ) -> None:
     node = SparseTopKMoELayerNode(
         name="moe",
