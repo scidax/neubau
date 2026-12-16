@@ -7,6 +7,7 @@ from dataclasses import replace
 from pathlib import Path
 import contextlib
 import copy
+from unittest import mock
 
 import pytest
 import torch
@@ -486,6 +487,61 @@ def test_cache_leaves_its_network_and_saved_state_unchanged(layout: str) -> None
     assert not any("kv_cache" in values for values in node_run_settings.values())
     # Copies share the cache instead of copying its buffers
     assert copy.deepcopy(cache) is cache
+
+
+@pytest.mark.parametrize(
+    "layout",
+    [
+        "moe_post_norm_sinusoidal",
+        "population_post_norm_sinusoidal",
+        "moe_post_norm_sinusoidal_fixed",
+        "population_post_norm_sinusoidal_fixed",
+    ],
+)
+def test_a_compiled_cache_runs_one_token_steps_with_the_fixed_dispatch(layout: str) -> None:
+    lm = _lm(layout)
+    nodes = [visit.node for visit in walk_child_nodes(lm.nodes.values())]
+    mixtures = [node for node in nodes if "dispatch" in type(node).RUN_SETTINGS]
+    own = "fixed" if layout.endswith("_fixed") else "grouped"
+    assert mixtures and all(mixture.dispatch == own for mixture in mixtures)
+
+    def snapshot() -> tuple[object, ...]:
+        return (lm.state_id, [compute_node_state_id(node) for node in nodes], lm._run_settings_to_save())
+
+    before = snapshot()
+    dispatches: list[str] = []
+
+    def spy(name: str) -> Callable[..., torch.Tensor]:
+        original = getattr(SparseTopKMoELayerNode, f"_dispatch_{name}")
+
+        def dispatch(self: SparseTopKMoELayerNode, *args: object) -> torch.Tensor:
+            dispatches.append(name)
+            return original(self, *args)
+
+        return dispatch
+
+    sequences = torch.randint(0, VOCAB, (2, 6))
+    with (
+        mock.patch.object(SparseTopKMoELayerNode, "_dispatch_grouped", spy("grouped")),
+        mock.patch.object(SparseTopKMoELayerNode, "_dispatch_fixed", spy("fixed")),
+    ):
+        # An uncompiled cache runs all four calls with the mixtures' own dispatch
+        expected = _cached_logits(KVCache(lm, batch_size=2, max_len=6), sequences, prompt_lengths=[3, 3])
+        assert set(dispatches) == {own} and len(dispatches) % 4 == 0
+        # A mixture that several layers share dispatches once per layer
+        per_call = len(dispatches) // 4
+        dispatches.clear()
+        cache = KVCache(lm, batch_size=2, max_len=6)
+        cache.compile(backend="eager")
+        # force_eager runs the compiled network eagerly, so the spies see each dispatch
+        with torch.compiler.set_stance("force_eager"):
+            cached = _cached_logits(cache, sequences, prompt_lengths=[3, 3])
+
+    # The prompt with the own dispatch, then three steps with the fixed one
+    assert dispatches == [own] * per_call + ["fixed"] * (3 * per_call)
+    torch.testing.assert_close(cached, expected, rtol=1e-4, atol=1e-5)
+    assert all(mixture.dispatch == own and mixture.kv_cache is None for mixture in mixtures)
+    assert snapshot() == before
 
 
 def test_networks_that_share_nodes_run_as_before_after_cached_calls() -> None:

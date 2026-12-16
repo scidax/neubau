@@ -198,6 +198,17 @@ class KVCache:
         lengths, such as a prompt, compile again unless they run eagerly, as :func:`generate`
         runs the prompts (under ``torch.compiler.set_stance("force_eager")``). Other options,
         such as ``backend``, ``mode`` and ``fullgraph``, go to ``torch.compile``.
+
+        Once compiled, ``cache.network`` runs every call of one token per sequence with the
+        run setting ``dispatch="fixed"`` on every node that takes it: the mixtures, those of
+        population layers included. The grouped and loop dispatches copy the number of tokens
+        per expert to the host, which breaks the graph at every mixture, while the fixed
+        dispatch keeps the shapes fixed, so the step of a mixture or population language model
+        is one graph too. It selects the same experts for each token, and without the capacity
+        limit, which a cache lifts, it computes the same outputs up to rounding. Calls of more
+        tokens, such as prompts, keep each node's own dispatch, as the fixed dispatch runs every
+        expert on all tokens of the call. The value depends only on the call's length, so it
+        adds no recompilation. After each call every node has its own dispatch back.
         """
 
         options.setdefault("dynamic", False)
@@ -278,7 +289,13 @@ class _CachedNetwork(Network):
     Its inputs have wildcards in their sequence dimensions: both dimensions of a causal mask,
     and the first dimension of every other input whose first dimension has the source's
     sequence length (see ``_sequence_length``), or of every input where that is unknown.
+    Once compiled, it runs calls of one token per sequence with the fixed dispatch (see
+    :meth:`KVCache.compile`).
     """
+
+    # Class defaults, as Network.__init__ already applies the run settings
+    _compiled = False
+    _fixed_dispatch = False
 
     def __init__(self, source: Network, cache: KVCache) -> None:
         seq_len = _sequence_length(source)
@@ -293,6 +310,12 @@ class _CachedNetwork(Network):
         }
         super().__init__(name=f"{source.name}_kv_cache", nodes=nodes)
         self.kv_cache = cache
+        # The inputs whose second dimension, after the batch, counts the new tokens of a call
+        self._sequence_inputs = [
+            node.name
+            for key, node in nodes.items()
+            if isinstance(node, InputNode) and key not in masks and node.schema[:1] == [WILDCARD_DIM]
+        ]
         # The shared nodes keep the schemas their own networks configured
         shared = [visit.node for visit in walk_child_nodes(source.nodes.values())]
         states = [(node, node._capture_schema_state()) for node in shared]
@@ -315,11 +338,38 @@ class _CachedNetwork(Network):
             self._run_settings_plan = self._build_run_settings_plan()
         previous = [(node, name, node._run_setting_values[name]) for node, name, _ in self._run_settings_plan]
         self.kv_cache._next_slot = 0
+        # Known before the call, so the compiled step sees the same dispatch every time
+        self._fixed_dispatch = self._compiled and self._call_length(kwargs) == 1
         try:
             return super().__call__(*args, **kwargs)
         finally:
+            self._fixed_dispatch = False
             for node, name, value in previous:
                 node._run_setting_values[name] = value
+
+    def compile(self, *args: Any, **kwargs: Any) -> None:
+        """Compile in place, after which calls of one token per sequence use the fixed dispatch."""
+
+        super().compile(*args, **kwargs)
+        self._compiled = True
+
+    def apply_run_settings(self) -> None:
+        """Set the values the nodes run with, and ``dispatch="fixed"`` for a compiled one-token call."""
+
+        super().apply_run_settings()
+        if self._fixed_dispatch:
+            for node, name, _ in self._run_settings_plan or []:
+                if name == "dispatch":
+                    node._apply_run_setting(name, "fixed")
+
+    def _call_length(self, inputs: dict[str, Any]) -> int | None:
+        """Return the number of new tokens per sequence of a call, from its first sequence input."""
+
+        for name in self._sequence_inputs:
+            value = inputs.get(name)
+            if isinstance(value, Tensor) and value.dim() >= 2:
+                return int(value.shape[1])
+        return None
 
     def forward(self, **kwargs: Any) -> dict[str, Any]:
         """Run the graph with the cache, or raise ``ValueError`` if the call did not set it on the layers.

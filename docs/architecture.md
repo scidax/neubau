@@ -346,13 +346,23 @@ differently while it is set:
 The cache allocates every buffer at full size when it is made and keeps the lengths in a
 `(batch,)` tensor, so positions, writes and masks are tensor operations of the same shapes in
 every one-token call. A network compiled once therefore serves every step, without recompiling
-as the sequences grow. A dense model's step has no graph break, nor has a mixture's or
-population layer's with `dispatch="fixed"`, whose blocks keep the shapes fixed too; the other
-dispatches run their routing eagerly between graphs. The checks that read
-tensors on the host, whether a call fits into the cache and whether its padding is on the right,
-run in eager mode only, like NEUBAU's other content checks; `generate` runs the prompts eagerly
-and sizes its cache so that every step fits. Cached calls must run without gradients, since the
-buffers are written in place.
+as the sequences grow. A dense model's step has no graph break. The grouped and loop
+dispatches of a mixture copy the number of tokens per expert to the host, which breaks the
+graph. Once `cache.compile()` has compiled the cache network, it therefore runs every call of one
+token per sequence with `dispatch="fixed"`, whose blocks of a fixed size keep the step in one
+graph, on every node that takes the setting, the mixtures of population layers included.
+Without a capacity limit the fixed dispatch selects the same experts and computes the same
+outputs as the others. The choice depends only on whether the network is compiled and on the
+call's length, both known before the call, so the compiled step sees the same value every time
+and never recompiles for it. Calls of more tokens, such as prompts, keep each node's own
+dispatch, since the fixed dispatch runs every expert on all tokens of the call, and uncompiled
+caches keep it in every call. Like `kv_cache`, the value is set before each call, and every node
+has its own one back after it.
+
+The checks that read tensors on the host, whether a call fits into the cache and whether its
+padding is on the right, run in eager mode only, like NEUBAU's other content checks; `generate`
+runs the prompts eagerly and sizes its cache so that every step fits. Cached calls must run
+without gradients, since the buffers are written in place.
 
 Padding is on the right, with a length per sequence. The new tokens of a sequence take the
 positions from its length on, and padding in a call follows its real tokens, as in a

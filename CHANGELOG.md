@@ -68,8 +68,11 @@ version is below 1.0, minor versions may change the public API and the save form
   buffers at full size, one key and one value buffer per `CausalEncoderLayer`, population layers
   included, and `cache.network` runs the network's nodes with it, with inputs of any length.
   Every one-token call has the same shapes, so `cache.compile()` compiles the step once for every
-  token; a dense language model's step is one graph with `fullgraph=True`, and so is that of a
-  mixture or population language model with `dispatch="fixed"`. The outputs equal
+  token, and the step is one graph with `fullgraph=True`. A compiled cache runs the one-token
+  calls of mixture and population language models with `dispatch="fixed"`, whatever the
+  mixtures' own dispatch: it selects the same experts and, without a capacity limit, computes the
+  same outputs, and unlike the grouped and loop dispatches it keeps the step in one graph. Prompts
+  keep each mixture's own dispatch, and afterwards every mixture has it back. The outputs equal
   those of the whole sequence up to rounding, for the language models of the default, MoE and
   population factories: pre-norm and post-norm, sinusoidal and learned positions, with or without
   `embedding_scale`. On a CPU with three threads, a 4-layer `build_default_lm` with `d_model=128`

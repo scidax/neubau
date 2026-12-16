@@ -17,7 +17,7 @@ from neubau.factories import (
     build_population_lm,
 )
 from neubau.node_types.base_node import validate_causal_mask, validate_right_padded
-from neubau.utils import make_causal_mask
+from neubau.utils import make_causal_mask, walk_child_nodes
 
 SPEC = ModelFactorySpec(num_encoder_layers=2)
 Grads = dict[str, torch.Tensor | None]
@@ -196,27 +196,35 @@ def test_network_checks_input_devices_only_in_eager_mode(compiling: bool) -> Non
     assert device.called is not compiling
 
 
-def _generation_lm(family: str, spec: ModelFactorySpec) -> Network:
-    """A language model of ``family``; the mixtures use the fixed dispatch, which compiles into the graph."""
+def _generation_lm(family: str, spec: ModelFactorySpec, dispatch: Any) -> Network:
+    """A language model of ``family`` whose mixtures use ``dispatch``."""
 
     torch.manual_seed(0)
     if family == "moe":
-        return build_moe_lm(MoeFactorySpec(base=spec, num_experts=4, capacity_factor=0.5, dispatch="fixed")).eval()
+        return build_moe_lm(MoeFactorySpec(base=spec, num_experts=4, capacity_factor=0.5, dispatch=dispatch)).eval()
     if family == "population":
         spec_population = PopulationFactorySpec(
-            base=spec, num_experts=4, top_k=2, capacity_factor=0.5, dispatch="fixed"
+            base=spec, num_experts=4, top_k=2, capacity_factor=0.5, dispatch=dispatch
         )
         return build_population_lm(spec_population).eval()
     return build_default_lm(spec).eval()
 
 
 @pytest.mark.parametrize(
-    ("family", "backend"),
-    [("dense", "counting"), ("dense", "aot_eager"), ("moe", "counting"), ("population", "counting")],
+    ("family", "dispatch", "backend"),
+    [
+        ("dense", "grouped", "counting"),
+        ("dense", "grouped", "aot_eager"),
+        ("moe", "grouped", "counting"),
+        ("moe", "fixed", "counting"),
+        ("population", "grouped", "counting"),
+        ("population", "fixed", "counting"),
+    ],
 )
-def test_cached_generation_compiles_one_step_for_every_token(family: str, backend: str) -> None:
+def test_cached_generation_compiles_one_step_for_every_token(family: str, dispatch: str, backend: str) -> None:
     spec = ModelFactorySpec(num_encoder_layers=2, max_seq_len=16)
-    lm = _generation_lm(family, spec)
+    lm = _generation_lm(family, spec, dispatch)
+    mixtures = [visit.node for visit in walk_child_nodes(lm.nodes.values()) if "dispatch" in visit.node.RUN_SETTINGS]
     graphs: list[torch.fx.GraphModule] = []
 
     def counting(graph_module: torch.fx.GraphModule, example_inputs: list[torch.Tensor]) -> Callable[..., Any]:
@@ -226,7 +234,9 @@ def test_cached_generation_compiles_one_step_for_every_token(family: str, backen
     prompts = torch.randint(0, spec.vocab_size, (2, 5))
     pad_mask = torch.tensor([[False] * 5, [False, False, True, True, True]])
     cache = KVCache(lm, batch_size=2, max_len=spec.max_seq_len)
-    # fullgraph=True raises on any graph break, so the step is one graph.
+    # fullgraph=True raises on any graph break, so the step is one graph, also with the default
+    # grouped dispatch: a compiled cache steps with the fixed one.
+    torch._dynamo.reset()
     cache.compile(backend=counting if backend == "counting" else backend, fullgraph=True)
 
     tokens, _ = generate(lm, prompts, pad_mask=pad_mask, max_new_tokens=6, cache=cache)
@@ -238,3 +248,4 @@ def test_cached_generation_compiles_one_step_for_every_token(family: str, backen
     assert torch.equal(tokens, generate(lm, shorter, pad_mask=shorter_pad_mask, max_new_tokens=8)[0])
     if backend == "counting":
         assert len(graphs) == 1
+    assert all(mixture.dispatch == dispatch for mixture in mixtures)
