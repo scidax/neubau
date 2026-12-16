@@ -306,6 +306,47 @@ print(logits.shape)  # torch.Size([1, 5, 50257])
 weights = gpt2_state_dict(gpt2)  # back under GPT-2's names, for GPT2LMHeadModel.load_state_dict
 ```
 
+## Text generation
+
+`generate` extends a batch of prompts with a causal language model, such as one from `build_default_lm`,
+`build_moe_lm` or `build_population_lm`. Prompts of different lengths are right-padded, with a pad mask that marks
+the padding. It picks the most likely token, or samples with `temperature` and `top_k`, and ends a sequence at an
+optional `stop_token`:
+
+```python
+import torch
+
+from neubau import generate
+from neubau.factories import ModelFactorySpec, build_default_lm
+
+lm = build_default_lm(ModelFactorySpec(vocab_size=100, d_model=32, num_heads=4, d_ff=64, max_seq_len=16)).eval()
+prompts = torch.tensor([[5, 8, 13, 21], [3, 4, 0, 0]])
+pad_mask = torch.tensor([[False, False, False, False], [False, False, True, True]])  # the second prompt is 2 tokens
+
+tokens, stopped = generate(lm, prompts, pad_mask=pad_mask, max_new_tokens=8, temperature=0.8, top_k=20)
+print(tokens.shape)  # 8 new tokens per prompt; stopped marks those after a stop_token
+```
+
+```text
+torch.Size([2, 8])
+```
+
+`generate` runs the model with a `KVCache`, which keeps the keys and values of every causal attention layer, so
+each step computes one new token per sequence instead of the whole sequence again. The cache has a fixed size, so
+every step has the same shapes: compile it once and pass it to each call, which then reuses the compiled step. The
+cache is a run setting of the network that runs with it and is never saved. Mixtures of experts apply no capacity
+limit while they generate; the
+[architecture notes](https://github.com/scidax/neubau/blob/main/docs/architecture.md#key-value-cache) explain why
+and how the cache works.
+
+```python no-run
+from neubau import KVCache
+
+cache = KVCache(lm, batch_size=2, max_len=16)  # room for prompt_len + max_new_tokens - 1 positions
+cache.compile()  # torch.compile, once for every step
+tokens, stopped = generate(lm, prompts, pad_mask=pad_mask, max_new_tokens=8, cache=cache)
+```
+
 ## Persistence
 
 Persistence follows ownership. A node saves its configuration and weights, a network saves its graph and

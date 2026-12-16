@@ -61,6 +61,41 @@ version is below 1.0, minor versions may change the public API and the save form
   NEUBAU reads no weight files and depends on no Hugging Face package; read them with
   `safetensors.torch.load_file`, for example. `gpt2_state_dict` returns the weights of such a
   network under GPT-2's names, for `GPT2LMHeadModel.load_state_dict`.
+- `KVCache`, in the new module `neubau.generation` and importable from `neubau`, keeps the keys
+  and values of a network's causal attention layers, so that the network computes only new
+  tokens: a batch of prompts once, then one token per sequence and call, instead of the whole
+  sequence again for every token. `KVCache(network, batch_size=..., max_len=...)` allocates its
+  buffers at full size, one key and one value buffer per `CausalEncoderLayer`, population layers
+  included, and `cache.network` runs the network's nodes with it, with inputs of any length.
+  Every one-token call has the same shapes, so `cache.compile()` compiles the step once for every
+  token; a dense language model's step is one graph with `fullgraph=True`. The outputs equal
+  those of the whole sequence up to rounding, for the language models of the default, MoE and
+  population factories: pre-norm and post-norm, sinusoidal and learned positions, with or without
+  `embedding_scale`. On a CPU with three threads, a 4-layer `build_default_lm` with `d_model=128`
+  and `max_seq_len=256` extends 4 prompts of 32 tokens by 128 tokens each in 0.13 s, against
+  2.9 s computing the whole sequence for every token, and in 0.07 s with the step compiled.
+- Prompts of different lengths form one right-padded batch, with the pad mask marking padding as
+  elsewhere in NEUBAU. Each sequence keeps its own length in the cache, and its positions continue
+  from it. Padding does not count towards the length, so a sequence that has stopped keeps its
+  row and feeds padding, and every call keeps the same shapes.
+- `SparseTopKMoELayerNode` applies no capacity limit while it runs with a cache. The limit counts
+  the tokens of one call, so a step of one token per sequence would drop other tokens than the
+  whole sequence does, and the cached keys and values of earlier positions would no longer match
+  it. A mixture with a capacity limit therefore generates what the whole sequence computes with
+  `capacity_factor=0`, whatever the batch.
+- `generate(network, input_ids, pad_mask=..., max_new_tokens=...)` extends a batch of prompts with
+  a cache: greedily by default, or by sampling with `temperature`, optionally from the `top_k`
+  most likely tokens, with a `generator`. It stops a sequence after an optional `stop_token`, and
+  returns the new tokens and a pad mask marking the positions after each sequence's stop. A cache
+  passed to it is reset and reused, compiled step included, and the prompts run eagerly, so
+  prompts of any length reuse one compiled step.
+- The cache is a run setting, `kv_cache`, which `CausalEncoderLayer`,
+  `SparseTopKCausalEncoderPopulationLayerNode`, `PositionalEncodingNode` and
+  `SparseTopKMoELayerNode` take. Unlike the other run settings it holds an object of one session,
+  so no network saves it (`neubau.run_settings.UNSAVED_RUN_SETTINGS`), and saved files and state IDs
+  stay as they are. `cache.network` sets it before each call and afterwards leaves every node with
+  the values it held, so networks that share the nodes run as before, also when wrapped with
+  `torch.compile`. Without a cache every node computes as before.
 
 ### Packaging, CI and documentation
 

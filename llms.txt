@@ -19,6 +19,7 @@ Conventions for code that uses NEUBAU, explained in the README's key conventions
 - [When to use something else](https://github.com/scidax/neubau/blob/main/README.md#when-to-use-something-else): what NEUBAU does not do
 - [Key conventions](https://github.com/scidax/neubau/blob/main/README.md#key-conventions): schemas, inputs, outputs, ports, sharing, function nodes, devices, trusted loading
 - [Builders and factories](https://github.com/scidax/neubau/blob/main/README.md#builders-and-factories): ready-made node groups, complete dense, mixture-of-experts and population networks, and GPT-2 with its published weights
+- [Text generation](https://github.com/scidax/neubau/blob/main/README.md#text-generation): extending prompts with a causal language model through a key-value cache
 - [Persistence](https://github.com/scidax/neubau/blob/main/README.md#persistence): saving and loading nodes, networks and checkpoints, and the directory layout
 - [Custom nodes](https://github.com/scidax/neubau/blob/main/README.md#custom-nodes): writing a node class or wrapping a function
 - [Architecture](https://github.com/scidax/neubau/blob/main/docs/architecture.md): design principles, and the internals and invariants of nodes, networks, persistence, builders and factories ([plain Markdown](https://raw.githubusercontent.com/scidax/neubau/main/docs/architecture.md))

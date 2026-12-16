@@ -284,10 +284,11 @@ checks reuse their cached results there, so the repeat costs no host sync.
 
 ### Run settings
 
-`activation_checkpointing`, `padding_side`, `right_padding_check` and `dispatch` are run
-settings: they choose how a node computes, not what it computes, so they describe how a
+`activation_checkpointing`, `padding_side`, `right_padding_check`, `dispatch` and `kv_cache` are
+run settings: they choose how a node computes, not what it computes, so they describe how a
 network runs rather than what a node is. They are no part of a node's state ID; the network
-saves them in its own manifest. A node type lists the run settings it takes, with their
+saves them in its own manifest, except `kv_cache`, which holds a key-value cache of one session
+(see "Key-value cache" below). A node type lists the run settings it takes, with their
 defaults, in its `RUN_SETTINGS` class attribute, and makes each a property with
 `base_node.run_setting`. A node keeps two values of each: its own, from its constructor or an
 assignment to the property, which validates it, and the value it runs with, which the property
@@ -321,6 +322,75 @@ values, not values that other networks set. Loading refuses values for nodes the
 and settings a node does not take. Copies made with `deepcopy_network` or by cloning nodes keep
 the values set for single nodes, under the copies' object IDs. A network that sets no run
 settings and whose nodes keep the defaults saves none, and its state ID is computed as in 0.1.0.
+Settings in `run_settings.UNSAVED_RUN_SETTINGS`, `kv_cache` alone so far, are never saved, and
+loading refuses them.
+
+### Key-value cache
+
+`neubau.generation.KVCache` makes a causal network compute new tokens only: a batch of prompts
+once, then one token per sequence and call, where a network without it computes the whole
+sequence again for every token. The cache is a mode of causal attention, set as the run setting
+`kv_cache`, so the nodes stay the same objects with the same weights and only compute
+differently while it is set:
+
+- `CausalEncoderLayer`, population layers included, projects queries, keys and values for the
+  new tokens only, with the `self_attn` weights as the `padding_side="right"` path does. It
+  writes the keys and values into its own pair of cache buffers, `(batch, heads, max_len,
+  head_dim)`, at the tokens' positions, and attends with `scaled_dot_product_attention` from
+  each new token to the cached positions up to its own, through a boolean mask built from the
+  positions. The causal mask input must block exactly the future positions.
+- `PositionalEncodingNode` takes each sequence's positions from the cache: its length, then one
+  more for each further new token.
+- `SparseTopKMoELayerNode` applies no capacity limit (see below).
+
+The cache allocates every buffer at full size when it is made and keeps the lengths in a
+`(batch,)` tensor, so positions, writes and masks are tensor operations of the same shapes in
+every one-token call. A network compiled once therefore serves every step, without recompiling
+as the sequences grow, and a dense model's step has no graph break. The checks that read
+tensors on the host, whether a call fits into the cache and whether its padding is on the right,
+run in eager mode only, like NEUBAU's other content checks; `generate` runs the prompts eagerly
+and sizes its cache so that every step fits. Cached calls must run without gradients, since the
+buffers are written in place.
+
+Padding is on the right, with a length per sequence. The new tokens of a sequence take the
+positions from its length on, and padding in a call follows its real tokens, as in a
+right-padded training batch, so the causal order keeps padding from every real token. After a
+call each length grows by the sequence's real tokens, not its padding, and the next real token
+overwrites the padded position. Prompts of different lengths therefore form one batch whose
+positions match those of each prompt alone, and a sequence that has stopped keeps its row and
+feeds padding, so the batch keeps its shapes. Left padding would give the shorter prompts'
+tokens positions that the model never saw for them, which models with absolute positions cannot
+take without per-sequence offsets. The pad mask keeps NEUBAU's meaning, True for padding, and the
+causal mask stays the plain square mask of the call.
+
+A mixture with a capacity limit drops the tokens an expert receives beyond its capacity, and
+the capacity counts the tokens of one call: later tokens and the other sequences of the batch
+decide which tokens are dropped. Run one token per call, the mixture would drop other tokens
+than it does for the whole sequence, the keys and values cached from earlier calls would no
+longer match the outputs the model computes for them, and a sequence's tokens would depend on
+its neighbours in the batch. With a cache the mixture therefore applies no limit, in the prompt
+call and in every step, and cached generation equals the whole sequence computed with
+`capacity_factor=0`, whatever the batch. A model trained with a limit generates without one;
+called without a cache, it still drops tokens at capacity, also in evaluation mode.
+
+`cache.network` is a second network over the source network's node objects, with the same
+connections and new input nodes whose sequence dimensions are wildcards. It copies the source's
+run settings when the cache is made and adds `kv_cache`. Making it configures the nodes for any
+length and then restores their schema state, so the source network, its summaries and every
+state ID stay as they were. On each call it sets its run settings, runs, and afterwards gives
+every node back the values it held, so the nodes run as before in other networks, also in
+networks wrapped with `torch.compile`, which do not set run settings themselves. `cache.compile()`
+compiles it in place with `dynamic=False`; a `torch.compile(cache.network)` wrapper would not set
+the cache on the nodes. The cache refuses networks it cannot run: without a causal layer, with
+another node that combines positions (a non-causal encoder layer, a decoder layer, an attention
+or pooling node), with a causal layer that runs twice, or with a `PositionalEncodingNode`
+shorter than the cache.
+
+`generate` is the small loop on top: one eager call for the prompts, then greedy or sampled
+steps with temperature and top-k, a stop token and a token limit. NEUBAU leaves training loops to
+its users, but a cache must be driven in a particular way, which this loop shows and tests from
+end to end; callers who need other sampling, such as top-p, per-sequence generators or beam
+search, drive `cache.network` the same way.
 
 ### Adding a node type
 
