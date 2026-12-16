@@ -4,13 +4,14 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterator
 from dataclasses import replace
+from pathlib import Path
 import contextlib
 import copy
 
 import pytest
 import torch
 
-from neubau import KVCache, Network, generate
+from neubau import KVCache, Network, generate, load_network
 from neubau.factories import (
     FactoryState,
     ModelFactorySpec,
@@ -169,6 +170,20 @@ def _chain(name: str, layers: dict[str, Node], seq_len: int = 4) -> Network:
     return network
 
 
+def _cached_outputs(cache: KVCache, x: torch.Tensor, bounds: tuple[int, ...]) -> torch.Tensor:
+    """Outputs of a network of hidden states, called with ``x`` in chunks between ``bounds``, unpadded."""
+
+    no_padding = torch.zeros(x.shape[:2], dtype=torch.bool)
+    with torch.no_grad():
+        outputs = [
+            cache.network(
+                x=x[:, start:stop], pad_mask=no_padding[:, start:stop], causal_mask=make_causal_mask(stop - start)
+            )["out"]
+            for start, stop in zip(bounds, bounds[1:])
+        ]
+    return torch.cat(outputs, dim=1)
+
+
 @pytest.mark.parametrize("layout", list(LAYOUTS))
 def test_cached_calls_compute_what_the_whole_sequence_computes(layout: str) -> None:
     lm = _lm(layout)
@@ -223,15 +238,40 @@ def test_networks_with_inputs_of_hidden_states_run_with_a_cache() -> None:
         [-1],
         [-1, -1],
     ]
-    with torch.no_grad():
-        outputs = [
-            cache.network(
-                x=x[:, start:stop], pad_mask=no_padding[:, start:stop], causal_mask=make_causal_mask(stop - start)
-            )["out"]
-            for start, stop in ((0, 2), (2, 3), (3, 4))
-        ]
 
-    torch.testing.assert_close(torch.cat(outputs, dim=1), expected, rtol=1e-4, atol=1e-5)
+    torch.testing.assert_close(_cached_outputs(cache, x, (0, 2, 3, 4)), expected, rtol=1e-4, atol=1e-5)
+
+
+@pytest.mark.parametrize("compiled", [False, True], ids=["eager", "compiled"])
+def test_cache_follows_the_run_order_of_a_loaded_composite(compiled: bool, tmp_path: Path) -> None:
+    torch.manual_seed(0)
+    layers: dict[str, Node] = {
+        key: CausalEncoderLayer(name=key, d_model=8, num_heads=2, d_ff=16) for key in ("layer_2", "layer_10")
+    }
+    block = CompositeNode(
+        name="block",
+        network=_chain("inner", layers, seq_len=-1),
+        input_node_names=["x", "pad_mask", "causal_mask"],
+        output_node_names=["out"],
+    )
+    saved = _chain("outer", {"block": block}, seq_len=6)
+    saved.save(parts_dir=tmp_path)
+    network = load_network(saved.object_id, parts_dir=tmp_path).eval()
+    # A loaded network lists its nodes sorted by key: layer_10 before layer_2, which runs first
+    loaded_block = network.nodes["block"]
+    assert isinstance(loaded_block, CompositeNode)
+    assert [key for key in loaded_block.network.nodes if key.startswith("layer")] == ["layer_10", "layer_2"]
+    x = torch.randn(1, 6, 8)
+    with torch.no_grad():
+        expected = network(x=x, pad_mask=torch.zeros(1, 6, dtype=torch.bool), causal_mask=make_causal_mask(6))["out"]
+    cache = KVCache(network, batch_size=1, max_len=6)
+    if compiled:
+        # Compiled calls do not check the order in which the layers append
+        torch._dynamo.reset()
+        cache.compile(backend="eager")
+
+    torch.testing.assert_close(_cached_outputs(cache, x, (0, 3, 4, 5, 6)), expected, rtol=1e-4, atol=1e-5)
+    assert cache.lengths.tolist() == [6]
 
 
 @pytest.mark.parametrize(

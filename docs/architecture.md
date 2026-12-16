@@ -383,10 +383,14 @@ state ID stay as they were. On each call it sets its run settings, runs, and aft
 every node back the values it held, so the nodes run as before in other networks, also in
 networks wrapped with `torch.compile`, which do not set run settings themselves. `cache.compile()`
 compiles it in place with `dynamic=False`; a `torch.compile(cache.network)` wrapper would not set
-the cache on the nodes. The cache refuses networks it cannot run: without a causal layer, with
-another node that combines positions (a non-causal encoder layer, a decoder layer, an attention
-or pooling node), with a causal layer that runs twice, or with a `PositionalEncodingNode`
-shorter than the cache.
+the cache on the nodes.
+
+The cache numbers its layers in the order the network runs them, recursing into composite nodes
+in the order their networks run their nodes. That order can differ from the order of a network's
+`nodes`: a network saved and loaded lists them sorted by key. The cache refuses networks it
+cannot run: without a causal layer, with another node that combines positions (a non-causal
+encoder layer, a decoder layer, an attention or pooling node), with a causal layer that runs
+twice, or with a `PositionalEncodingNode` shorter than the cache.
 
 `generate` is the small loop on top: one eager call for the prompts, then greedy or sampled
 steps with temperature and top-k, a stop token and a token limit. NEUBAU leaves training loops to

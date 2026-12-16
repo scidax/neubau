@@ -8,6 +8,7 @@ prompts with a cache, greedily or by sampling.
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 import math
 from numbers import Integral, Real
 from typing import Any
@@ -19,6 +20,7 @@ from neubau.constants import WILDCARD_DIM
 from neubau.network import Network
 from neubau.node_types.attention import CrossAttentionNode, MultiHeadAttentionNode, SelfAttentionNode
 from neubau.node_types.base_node import _RUNNING_NETWORK, Node, validate_right_padded
+from neubau.node_types.composite import CompositeNode
 from neubau.node_types.embeddings import PositionalEncodingNode
 from neubau.node_types.io import InputNode
 from neubau.node_types.pooling import MaskedTokenMeanPoolNode
@@ -134,11 +136,9 @@ class KVCache:
     def _cached_layers(self) -> list[CausalEncoderLayer]:
         """Return the causal layers of the network in the order it runs them, after checking its nodes."""
 
-        network = self.source
         layers: list[CausalEncoderLayer] = []
-        for node_key in network.execution_order or []:
-            for visit in walk_child_nodes([network.nodes[node_key]]):
-                node = visit.node
+        for node_key in self.source.execution_order or []:
+            for node in _nodes_in_run_order(self.source.nodes[node_key]):
                 if isinstance(node, CausalEncoderLayer):
                     if any(layer is node for layer in layers):
                         raise ValueError(
@@ -332,6 +332,26 @@ def _any_length_schema(schema: list[int], seq_len: int | None) -> list[int]:
     if seq_len is None:
         return [WILDCARD_DIM, *schema[1:]] if schema else []
     return [WILDCARD_DIM if dim == seq_len else dim for dim in schema]
+
+
+def _nodes_in_run_order(node: Node) -> Iterator[Node]:
+    """Yield ``node`` and the nodes inside it, those of a composite node in the order its network runs them.
+
+    A network saved and loaded lists its nodes sorted by key, so the order of ``nodes`` need not
+    be the order in which they run.
+    """
+
+    yield node
+    if isinstance(node, CompositeNode):
+        inner = node.network
+        order = inner.execution_order
+        if order is None or inner._structure_dirty:
+            order = inner._topological_order()
+        for key in order:
+            yield from _nodes_in_run_order(inner.nodes[key])
+        return
+    for visit in walk_child_nodes(node.child_nodes()):
+        yield visit.node
 
 
 def generate(
