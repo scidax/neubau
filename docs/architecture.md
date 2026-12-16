@@ -382,8 +382,15 @@ length and then restores their schema state, so the source network, its summarie
 state ID stay as they were. On each call it sets its run settings, runs, and afterwards gives
 every node back the values it held, so the nodes run as before in other networks, also in
 networks wrapped with `torch.compile`, which do not set run settings themselves. `cache.compile()`
-compiles it in place with `dynamic=False`; a `torch.compile(cache.network)` wrapper would not set
-the cache on the nodes.
+compiles it in place with `dynamic=False`. A network sets its run settings only when it runs
+outside other networks and outside a `torch.compile` trace, so `cache.network` would run without
+the cache inside another network's forward pass or wrapped with `torch.compile(cache.network)`.
+Its forward pass therefore checks that the cached layers hold the cache and raises otherwise; the
+check reads Python attributes only, so the compiled step stays one graph. Under a wrapper the
+error is raised while PyTorch traces the network: with `fullgraph=True` PyTorch reports it, and
+otherwise it runs the frames that raised it without compiling them, where the network sets its
+run settings. Copies of `cache.network` raise as well, since the cache holds buffers for the
+original layers only.
 
 The cache numbers its layers in the order the network runs them, recursing into composite nodes
 in the order their networks run their nodes. That order can differ from the order of a network's

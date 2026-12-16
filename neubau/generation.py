@@ -85,7 +85,19 @@ class KVCache:
     networks, including networks wrapped with ``torch.compile``. ``network`` itself is not
     changed, and the cache is never saved. The buffers are on the devices of the layers'
     weights when the cache is made, in their dtype or in ``dtype``, for example
-    ``torch.bfloat16`` under autocast. Copies of nodes and networks share a cache.
+    ``torch.bfloat16`` under autocast.
+
+    Call ``cache.network`` directly, and compile it with :meth:`compile`. A network sets its
+    run settings only when it is called outside other networks and outside a
+    ``torch.compile`` trace. Called inside another network's forward pass, ``cache.network``
+    would run without the cache, so it raises ``ValueError``. Wrapped with
+    ``torch.compile(cache.network)``, it raises the error while PyTorch traces it: with
+    ``fullgraph=True`` PyTorch reports it, and otherwise PyTorch runs the frames that raised
+    it without compiling them, where the network sets its run settings.
+
+    Copying a node or network does not copy its cache: the copy holds the same cache, which
+    has buffers for the original layers only, so a copy of ``cache.network`` or of a layer
+    raises ``ValueError`` when it runs with it. Make a new cache from a copied network.
 
     ``network`` may contain no other node that combines positions, such as a non-causal
     encoder layer or an attention node, and it may run each causal layer once only. Every
@@ -112,6 +124,7 @@ class KVCache:
         if network._structure_dirty:
             network._update_graph_state(strict=True)
         layers = self._cached_layers()
+        self._layers = layers
         self.network: Network = _CachedNetwork(network, self)
 
         # Buffers per layer, in the order the network runs the layers
@@ -167,7 +180,7 @@ class KVCache:
         )
 
     def __deepcopy__(self, memo: dict[int, Any]) -> KVCache:
-        """Return the cache itself: a copy of a node or network that holds it shares it."""
+        """Return the cache itself, so that copying a node or network that holds it copies no buffers."""
 
         return self
 
@@ -307,6 +320,29 @@ class _CachedNetwork(Network):
         finally:
             for node, name, value in previous:
                 node._run_setting_values[name] = value
+
+    def forward(self, **kwargs: Any) -> dict[str, Any]:
+        """Run the graph with the cache, or raise ``ValueError`` if the call did not set it on the layers.
+
+        The check reads Python attributes only, so a compiled step stays one graph.
+        """
+
+        if not torch.compiler.is_compiling() and _RUNNING_NETWORK.get() is None:
+            # Called directly: run as a call does, so that the nodes get their values back
+            return self(**kwargs)
+        cache = self.kv_cache
+        if cache.network is not self:
+            raise ValueError(
+                f"KVCache: network {self.name!r} is a copy of the cache's network, and the cache has no buffers "
+                "for its layers; make a new cache from the copied network"
+            )
+        if any(layer.kv_cache is not cache for layer in cache._layers):
+            raise ValueError(
+                f"KVCache: network {self.name!r} would run without its cache, as it does inside another "
+                "network's forward pass or wrapped with torch.compile; call it directly, and compile it with "
+                "cache.compile()"
+            )
+        return super().forward(**kwargs)
 
 
 def _sequence_length(network: Network) -> int | None:

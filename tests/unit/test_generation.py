@@ -35,7 +35,7 @@ from neubau.node_types import (
 )
 from neubau.persistence.nodes import compute_node_state_id
 from neubau.run_settings import RUN_SETTING_NAMES, UNSAVED_RUN_SETTINGS, validate_run_setting, validate_run_settings
-from neubau.utils import make_causal_mask, walk_child_nodes
+from neubau.utils import deepcopy_network, make_causal_mask, walk_child_nodes
 from neubau.visualization import render_network_summary, summarize_network
 
 VOCAB = 40
@@ -184,6 +184,18 @@ def _cached_outputs(cache: KVCache, x: torch.Tensor, bounds: tuple[int, ...]) ->
     return torch.cat(outputs, dim=1)
 
 
+class _CallsFunction(Node):
+    """Call a function inside a network's forward pass and pass the input on."""
+
+    def __init__(self, function: Callable[[], object]) -> None:
+        super().__init__(name="calls")
+        self.function = function
+
+    def __call__(self, x: torch.Tensor) -> tuple[torch.Tensor]:
+        self.function()
+        return (x,)
+
+
 @pytest.mark.parametrize("layout", list(LAYOUTS))
 def test_cached_calls_compute_what_the_whole_sequence_computes(layout: str) -> None:
     lm = _lm(layout)
@@ -289,6 +301,51 @@ def test_cache_follows_the_run_order_of_a_loaded_composite(compiled: bool, tmp_p
 
     torch.testing.assert_close(_cached_outputs(cache, x, (0, 3, 4, 5, 6)), expected, rtol=1e-4, atol=1e-5)
     assert cache.lengths.tolist() == [6]
+
+
+def test_cache_network_raises_where_it_would_run_without_the_cache() -> None:
+    lm = _lm()
+    prompts = torch.randint(0, VOCAB, (2, 3))
+    inputs = {"input_ids": prompts, "pad_mask": torch.zeros(2, 3, dtype=torch.bool), "causal_mask": make_causal_mask(3)}
+    cache = KVCache(lm, batch_size=2, max_len=6)
+    layers = [visit.node for visit in walk_child_nodes(lm.nodes.values()) if isinstance(visit.node, CausalEncoderLayer)]
+
+    # Inside another network's forward pass the outer network's run settings apply
+    host = Network(
+        name="host",
+        nodes={
+            "x": InputNode(name="x", schema=[2]),
+            "calls": _CallsFunction(lambda: generate(lm, prompts, max_new_tokens=2, cache=cache)),
+            "out": OutputNode(name="out"),
+        },
+    )
+    host.link("x", "calls")
+    host.link("calls", "out")
+    with pytest.raises(ValueError, match="would run without its cache, as it does inside another network"):
+        host(x=torch.zeros(1, 2))
+    # A torch.compile wrapper traces the network without its run settings; fullgraph=True reports the error
+    torch._dynamo.reset()
+    wrapped = torch.compile(cache.network, backend="eager", fullgraph=True)
+    with pytest.raises(Exception) as raised, torch.no_grad():
+        wrapped(**inputs)
+    messages = []
+    error: BaseException | None = raised.value
+    while error is not None:
+        messages.append(str(error))
+        error = error.__cause__ or error.__context__
+    assert any("would run without its cache" in message for message in messages)
+    torch._dynamo.reset()
+    # A copy holds the cache, which has no buffers for its layers
+    with pytest.raises(ValueError, match="is a copy of the cache's network"), torch.no_grad():
+        deepcopy_network(cache.network)(**inputs)
+
+    # Called directly, forward runs as a call does
+    cache.reset()
+    with torch.no_grad():
+        logits = cache.network.forward(**inputs)["logits"]
+    torch.testing.assert_close(logits, _full_logits(lm, prompts), rtol=1e-4, atol=1e-5)
+    assert cache.lengths.tolist() == [3, 3]
+    assert all(layer.kv_cache is None for layer in layers)
 
 
 @pytest.mark.parametrize(
