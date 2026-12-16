@@ -208,7 +208,9 @@ torch.save(network.state_dict(), "image_classifier.pt")
 - **One model whose parts you will not share or save separately:** a plain `torch.nn.Module` subclass needs less
   code. NEUBAU's names, ports and schemas help once parts are shared, swapped or saved on their own.
 - **Pretrained models:** use [Hugging Face Transformers](https://github.com/huggingface/transformers). NEUBAU ships
-  no pretrained weights and does not load Hugging Face checkpoints.
+  no pretrained weights; it loads GPT-2's published weights (see
+  [Builders and factories](https://github.com/scidax/neubau/blob/main/README.md#builders-and-factories)), but no
+  other checkpoints yet.
 - **Training infrastructure:** NEUBAU has no training loop and does not save optimiser or scheduler state. Use
   plain PyTorch or a training library for loops, mixed precision and distributed training. A `Network` takes
   keyword inputs and returns a dict, so a tool that expects positional inputs or a single output tensor needs a
@@ -277,6 +279,32 @@ multi_token_lm: 15 nodes
 
 A `FactoryState` is bound to the first spec it is used with; passing it to a factory with a different spec raises
 `ValueError`.
+
+`build_gpt2_lm` builds the dense language model in GPT-2's layout, dropout included, from the values of a Hugging
+Face `GPT2Config` (the defaults are those of GPT-2's 124M model) and loads GPT-2's published weights into it. In
+evaluation mode it gives GPT-2's logits up to rounding. NEUBAU reads no weight files and depends on no Hugging Face
+package, so read them yourself, for example with `safetensors`:
+
+```python no-run
+import torch
+from safetensors.torch import load_file  # pip install safetensors
+
+from neubau.factories import build_gpt2_lm, gpt2_state_dict
+from neubau.utils import make_causal_mask
+
+# model.safetensors from https://huggingface.co/openai-community/gpt2. For a larger GPT-2, pass its configuration,
+# such as n_layer=24, n_head=16, n_embd=1024 for GPT-2 medium. With Transformers installed,
+# GPT2LMHeadModel.from_pretrained("gpt2").state_dict() works too.
+gpt2 = build_gpt2_lm(load_file("model.safetensors")).eval()
+
+input_ids = torch.tensor([[15496, 11, 616, 3290, 318]])  # "Hello, my dog is"; any length up to 1024 tokens
+pad_mask = torch.zeros_like(input_ids, dtype=torch.bool)  # True marks padding
+with torch.no_grad():
+    logits = gpt2(input_ids=input_ids, pad_mask=pad_mask, causal_mask=make_causal_mask(5))["logits"]
+print(logits.shape)  # torch.Size([1, 5, 50257])
+
+weights = gpt2_state_dict(gpt2)  # back under GPT-2's names, for GPT2LMHeadModel.load_state_dict
+```
 
 ## Persistence
 

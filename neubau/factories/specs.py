@@ -141,6 +141,8 @@ class ModelFactorySpec:
     layout, parameter count and dropout: tied token embedding, learned positions, pre-norm
     layers, a final layer norm, and 0.1 dropout on the embeddings, the attention weights and the
     residual branches but none between the feed-forward layers.
+    :func:`~neubau.factories.build_gpt2_lm` builds it from GPT-2's configuration values and
+    loads GPT-2's weights into it.
 
     ``padding_side``, ``right_padding_check`` and ``activation_checkpointing`` are run
     settings, which the factories set on each network they build where nodes of the network take

@@ -561,6 +561,32 @@ Factory-family-specific code selects and builds default, MoE, or population bodi
 Common input and output-head assembly lives in `factories.common`, preventing task-head
 and multimodal-input behaviour from diverging between families.
 
+### Published weights
+
+`factories.gpt2` loads GPT-2's published weights. `build_gpt2_lm` turns GPT-2's
+configuration values into a `ModelFactorySpec` in GPT-2's layout, builds it with
+`build_default_lm` and gives the network inputs of any length, so loading the weights
+tests that layout from end to end. It then copies a state dict with GPT-2's names into
+the nodes' parameters:
+
+| GPT-2 | NEUBAU |
+| --- | --- |
+| `wte` | `text_embed`, which the tied `lm_head` reads |
+| `wpe` | the learned table of `text_pos` |
+| `h.N.ln_1`, `h.N.ln_2` | `norm1`, `norm2` of the `CausalEncoderLayer` `text_encoder_N` |
+| `h.N.attn.c_attn` | `self_attn.in_proj_weight` and `in_proj_bias`, query, key and value fused as in GPT-2 |
+| `h.N.attn.c_proj` | `self_attn.out_proj` |
+| `h.N.mlp.c_fc`, `h.N.mlp.c_proj` | the two linear layers of `ffn` |
+| `ln_f` | the trailing `LayerNormNode` `text_encoder_ln` |
+
+GPT-2's `Conv1D` layers store their weights as `(in_features, out_features)`, so those
+are transposed. Every name, shape and dtype is checked before anything is copied.
+`gpt2_state_dict` applies the same map backwards. The dropout sites map the same way:
+`embd_pdrop` to the dropout of `text_pos`, `attn_pdrop` to the attention weights,
+`resid_pdrop` to the layer's residual dropout, and none between the feed-forward layers.
+NEUBAU does not depend on the libraries that publish weights: callers read the files and
+pass the tensors.
+
 ## Architectural invariants
 
 Changes to core code should preserve these invariants:

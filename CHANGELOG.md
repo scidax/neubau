@@ -43,6 +43,29 @@ version is below 1.0, minor versions may change the public API and the save form
   residual branch, none between the two feed-forward layers. The layers and builders already took
   these rates and saved them with each node, so no saved option is new: files saved by 0.2.0
   load, and their nodes keep their state IDs.
+- `neubau.factories.build_gpt2_lm` builds a language model in GPT-2's layout from the values of
+  Hugging Face Transformers' `GPT2Config` (`n_layer`, `n_head`, `n_embd`, `n_positions`,
+  `vocab_size`, `n_inner`, `activation_function`, `layer_norm_epsilon`, `embd_pdrop`, `attn_pdrop`
+  and `resid_pdrop`, by default those of GPT-2's 124M model) and loads GPT-2's weights into it.
+  It takes a mapping of GPT-2's parameter names to tensors, as `GPT2LMHeadModel.state_dict()` and
+  GPT-2's published `model.safetensors` hold them, with or without the `transformer.` prefix and
+  `lm_head.weight`. It transposes the weights of GPT-2's `Conv1D` layers, keeps query, key and
+  value fused, ties the output head to the token embedding and ignores the attention-mask buffers
+  that older Transformers versions save. Missing, unexpected or mis-shaped tensors, an
+  `lm_head.weight` that differs from `wte.weight`, and a `layer_norm_epsilon` other than 1e-5,
+  the epsilon of NEUBAU's layer norms and of every published GPT-2, raise a `ValueError` before
+  any weight changes. The network is `build_default_lm`'s in GPT-2's layout, with inputs of any
+  length up to `n_positions`. In evaluation mode it gives the logits of Transformers'
+  `GPT2LMHeadModel` up to float32 rounding at every token position, with right and left padding
+  too: with random weights in the 124M model's size, logits up to 88 differed by at most 6.5e-5.
+  NEUBAU reads no weight files and depends on no Hugging Face package; read them with
+  `safetensors.torch.load_file`, for example. `gpt2_state_dict` returns the weights of such a
+  network under GPT-2's names, for `GPT2LMHeadModel.load_state_dict`.
+
+### Packaging, CI and documentation
+
+- The README shows how to load GPT-2's weights. The architecture notes map GPT-2's parameter
+  names to NEUBAU's nodes.
 
 ## 0.2.0 (2026-12-15)
 
