@@ -8,7 +8,14 @@ import pytest
 import torch
 
 from neubau import Network
-from neubau.factories import ModelFactorySpec, MoeFactorySpec, build_default_lm, build_moe_lm
+from neubau.factories import (
+    ModelFactorySpec,
+    MoeFactorySpec,
+    PopulationFactorySpec,
+    build_default_lm,
+    build_moe_lm,
+    build_population_lm,
+)
 from neubau.node_types.base_node import validate_causal_mask, validate_right_padded
 from neubau.utils import make_causal_mask
 
@@ -56,16 +63,22 @@ def _train_step(
     return logits.detach(), {name: parameter.grad for name, parameter in network.named_parameters()}
 
 
-def _assert_same_step(actual: tuple[torch.Tensor, Grads], expected: tuple[torch.Tensor, Grads]) -> None:
+def _assert_same_step(
+    actual: tuple[torch.Tensor, Grads], expected: tuple[torch.Tensor, Grads], *, missing_as_zero: bool = False
+) -> None:
+    # With missing_as_zero, a missing expected gradient must be a zero one, as the fixed dispatch
+    # gives experts without tokens.
     (actual_logits, actual_grads), (expected_logits, expected_grads) = actual, expected
     torch.testing.assert_close(actual_logits, expected_logits)
     assert actual_grads.keys() == expected_grads.keys()
     for name, expected_grad in expected_grads.items():
         actual_grad = actual_grads[name]
-        if expected_grad is None:
+        if expected_grad is None and not missing_as_zero:
             assert actual_grad is None, name
         else:
             assert actual_grad is not None, name
+            if expected_grad is None:
+                expected_grad = torch.zeros_like(actual_grad)
             torch.testing.assert_close(actual_grad, expected_grad, msg=name)
 
 
@@ -103,8 +116,8 @@ def test_checkpointed_default_lm_compiles_to_one_graph_that_trains_like_eager(pa
 
 @pytest.mark.parametrize("padding_side", ["any", "right"])
 def test_moe_lm_compiles_with_graph_breaks_and_trains_like_eager(padding_side: str) -> None:
-    # Token routing gathers a data-dependent number of tokens per expert, so the MoE layers
-    # break the graph; the rest of the network still compiles.
+    # The default grouped dispatch gathers a data-dependent number of tokens per expert, so the
+    # MoE layers break the graph; the rest of the network still compiles.
     def build() -> Network:
         return build_moe_lm(MoeFactorySpec(base=ModelFactorySpec(padding_side=padding_side)))
 
@@ -113,6 +126,35 @@ def test_moe_lm_compiles_with_graph_breaks_and_trains_like_eager(padding_side: s
 
     inputs = _inputs((0, 3))
     _assert_same_step(_train_step(compiled_lm, compiled, inputs), _train_step(eager_lm, eager_lm, inputs))
+
+
+def _mixture_lm(family: str, base: ModelFactorySpec, dispatch: Any) -> Network:
+    if family == "moe":
+        return build_moe_lm(MoeFactorySpec(base=base, dispatch=dispatch))
+    return build_population_lm(PopulationFactorySpec(base=base, dispatch=dispatch))
+
+
+@pytest.mark.parametrize(
+    ("family", "padding_side", "activation_checkpointing"),
+    [("moe", "any", False), ("moe", "right", True), ("population", "right", False)],
+)
+def test_mixture_lm_with_fixed_dispatch_compiles_to_one_graph_that_trains_like_grouped(
+    family: str, padding_side: str, activation_checkpointing: bool
+) -> None:
+    # The fixed dispatch gives every expert a block of a fixed size, so the whole network,
+    # forward and backward, is one graph that batches of the same shape reuse.
+    base = ModelFactorySpec(padding_side=padding_side, activation_checkpointing=activation_checkpointing)
+    eager_lm = _seeded(lambda: _mixture_lm(family, base, "grouped"))
+    compiled_lm = _seeded(lambda: _mixture_lm(family, base, "fixed"))
+    compiled = torch.compile(compiled_lm, backend="aot_eager", fullgraph=True)
+
+    first, second = _inputs((0, 3)), _inputs((2, 5))
+    _assert_same_step(
+        _train_step(compiled_lm, compiled, first), _train_step(eager_lm, eager_lm, first), missing_as_zero=True
+    )
+    with torch.compiler.set_stance("fail_on_recompile"):
+        compiled_step = _train_step(compiled_lm, compiled, second)
+    _assert_same_step(compiled_step, _train_step(eager_lm, eager_lm, second), missing_as_zero=True)
 
 
 def test_mask_content_checks_are_skipped_while_compiling() -> None:

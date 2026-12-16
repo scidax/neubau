@@ -258,7 +258,7 @@ def test_causal_population_layers_use_the_spec_attention_dropout() -> None:
     [(build_moe_lm, MoeFactorySpec), (build_population_lm, PopulationFactorySpec)],
     ids=["moe", "population"],
 )
-@pytest.mark.parametrize("dispatch", ["grouped", "loop"])
+@pytest.mark.parametrize("dispatch", ["grouped", "loop", "fixed"])
 def test_moe_and_population_factories_pass_dispatch_to_their_mixtures(build, family_spec, dispatch) -> None:
     network = build(family_spec(dispatch=dispatch))
     mixtures = [
