@@ -196,11 +196,27 @@ def test_network_checks_input_devices_only_in_eager_mode(compiling: bool) -> Non
     assert device.called is not compiling
 
 
-@pytest.mark.parametrize("backend", ["counting", "aot_eager"])
-def test_cached_generation_compiles_one_step_for_every_token(backend: str) -> None:
-    spec = ModelFactorySpec(num_encoder_layers=2, max_seq_len=16)
+def _generation_lm(family: str, spec: ModelFactorySpec) -> Network:
+    """A language model of ``family``; the mixtures use the fixed dispatch, which compiles into the graph."""
+
     torch.manual_seed(0)
-    lm = build_default_lm(spec).eval()
+    if family == "moe":
+        return build_moe_lm(MoeFactorySpec(base=spec, num_experts=4, capacity_factor=0.5, dispatch="fixed")).eval()
+    if family == "population":
+        spec_population = PopulationFactorySpec(
+            base=spec, num_experts=4, top_k=2, capacity_factor=0.5, dispatch="fixed"
+        )
+        return build_population_lm(spec_population).eval()
+    return build_default_lm(spec).eval()
+
+
+@pytest.mark.parametrize(
+    ("family", "backend"),
+    [("dense", "counting"), ("dense", "aot_eager"), ("moe", "counting"), ("population", "counting")],
+)
+def test_cached_generation_compiles_one_step_for_every_token(family: str, backend: str) -> None:
+    spec = ModelFactorySpec(num_encoder_layers=2, max_seq_len=16)
+    lm = _generation_lm(family, spec)
     graphs: list[torch.fx.GraphModule] = []
 
     def counting(graph_module: torch.fx.GraphModule, example_inputs: list[torch.Tensor]) -> Callable[..., Any]:

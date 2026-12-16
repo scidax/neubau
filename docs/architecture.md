@@ -346,7 +346,9 @@ differently while it is set:
 The cache allocates every buffer at full size when it is made and keeps the lengths in a
 `(batch,)` tensor, so positions, writes and masks are tensor operations of the same shapes in
 every one-token call. A network compiled once therefore serves every step, without recompiling
-as the sequences grow, and a dense model's step has no graph break. The checks that read
+as the sequences grow. A dense model's step has no graph break, nor has a mixture's or
+population layer's with `dispatch="fixed"`, whose blocks keep the shapes fixed too; the other
+dispatches run their routing eagerly between graphs. The checks that read
 tensors on the host, whether a call fits into the cache and whether its padding is on the right,
 run in eager mode only, like NEUBAU's other content checks; `generate` runs the prompts eagerly
 and sizes its cache so that every step fits. Cached calls must run without gradients, since the

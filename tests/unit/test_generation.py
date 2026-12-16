@@ -50,6 +50,9 @@ LAYOUTS: dict[str, Callable[[], Network]] = {
         replace(SPEC, padding_side="right", activation="gelu_tanh")
     ),
     "moe_post_norm_sinusoidal": lambda: build_moe_lm(MoeFactorySpec(base=SPEC, num_experts=4, capacity_factor=0.5)),
+    "moe_post_norm_sinusoidal_fixed": lambda: build_moe_lm(
+        MoeFactorySpec(base=SPEC, num_experts=4, capacity_factor=0.5, dispatch="fixed")
+    ),
     "moe_pre_norm_learned_unscaled": lambda: build_moe_lm(
         MoeFactorySpec(
             base=replace(SPEC, norm_first=True, positional_encoding="learned", embedding_scale=False), num_experts=4
@@ -57,6 +60,9 @@ LAYOUTS: dict[str, Callable[[], Network]] = {
     ),
     "population_post_norm_sinusoidal": lambda: build_population_lm(
         PopulationFactorySpec(base=SPEC, num_experts=4, top_k=2, capacity_factor=0.5)
+    ),
+    "population_post_norm_sinusoidal_fixed": lambda: build_population_lm(
+        PopulationFactorySpec(base=SPEC, num_experts=4, top_k=2, capacity_factor=0.5, dispatch="fixed")
     ),
     "population_pre_norm_learned_unscaled": lambda: build_population_lm(
         PopulationFactorySpec(
@@ -228,7 +234,15 @@ def test_networks_with_inputs_of_hidden_states_run_with_a_cache() -> None:
     torch.testing.assert_close(torch.cat(outputs, dim=1), expected, rtol=1e-4, atol=1e-5)
 
 
-@pytest.mark.parametrize("layout", ["moe_post_norm_sinusoidal", "population_post_norm_sinusoidal"])
+@pytest.mark.parametrize(
+    "layout",
+    [
+        "moe_post_norm_sinusoidal",
+        "moe_post_norm_sinusoidal_fixed",
+        "population_post_norm_sinusoidal",
+        "population_post_norm_sinusoidal_fixed",
+    ],
+)
 def test_mixtures_apply_no_capacity_limit_with_a_cache(layout: str) -> None:
     lm = _lm(layout)
     assert {mixture.capacity_factor for mixture in _mixtures(lm)} == {0.5}
