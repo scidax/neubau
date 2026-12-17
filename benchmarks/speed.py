@@ -537,8 +537,10 @@ def measure_model(
         rounds=rounds,
         round_time=round_time,
     )
-    for model_name in models:
+    for model_name, model in models.items():
         entry: dict[str, Any] = {"forward_ms": forward_ms[model_name], "train_step_ms": train_ms[model_name]}
+        # Without the last step's gradients, so that the allocator's peak includes this step's
+        model.zero_grad(set_to_none=True)
         entry.update(_peak_memory(train_step(model_name), device))
         result[model_name] = entry
     if plain is not None:
