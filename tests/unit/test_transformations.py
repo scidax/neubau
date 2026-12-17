@@ -14,9 +14,12 @@ from neubau import (
     FeedForwardBlock,
     FFNExpertNode,
     GatedFeedForward,
+    InputNode,
     LayerNormNode,
     MoELayerNode,
+    Network,
     Node,
+    OutputNode,
     PositionalEncodingNode,
     SoftmaxGatingNode,
     SparseTopKCausalEncoderPopulationLayerNode,
@@ -28,6 +31,7 @@ from neubau import (
     output_drift,
     post_norm_to_pre_norm,
     prune_feed_forward,
+    quantize,
     split_expert,
     widen_feed_forward,
     zero_output_layer,
@@ -925,3 +929,39 @@ def test_learned_to_rotary_rejects_a_repeated_layer() -> None:
     layer = _node("encoder")
     with pytest.raises(ValueError, match="every layer of the stack once"):
         learned_to_rotary(_positions(), [layer, layer])  # type: ignore[list-item]
+
+
+def _quantised(node: Node) -> Node:
+    """Return ``node`` with its linear layers quantised to 8 bits, in a network of its own."""
+
+    arguments = _arguments(node)
+    nodes: dict[str, Node] = {
+        f"input_{index}": InputNode(f"input_{index}", schema=list(argument.shape[1:]))
+        for index, argument in enumerate(arguments)
+    }
+    network = Network("quantised", nodes={**nodes, node.name: node, "output": OutputNode("output")})
+    for index in range(len(arguments)):
+        network.link(f"input_{index}", node.name, input_index=index)
+    network.link(node.name, "output")
+    quantize(network, bits=8)
+    return node
+
+
+@pytest.mark.parametrize(
+    ("kind", "transform", "operation"),
+    [
+        ("open_causal_encoder", lambda node: widen_feed_forward(node, d_ff=2 * D_FF), "widen_feed_forward"),
+        ("open_causal_encoder", lambda node: prune_feed_forward(node, d_ff=D_FF // 2), "prune_feed_forward"),
+        ("causal_encoder", lambda node: widen_feed_forward(node, d_ff=2 * D_FF), "widen_feed_forward"),
+        ("causal_encoder", lambda node: prune_feed_forward(node, units=[0]), "prune_feed_forward"),
+        ("feed_forward_block", lambda node: dense_to_moe(node, num_experts=2), "dense_to_moe"),
+        ("dense_moe", lambda node: split_expert(node, expert=0), "split_expert"),
+        ("causal_encoder", lambda node: zero_output_layer(node, name="new"), "zero_output_layer"),
+        ("causal_encoder", lambda node: learned_to_rotary(_positions(), [node]), "learned_to_rotary"),
+    ],
+)
+def test_transformations_refuse_quantised_layers(kind: str, transform: Callable[[Node], Any], operation: str) -> None:
+    # Resizing a quantised layer's weights would leave its scales behind, so nothing is changed
+    node = _quantised(_node(kind))
+    with pytest.raises(ValueError, match=f"{operation} cannot change quantised layers"):
+        transform(node)

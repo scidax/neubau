@@ -37,6 +37,7 @@ from neubau.node_types.population import (
     SparseTopKEncoderPopulationLayerNode,
 )
 from neubau.node_types.transformer_blocks import CausalEncoderLayer, DecoderLayer, EncoderLayer, FeedForwardBlock
+from neubau.quantization import QuantizedLinear
 from neubau.run_settings import UNSAVED_RUN_SETTINGS
 from neubau.utils import walk_child_nodes
 
@@ -92,6 +93,7 @@ def widen_feed_forward(
     d_ff = _validate_count("d_ff", d_ff)
     if init_std is not None:
         init_std = _validate_non_negative("init_std", init_std)
+    _refuse_quantized(node, "widen_feed_forward")
 
     def widen(stack: torch.nn.Module, owner: Node) -> bool:
         first, _, second = _feed_forward_layers(stack, owner)
@@ -162,6 +164,7 @@ def prune_feed_forward(
         if len(set(removed_units)) != len(removed_units):
             raise ValueError(f"units must not repeat a hidden unit, got {list(units)}")
         removed_units = sorted(removed_units)
+    _refuse_quantized(node, "prune_feed_forward")
 
     def prune(stack: torch.nn.Module, owner: Node) -> bool:
         first, activation, second = _feed_forward_layers(stack, owner)
@@ -253,6 +256,7 @@ def dense_to_moe(
     noise_std = _validate_non_negative("noise_std", noise_std)
     if isinstance(capacity_factor, bool) or not isinstance(capacity_factor, Real):
         raise ValueError(f"capacity_factor must be a number, got {capacity_factor!r}")
+    _refuse_quantized(node, "dense_to_moe")
     layer: EncoderLayer | None = None
     stack: torch.nn.Module
     if isinstance(node, (FeedForwardBlock, FFNExpertNode)):
@@ -355,6 +359,7 @@ def split_expert(
     # Validate inputs
     expert = _validate_index("expert", expert)
     noise_std = _validate_non_negative("noise_std", noise_std)
+    _refuse_quantized(node, "split_expert")
 
     def split(mixture: MoELayerNode) -> MoELayerNode:
         experts = list(mixture.expert_nodes)
@@ -474,6 +479,7 @@ def zero_output_layer(template: LayerT, *, name: str) -> Transformation[LayerT]:
         )
     if not isinstance(name, str) or not name:
         raise ValueError(f"name must be a non-empty string, got {name!r}")
+    _refuse_quantized(template, "zero_output_layer")
 
     # Build the layer
     child = template.ffn_node
@@ -607,6 +613,8 @@ def learned_to_rotary(
         raise ValueError("learned_to_rotary needs at least one layer")
     if len({id(layer) for layer in layers}) != len(layers):
         raise ValueError("learned_to_rotary needs every layer of the stack once")
+    for layer in layers:
+        _refuse_quantized(layer, "learned_to_rotary")
     for layer in layers:
         if type(layer) not in (EncoderLayer, CausalEncoderLayer):
             raise ValueError(
@@ -1027,6 +1035,20 @@ def _feed_forward_layers(
             "nor a gated one"
         )
     return stack[0], stack[1], stack[3]
+
+
+def _refuse_quantized(node: Any, operation: str) -> None:
+    """Raise if ``node`` or one of its child nodes has quantised layers, whose weights no transformation changes."""
+
+    if not isinstance(node, Node):
+        return
+    for visit in walk_child_nodes([node]):
+        model = visit.node.model
+        if model is not None and any(isinstance(module, QuantizedLinear) for module in model.modules()):
+            raise ValueError(
+                f"{operation} cannot change quantised layers, and {visit.node.name!r} has some: "
+                "transform the network before quantising it"
+            )
 
 
 def _is_gated(stack: torch.nn.Module) -> bool:
