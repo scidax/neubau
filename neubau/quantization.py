@@ -557,9 +557,11 @@ def quantize(
     quantised modules stay as they are, so calls with different ``nodes`` can quantise parts of
     a network differently. The call checks every module before it changes any.
 
-    Quantise after loading weights from other formats, such as with
-    :func:`~neubau.factories.build_gpt2_lm`, and after moving the network to its dtype: the
-    scales take the weights' dtype (``to(dtype)`` changes them later, too).
+    Quantised nodes save and load with the network. Their configuration records each quantised
+    module and its scheme, so it enters their state IDs together with the integer weights; the
+    nodes that stay as they are keep their state IDs. Quantise after loading weights from other
+    formats, such as with :func:`~neubau.factories.build_gpt2_lm`, and after moving the network
+    to its dtype: the scales take the weights' dtype (``to(dtype)`` changes them later, too).
     """
 
     # Validate inputs
@@ -603,6 +605,52 @@ def quantize(
         if isinstance(visit.node, CompositeNode):
             visit.node.network._refresh_modules()
     return network
+
+
+def saved_quantization(node: Node) -> dict[str, dict[str, int]] | None:
+    """Return the quantised modules of ``node.model`` that are not its child nodes', by path, with their schemes.
+
+    Each scheme is ``{"bits": 8}`` or ``{"bits": 4, "group_size": ...}``; None if there are none.
+    Persistence saves this with the node's configuration, under ``"quantization"``, and rebuilds
+    the modules with :func:`restore_quantization` before it loads the node's weights.
+    """
+
+    model = node.model
+    if model is None or not any(isinstance(module, QuantizedLinear) for module in model.modules()):
+        return None
+    child_modules = {
+        id(module)
+        for visit in walk_child_nodes(node.child_nodes())
+        if visit.node.model is not None
+        for module in visit.node.model.modules()
+    }
+    saved: dict[str, dict[str, int]] = {}
+    for path, module in model.named_modules():
+        if isinstance(module, QuantizedLinear) and id(module) not in child_modules:
+            scheme = {"bits": int(module.bits)}
+            if module.group_size is not None:
+                scheme["group_size"] = int(module.group_size)
+            saved[path] = scheme
+    return saved or None
+
+
+def restore_quantization(node: Node, saved: Any) -> None:
+    """Replace the modules of a node built from its saved configuration with empty quantised ones, as ``saved`` lists them.
+
+    ``saved`` comes from :func:`saved_quantization`; loading the node's weights then fills the
+    modules. Raises ``ValueError`` for an entry that does not describe a module of the node.
+    """
+
+    if not isinstance(saved, dict):
+        raise ValueError(f"Node {node.name!r}: saved quantization must be an object, got {type(saved).__name__}")
+    for path, scheme in saved.items():
+        if not isinstance(path, str) or not isinstance(scheme, dict) or set(scheme) - {"bits", "group_size"}:
+            raise ValueError(f"Node {node.name!r}: invalid saved quantization entry {path!r}: {scheme!r}")
+        bits = _validate_bits(scheme.get("bits"))
+        group_size = _validate_group_size(bits, scheme.get("group_size"))
+        if bits == 4 and scheme.get("group_size") is None:
+            raise ValueError(f"Node {node.name!r}: saved 4-bit module {path!r} has no group_size")
+        _quantize_module(node, path, bits, group_size, quantize_weight=False)
 
 
 __all__ = ["DEFAULT_GROUP_SIZE", "QUANTIZATION_BITS", "QuantizationBits", "QuantizedLinear", "quantize"]

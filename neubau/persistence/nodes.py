@@ -37,6 +37,7 @@ from neubau.persistence.validation import (
     validate_node_manifest,
     validate_state_dict_digest,
 )
+from neubau.quantization import restore_quantization, saved_quantization
 from neubau.utils import walk_child_nodes
 
 
@@ -277,6 +278,10 @@ def _build_node_spec(
         if callable_id is None:
             raise ValueError(f"Node {node.name!r} uses an unregistered callable and cannot be saved")
     config = _clean_config(node.to_persisted_config())
+    # Quantised modules (see neubau.quantization), which loading rebuilds before it loads the weights
+    quantization = saved_quantization(node)
+    if quantization is not None:
+        config["quantization"] = quantization
     if _uses_child_storage(node):
         config["child_node_refs"] = _child_node_refs(node)
     weight_state = _weight_state(node, save_context=save_context)
@@ -574,6 +579,7 @@ def _load_node(
 
     node_cls = _import_class(str(spec["node_class"]))
     config = dict(spec.get("config") or {})
+    quantization = config.pop("quantization", None)
     callable_id = spec.get("callable_id")
     class_name = str(spec["node_class"])
     child_ref_list = config.get("child_node_refs")
@@ -611,6 +617,8 @@ def _load_node(
         node = node_cls(name=str(spec["name"]), func=resolve_callable(str(callable_id)))
     else:
         node = node_cls.from_persisted_config(name=str(spec["name"]), payload=dict(config))
+    if quantization is not None:
+        restore_quantization(node, quantization)
     node.object_id = object_id
     node.last_saved_state_id = resolved_state_id
     node._history_saved(

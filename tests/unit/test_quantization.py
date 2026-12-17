@@ -10,7 +10,7 @@ from neubau.factories import ModelFactorySpec, MoeFactorySpec, build_default_lm,
 from neubau.node_types import EncoderLayer, FFNExpertNode, SoftmaxGatingNode
 from neubau.node_types.layer_modules import GroupedQueryAttention
 from neubau.persistence.nodes import compute_node_state_id
-from neubau.quantization import _grouped_query_attention
+from neubau.quantization import _grouped_query_attention, restore_quantization, saved_quantization
 from neubau.utils import make_causal_mask, walk_child_nodes
 
 DTYPES = [torch.float32, torch.bfloat16]
@@ -272,3 +272,33 @@ def test_quantize_checks_every_module_before_it_changes_any() -> None:
     ):
         quantize(lm, bits=4, group_size=32)
     assert not _modules(lm, QuantizedLinear) and len(_modules(lm, torch.nn.MultiheadAttention)) == 2
+
+
+def test_saved_quantization_lists_the_modules_and_schemes_that_restore_rebuilds() -> None:
+    lm = _lm()
+    quantize(lm, nodes="text_encoder_0", bits=4, group_size=8)
+    quantize(lm, tied_heads=True)
+    layer = lm.nodes["text_encoder_0"]
+
+    assert saved_quantization(lm.nodes["text_embed"]) is None
+    assert saved_quantization(lm.nodes["lm_head"]) == {"": {"bits": 8}}
+    saved = saved_quantization(layer)
+    assert saved == {
+        path: {"bits": 4, "group_size": 8} for path in ("self_attn.in_proj", "self_attn.out_proj", "ffn.0", "ffn.3")
+    }
+    torch.manual_seed(1)
+    rebuilt = build_default_lm(SPEC).nodes["text_encoder_0"]
+    restore_quantization(rebuilt, saved)
+    assert saved_quantization(rebuilt) == saved
+    assert set(rebuilt.model.state_dict()) == set(layer.model.state_dict())
+
+    with pytest.raises(ValueError, match="saved quantization must be an object"):
+        restore_quantization(rebuilt, [])
+    with pytest.raises(ValueError, match="invalid saved quantization entry"):
+        restore_quantization(rebuilt, {"ffn.0": {"bits": 8, "scheme": "nf4"}})
+    with pytest.raises(ValueError, match="has no group_size"):
+        restore_quantization(build_default_lm(SPEC).nodes["text_encoder_0"], {"ffn.0": {"bits": 4}})
+    with pytest.raises(ValueError, match="has no module 'ffn.7' to quantise"):
+        restore_quantization(build_default_lm(SPEC).nodes["text_encoder_0"], {"ffn.7": {"bits": 8}})
+    with pytest.raises(ValueError, match="is a GELU, not a linear layer"):
+        restore_quantization(build_default_lm(SPEC).nodes["text_encoder_0"], {"ffn.1": {"bits": 8}})

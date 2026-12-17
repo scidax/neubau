@@ -4,12 +4,13 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import replace
+from pathlib import Path
 from typing import Any
 
 import pytest
 import torch
 
-from neubau import KVCache, Network, QuantizedLinear, generate, quantize
+from neubau import KVCache, Network, QuantizedLinear, generate, load_network, quantize, save_network
 from neubau.factories import (
     ModelFactorySpec,
     MoeFactorySpec,
@@ -19,6 +20,7 @@ from neubau.factories import (
     build_moe_lm,
     build_population_lm,
 )
+from neubau.persistence.nodes import compute_node_state_id
 from neubau.utils import make_causal_mask
 
 VOCAB = 40
@@ -163,7 +165,50 @@ def test_quantised_language_models_compile_to_one_graph(layout: str, scheme: str
     torch.testing.assert_close(logits, _logits(lm, input_ids, pad_mask))
 
 
-def test_quantised_multi_token_language_models_compute_close_to_their_float_models() -> None:
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("scheme", list(SCHEMES))
+@pytest.mark.parametrize("layout", list(LAYOUTS))
+def test_quantised_language_models_load_as_they_were_saved(
+    layout: str, scheme: str, dtype: torch.dtype, tmp_path: Path
+) -> None:
+    lm = _quantized(layout, scheme, dtype)
+    input_ids = torch.randint(0, VOCAB, (2, SPEC.max_seq_len), generator=torch.Generator().manual_seed(1))
+    state_ids = {key: compute_node_state_id(node) for key, node in lm.nodes.items()}
+
+    save_network(lm, parts_dir=tmp_path)
+    loaded = load_network(lm.object_id, parts_dir=tmp_path).eval()
+    assert torch.equal(_logits(loaded, input_ids), _logits(lm, input_ids))
+    assert {key: compute_node_state_id(node) for key, node in loaded.nodes.items()} == state_ids
+    assert loaded.state_id == lm.state_id
+    layers = [module for module in loaded.modules() if isinstance(module, QuantizedLinear)]
+    assert len(layers) == len([module for module in lm.modules() if isinstance(module, QuantizedLinear)])
+    assert all(layer.scales.dtype == dtype for layer in layers)
+    assert not [module for module in loaded.modules() if type(module) is torch.nn.Linear and module.out_features > 4]
+    tokens, _ = generate(loaded, input_ids[:, :4], max_new_tokens=4)
+    assert torch.equal(tokens, generate(lm, input_ids[:, :4], max_new_tokens=4)[0])
+
+
+def test_quantisation_changes_the_state_ids_of_the_quantised_nodes_only(tmp_path: Path) -> None:
+    lm = _lm("gpt2")
+    state_ids = {key: compute_node_state_id(node) for key, node in lm.nodes.items()}
+    save_network(lm, parts_dir=tmp_path)
+
+    quantize(lm, nodes="text_encoder_1", bits=4, group_size=8)
+    changed = {key for key, node in lm.nodes.items() if compute_node_state_id(node) != state_ids[key]}
+    assert changed == {"text_encoder_1"}
+    # The same weights quantised in the same way have the same state ID
+    again = quantize(_lm("gpt2"), nodes="text_encoder_1", bits=4, group_size=8)
+    assert compute_node_state_id(again.nodes["text_encoder_1"]) == compute_node_state_id(lm.nodes["text_encoder_1"])
+    assert compute_node_state_id(quantize(_lm("gpt2"), nodes="text_encoder_1").nodes["text_encoder_1"]) not in {
+        state_ids["text_encoder_1"],
+        compute_node_state_id(lm.nodes["text_encoder_1"]),
+    }
+    # A saved float network loads as it was saved
+    loaded = load_network(lm.object_id, parts_dir=tmp_path)
+    assert not [module for module in loaded.modules() if isinstance(module, QuantizedLinear)]
+
+
+def test_quantised_multi_token_language_models_load_as_they_were_saved(tmp_path: Path) -> None:
     torch.manual_seed(0)
     lm = build_default_multi_token_lm(SPEC).eval()
     input_ids = torch.randint(0, VOCAB, (2, SPEC.max_seq_len), generator=torch.Generator().manual_seed(1))
@@ -189,3 +234,9 @@ def test_quantised_multi_token_language_models_compute_close_to_their_float_mode
         outputs = lm(**inputs)
     for name, logits in outputs.items():
         assert ((logits - expected[name]).norm() / expected[name].norm()).item() < 0.1
+
+    save_network(lm, parts_dir=tmp_path)
+    loaded = load_network(lm.object_id, parts_dir=tmp_path).eval()
+    with torch.no_grad():
+        reloaded = loaded(**inputs)
+    assert all(torch.equal(reloaded[name], outputs[name]) for name in outputs)
