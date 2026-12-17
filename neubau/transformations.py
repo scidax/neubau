@@ -23,6 +23,7 @@ from torch import Tensor
 
 from neubau.network import Connection, Network
 from neubau.node_types.base_node import Node
+from neubau.node_types.layer_modules import GatedFeedForward
 from neubau.node_types.moe import FFNExpertNode, MoELayerNode, SoftmaxGatingNode, SparseTopKMoELayerNode
 from neubau.node_types.population import (
     SparseTopKCausalEncoderPopulationLayerNode,
@@ -71,9 +72,10 @@ def widen_feed_forward(
 
     ``node`` is a :class:`FeedForwardBlock`, an :class:`FFNExpertNode`, a mixture of experts
     (every expert widens) or an encoder, causal encoder or decoder layer (its own feed-forward
-    layers, or those of its ``ffn_node``). The new hidden units come after the old ones. Their
-    output weights are zero, so the node keeps its function exactly. Their biases are zero and
-    their input weights are drawn from a normal distribution with standard deviation
+    layers, dense or gated, or those of its ``ffn_node``). The new hidden units come after the
+    old ones. Their output weights are zero, so the node keeps its function exactly. Their
+    biases, where the layers have biases, are zero, and their input weights, of the gate and the
+    up projection in a gated layer, are drawn from a normal distribution with standard deviation
     ``init_std``, by default that of the layer's trained input weights, using ``generator``.
     The output weights get gradients at once and the input weights after the first update;
     with ``init_std=0`` the new units output zero and get no gradients, so they never learn.
@@ -84,21 +86,32 @@ def widen_feed_forward(
     if init_std is not None:
         init_std = _validate_non_negative("init_std", init_std)
 
-    def widen(stack: torch.nn.Sequential, owner: Node) -> bool:
+    def widen(stack: torch.nn.Module, owner: Node) -> bool:
         first, _, second = _feed_forward_layers(stack, owner)
-        extra = d_ff - first.out_features
+        hidden = second.in_features
+        extra = d_ff - hidden
         if extra <= 0:
-            raise ValueError(
-                f"d_ff must be larger than the {first.out_features} hidden units of {owner.name!r}, got {d_ff}"
-            )
+            raise ValueError(f"d_ff must be larger than the {hidden} hidden units of {owner.name!r}, got {d_ff}")
         with torch.no_grad():
             std = float(first.weight.float().std()) if init_std is None else init_std
-            rows = torch.randn(
-                (extra, first.in_features), generator=generator, device=_generator_device(generator)
-            ).mul_(std)
-            first_bias = None if first.bias is None else torch.cat([first.bias, first.bias.new_zeros(extra)])
-            _set_linear(first, torch.cat([first.weight, rows.to(first.weight)]), first_bias)
+
+            def rows() -> Tensor:
+                drawn = torch.randn(
+                    (extra, first.in_features), generator=generator, device=_generator_device(generator)
+                )
+                return drawn.mul_(std).to(first.weight)
+
+            # The rows of a gated layer's input projection are the gate's, then the up projection's
+            parts = [first.weight[:hidden], first.weight[hidden:]] if _is_gated(stack) else [first.weight]
+            weight = torch.cat([tensor for part in parts for tensor in (part, rows())])
+            bias = None
+            if first.bias is not None:
+                bias_parts = [first.bias[:hidden], first.bias[hidden:]] if _is_gated(stack) else [first.bias]
+                bias = torch.cat([tensor for part in bias_parts for tensor in (part, part.new_zeros(extra))])
+            _set_linear(first, weight, bias)
             _set_linear(second, torch.cat([second.weight, second.weight.new_zeros(second.out_features, extra)], 1))
+            if isinstance(stack, GatedFeedForward):
+                stack.d_ff = d_ff
         return True
 
     widened, _ = _edit_feed_forward(node, widen, "widen_feed_forward")
@@ -120,12 +133,14 @@ def prune_feed_forward(
     ``node`` is one of the node types :func:`widen_feed_forward` takes. Give either ``units``,
     the hidden units to remove, the same in every feed-forward layer of ``node``, or ``d_ff``,
     how many to keep: in each layer the units with the largest product of the norm of their
-    input weights and bias and the norm of their output weights. The kept units keep their order.
+    input weights and bias (of the gate, and of the up projection, in a gated layer) and the
+    norm of their output weights. The kept units keep their order.
 
     Pruning keeps the function exactly only when no removed unit adds anything to the outputs:
     its output weights are zero, or its input weights are zero and its activation is zero at its
-    bias, as for units that :func:`widen_feed_forward` added with ``init_std=0``. ``exact``
-    reports this check. Otherwise the outputs move; :func:`output_drift` measures how far.
+    bias, as for units that :func:`widen_feed_forward` added with ``init_std=0``, or in a gated
+    layer its up projection's weights and bias are zero. ``exact`` reports this check.
+    Otherwise the outputs move; :func:`output_drift` measures how far.
     """
 
     # Validate inputs
@@ -141,9 +156,10 @@ def prune_feed_forward(
             raise ValueError(f"units must not repeat a hidden unit, got {list(units)}")
         removed_units = sorted(removed_units)
 
-    def prune(stack: torch.nn.Sequential, owner: Node) -> bool:
+    def prune(stack: torch.nn.Module, owner: Node) -> bool:
         first, activation, second = _feed_forward_layers(stack, owner)
-        hidden = first.out_features
+        hidden = second.in_features
+        gated = _is_gated(stack)
         with torch.no_grad():
             if removed_units is not None:
                 if removed_units[-1] >= hidden or len(removed_units) >= hidden:
@@ -164,12 +180,18 @@ def prune_feed_forward(
                 inputs = first.weight.float()
                 if first.bias is not None:
                     inputs = torch.cat([inputs, first.bias.float().unsqueeze(-1)], dim=1)
-                scores = inputs.norm(dim=1) * second.weight.float().norm(dim=0)
+                row_norms = inputs.norm(dim=1)
+                scores = row_norms[:hidden] * second.weight.float().norm(dim=0)
+                if gated:
+                    scores = scores * row_norms[hidden:]
                 order = torch.argsort(scores, descending=True, stable=True)
                 kept, removed = order[:keep_count].sort().values, order[keep_count:].sort().values
-            exact = _units_add_nothing(first, activation, second, removed)
-            _set_linear(first, first.weight[kept], None if first.bias is None else first.bias[kept])
+            exact = _units_add_nothing(first, activation, second, removed, gated=gated)
+            rows = torch.cat([kept, kept + hidden]) if gated else kept
+            _set_linear(first, first.weight[rows], None if first.bias is None else first.bias[rows])
             _set_linear(second, second.weight[:, kept])
+            if isinstance(stack, GatedFeedForward):
+                stack.d_ff = int(kept.numel())
         return exact
 
     pruned, exact = _edit_feed_forward(node, prune, "prune_feed_forward")
@@ -200,8 +222,10 @@ def dense_to_moe(
     ``node`` is a :class:`FeedForwardBlock` or an :class:`FFNExpertNode`, which becomes a
     mixture of the same name, or an encoder or causal encoder layer with its own feed-forward
     layers, whose copy gets the mixture, named ``f"{name}_moe"``, as its ``ffn_node``. Every
-    expert is a copy of the feed-forward layers, plus normal noise of standard deviation
-    ``noise_std`` drawn with ``generator``. The router starts with the initial weights of a new
+    expert is an :class:`FFNExpertNode` with the weights of the feed-forward layers, zero biases
+    where they have none (``ffn_bias=False``), plus normal noise of standard deviation
+    ``noise_std`` drawn with ``generator``. Gated feed-forward layers (``gated_ffn=True``) are
+    refused, since the experts are dense. The router starts with the initial weights of a new
     :class:`SoftmaxGatingNode`; ``top_k`` and ``capacity_factor`` are the mixture's.
 
     The top-k combine weights of the mixture sum to one, so a mixture of equal experts gives
@@ -223,14 +247,19 @@ def dense_to_moe(
     if isinstance(capacity_factor, bool) or not isinstance(capacity_factor, Real):
         raise ValueError(f"capacity_factor must be a number, got {capacity_factor!r}")
     layer: EncoderLayer | None = None
+    stack: torch.nn.Module
     if isinstance(node, (FeedForwardBlock, FFNExpertNode)):
-        stack, name = cast(torch.nn.Sequential, node.model), node.name
+        stack, name = cast(torch.nn.Module, node.model), node.name
         d_model, d_ff, dropout_p, activation = node.d_model, node.d_ff, node.dropout_p, node.activation
     else:
         layer = _own_feed_forward_layer(node, "dense_to_moe")
         stack, name = layer.ffn, f"{layer.name}_moe"
         d_model, d_ff, dropout_p, activation = layer.d_model, layer.d_ff, layer.ffn_dropout_p, layer.activation
-    first, _, _ = _feed_forward_layers(stack, node)
+    if _is_gated(stack):
+        raise ValueError(
+            f"dense_to_moe cannot copy the gated feed-forward layers of {node.name!r} into experts, which are dense"
+        )
+    first, _, second = _feed_forward_layers(stack, node)
 
     # Build the router and the experts
     gating_node = SoftmaxGatingNode(name=f"{name}_gate", d_model=d_model, num_experts=num_experts)
@@ -244,8 +273,12 @@ def dense_to_moe(
             dropout_p=dropout_p,
             activation=cast(Any, activation),
         )
-        expert.model = copy.deepcopy(stack)
-        _add_noise(expert.model, noise_std, generator)
+        _place_like(expert, first.weight)
+        expert_model = cast(torch.nn.Module, expert.model)
+        expert_first, _, expert_second = _feed_forward_layers(expert_model, expert)
+        _copy_linear(first, expert_first)
+        _copy_linear(second, expert_second)
+        _add_noise(expert_model, noise_std, generator)
         expert_nodes.append(expert)
     mixture = SparseTopKMoELayerNode(
         name=name,
@@ -256,6 +289,7 @@ def dense_to_moe(
         gating_node=gating_node,
         expert_nodes=expert_nodes,
     )
+    _set_training_mode(mixture, stack.training)
 
     # Assemble the result
     transformed: Node
@@ -409,19 +443,20 @@ def zero_output_layer(template: LayerT, *, name: str) -> Transformation[LayerT]:
     """Return a new layer like ``template`` whose attention and feed-forward branches start at zero output.
 
     ``template`` is an :class:`EncoderLayer` or a :class:`CausalEncoderLayer`. The new layer,
-    named ``name``, has the template's type, options and own run settings and new initial
-    weights; with an ``ffn_node`` it gets a new node of the same kind, named ``f"{name}_moe"``
-    for a mixture and ``f"{name}_ffn"`` otherwise. The output projection of its attention and
-    the output layer of every feed-forward stack are zero, weights and biases, so both
-    residual branches add zero. They get gradients at once, and the other new weights after
-    the first update.
+    named ``name``, has the template's type, options, those of open models included (such as
+    grouped-query attention, rotary positions, RMS norms and gated feed-forward layers), and own
+    run settings, and new initial weights; with an ``ffn_node`` it gets a new node of the same
+    kind, named ``f"{name}_moe"`` for a mixture and ``f"{name}_ffn"`` otherwise. The output
+    projection of its attention and the output layer of every feed-forward stack are zero,
+    weights and biases, so both residual branches add zero. They get gradients at once, and
+    the other new weights after the first update.
 
     A pre-norm layer then passes its input through unchanged, so inserting it into a pre-norm
     stack (see :func:`insert_node`) keeps the network's function exactly. A post-norm layer
-    still applies its two layer norms, ``norm2(norm1(x))``, which changes ``x`` unless every
-    position of ``x`` already has zero mean and unit variance: not exact. Inserted after the
-    last layer of a stack that ends in a layer norm, it changes the outputs only slightly,
-    since that norm normalises ``x`` anyway; between two layers it changes them more.
+    still applies its two norms, ``norm2(norm1(x))``, which changes ``x`` unless every position
+    of ``x`` is already normalised: not exact. Inserted after the last layer of a stack that
+    ends in a norm, it changes the outputs only slightly, since that norm normalises ``x``
+    anyway; between two layers it changes them more.
     """
 
     # Validate inputs
@@ -442,6 +477,7 @@ def zero_output_layer(template: LayerT, *, name: str) -> Transformation[LayerT]:
     layer = cast(LayerT, type(template)(name=name, ffn_node=new_child, **options))
     _adopt_settings(template, layer)
     _place_like(layer, template.self_attn.in_proj_weight)
+    _set_training_mode(layer, template.self_attn.training)
 
     # Zero the outputs of both residual branches
     with torch.no_grad():
@@ -469,14 +505,15 @@ def post_norm_to_pre_norm(layers: Sequence[LayerT]) -> list[Transformation[Layer
     """Return pre-norm copies of the post-norm layers of a stack, given in the order they run.
 
     The layers are encoder or causal encoder layers, causal population layers included, with
-    ``norm_first=False``. Each copy keeps its layer's attention and feed-forward weights (an
-    ``ffn_node`` stays shared) and takes ``norm_first=True``. The layer norms move by half a
-    layer: in a post-norm stack ``norm1`` normalises what the feed-forward layers read and
-    ``norm2`` what the next layer's attention reads, so each copy's ``norm2`` takes the weights
-    of its layer's ``norm1``, and its ``norm1`` those of the previous layer's ``norm2``. The
-    first copy's ``norm1`` starts as a plain layer norm (weight 1, bias 0), and the last
-    layer's ``norm2`` has no counterpart. A pre-norm stack needs one layer norm after its last
-    layer; the encoder builders add one for both norm placements (``encoder_ln``).
+    ``norm_first=False`` and norms of one kind, layer or RMS norms. Each copy keeps its layer's
+    attention and feed-forward weights (an ``ffn_node`` stays shared) and takes
+    ``norm_first=True``. The norms move by half a layer: in a post-norm stack ``norm1``
+    normalises what the feed-forward layers read and ``norm2`` what the next layer's attention
+    reads, so each copy's ``norm2`` takes the weights of its layer's ``norm1``, and its
+    ``norm1`` those of the previous layer's ``norm2``. The first copy's ``norm1`` starts as a
+    plain norm (weight 1, bias 0), and the last layer's ``norm2`` has no counterpart. A pre-norm
+    stack needs one norm after its last layer; the encoder builders add one for both norm
+    placements (``encoder_ln``).
 
     The conversion is approximate: the residual stream is no longer normalised after every
     layer, so the outputs move and need a short repair by training. On a briefly trained
@@ -500,6 +537,8 @@ def post_norm_to_pre_norm(layers: Sequence[LayerT]) -> list[Transformation[Layer
             raise ValueError(f"Layer {layer.name!r} is already pre-norm (norm_first=True)")
         if layer.d_model != layers[0].d_model:
             raise ValueError(f"Layer {layer.name!r} has d_model {layer.d_model}, expected {layers[0].d_model}")
+        if layer.norm != layers[0].norm:
+            raise ValueError(f"Layer {layer.name!r} has norm {layer.norm!r}, expected {layers[0].norm!r}")
 
     # Copy the layers and move their norms
     results: list[Transformation[LayerT]] = []
@@ -509,7 +548,7 @@ def post_norm_to_pre_norm(layers: Sequence[LayerT]) -> list[Transformation[Layer
         with torch.no_grad():
             copied.norm2.load_state_dict(layer.norm1.state_dict())
             if index == 0:
-                cast(torch.nn.LayerNorm, copied.norm1).reset_parameters()
+                cast(torch.nn.LayerNorm | torch.nn.RMSNorm, copied.norm1).reset_parameters()
             else:
                 copied.norm1.load_state_dict(layers[index - 1].norm2.state_dict())
         results.append(
@@ -549,7 +588,7 @@ def replace_node(network: Network, key: str, node: Node) -> None:
     # Replace the node and carry its run settings over
     previous = network.nodes[key]
     _restructure(network, {**network.nodes, key: node}, network.connections)
-    _take_training_mode(network, node)
+    _set_training_mode(node, network.training)
     records = network._node_run_settings
     targets = {visit.child_path: visit.node for visit in walk_child_nodes([node])}
     for visit in walk_child_nodes([previous]):
@@ -607,7 +646,7 @@ def insert_node(network: Network, key: str, node: Node, *, after: str, output_in
                 Connection(connection.source, key, connection.output_index, connection.input_index)
             )
     _restructure(network, {**network.nodes, key: node}, connections)
-    _take_training_mode(network, node)
+    _set_training_mode(node, network.training)
     network.apply_run_settings()
 
 
@@ -657,12 +696,12 @@ def _incoming(network: Network, target: str) -> list[Connection]:
     return sorted((connection for connection in incoming if connection.target == target), key=lambda c: c.input_index)
 
 
-def _take_training_mode(network: Network, node: Node) -> None:
-    """Put the modules of ``node`` and its child nodes in the training mode of ``network``."""
+def _set_training_mode(node: Node, training: bool) -> None:
+    """Put the modules of ``node`` and its child nodes in training mode, or in evaluation mode."""
 
     for visit in walk_child_nodes([node]):
         if visit.node.model is not None:
-            visit.node.model.train(network.training)
+            visit.node.model.train(training)
 
 
 def _restructure(network: Network, nodes: dict[str, Node], connections: dict[str, list[Connection]]) -> None:
@@ -703,9 +742,7 @@ def _restructure(network: Network, nodes: dict[str, Node], connections: dict[str
         raise
 
 
-def _edit_feed_forward(
-    node: Node, edit: Callable[[torch.nn.Sequential, Node], bool], operation: str
-) -> tuple[Node, bool]:
+def _edit_feed_forward(node: Node, edit: Callable[[torch.nn.Module, Node], bool], operation: str) -> tuple[Node, bool]:
     """Return a copy of ``node`` in whose feed-forward stacks ``edit`` changed, and whether every edit was exact.
 
     ``edit`` changes a stack of the copy in place and returns whether it kept the stack's function.
@@ -713,9 +750,9 @@ def _edit_feed_forward(
 
     if isinstance(node, (FeedForwardBlock, FFNExpertNode)):
         copied = cast(FeedForwardBlock | FFNExpertNode, node.clone())
-        stack = cast(torch.nn.Sequential, copied.model)
+        stack = cast(torch.nn.Module, copied.model)
         exact = edit(stack, copied)
-        copied.d_ff = int(cast(torch.nn.Linear, stack[0]).out_features)
+        copied.d_ff = _hidden_units(stack, copied)
         return copied, exact
     if isinstance(node, MoELayerNode):
         results: dict[int, tuple[Node, bool]] = {}
@@ -736,9 +773,9 @@ def _edit_feed_forward(
         cast(EncoderLayer, copied_layer).ffn_node = child
         cast(EncoderLayer, copied_layer)._build_model()
         return copied_layer, exact
-    stack = cast(torch.nn.Sequential, cast(EncoderLayer | DecoderLayer, copied_layer).ffn)
+    stack = cast(EncoderLayer | DecoderLayer, copied_layer).ffn
     exact = edit(stack, copied_layer)
-    cast(EncoderLayer | DecoderLayer, copied_layer).d_ff = int(cast(torch.nn.Linear, stack[0]).out_features)
+    cast(EncoderLayer | DecoderLayer, copied_layer).d_ff = _hidden_units(stack, copied_layer)
     return copied_layer, exact
 
 
@@ -796,6 +833,7 @@ def _mixture_like(
     else:
         raise ValueError(f"Mixtures of type {type(mixture).__name__} cannot be transformed")
     _adopt_settings(mixture, new)
+    _set_training_mode(new, cast(torch.nn.Module, mixture.model).training)
     if name == mixture.name:
         new.description, new.metadata = mixture.description, copy.deepcopy(mixture.metadata)
     return new
@@ -825,15 +863,15 @@ def _fresh_like(node: Node, name: str) -> Node:
     return fresh
 
 
-def _feed_forward_stacks(node: Node) -> Iterator[tuple[torch.nn.Sequential, Node]]:
+def _feed_forward_stacks(node: Node) -> Iterator[tuple[torch.nn.Module, Node]]:
     """Yield the feed-forward stacks of a layer, or of its ``ffn_node``, with the node that owns each."""
 
     for visit in walk_child_nodes([node]):
         current = visit.node
         if isinstance(current, (FeedForwardBlock, FFNExpertNode)):
-            yield cast(torch.nn.Sequential, current.model), current
+            yield cast(torch.nn.Module, current.model), current
         elif isinstance(current, (EncoderLayer, DecoderLayer)) and getattr(current, "ffn_node", None) is None:
-            yield cast(torch.nn.Sequential, current.ffn), current
+            yield current.ffn, current
 
 
 def _layer_with_feed_forward(node: Node, operation: str) -> EncoderLayer | DecoderLayer:
@@ -863,16 +901,49 @@ def _own_feed_forward_layer(node: Node, operation: str) -> EncoderLayer:
 def _feed_forward_layers(
     stack: torch.nn.Module, owner: Node
 ) -> tuple[torch.nn.Linear, torch.nn.Module, torch.nn.Linear]:
-    """Return the input layer, activation and output layer of a ``Linear, activation, Dropout, Linear`` stack."""
+    """Return the input projection, activation and output projection of a feed-forward stack.
 
+    The stack is dense, ``Linear, activation, Dropout, Linear``, or a :class:`GatedFeedForward`,
+    whose input projection computes the gate, then the up projection.
+    """
+
+    if isinstance(stack, GatedFeedForward):
+        return stack.gate_up_proj, stack.activation, stack.down_proj
     if not (
         isinstance(stack, torch.nn.Sequential)
         and len(stack) == 4
         and isinstance(stack[0], torch.nn.Linear)
         and isinstance(stack[3], torch.nn.Linear)
     ):
-        raise ValueError(f"Node {owner.name!r} has no feed-forward stack of Linear, activation, Dropout and Linear")
+        raise ValueError(
+            f"Node {owner.name!r} has no feed-forward stack of Linear, activation, Dropout and Linear, "
+            "nor a gated one"
+        )
     return stack[0], stack[1], stack[3]
+
+
+def _is_gated(stack: torch.nn.Module) -> bool:
+    """Return whether ``stack`` is a gated feed-forward layer."""
+
+    return isinstance(stack, GatedFeedForward)
+
+
+def _hidden_units(stack: torch.nn.Module, owner: Node) -> int:
+    """Return the number of hidden units of a feed-forward stack."""
+
+    return int(_feed_forward_layers(stack, owner)[2].in_features)
+
+
+def _copy_linear(source: torch.nn.Linear, target: torch.nn.Linear) -> None:
+    """Copy the weights of ``source`` into ``target`` of the same shape, and its bias, or zeros where it has none."""
+
+    with torch.no_grad():
+        target.weight.copy_(source.weight)
+        if target.bias is not None:
+            if source.bias is None:
+                target.bias.zero_()
+            else:
+                target.bias.copy_(source.bias)
 
 
 def _set_linear(linear: torch.nn.Linear, weight: Tensor, bias: Tensor | None = None) -> None:
@@ -885,14 +956,23 @@ def _set_linear(linear: torch.nn.Linear, weight: Tensor, bias: Tensor | None = N
 
 
 def _units_add_nothing(
-    first: torch.nn.Linear, activation: torch.nn.Module, second: torch.nn.Linear, units: Tensor
+    first: torch.nn.Linear, activation: torch.nn.Module, second: torch.nn.Linear, units: Tensor, *, gated: bool
 ) -> bool:
-    """Return whether the hidden ``units`` add nothing: zero output weights, or zero input and activation at the bias."""
+    """Return whether the hidden ``units`` add nothing to the outputs.
 
-    silent_outputs = (second.weight[:, units] == 0).all(dim=0)
-    silent_inputs = (first.weight[units] == 0).all(dim=1)
-    bias = first.bias[units] if first.bias is not None else first.weight.new_zeros(len(units))
-    return bool((silent_outputs | (silent_inputs & (activation(bias) == 0))).all())
+    A unit adds nothing with zero output weights, or zero input weights and zero activation at
+    its bias, or in a gated layer zero weights and bias of its up projection.
+    """
+
+    def bias(rows: Tensor) -> Tensor:
+        return first.bias[rows] if first.bias is not None else first.weight.new_zeros(len(rows))
+
+    silent = (second.weight[:, units] == 0).all(dim=0)
+    silent |= (first.weight[units] == 0).all(dim=1) & (activation(bias(units)) == 0)
+    if gated:
+        up = units + second.in_features
+        silent |= (first.weight[up] == 0).all(dim=1) & (bias(up) == 0)
+    return bool(silent.all())
 
 
 def _add_noise(module: torch.nn.Module, std: float, generator: torch.Generator | None) -> None:
@@ -917,12 +997,18 @@ def _place_like(node: Node, reference: Tensor) -> None:
 
 
 def _adopt_settings(source: Node, target: Node) -> None:
-    """Give ``target`` the schema reuse of ``source`` and its own values of the run settings both take."""
+    """Give ``target`` the schema reuse, statistics switch and own values of the run settings of ``source``.
+
+    Only the run settings ``target`` takes carry over, and none that is never saved, such as
+    ``kv_cache``; the statistics switch, only when ``target`` counts statistics.
+    """
 
     target.schema_reuse = source.schema_reuse
     for name, value in source._own_run_settings.items():
         if name in type(target).RUN_SETTINGS and name not in UNSAVED_RUN_SETTINGS:
             setattr(target, name, value)
+    if source.statistics_enabled and type(target).STATISTICS:
+        target.statistics_enabled = True
 
 
 def _generator_device(generator: torch.Generator | None) -> torch.device:

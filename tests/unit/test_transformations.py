@@ -13,6 +13,7 @@ from neubau import (
     EncoderLayer,
     FeedForwardBlock,
     FFNExpertNode,
+    GatedFeedForward,
     LayerNormNode,
     MoELayerNode,
     Node,
@@ -35,6 +36,16 @@ from neubau.utils import make_causal_mask, walk_child_nodes
 D_MODEL, HEADS, D_FF, SEQ = 8, 2, 16, 5
 # Outputs of exact transformations agree up to float32 rounding
 EXACT = 1e-5
+# The layer options of open models: grouped-query attention, QK-norm, rotary positions, RMS norms, SwiGLU
+OPEN_OPTIONS: dict[str, Any] = {
+    "num_kv_heads": 1,
+    "qk_norm": True,
+    "rotary": True,
+    "attention_bias": False,
+    "norm": "rms",
+    "gated_ffn": True,
+    "ffn_bias": False,
+}
 
 
 @pytest.fixture(autouse=True)
@@ -53,16 +64,17 @@ def _pad_mask(batch: int = 3) -> torch.Tensor:
 
 
 def _train_norms(node: Node) -> None:
-    # Give every layer norm the uneven weights and biases of a trained one
+    # Give every norm the uneven weights and biases of a trained one
     for visit in walk_child_nodes([node]):
         model = visit.node.model
         if model is None:
             continue
         for module in model.modules():
-            if isinstance(module, torch.nn.LayerNorm):
+            if isinstance(module, (torch.nn.LayerNorm, torch.nn.RMSNorm)):
                 with torch.no_grad():
-                    module.weight.copy_(1 + 0.3 * torch.randn_like(module.weight))
-                    module.bias.copy_(0.2 * torch.randn_like(module.bias))
+                    cast(torch.Tensor, module.weight).copy_(1 + 0.3 * torch.randn_like(module.weight))
+                    if getattr(module, "bias", None) is not None:
+                        module.bias.copy_(0.2 * torch.randn_like(module.bias))
 
 
 def _moe(name: str = "moe", *, num_experts: int = 4, capacity_factor: float = 0.0) -> SparseTopKMoELayerNode:
@@ -102,6 +114,11 @@ def _node(kind: str, *, norm_first: bool = False) -> Node:
         )
     elif kind == "decoder":
         node = DecoderLayer("decoder", d_model=D_MODEL, num_heads=HEADS, d_ff=D_FF)
+    elif kind == "open_causal_encoder":
+        # The layer options of Llama and Qwen3
+        node = CausalEncoderLayer("open", activation="silu", **layer_options, **OPEN_OPTIONS)
+    elif kind == "open_dense_encoder":
+        node = EncoderLayer("open_dense", **layer_options, **{**OPEN_OPTIONS, "gated_ffn": False})
     else:
         raise AssertionError(kind)
     _train_norms(node)
@@ -126,7 +143,12 @@ def _hidden_sizes(node: Node) -> list[int]:
         if isinstance(current, (FeedForwardBlock, FFNExpertNode)):
             sizes.append(cast(torch.nn.Linear, cast(torch.nn.Sequential, current.model)[0]).out_features)
         elif isinstance(current, (EncoderLayer, DecoderLayer)) and getattr(current, "ffn_node", None) is None:
-            sizes.append(cast(torch.nn.Linear, current.ffn[0]).out_features)
+            if isinstance(current.ffn, GatedFeedForward):
+                assert current.ffn.d_ff == current.ffn.down_proj.in_features
+                sizes.append(current.ffn.gate_up_proj.out_features // 2)
+            else:
+                sizes.append(cast(torch.nn.Linear, current.ffn[0]).out_features)
+            assert sizes[-1] == current.d_ff
     return sizes
 
 
@@ -172,6 +194,8 @@ ALL_KINDS = [
     "causal_encoder_with_moe",
     "causal_population",
     "decoder",
+    "open_causal_encoder",
+    "open_dense_encoder",
 ]
 
 
@@ -253,7 +277,10 @@ def test_widening_rejects_invalid_requests(node: Callable[[], Node], options: di
 # Pruning
 
 
-@pytest.mark.parametrize("kind", ["feed_forward_block", "causal_encoder", "sparse_moe", "decoder"])
+@pytest.mark.parametrize(
+    "kind",
+    ["feed_forward_block", "causal_encoder", "sparse_moe", "decoder", "open_causal_encoder", "open_dense_encoder"],
+)
 def test_pruning_the_units_widening_added_is_exact(kind: str) -> None:
     node = _node(kind)
     widened = widen_feed_forward(node, d_ff=24).node
@@ -696,3 +723,116 @@ def test_output_drift_compares_two_nodes_or_two_networks() -> None:
     node = FeedForwardBlock("ffn", d_model=D_MODEL, d_ff=D_FF)
     with pytest.raises(ValueError, match="compares two nodes or two networks"):
         output_drift(node, cast(Any, torch.nn.Linear(D_MODEL, D_MODEL)), _hidden())
+
+
+# Layers with the options of open models
+
+
+def test_widened_gated_units_start_with_zero_outputs_and_learn() -> None:
+    layer = cast(CausalEncoderLayer, _node("open_causal_encoder", norm_first=True))
+
+    widened = cast(CausalEncoderLayer, widen_feed_forward(layer, d_ff=24).node)
+
+    ffn = cast(GatedFeedForward, widened.ffn)
+    old = cast(GatedFeedForward, layer.ffn)
+    assert ffn.gate_up_proj.bias is None and ffn.down_proj.bias is None
+    # The gate's rows, then the up projection's, each followed by the new units' rows
+    assert torch.equal(ffn.gate_up_proj.weight[:D_FF], old.gate_up_proj.weight[:D_FF])
+    assert torch.equal(ffn.gate_up_proj.weight[24 : 24 + D_FF], old.gate_up_proj.weight[D_FF:])
+    assert torch.equal(ffn.down_proj.weight[:, D_FF:], torch.zeros(D_MODEL, 8))
+    optimizer = torch.optim.SGD(cast(torch.nn.Module, widened.model).parameters(), lr=0.1)
+    arguments = _arguments(layer)
+    grads = []
+    for _ in range(2):
+        optimizer.zero_grad()
+        (widened(*arguments)[0] - _hidden()).square().mean().backward()
+        gate_up, down = cast(torch.Tensor, ffn.gate_up_proj.weight.grad), cast(torch.Tensor, ffn.down_proj.weight.grad)
+        grads.append((gate_up[D_FF:24].clone(), gate_up[24 + D_FF :].clone(), down[:, D_FF:].clone()))
+        optimizer.step()
+    assert float(grads[0][2].abs().sum()) > 0
+    assert float(grads[0][0].abs().sum()) == 0 and float(grads[0][1].abs().sum()) == 0
+    assert float(grads[1][0].abs().sum()) > 0 and float(grads[1][1].abs().sum()) > 0
+
+
+def test_pruning_a_gated_layer_keeps_the_gate_and_up_rows_of_the_kept_units() -> None:
+    layer = cast(CausalEncoderLayer, _node("open_causal_encoder", norm_first=True))
+    old = cast(GatedFeedForward, layer.ffn)
+
+    result = prune_feed_forward(layer, units=[0, 3])
+
+    ffn = cast(GatedFeedForward, cast(CausalEncoderLayer, result.node).ffn)
+    kept = [unit for unit in range(D_FF) if unit not in (0, 3)]
+    assert not result.exact and ffn.d_ff == D_FF - 2
+    assert torch.equal(ffn.gate_up_proj.weight, old.gate_up_proj.weight[kept + [D_FF + unit for unit in kept]])
+    assert torch.equal(ffn.down_proj.weight, old.down_proj.weight[:, kept])
+    assert 0 < output_drift(layer, result.node, *_arguments(layer)) < math.inf
+    # Units whose up projection is zero add nothing, whatever their gate
+    with torch.no_grad():
+        old.gate_up_proj.weight[D_FF + 5].zero_()
+    assert prune_feed_forward(layer, units=[5]).exact
+
+
+def test_a_layer_without_feed_forward_biases_becomes_a_mixture_exactly() -> None:
+    layer = CausalEncoderLayer("layer", d_model=D_MODEL, num_heads=HEADS, d_ff=D_FF, ffn_bias=False, norm="rms")
+
+    result = dense_to_moe(layer, num_experts=3)
+
+    mixture = cast(SparseTopKMoELayerNode, cast(CausalEncoderLayer, result.node).ffn_node)
+    assert result.exact
+    for expert in mixture.expert_nodes:
+        assert torch.equal(cast(torch.Tensor, _stack(expert)[0].bias), torch.zeros(D_FF))
+        assert torch.equal(_stack(expert)[3].weight, cast(torch.nn.Linear, layer.ffn[3]).weight)
+    arguments = _arguments(layer)
+    assert output_drift(layer, result.node, arguments[0], None, arguments[2]) < EXACT
+
+
+def test_dense_to_moe_refuses_gated_feed_forward_layers() -> None:
+    with pytest.raises(ValueError, match="gated feed-forward layers of 'open'"):
+        dense_to_moe(_node("open_causal_encoder"), num_experts=2)
+
+
+@pytest.mark.parametrize("norm_first", [False, True])
+def test_a_zero_output_layer_takes_the_options_of_open_models(norm_first: bool) -> None:
+    template = cast(CausalEncoderLayer, _node("open_causal_encoder", norm_first=norm_first))
+
+    result = zero_output_layer(template, name="new")
+
+    layer = result.node
+    assert result.exact is norm_first
+    assert layer.to_persisted_config() == template.to_persisted_config()
+    assert torch.equal(cast(GatedFeedForward, layer.ffn).down_proj.weight, torch.zeros(D_MODEL, D_FF))
+    arguments = _arguments(template)
+    with torch.no_grad():
+        output = layer(*arguments)[0]
+    if norm_first:
+        assert torch.equal(output, arguments[0])
+    else:
+        torch.testing.assert_close(output, layer.norm2(layer.norm1(arguments[0])))
+
+
+def test_post_norm_layers_with_rms_norms_become_pre_norm() -> None:
+    layers = [cast(CausalEncoderLayer, _node("open_causal_encoder")) for _ in range(2)]
+
+    results = post_norm_to_pre_norm(layers)
+
+    first, second = (cast(CausalEncoderLayer, result.node) for result in results)
+    assert isinstance(first.norm1, torch.nn.RMSNorm)
+    assert torch.equal(cast(torch.Tensor, first.norm1.weight), torch.ones(D_MODEL))
+    assert torch.equal(cast(torch.Tensor, second.norm1.weight), cast(torch.Tensor, layers[0].norm2.weight))
+    assert torch.equal(cast(torch.Tensor, second.norm2.weight), cast(torch.Tensor, layers[1].norm1.weight))
+    assert 0 < output_drift(layers[0], first, *_arguments(layers[0])) < math.inf
+    with pytest.raises(ValueError, match="has norm 'layer', expected 'rms'"):
+        post_norm_to_pre_norm([layers[0], cast(CausalEncoderLayer, _node("causal_encoder"))])
+
+
+def test_a_new_mixture_keeps_counting_routing_statistics() -> None:
+    mixture = _moe()
+    mixture.statistics_enabled = True
+
+    split = cast(SparseTopKMoELayerNode, split_expert(mixture, expert=0).node)
+    widened = cast(SparseTopKMoELayerNode, widen_feed_forward(mixture, d_ff=24).node)
+
+    assert split.statistics_enabled and widened.statistics_enabled
+    cast(torch.nn.Module, split.model).train()
+    split(_hidden())
+    assert len(split.statistics()["expert_tokens"]) == 5

@@ -11,6 +11,7 @@ import torch
 from neubau import (
     CausalEncoderLayer,
     FeedForwardBlock,
+    GatedFeedForward,
     Network,
     SparseTopKMoELayerNode,
     dense_to_moe,
@@ -43,16 +44,32 @@ def _fresh_compiler_caches() -> Iterator[None]:
     torch.compiler.reset()
 
 
-def _lm(*, norm_first: bool, layers: int = 2) -> Network:
+# The layer options of Llama and Qwen3: rotary positions, grouped-query attention, QK-norm, RMS norms, SwiGLU
+OPEN_SPEC: dict[str, Any] = {
+    "positional_encoding": "rotary",
+    "num_kv_heads": 1,
+    "qk_norm": True,
+    "attention_bias": False,
+    "norm": "rms",
+    "gated_ffn": True,
+    "ffn_bias": False,
+    "activation": "silu",
+}
+
+
+def _lm(*, norm_first: bool, layers: int = 2, **options: Any) -> Network:
     network = build_default_lm(
-        ModelFactorySpec(num_encoder_layers=layers, norm_first=norm_first, max_seq_len=SEQ, ffn_dropout_p=0.0)
+        ModelFactorySpec(
+            num_encoder_layers=layers, norm_first=norm_first, max_seq_len=SEQ, ffn_dropout_p=0.0, **options
+        )
     )
-    # Train the layer norms a little away from their initial values
+    # Train the norms a little away from their initial values
     with torch.no_grad():
         for module in network.modules():
-            if isinstance(module, torch.nn.LayerNorm):
-                module.weight.copy_(1 + 0.3 * torch.randn_like(module.weight))
-                module.bias.copy_(0.2 * torch.randn_like(module.bias))
+            if isinstance(module, (torch.nn.LayerNorm, torch.nn.RMSNorm)):
+                cast(torch.Tensor, module.weight).copy_(1 + 0.3 * torch.randn_like(module.weight))
+                if getattr(module, "bias", None) is not None:
+                    module.bias.copy_(0.2 * torch.randn_like(module.bias))
     return network.eval()
 
 
@@ -336,3 +353,51 @@ def test_output_drift_rejects_networks_with_outputs_of_other_shapes() -> None:
     second = build_default_lm(ModelFactorySpec(max_seq_len=SEQ, vocab_size=40))
     with pytest.raises(ValueError, match="has shape"):
         output_drift(first, second, **_inputs())
+
+
+# Layers with the options of open models
+
+
+def test_a_llama_style_stack_deepens_and_widens_exactly(tmp_path: Path) -> None:
+    network = _lm(norm_first=True, **OPEN_SPEC)
+    original = deepcopy_network(network)
+    inputs = _inputs()
+
+    deeper = zero_output_layer(cast(CausalEncoderLayer, network.nodes["text_encoder_1"]), name="text_encoder_2")
+    insert_node(network, "text_encoder_2", deeper.node, after="text_encoder_1")
+    wider = widen_feed_forward(network.nodes["text_encoder_0"], d_ff=24)
+    replace_node(network, "text_encoder_0", wider.node)
+
+    assert deeper.exact and wider.exact
+    layer = cast(CausalEncoderLayer, network.nodes["text_encoder_2"])
+    assert layer.rotary and layer.norm == "rms" and layer.gated_ffn and layer.num_kv_heads == 1
+    assert output_drift(original, network, **inputs) < EXACT
+    torch.testing.assert_close(_compiled_logits(network, inputs), _logits(original, inputs), rtol=0, atol=EXACT)
+    loaded = _round_trip(network, tmp_path)
+    assert cast(CausalEncoderLayer, loaded.nodes["text_encoder_0"]).d_ff == 24
+    torch.testing.assert_close(_logits(loaded, inputs), _logits(network, inputs))
+    network.train()
+    torch.nn.functional.cross_entropy(
+        network(**inputs)["logits"].flatten(0, 1), torch.randint(0, 32, (3 * SEQ,))
+    ).backward()
+    new_weights = [layer.self_attn.out_proj.weight, cast(GatedFeedForward, layer.ffn).down_proj.weight]
+    assert all(weight.grad is not None and float(weight.grad.abs().sum()) > 0 for weight in new_weights)
+
+
+def test_a_post_norm_stack_with_rms_norms_becomes_pre_norm(tmp_path: Path) -> None:
+    network = _lm(norm_first=False, layers=2, **OPEN_SPEC)
+    original = deepcopy_network(network)
+    inputs = _inputs()
+    keys = ["text_encoder_0", "text_encoder_1"]
+
+    results = post_norm_to_pre_norm([cast(CausalEncoderLayer, network.nodes[key]) for key in keys])
+    for key, result in zip(keys, results, strict=True):
+        replace_node(network, key, result.node)
+
+    drift = output_drift(original, network, **inputs)
+    print(f"post-norm to pre-norm with RMS norms: drift {drift:.4g}")
+    assert 0 < drift < math.inf
+    torch.testing.assert_close(_compiled_logits(network, inputs), _logits(network, inputs), rtol=0, atol=EXACT)
+    torch.testing.assert_close(_logits(_round_trip(network, tmp_path), inputs), _logits(network, inputs))
+    before, after = _repair(original, network, inputs)
+    assert after < before
