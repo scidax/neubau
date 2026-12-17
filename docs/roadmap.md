@@ -6,87 +6,102 @@ it. While the version is below 1.0, planned work may change the API and the save
 
 ## Planned
 
-### Models on several devices
+### Quantisation beyond rounding to nearest
 
-The nodes of a network share one device today, and `Network.device` checks this. Data parallelism
-works through PyTorch's `DistributedDataParallel`, since a `Network` is a `torch.nn.Module`, but
-then every process holds the whole model. Distributed computation is planned for an upcoming
-release:
+`quantize` rounds each weight to the nearest step of its scale, and leaves the attention of
+decoder layers and attention nodes as it is.
 
-- **Experts on several devices.** The experts of one mixture are placed on different GPUs. Each
-  block of tokens goes to the device that holds its expert, and the outputs come back. The grouped
-  expert dispatch already has the place for this, `SparseTopKMoELayerNode._run_expert_class`.
-  Routing, the capacity limit and the combination of the outputs stay as they are.
-- **Sharded weights.** The weights are spread across processes and gathered for each forward pass,
-  for models larger than one GPU's memory. Each node is still saved and loaded on its own.
+- **Calibrated scales, or outlier features kept in higher precision.** A few features of GPT-2's
+  final hidden states reach about 300, where the others stay below 2, and magnify the rounding of
+  the output head: with the head in 4 bits the model keeps bfloat16's most likely token at only
+  18 % of positions, and with it in 8 bits at 77.9 %, against 91.7 % with the head left as it
+  is. In a test on a CPU, keeping the five outlier input features of the head unquantised brought
+  a 4-bit head back to 78 %.
+- **Fast quantised generation of batches.** On an RTX 4070 quantised GPT-2 generates one
+  sequence faster than in bfloat16, but batches of several sequences currently slower.
+- **Quantised attention of decoder layers and attention nodes**, and of the tied heads of
+  multi-token models, which keep their weights today.
+- **Export of quantised networks**, so that a network quantised in NEUBAU runs elsewhere.
 
-The [architecture notes](architecture.md#attention-expert-and-memory-options) describe where both
-plug into the grouped dispatch.
+### Long-context attention
 
-### Run settings in threads and in compiled wrappers
+- **Block masks for padded prompts and training.** Flex attention's decoding kernel made cached
+  steps faster than scaled dot-product attention by skipping the positions a sequence does not
+  hold, more so in longer caches. Prompts, padded batches with `padding_side="any"` and training
+  still attend through a dense boolean mask, which computes the masked blocks too.
+- **A paged cache.** A `KVCache` reserves `max_len` positions for every sequence, however long it
+  grows. Blocks handed out as sequences grow would let sequences of different lengths share the
+  memory.
 
-Before each call, the outermost network writes its run settings into its nodes (see
-[Run settings](architecture.md#run-settings)). This has two limits today, and both apply only when
-networks that share nodes run them with different settings:
+### Scaled rotary positions and sliding-window attention
 
-- Such networks must not run in several threads at once, since one thread can replace the settings
-  another one is running with.
-- A network wrapped with `torch.compile(network)` does not set them on its compiled calls, so its
-  nodes run with the values they last held. A network compiled in place with `network.compile()`
-  sets them on every call, and `Network.apply_run_settings()` sets them by hand.
+Llama 3.1 and later scale their rotary positions, and Mistral 7B v0.1 and some Qwen models attend
+within a sliding window, so `build_llama_lm` and `build_qwen3_lm` refuse their checkpoints today.
+Qwen2's biases on the query, key and value projections alone belong here too: `attention_bias`
+gives all four projections biases.
 
-Planned: nodes read the settings of the running forward pass from state that belongs to the thread,
-not from their own attributes. Networks that share nodes can then run in parallel threads with
-different settings, and a wrapped network runs with its own. The first step is to check how
-`torch.compile` handles that lookup inside a single compiled graph.
+### Growing models from trained ones
 
-### Layer types of open models, and their weights
+The node transformations change one node at a time. Built on them:
 
-- **More layer types**, as options of the existing layers, builders and factories: rotary
-  positions, SwiGLU feed-forward layers, QK-norm and grouped-query attention.
-- **Published weights**, GPT-2's first. 0.2.0 builds GPT-2's layout and parameter count with
-  `build_default_lm`; an option for GPT-2's dropout is still missing (0.1 on the embeddings, none
-  between the feed-forward layers). A model loaded with GPT-2's weights should give GPT-2's outputs
-  up to rounding, which tests the layout from end to end.
+- recipes that widen and deepen a model step by step, with repairs by training in between;
+- growing a larger model from smaller trained ones;
+- turning a whole dense model into a mixture of experts, including an expert pool that several
+  layers share: `split_expert` and `widen_feed_forward` applied to one layer of the MoE language
+  model give that layer a mixture of its own, which ends the sharing;
+- gated experts, so that the MoE family and `dense_to_moe` take the SwiGLU layers of Llama-style
+  models, which they refuse today.
 
-### Text generation
+### Sharded networks and placed experts
 
-A key-value cache as a mode of causal attention, so that every causal NEUBAU model generates one
-token per step without computing the whole sequence again. A cache of fixed size and one compiled
-step per token keep generation fast. Mixtures whose capacity limit depends on how many tokens they
-see need a rule of their own. Reinforcement learning, and evaluation that reads generated answers,
-spend most of their time generating.
+- **Saving the expert placement**, or offering it as a run setting. A loaded network has its
+  experts on one device, and moving a network moves placed experts too, so the placement must be
+  made again by hand.
+- **Checkpoints of a sharded network's optimiser state.** NEUBAU saves the weights of a sharded
+  network inside `gathered_weights`, but each process holds only its shard of the optimiser's
+  state, so `torch.save` of it is no checkpoint (`torch.distributed.checkpoint` is one way).
+- **Tests of sharded networks under `torch.compile`, with key-value caches, and with NCCL on
+  several GPUs**, which have run only with gloo on CPU processes so far.
 
-### Speed
+### Mixtures as fast as dense models
 
-- **The device check once, not on every call.** In eager mode, `Network.forward` checks that its
-  inputs are on the network's device, and `Network.device` walks every parameter for it on each
-  call. With tiny layers on one CPU thread, that is about 14 % of a 12-layer model's forward pass.
-  Planned: work out the device when the structure changes or the network moves, and still catch a
-  node moved on its own.
-- **A speed test per release**: the time of a forward pass against the same model in plain PyTorch,
-  graph breaks under `torch.compile` and peak memory, recorded for each version, so that a slowdown
-  shows before a release.
+The speed test's first result, on one CPU thread, puts NEUBAU's dense language model within 2 % of
+the same model in plain PyTorch, but the fixed dispatch 60 % above it for a forward pass and 74 %
+for a training step, and the grouped mixture and population models at 9 graph breaks each. The
+speed test should also time compiled models, which take minutes each on a CPU.
 
-### Node transformations
+### Persistence
 
-Operations that change a trained node: widen a layer, deepen a stack with blocks that start at zero
-output, split an expert, turn a dense feed-forward layer into a mixture of experts, and prune groups
-of neurons; and conversions between layer types, such as learned to rotary positions or post-norm to
-pre-norm. Each says whether it keeps the node's function exactly, and comes with a test that
-measures how far the outputs move. Approximate ones need a short repair by training. Growing a
-model from smaller ones and turning a dense model into a mixture both build on them.
+- **Files that older versions misread.** NEUBAU 0.2.0 loads layers saved with `rotary=True` or a
+  `norm_eps` of their own as layers without these options, which compute something else. A
+  marker in node files of what a node needs would let an older version refuse them.
+- **The weight digest cache** goes by a tensor's shape, dtype and version, so a node whose tensors
+  are replaced by others with the same version can report a stale digest; `gathered_weights`
+  clears it for sharded networks.
 
-### Per-node statistics and history
+### Statistics of more node types
 
-For each saved node state: the state it was trained from, the data sources and tasks that trained
-it, and how many tokens. NEUBAU's state IDs already identify each saved state, so the history can
-refer to them. During training, statistics per node, such as how many tokens each expert received.
+Mixtures count how they route their tokens. Attention and feed-forward layers could count
+statistics of their own, such as the entropy of the attention weights or the norms of their
+activations.
 
-### Mixture-of-experts layers in one compiled graph
+## Done since 0.2.0
 
-Token-routed mixture and population layers break the graph under `torch.compile`, since the number
-of tokens per expert depends on the data; in a compiled network their dispatch runs eagerly.
-Planned: these layers compile into the same graph as the rest of the model. One way is a dispatch
-with blocks of a fixed size per expert, filled up to the capacity limit, at the cost of computing on
-the filler.
+These items are done and described under "Unreleased" in the changelog. They leave this list with
+the next release.
+
+- **Models on several devices:** experts of a mixture on devices of their own (`place_experts`,
+  `spread_experts`), and weights sharded node by node with FSDP (`shard_network`).
+- **Run settings in threads and in compiled wrappers:** networks that share nodes run in several
+  threads at once with their own settings, and `torch.compile(network)` runs with its own.
+- **Layer types of open models, and their weights:** grouped-query attention, head sizes of their
+  own, QK-norm, rotary positions, RMS norms and SwiGLU as layer options; GPT-2's, Llama's and
+  Qwen3's published weights.
+- **Text generation:** `KVCache` and `generate`, with compiled steps and flex attention's decoding
+  kernel on CUDA devices.
+- **Speed:** the device check worked out once rather than on every call, and a speed test per
+  release (`benchmarks/speed.py`).
+- **Node transformations:** `neubau.transformations`.
+- **Per-node statistics and history.**
+- **Mixture-of-experts layers in one compiled graph:** `dispatch="fixed"`.
+- **Weight-only quantisation** to 8 or 4 bits (`quantize`), which was not on this list.
