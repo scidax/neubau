@@ -1,5 +1,5 @@
 from neubau.callables import callable_id_for, register_callable, resolve_callable
-from neubau.distributed import spread_experts
+from neubau.distributed import gathered_weights, shard_network, spread_experts
 from neubau.generation import KVCache, generate
 from neubau.history import NodeHistory, StateRef, TrainingRecord
 from neubau.network import Connection, Network
@@ -127,6 +127,7 @@ __all__ = [
     "dense_to_moe",
     "dropped_pairs",
     "format_device_mismatch",
+    "gathered_weights",
     "generate",
     "insert_node",
     "learned_to_rotary",
@@ -145,6 +146,7 @@ __all__ = [
     "save_checkpoint",
     "save_network",
     "save_node",
+    "shard_network",
     "split_expert",
     "spread_experts",
     "widen_feed_forward",

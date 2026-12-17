@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections import defaultdict, deque
-from collections.abc import Iterable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -83,6 +83,10 @@ class Network(torch.nn.Module):
     # Whether a call in eager mode leaves the network's run settings on its nodes (see
     # ``apply_run_settings``); a key-value cache's network leaves them as they were
     _leaves_run_settings = True
+    # Modules that the forward pass calls in place of a node, by node key, each of which calls its
+    # node: the units of a sharded network (see ``neubau.distributed.shard_network``), which sets
+    # its own mapping; this empty one is never changed
+    _node_runners: Mapping[str, Callable[..., Any]] = {}
 
     def __init__(
         self,
@@ -908,7 +912,7 @@ class Network(torch.nn.Module):
                 remaining_consumers[connection.source] -= 1
                 if remaining_consumers[connection.source] == 0:
                     del data_buffer[connection.source]
-            value = node(*args)
+            value = self._node_runners.get(node_key, node)(*args)
             value_tuple = value if isinstance(value, tuple) else (value,)
             data_buffer[node_key] = value_tuple
             if isinstance(node, OutputNode):

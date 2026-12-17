@@ -6,6 +6,7 @@ import os
 import json
 from pathlib import Path
 import shutil
+import sys
 from typing import Any
 
 import torch
@@ -119,10 +120,20 @@ def _weight_state(node: Any, *, save_context: SaveContext | None = None) -> dict
     model = getattr(node, "model", None)
     if model is None:
         return {}
+    state = model.state_dict()
+    # A sharded network's nodes hold shards (DTensors), which only exist once DTensor is imported
+    tensor_module = sys.modules.get("torch.distributed.tensor")
+    if tensor_module is not None:
+        sharded = sorted(key for key, value in state.items() if isinstance(value, tensor_module.DTensor))
+        if sharded:
+            raise ValueError(
+                f"Node {node.name!r} holds sharded weights {sharded}; save it or its network, or work out "
+                "their state IDs, inside neubau.distributed.gathered_weights"
+            )
     excluded = _child_owned_storage_ptrs(node, save_context=save_context)
     return {
         key: value
-        for key, value in model.state_dict().items()
+        for key, value in state.items()
         if not (isinstance(value, torch.Tensor) and value.data_ptr() in excluded)
     }
 
