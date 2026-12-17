@@ -367,7 +367,11 @@ fixed dispatch runs each expert on one row per sequence rather than on its own t
 128 rows or fewer, a matrix multiplication takes about as long as reading its weights, which
 every dispatch does, so the extra rows cost little. With more sequences, where they would cost
 more, and on the CPU, where the host runs the kernels itself and waits for nothing, uncompiled
-caches keep each node's own dispatch in every call.
+caches keep each node's own dispatch in every call. On an RTX 4070, uncompiled one-token steps
+of a 6-layer model with `d_model=384`, two of 8 or 32 experts per token and random weights took
+1.2 to 1.9 times as long with the grouped dispatch as with the fixed one for 16 to 128
+sequences, and about as long for one. With 32 experts, the fixed dispatch was the slower one
+at 512 sequences, so the limit leaves room for larger models.
 
 The sizes of a cache enter its compiled step as constants: the checks read `batch_size` and
 `max_len` on the host, and the buffers have them as their shapes. Every cache network runs the
