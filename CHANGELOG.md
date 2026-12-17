@@ -68,7 +68,9 @@ version is below 1.0, minor versions may change the public API and the save form
   buffers at full size, one key and one value buffer per `CausalEncoderLayer`, population layers
   included, and `cache.network` runs the network's nodes with it, with inputs of any length.
   Every one-token call has the same shapes, so `cache.compile()` compiles the step once for every
-  token, and the step is one graph with `fullgraph=True`. A compiled cache runs the one-token
+  token, and the step is one graph with `fullgraph=True`. The compiled step writes the new keys
+  and values into the buffers in place, and since `cache.compile()` marks the buffers as static
+  inputs, it also runs as a CUDA graph with `mode="reduce-overhead"`. A compiled cache runs the one-token
   calls of mixture and population language models with `dispatch="fixed"`, whatever the
   mixtures' own dispatch: it selects the same experts and, without a capacity limit, computes the
   same outputs, and unlike the grouped and loop dispatches it keeps the step in one graph. An

@@ -586,6 +586,56 @@ def test_an_uncompiled_cache_on_cuda_steps_with_the_fixed_dispatch_for_up_to_128
     assert all(mixture.dispatch == "grouped" and mixture.kv_cache is None for mixture in _mixtures(lm))
 
 
+def test_a_compiled_cache_writes_its_buffers_with_index_put() -> None:
+    # torch.compile writes an index_put into the buffer itself, while it computes a scatter into
+    # a copy of the whole buffer, in every call
+    from torch._dynamo.backends.common import aot_autograd
+    from torch._functorch.aot_autograd import make_boxed_func
+
+    targets: list[list[str]] = []
+
+    def record(graph: torch.fx.GraphModule, example_inputs: list[torch.Tensor]) -> Callable[..., object]:
+        targets.append([str(node.target) for node in graph.graph.nodes if node.op == "call_function"])
+        return make_boxed_func(graph.forward)
+
+    lm = _lm()
+    sequences = torch.randint(0, VOCAB, (2, 6))
+    expected = _cached_logits(KVCache(lm, batch_size=2, max_len=6), sequences, prompt_lengths=[3, 3])
+    torch._dynamo.reset()
+    cache = KVCache(lm, batch_size=2, max_len=6)
+    cache.compile(backend=aot_autograd(fw_compiler=record), fullgraph=True)
+    cached = _cached_logits(cache, sequences, prompt_lengths=[3, 3])
+    torch._dynamo.reset()
+
+    # The prompt's graph and the step's, each writing keys and values in both layers
+    assert len(targets) == 2
+    assert all(graph.count("aten.index_put.default") == 4 for graph in targets)
+    assert not any("scatter" in target for graph in targets for target in graph)
+    torch.testing.assert_close(cached, expected, rtol=1e-4, atol=1e-5)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+def test_a_compiled_cache_steps_as_a_cuda_graph() -> None:
+    from torch._dynamo.utils import counters
+
+    device = torch.device("cuda")
+    lm = _lm().to(device)
+    prompts = torch.randint(0, VOCAB, (2, 3), device=device)
+    expected, _ = generate(lm, prompts, max_new_tokens=6, cache=KVCache(lm, batch_size=2, max_len=9))
+    torch._dynamo.reset()
+    counters.clear()
+    cache = KVCache(lm, batch_size=2, max_len=9)
+    cache.compile(mode="reduce-overhead")
+    tokens, _ = generate(lm, prompts, max_new_tokens=6, cache=cache)
+    # A second generation reuses the recorded graph with the same buffers
+    again, _ = generate(lm, prompts, max_new_tokens=6, cache=cache)
+    torch._dynamo.reset()
+
+    # Marked as static, the buffers the step writes into let the step run as a CUDA graph
+    assert counters["inductor"]["cudagraph_skips"] == 0
+    assert torch.equal(tokens, expected) and torch.equal(again, expected)
+
+
 def test_networks_that_share_nodes_run_as_before_after_cached_calls() -> None:
     state = FactoryState()
     lm = build_default_lm(SPEC, state).eval()

@@ -205,7 +205,9 @@ class KVCache:
         one-token call has the same shapes, so the steps compile once; calls of other
         lengths, such as a prompt, compile again unless they run eagerly, as :func:`generate`
         runs the prompts (under ``torch.compiler.set_stance("force_eager")``). Other options,
-        such as ``backend``, ``mode`` and ``fullgraph``, go to ``torch.compile``.
+        such as ``backend``, ``mode`` and ``fullgraph``, go to ``torch.compile``. The cache's
+        buffers are marked as static inputs, so with ``mode="reduce-overhead"`` the steps run
+        as CUDA graphs.
 
         Once compiled, ``cache.network`` runs every call of one token per sequence with the
         run setting ``dispatch="fixed"`` on every node that takes it: the mixtures, those of
@@ -236,6 +238,12 @@ class KVCache:
         """
 
         options.setdefault("dynamic", False)
+        # The cache's tensors keep their addresses for its life. Marked so, the step that writes
+        # into them can run as a CUDA graph (mode="reduce-overhead"), which an input that
+        # changes otherwise prevents. Unguarded: a new cache of the same shape still reuses the
+        # compiled step, which CUDA graphs record again for its addresses
+        for tensor in (*self._keys, *self._values, self.lengths, self._key_positions):
+            torch._dynamo.mark_static_address(tensor, guard=False)
         self.network.compile(**options)
 
     def positions(self, x: Tensor) -> Tensor:
@@ -281,11 +289,19 @@ class KVCache:
                 # Skipped while torch.compile traces the call
                 validate_right_padded(pad_mask)
 
-        positions = self.lengths[:, None] + torch.arange(seq_len, device=self.lengths.device)
-        index = positions[:, None, :, None].expand(key.shape)
+        device = self.lengths.device
+        positions = self.lengths[:, None] + torch.arange(seq_len, device=device)
+        # Row b, head h and new token s go to position positions[b, s]. index_put_, unlike
+        # scatter_, is written in place by torch.compile; a compiled scatter_ into the buffer
+        # would copy all of it in every call
+        index = (
+            torch.arange(batch_size, device=device)[:, None, None],
+            torch.arange(key.shape[1], device=device)[None, :, None],
+            positions[:, None, :],
+        )
         keys, values = self._keys[slot], self._values[slot]
-        keys.scatter_(2, index, key.to(dtype=keys.dtype))
-        values.scatter_(2, index, value.to(dtype=values.dtype))
+        keys.index_put_(index, key.to(dtype=keys.dtype))
+        values.index_put_(index, value.to(dtype=values.dtype))
         visible = self._key_positions <= positions[:, None, :, None]
         if slot == len(self._keys) - 1:
             # Padding does not count, so the next real token takes the first padded position

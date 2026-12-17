@@ -386,6 +386,14 @@ padding is on the right, run in eager mode only, like NEUBAU's other content che
 runs the prompts eagerly and sizes its cache so that every step fits. Cached calls must run
 without gradients, since the buffers are written in place.
 
+The layers write their new keys and values with `index_put_`, at each sequence's own positions.
+A compiled step writes an `index_put_` into the buffer itself, while it would compute a
+`scatter_` into a new copy of the whole buffer, in every layer and step. `cache.compile()`
+also marks the buffers and the lengths as static inputs, whose addresses stay the same between
+calls. CUDA graphs (`mode="reduce-overhead"`) need that to capture a step that writes into its
+inputs, and skip it otherwise. The marks are unguarded, so a new cache of the same shape reuses
+the compiled step, and the CUDA graphs are recorded again for its buffers.
+
 Padding is on the right, with a length per sequence. The new tokens of a sequence take the
 positions from its length on, and padding in a call follows its real tokens, as in a
 right-padded training batch, so the causal order keeps padding from every real token. After a
