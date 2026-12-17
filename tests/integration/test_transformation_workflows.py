@@ -16,6 +16,7 @@ from neubau import (
     SparseTopKMoELayerNode,
     dense_to_moe,
     insert_node,
+    learned_to_rotary,
     load_network,
     load_node,
     output_drift,
@@ -399,5 +400,45 @@ def test_a_post_norm_stack_with_rms_norms_becomes_pre_norm(tmp_path: Path) -> No
     assert 0 < drift < math.inf
     torch.testing.assert_close(_compiled_logits(network, inputs), _logits(network, inputs), rtol=0, atol=EXACT)
     torch.testing.assert_close(_logits(_round_trip(network, tmp_path), inputs), _logits(network, inputs))
+    before, after = _repair(original, network, inputs)
+    assert after < before
+
+
+# Learned to rotary positions
+
+
+@pytest.mark.parametrize("norm_first", [False, True])
+def test_learned_positions_become_rotary_and_repair(norm_first: bool, tmp_path: Path) -> None:
+    network = _lm(norm_first=norm_first, positional_encoding="learned")
+    original = deepcopy_network(network)
+    inputs = _inputs()
+    keys = ["text_encoder_0", "text_encoder_1"]
+
+    position_result, results = learned_to_rotary(
+        cast(Any, network.nodes["text_pos"]), [cast(CausalEncoderLayer, network.nodes[key]) for key in keys]
+    )
+    replace_node(network, "text_pos", position_result.node)
+    for key, result in zip(keys, results, strict=True):
+        replace_node(network, key, result.node)
+
+    # The network is the one the factory builds with rotary positions
+    rotary = build_default_lm(
+        ModelFactorySpec(
+            num_encoder_layers=2,
+            norm_first=norm_first,
+            max_seq_len=SEQ,
+            ffn_dropout_p=0.0,
+            positional_encoding="rotary",
+        )
+    )
+    for key in ["text_pos", *keys]:
+        assert network.nodes[key].to_persisted_config() == rotary.nodes[key].to_persisted_config()
+    drift = output_drift(original, network, **inputs)
+    print(f"learned to rotary positions (norm_first={norm_first}): drift {drift:.4g}")
+    assert 0 < drift < math.inf
+    torch.testing.assert_close(_compiled_logits(network, inputs), _logits(network, inputs), rtol=0, atol=EXACT)
+    loaded = _round_trip(network, tmp_path)
+    assert cast(CausalEncoderLayer, loaded.nodes["text_encoder_1"]).rotary
+    torch.testing.assert_close(_logits(loaded, inputs), _logits(network, inputs))
     before, after = _repair(original, network, inputs)
     assert after < before

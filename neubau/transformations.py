@@ -1,11 +1,12 @@
-"""Transformations of trained nodes: wider, narrower and deeper layers, and mixtures of experts.
+"""Transformations of trained nodes: wider, narrower and deeper layers, mixtures of experts and new layer types.
 
 Each transformation returns a new node, built from a copy of the original, which stays as it
 was, and says whether the new node keeps the original's function exactly (see
 :class:`Transformation`). :func:`replace_node` puts a transformed node in the place of the
 original in a network, and :func:`insert_node` adds one, such as a layer from
 :func:`zero_output_layer`, to a stack. :func:`output_drift` measures how far the outputs move;
-approximate transformations need a short repair by training.
+approximate transformations, such as :func:`post_norm_to_pre_norm` and
+:func:`learned_to_rotary`, need a short repair by training.
 """
 
 from __future__ import annotations
@@ -23,7 +24,13 @@ from torch import Tensor
 
 from neubau.network import Connection, Network
 from neubau.node_types.base_node import Node
-from neubau.node_types.layer_modules import GatedFeedForward
+from neubau.node_types.embeddings import PositionalEncodingNode
+from neubau.node_types.layer_modules import (
+    DEFAULT_ROTARY_BASE,
+    GatedFeedForward,
+    GroupedQueryAttention,
+    validate_positive_number,
+)
 from neubau.node_types.moe import FFNExpertNode, MoELayerNode, SoftmaxGatingNode, SparseTopKMoELayerNode
 from neubau.node_types.population import (
     SparseTopKCausalEncoderPopulationLayerNode,
@@ -561,6 +568,106 @@ def post_norm_to_pre_norm(layers: Sequence[LayerT]) -> list[Transformation[Layer
     return results
 
 
+def learned_to_rotary(
+    positions: PositionalEncodingNode,
+    layers: Sequence[LayerT],
+    *,
+    rotary_base: float = DEFAULT_ROTARY_BASE,
+) -> tuple[Transformation[PositionalEncodingNode], list[Transformation[LayerT]]]:
+    """Move the positions of a stack from its positional-encoding node into its layers' attention, as rotary positions.
+
+    ``positions`` is the node that adds learned or sinusoidal positions to the token
+    embeddings, and ``layers`` are the encoder or causal encoder layers that read them. The
+    first result is a copy of ``positions`` that adds none (``encoding="none"``) and keeps its
+    dropout; the others are copies of the layers with ``rotary=True`` and ``rotary_base``, which
+    turn their queries and keys by their positions. A copy's attention is a
+    :class:`~neubau.node_types.layer_modules.GroupedQueryAttention` with the layer's weights,
+    which without rotary positions gives the same outputs, so the attention changes by the
+    rotary positions alone. Put the copies in the places of the originals with
+    :func:`replace_node`. Causal population layers, which save no rotary positions, are
+    refused, as are layers that already use them.
+
+    The conversion is approximate: the tokens lose the absolute positions the node added, and
+    attention sees how far apart two positions are instead. A layer gives the same outputs only
+    on a single token at position 0, where the rotation is the identity, and the network's
+    outputs move further than with the other transformations, so the repair by training takes
+    longer: the network must learn to use the new positions.
+    """
+
+    # Validate inputs
+    if not isinstance(positions, PositionalEncodingNode) or positions.encoding == "none":
+        raise ValueError(
+            "learned_to_rotary takes a PositionalEncodingNode with learned or sinusoidal positions, got "
+            f"{type(positions).__name__} {getattr(positions, 'name', positions)!r}"
+            + (" with encoding 'none'" if isinstance(positions, PositionalEncodingNode) else "")
+        )
+    rotary_base = validate_positive_number("rotary_base", rotary_base)
+    layers = list(layers)
+    if not layers:
+        raise ValueError("learned_to_rotary needs at least one layer")
+    if len({id(layer) for layer in layers}) != len(layers):
+        raise ValueError("learned_to_rotary needs every layer of the stack once")
+    for layer in layers:
+        if type(layer) not in (EncoderLayer, CausalEncoderLayer):
+            raise ValueError(
+                "learned_to_rotary takes encoder and causal encoder layers, got "
+                f"{type(layer).__name__} {getattr(layer, 'name', layer)!r}"
+            )
+        if layer.rotary:
+            raise ValueError(f"Layer {layer.name!r} already uses rotary positions")
+        if layer.head_dim % 2:
+            raise ValueError(f"Rotary positions need an even head_dim, but layer {layer.name!r} has {layer.head_dim}")
+        if layer.d_model != positions.d_model:
+            raise ValueError(f"Layer {layer.name!r} has d_model {layer.d_model}, expected {positions.d_model}")
+
+    # The positional encoding adds none
+    position_copy = PositionalEncodingNode.from_persisted_config(
+        name=positions.name, payload={**positions.to_persisted_config(), "encoding": "none"}
+    )
+    _adopt_settings(positions, position_copy)
+    position_copy.description, position_copy.metadata = positions.description, copy.deepcopy(positions.metadata)
+    _set_training_mode(position_copy, cast(torch.nn.Module, positions.model).training)
+    position_result = Transformation(
+        position_copy,
+        False,
+        "Not exact: the node adds no positions; the layers attend by rotary positions instead.",
+    )
+
+    # The layers attend with rotary positions and their own weights
+    results: list[Transformation[LayerT]] = []
+    for layer in layers:
+        copied = cast(LayerT, layer.clone())
+        old_attention = copied.self_attn
+        attention = GroupedQueryAttention(
+            copied.d_model,
+            copied.num_heads,
+            num_kv_heads=copied.num_kv_heads,
+            head_dim=copied.head_dim,
+            dropout=copied.attention_dropout_p,
+            bias=copied.attention_bias,
+            qk_norm=copied.qk_norm,
+            norm_eps=copied.norm_eps,
+            rotary=True,
+            rotary_base=rotary_base,
+        )
+        attention.to(device=old_attention.in_proj_weight.device, dtype=old_attention.in_proj_weight.dtype)
+        # MultiheadAttention names its weights as GroupedQueryAttention does
+        attention.load_state_dict(old_attention.state_dict())
+        attention.requires_grad_(old_attention.in_proj_weight.requires_grad)
+        attention.train(old_attention.training)
+        copied.self_attn = attention
+        copied.rotary, copied.rotary_base = True, rotary_base
+        copied._build_model()
+        results.append(
+            Transformation(
+                copied,
+                False,
+                "Not exact: attention turns queries and keys by their positions; repair by training.",
+            )
+        )
+    return position_result, results
+
+
 # ---------------------------------------------------------------------------
 # Networks
 # ---------------------------------------------------------------------------
@@ -1070,6 +1177,7 @@ __all__ = [
     "dense_to_moe",
     "dropped_pairs",
     "insert_node",
+    "learned_to_rotary",
     "output_drift",
     "post_norm_to_pre_norm",
     "prune_feed_forward",

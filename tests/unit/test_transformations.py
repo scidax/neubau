@@ -17,12 +17,14 @@ from neubau import (
     LayerNormNode,
     MoELayerNode,
     Node,
+    PositionalEncodingNode,
     SoftmaxGatingNode,
     SparseTopKCausalEncoderPopulationLayerNode,
     SparseTopKEncoderPopulationLayerNode,
     SparseTopKMoELayerNode,
     dense_to_moe,
     dropped_pairs,
+    learned_to_rotary,
     output_drift,
     post_norm_to_pre_norm,
     prune_feed_forward,
@@ -836,3 +838,90 @@ def test_a_new_mixture_keeps_counting_routing_statistics() -> None:
     cast(torch.nn.Module, split.model).train()
     split(_hidden())
     assert len(split.statistics()["expert_tokens"]) == 5
+
+
+# Learned to rotary positions
+
+
+def _positions(encoding: str = "learned") -> PositionalEncodingNode:
+    return PositionalEncodingNode("positions", d_model=D_MODEL, max_len=16, dropout_p=0.1, encoding=cast(Any, encoding))
+
+
+@pytest.mark.parametrize("kind", ["encoder", "causal_encoder", "causal_encoder_with_moe", "open_dense_encoder"])
+def test_rotary_layers_keep_the_attention_weights_and_the_outputs_at_position_0(kind: str) -> None:
+    layer = cast(EncoderLayer, _node(kind, norm_first=True))
+    if kind == "open_dense_encoder":
+        layer = EncoderLayer("open_dense", d_model=D_MODEL, num_heads=HEADS, d_ff=D_FF, num_kv_heads=1, qk_norm=True)
+
+    position_result, (result,) = learned_to_rotary(_positions(), [layer], rotary_base=500.0)
+
+    converted = result.node
+    assert not result.exact and not position_result.exact
+    assert converted.rotary and converted.rotary_base == 500.0 and converted.name == layer.name
+    assert converted.to_persisted_config() == {**layer.to_persisted_config(), "rotary": True, "rotary_base": 500.0}
+    assert converted.ffn_node is layer.ffn_node
+    for name, value in layer.self_attn.state_dict().items():
+        assert torch.equal(converted.self_attn.state_dict()[name], value)
+    arguments = list(_arguments(layer))
+    # At position 0 the rotation is the identity
+    single = [arguments[0][:, :1], arguments[1][:, :1], *([make_causal_mask(1)] if len(arguments) == 3 else [])]
+    assert output_drift(layer, converted, *single) < EXACT
+    assert 0 < output_drift(layer, converted, *arguments) < math.inf
+
+
+def test_the_positional_encoding_adds_no_positions_and_keeps_its_dropout() -> None:
+    positions = _positions("sinusoidal")
+
+    result, _ = learned_to_rotary(positions, [_node("causal_encoder")])
+
+    assert isinstance(result.node, PositionalEncodingNode) and result.node.name == "positions"
+    assert result.node.to_persisted_config() == {**positions.to_persisted_config(), "encoding": "none"}
+    x = _hidden()
+    dropout = cast(torch.nn.Dropout, result.node.model).eval()
+    assert dropout.p == 0.1 and torch.equal(result.node(x)[0], x)
+    assert output_drift(result.node, result.node.clone(), x) == 0
+
+
+def test_rotary_layers_learn() -> None:
+    layer = cast(CausalEncoderLayer, _node("causal_encoder", norm_first=True))
+    converted = learned_to_rotary(_positions(), [layer])[1][0].node
+    before, after = _distil(layer, converted, _arguments(layer))
+    assert after < before
+    assert converted.self_attn.in_proj_weight.grad is not None
+
+
+@pytest.mark.parametrize(
+    ("positions", "layers", "options", "message"),
+    [
+        (lambda: _positions("none"), lambda: [_node("encoder")], {}, "with encoding 'none'"),
+        (lambda: _node("feed_forward_block"), lambda: [_node("encoder")], {}, "takes a PositionalEncodingNode"),
+        (_positions, lambda: [], {}, "at least one layer"),
+        (_positions, lambda: [_node("causal_population")], {}, "takes encoder and causal encoder layers"),
+        (_positions, lambda: [_node("decoder")], {}, "takes encoder and causal encoder layers"),
+        (_positions, lambda: [_node("open_causal_encoder")], {}, "already uses rotary positions"),
+        (
+            lambda: PositionalEncodingNode("positions", d_model=6, encoding="learned"),
+            lambda: [EncoderLayer("odd", d_model=6, num_heads=2, d_ff=8)],
+            {},
+            "even head_dim, but layer 'odd' has 3",
+        ),
+        (
+            _positions,
+            lambda: [EncoderLayer("wide", d_model=12, num_heads=2, d_ff=8)],
+            {},
+            "has d_model 12, expected 8",
+        ),
+        (_positions, lambda: [_node("encoder")], {"rotary_base": 0.0}, "rotary_base must be"),
+    ],
+)
+def test_learned_to_rotary_rejects_invalid_requests(
+    positions: Callable[[], Any], layers: Callable[[], list[Any]], options: dict[str, Any], message: str
+) -> None:
+    with pytest.raises(ValueError, match=message):
+        learned_to_rotary(positions(), layers(), **options)
+
+
+def test_learned_to_rotary_rejects_a_repeated_layer() -> None:
+    layer = _node("encoder")
+    with pytest.raises(ValueError, match="every layer of the stack once"):
+        learned_to_rotary(_positions(), [layer, layer])  # type: ignore[list-item]
