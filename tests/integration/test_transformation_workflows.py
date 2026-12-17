@@ -1,0 +1,338 @@
+from __future__ import annotations
+
+import math
+from collections.abc import Iterator
+from pathlib import Path
+from typing import Any, cast
+
+import pytest
+import torch
+
+from neubau import (
+    CausalEncoderLayer,
+    FeedForwardBlock,
+    Network,
+    SparseTopKMoELayerNode,
+    dense_to_moe,
+    insert_node,
+    load_network,
+    load_node,
+    output_drift,
+    post_norm_to_pre_norm,
+    prune_feed_forward,
+    replace_node,
+    save_network,
+    save_node,
+    split_expert,
+    widen_feed_forward,
+    zero_output_layer,
+)
+from neubau.factories import ModelFactorySpec, MoeFactorySpec, build_default_lm, build_moe_lm
+from neubau.utils import deepcopy_network, make_causal_mask
+
+SEQ = 8
+# Outputs of exact transformations agree up to float32 rounding
+EXACT = 1e-5
+
+
+@pytest.fixture(autouse=True)
+def _fresh_compiler_caches() -> Iterator[None]:
+    torch.manual_seed(0)
+    torch.compiler.reset()
+    yield
+    torch.compiler.reset()
+
+
+def _lm(*, norm_first: bool, layers: int = 2) -> Network:
+    network = build_default_lm(
+        ModelFactorySpec(num_encoder_layers=layers, norm_first=norm_first, max_seq_len=SEQ, ffn_dropout_p=0.0)
+    )
+    # Train the layer norms a little away from their initial values
+    with torch.no_grad():
+        for module in network.modules():
+            if isinstance(module, torch.nn.LayerNorm):
+                module.weight.copy_(1 + 0.3 * torch.randn_like(module.weight))
+                module.bias.copy_(0.2 * torch.randn_like(module.bias))
+    return network.eval()
+
+
+def _inputs(batch: int = 3) -> dict[str, torch.Tensor]:
+    pad_mask = torch.zeros(batch, SEQ, dtype=torch.bool)
+    pad_mask[-1, -3:] = True
+    return {
+        "input_ids": torch.randint(0, 32, (batch, SEQ)),
+        "pad_mask": pad_mask,
+        "causal_mask": make_causal_mask(SEQ),
+    }
+
+
+def _logits(network: Network | Any, inputs: dict[str, torch.Tensor]) -> torch.Tensor:
+    with torch.no_grad():
+        return cast(torch.Tensor, network(**inputs)["logits"])
+
+
+def _valid(logits: torch.Tensor, inputs: dict[str, torch.Tensor]) -> torch.Tensor:
+    return logits[~inputs["pad_mask"]]
+
+
+def _repair(
+    original: Network, transformed: Network, inputs: dict[str, torch.Tensor], steps: int = 30
+) -> tuple[float, float]:
+    # Train the transformed network towards the original's logits; return the gap before and after
+    original.eval()
+    target = _valid(_logits(original, inputs), inputs)
+    transformed.eval()
+    optimizer = torch.optim.Adam(transformed.parameters(), lr=1e-3)
+    gaps = []
+    for _ in range(steps + 1):
+        optimizer.zero_grad()
+        gap = (_valid(transformed(**inputs)["logits"], inputs) - target).square().mean()
+        gaps.append(float(gap.detach()))
+        gap.backward()
+        optimizer.step()
+    return gaps[0], gaps[-1]
+
+
+def _round_trip(network: Network, tmp_path: Path) -> Network:
+    save_network(network, parts_dir=tmp_path)
+    return load_network(network.object_id, parts_dir=tmp_path).eval()
+
+
+def _compiled_logits(network: Network, inputs: dict[str, torch.Tensor]) -> torch.Tensor:
+    network.eval()
+    return _logits(torch.compile(network, backend="eager", fullgraph=True), inputs)
+
+
+# Deeper stacks
+
+
+def test_a_zero_output_layer_deepens_a_pre_norm_stack_exactly(tmp_path: Path) -> None:
+    network = _lm(norm_first=True)
+    original = deepcopy_network(network)
+    inputs = _inputs()
+
+    result = zero_output_layer(cast(CausalEncoderLayer, network.nodes["text_encoder_0"]), name="text_encoder_0b")
+    insert_node(network, "text_encoder_0b", result.node, after="text_encoder_0")
+
+    assert result.exact
+    assert not cast(torch.nn.Module, result.node.model).training
+    order = network.execution_order
+    assert order.index("text_encoder_0") < order.index("text_encoder_0b") < order.index("text_encoder_1")
+    assert output_drift(original, network, **inputs) < EXACT
+    torch.testing.assert_close(_round_trip(network, tmp_path)(**inputs)["logits"], _logits(network, inputs))
+    torch.testing.assert_close(_compiled_logits(network, inputs), _logits(original, inputs), rtol=0, atol=EXACT)
+
+    # The new layer learns: its output projections get gradients at once
+    network.train()
+    torch.nn.functional.cross_entropy(
+        network(**inputs)["logits"].flatten(0, 1), torch.randint(0, 32, (3 * SEQ,))
+    ).backward()
+    layer = cast(CausalEncoderLayer, network.nodes["text_encoder_0b"])
+    assert layer.self_attn.out_proj.weight.grad is not None
+    assert float(layer.self_attn.out_proj.weight.grad.abs().sum()) > 0
+    assert float(cast(torch.nn.Linear, layer.ffn[3]).weight.grad.abs().sum()) > 0  # type: ignore[union-attr]
+
+
+def test_a_zero_output_layer_moves_the_outputs_of_a_post_norm_stack() -> None:
+    network = _lm(norm_first=False)
+    original = deepcopy_network(network)
+    inputs = _inputs()
+
+    result = zero_output_layer(cast(CausalEncoderLayer, network.nodes["text_encoder_0"]), name="text_encoder_0b")
+    insert_node(network, "text_encoder_0b", result.node, after="text_encoder_0")
+
+    assert not result.exact
+    drift = output_drift(original, network, **inputs)
+    print(f"post-norm deepening: drift {drift:.4g}")
+    assert 0 < drift < math.inf
+    before, after = _repair(original, network, inputs)
+    assert after < before
+
+
+def test_insert_node_rejects_invalid_requests_and_leaves_the_network_unchanged() -> None:
+    network = _lm(norm_first=True)
+    layer = zero_output_layer(cast(CausalEncoderLayer, network.nodes["text_encoder_0"]), name="new").node
+    connections = {source: list(outgoing) for source, outgoing in network.connections.items()}
+
+    with pytest.raises(ValueError, match="already has node 'text_encoder_1'"):
+        insert_node(network, "text_encoder_1", layer, after="text_encoder_0")
+    with pytest.raises(ValueError, match="has no node 'missing'"):
+        insert_node(network, "new", layer, after="missing")
+    with pytest.raises(ValueError, match="has no output port 3"):
+        insert_node(network, "new", layer, after="text_encoder_0", output_index=3)
+    narrow = FeedForwardBlock("narrow", d_model=4, d_ff=8)
+    with pytest.raises(ValueError):
+        insert_node(network, "narrow", narrow, after="text_encoder_0")
+
+    assert "new" not in network.nodes and "narrow" not in network.nodes
+    assert network.connections == connections
+    assert network(**_inputs())["logits"].shape == (3, SEQ, 32)
+
+
+# Wider and narrower layers
+
+
+def test_a_widened_layer_replaces_the_original_exactly(tmp_path: Path) -> None:
+    network = _lm(norm_first=False)
+    original = deepcopy_network(network)
+    inputs = _inputs()
+
+    result = widen_feed_forward(network.nodes["text_encoder_1"], d_ff=40)
+    replace_node(network, "text_encoder_1", result.node)
+
+    assert network.nodes["text_encoder_1"] is result.node
+    assert output_drift(original, network, **inputs) < EXACT
+    loaded = _round_trip(network, tmp_path)
+    assert cast(CausalEncoderLayer, loaded.nodes["text_encoder_1"]).d_ff == 40
+    torch.testing.assert_close(_logits(loaded, inputs), _logits(network, inputs))
+    torch.testing.assert_close(_compiled_logits(network, inputs), _logits(original, inputs), rtol=0, atol=EXACT)
+
+
+def test_a_pruned_layer_moves_the_outputs_and_repairs() -> None:
+    network = _lm(norm_first=True)
+    original = deepcopy_network(network)
+    inputs = _inputs()
+
+    result = prune_feed_forward(network.nodes["text_encoder_0"], d_ff=8)
+    replace_node(network, "text_encoder_0", result.node)
+
+    assert not result.exact
+    drift = output_drift(original, network, **inputs)
+    print(f"pruning 16 to 8 hidden units: drift {drift:.4g}")
+    assert 0 < drift < math.inf
+    before, after = _repair(original, network, inputs)
+    assert after < before
+
+
+def test_replace_node_carries_the_run_settings_set_for_the_node(tmp_path: Path) -> None:
+    network = _lm(norm_first=True)
+    network.set_run_settings(nodes="text_encoder_1", activation_checkpointing=True)
+
+    replace_node(network, "text_encoder_1", widen_feed_forward(network.nodes["text_encoder_1"], d_ff=24).node)
+
+    layer = cast(CausalEncoderLayer, network.nodes["text_encoder_1"])
+    assert layer.activation_checkpointing
+    assert not cast(CausalEncoderLayer, network.nodes["text_encoder_0"]).activation_checkpointing
+    loaded = _round_trip(network, tmp_path)
+    assert cast(CausalEncoderLayer, loaded.nodes["text_encoder_1"]).activation_checkpointing
+
+
+def test_replace_node_rejects_a_node_that_does_not_fit_and_leaves_the_network_unchanged() -> None:
+    network = _lm(norm_first=True)
+    original = deepcopy_network(network)
+    inputs = _inputs()
+    previous = network.nodes["text_encoder_1"]
+
+    with pytest.raises(ValueError, match="has no node 'missing'"):
+        replace_node(network, "missing", previous)
+    with pytest.raises(ValueError):
+        replace_node(network, "text_encoder_1", network.nodes["text_encoder_0"])
+    narrow = CausalEncoderLayer("text_encoder_1", d_model=4, num_heads=2, d_ff=8)
+    with pytest.raises(ValueError):
+        replace_node(network, "text_encoder_1", narrow)
+
+    assert network.nodes["text_encoder_1"] is previous
+    assert output_drift(original, network, **inputs) == 0
+
+
+# Mixtures of experts
+
+
+def test_a_dense_layer_becomes_a_mixture_exactly(tmp_path: Path) -> None:
+    network = _lm(norm_first=True)
+    original = deepcopy_network(network)
+    inputs = _inputs()
+
+    result = dense_to_moe(network.nodes["text_encoder_1"], num_experts=4, top_k=2)
+    replace_node(network, "text_encoder_1", result.node)
+
+    assert result.exact
+    torch.testing.assert_close(
+        _valid(_logits(network, inputs), inputs), _valid(_logits(original, inputs), inputs), rtol=0, atol=EXACT
+    )
+    loaded = _round_trip(network, tmp_path)
+    assert isinstance(cast(CausalEncoderLayer, loaded.nodes["text_encoder_1"]).ffn_node, SparseTopKMoELayerNode)
+    torch.testing.assert_close(_logits(loaded, inputs), _logits(network, inputs))
+    network.set_run_settings(dispatch="fixed")
+    compiled = _compiled_logits(network, inputs)
+    torch.testing.assert_close(_valid(compiled, inputs), _valid(_logits(original, inputs), inputs), rtol=0, atol=EXACT)
+
+
+def test_an_expert_of_a_mixture_layer_splits_and_takes_the_network_run_settings(tmp_path: Path) -> None:
+    network = build_moe_lm(
+        MoeFactorySpec(base=ModelFactorySpec(norm_first=True, max_seq_len=SEQ, ffn_dropout_p=0.0), capacity_factor=0.0)
+    ).eval()
+    original = deepcopy_network(network)
+    inputs = _inputs()
+    key = "text_input_processing_encoder_encoder_0"
+    layer = cast(CausalEncoderLayer, network.nodes[key])
+    mixture = cast(SparseTopKMoELayerNode, layer.ffn_node)
+    network.set_run_settings(dispatch="fixed")
+
+    result = split_expert(layer, expert=0)
+    replace_node(network, key, result.node)
+
+    split = cast(SparseTopKMoELayerNode, cast(CausalEncoderLayer, network.nodes[key]).ffn_node)
+    assert not result.exact
+    assert split.num_experts == mixture.num_experts + 1 and split.dispatch == "fixed"
+    drift = output_drift(original, network, **inputs)
+    print(f"splitting an expert of a top-{mixture.top_k} mixture: drift {drift:.4g}")
+    assert 0 < drift < math.inf
+    torch.testing.assert_close(_compiled_logits(network, inputs), _logits(network, inputs), rtol=0, atol=EXACT)
+    loaded = _round_trip(network, tmp_path)
+    torch.testing.assert_close(_logits(loaded, inputs), _logits(network, inputs))
+
+
+# Post-norm to pre-norm
+
+
+def test_a_post_norm_stack_becomes_pre_norm_and_repairs(tmp_path: Path) -> None:
+    network = _lm(norm_first=False, layers=3)
+    original = deepcopy_network(network)
+    inputs = _inputs()
+    keys = [f"text_encoder_{index}" for index in range(3)]
+
+    results = post_norm_to_pre_norm([cast(CausalEncoderLayer, network.nodes[key]) for key in keys])
+    for key, result in zip(keys, results, strict=True):
+        replace_node(network, key, result.node)
+
+    assert all(cast(CausalEncoderLayer, network.nodes[key]).norm_first for key in keys)
+    drift = output_drift(original, network, **inputs)
+    print(f"post-norm to pre-norm: drift {drift:.4g}")
+    assert 0 < drift < math.inf
+    torch.testing.assert_close(_compiled_logits(network, inputs), _logits(network, inputs), rtol=0, atol=EXACT)
+    loaded = _round_trip(network, tmp_path)
+    assert cast(CausalEncoderLayer, loaded.nodes["text_encoder_0"]).norm_first
+    torch.testing.assert_close(_logits(loaded, inputs), _logits(network, inputs))
+    before, after = _repair(original, network, inputs)
+    assert after < before
+
+
+# Single nodes
+
+
+@pytest.mark.parametrize("operation", ["widen", "moe", "split", "pre_norm"])
+def test_transformed_nodes_save_and_load(operation: str, tmp_path: Path) -> None:
+    layer = CausalEncoderLayer("layer", d_model=8, num_heads=2, d_ff=16)
+    if operation == "widen":
+        node: Any = widen_feed_forward(layer, d_ff=24).node
+    elif operation == "moe":
+        node = dense_to_moe(layer, num_experts=3).node
+    elif operation == "split":
+        node = split_expert(dense_to_moe(layer, num_experts=3).node, expert=1, noise_std=0.01).node
+    else:
+        node = post_norm_to_pre_norm([layer])[0].node
+    arguments = (torch.randn(2, 5, 8), torch.zeros(2, 5, dtype=torch.bool), make_causal_mask(5))
+
+    save_node(node, parts_dir=tmp_path)
+    loaded = load_node(node.object_id, parts_dir=tmp_path)
+
+    assert type(loaded) is type(node) and loaded.to_persisted_config() == node.to_persisted_config()
+    assert output_drift(node, loaded, *arguments) == 0
+
+
+def test_output_drift_rejects_networks_with_outputs_of_other_shapes() -> None:
+    first = build_default_lm(ModelFactorySpec(max_seq_len=SEQ))
+    second = build_default_lm(ModelFactorySpec(max_seq_len=SEQ, vocab_size=40))
+    with pytest.raises(ValueError, match="has shape"):
+        output_drift(first, second, **_inputs())
