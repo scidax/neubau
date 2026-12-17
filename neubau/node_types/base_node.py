@@ -9,6 +9,7 @@ import copy
 import hashlib
 import os
 import secrets
+import threading
 import uuid
 import weakref
 
@@ -61,10 +62,76 @@ def validate_batch_sequence_mask(
 # mutated mask misses the cache and is re-validated. Each entry keeps a weak
 # reference to its mask, so a new mask that reuses a freed mask's id misses
 # too. Bounded to prevent unbounded growth under changing masks.
-# The outermost Network whose forward pass is running (None outside one), so that nodes
-# shared by several networks can keep per-network records such as the right-padding check's,
-# keyed by the network's ``_run_key``
-_RUNNING_NETWORK: contextvars.ContextVar[Any] = contextvars.ContextVar("neubau_running_network", default=None)
+
+
+# The run settings of a forward pass: the network-wide values, and the key under which the nodes
+# of the network keep the values it sets for them alone (see `_record_run_settings`)
+_PassRunSettings = tuple[dict[str, Any], str]
+
+
+class _RunState(threading.local):
+    """The forward pass that the outermost network runs in this thread, if any.
+
+    ``network`` is that network, or None outside a forward pass, so that nodes shared by several
+    networks can keep per-network records such as the right-padding check's, keyed by the
+    network's ``_run_key``. ``settings`` holds the run settings of the forward pass, which the
+    properties made with ``run_setting`` read, or None outside a forward pass.
+
+    The state belongs to the thread, so networks that share nodes run with their own settings in
+    several threads at once. It is a ``threading.local`` rather than a context variable because
+    ``torch.compile`` traces reads and writes of its attributes, in one graph: it specialises the
+    graph on the values read, guards on them with the state of the calling thread and compiles
+    again when they change. The settings hold values and a string key, and the nodes are reached
+    from the network rather than from the settings, so the guards compare values rather than
+    objects, and networks of the same structure and settings share their compiled graphs.
+    """
+
+    def __init__(self) -> None:
+        # Set on the first use in each thread; torch.compile needs the attributes on the instance
+        self.network: Any = None
+        self.settings: _PassRunSettings | None = None
+
+
+def _record_run_settings(signature: Any, members: list[tuple[Any, dict[str, Any]]]) -> str:
+    """Keep each node's values in ``members`` under a key, and return the key.
+
+    ``members`` lists the nodes of a network that take run settings, each with the values the
+    network sets for it alone. Each node keeps them in ``_network_run_records`` under the key,
+    which marks it as a node of the network in forward passes with that key. The key comes from
+    ``signature``, which describes the network's structure, and from the values, so networks of
+    the same structure and settings get the same key, and their compiled graphs, which guard on
+    the key, fit all of them. Where a node already keeps other values under that key, for
+    another network that shares it in another place, the network gets a key of its own.
+    """
+
+    def token(value: Any) -> str:
+        if value is None or isinstance(value, (bool, int, float, str)):
+            return repr(value)
+        return f"{type(value).__qualname__}@{id(value):x}"
+
+    description = repr(
+        (
+            signature,
+            [
+                (type(node).__module__, type(node).__qualname__, sorted((name, token(v)) for name, v in values.items()))
+                for node, values in members
+            ],
+        )
+    )
+    key = hashlib.blake2b(description.encode(), digest_size=16).hexdigest()
+    if any(node._network_run_records.get(key, values) != values for node, values in members):
+        key = f"{key}.{uuid.uuid4().hex}"
+    for node, values in members:
+        node.__dict__.setdefault("_network_run_records", {}).setdefault(key, values)
+    return key
+
+
+_RUN_STATE = _RunState()
+
+# The run-settings plan of the network whose values every node holds outside forward passes, as
+# ``Network.apply_run_settings`` set them last, or None when that is unknown; a network that runs
+# again in eager mode then leaves the values as they are
+_HELD_RUN_SETTINGS_PLAN: list[object | None] = [None]
 
 
 class _RunKey:
@@ -326,18 +393,29 @@ def run_setting(name: str, validate: Callable[[Any], Any], doc: str) -> Any:
     """Return a property for the run setting ``name`` of a node type that lists it in ``RUN_SETTINGS``.
 
     Assigning to it, in the constructor or later, validates the value and makes it the node's own
-    value. The outermost network that runs the node sets the value it runs with: the network's
-    value, or the node's own value where the network sets none (see
-    ``Network.set_run_settings``). Reading it returns the value the node runs with.
+    value. Reading it returns the value the node runs with. In a forward pass of an outermost
+    network that holds the node, that is the network's value, or the node's own value where the
+    network sets none (see ``Network.set_run_settings``), which the property reads from the state
+    of the running thread, also inside a graph that ``torch.compile`` traces. Elsewhere it is the
+    value the node holds, which the network that ran it or set its values last gave it.
     """
 
     def get(node: Any) -> Any:
+        settings = _RUN_STATE.settings
+        if settings is not None:
+            network_values, key = settings
+            values = node._network_run_records.get(key)
+            if values is not None:
+                value = values[name] if name in values else network_values.get(name)
+                return node._own_run_setting(name) if value is None else value
         return node._run_setting_values[name]
 
     def set_value(node: Any, value: Any) -> None:
         value = validate(value)
         node.__dict__.setdefault("_own_run_settings", {})[name] = value
         node.__dict__.setdefault("_run_setting_values", dict(type(node).RUN_SETTINGS))[name] = value
+        # Networks that run the node set the values it holds again (see `Network.apply_run_settings`)
+        _HELD_RUN_SETTINGS_PLAN[0] = None
 
     return property(get, set_value, doc=doc)
 
@@ -357,33 +435,45 @@ def _recompute_contexts(
 ) -> tuple[contextlib.AbstractContextManager[None], contextlib.AbstractContextManager[None]]:
     """Return the contexts in which ``torch.utils.checkpoint`` runs ``node`` and recomputes it.
 
-    Backward recomputes a checkpointed node later, when another network that shares it may have
-    set other run settings on it and its child nodes since. The recomputation runs with the run
-    settings and the outermost network of the forward pass.
+    Backward recomputes a checkpointed node later, possibly in another thread or after the node's
+    own values or those its network gives it have changed. The recomputation runs with the run
+    settings of the forward pass, read now, and inside its outermost network.
     """
 
-    values = [
-        (visit.node, name, visit.node._run_setting_values[name])
+    members = [
+        (visit.node, {name: getattr(visit.node, name) for name in visit.node.RUN_SETTINGS})
         for visit in walk_child_nodes([node])
-        for name in getattr(visit.node, "RUN_SETTINGS", {})
+        if getattr(visit.node, "RUN_SETTINGS", None)
     ]
-    return contextlib.nullcontext(), _forward_run_settings(values, _RUNNING_NETWORK.get())
+    return contextlib.nullcontext(), _recompute_run_settings(_RUN_STATE.network, members)
 
 
 @contextlib.contextmanager
-def _forward_run_settings(values: list[tuple[Any, str, Any]], running: Any) -> Iterator[None]:
-    """Run with the given run-setting values and outermost network, restoring both afterwards."""
+def _recompute_run_settings(network: Any, members: list[tuple[Any, dict[str, Any]]]) -> Iterator[None]:
+    """Run as a forward pass of ``network`` in which each node of ``members`` runs with its values."""
 
-    previous = [(owner, name, owner._run_setting_values[name]) for owner, name, _ in values]
-    token = _RUNNING_NETWORK.set(running)
+    key = f"recompute.{uuid.uuid4().hex}"
+    for member, values in members:
+        member.__dict__.setdefault("_network_run_records", {})[key] = values
     try:
-        for owner, name, value in values:
-            owner._run_setting_values[name] = value
+        with _forward_run_settings(network, ({}, key)):
+            yield
+    finally:
+        for member, _ in members:
+            member._network_run_records.pop(key, None)
+
+
+@contextlib.contextmanager
+def _forward_run_settings(network: Any, settings: _PassRunSettings) -> Iterator[None]:
+    """Run as a forward pass of ``network`` with the run ``settings``, then restore the thread's state."""
+
+    state = _RUN_STATE
+    previous = state.network, state.settings
+    state.network, state.settings = network, settings
+    try:
         yield
     finally:
-        for owner, name, value in previous:
-            owner._run_setting_values[name] = value
-        _RUNNING_NETWORK.reset(token)
+        state.network, state.settings = previous
 
 
 class Node:
@@ -395,6 +485,9 @@ class Node:
     RUN_SETTINGS: ClassVar[dict[str, Any]] = {}
     _own_run_settings: dict[str, Any]
     _run_setting_values: dict[str, Any]
+    # The values the networks that hold this node set for it alone, by the key of their forward
+    # passes (see `_record_run_settings`); the class's empty mapping until a network sets some
+    _network_run_records: dict[str, dict[str, Any]] = {}
     # The statistics this node type counts while it trains (see `statistics`); none by default.
     # They are no part of the state ID or the weights.
     STATISTICS: ClassVar[tuple[str, ...]] = ()
@@ -429,7 +522,8 @@ class Node:
         self._weight_digest_cache: str | None = None
         self._weight_digest_key: tuple[Any, ...] | None = None
         # Run settings: the values this node got from its constructor or an assignment, and the
-        # values it runs with, which the running network sets (see `run_setting`). A subclass
+        # values it holds and runs with outside the forward passes of networks that hold it, which
+        # the network that ran it or set its values last gave it (see `run_setting`). A subclass
         # may assign a run setting before calling this constructor.
         self.__dict__.setdefault("_own_run_settings", {})
         self.__dict__.setdefault("_run_setting_values", dict(type(self).RUN_SETTINGS))
@@ -478,7 +572,7 @@ class Node:
         return self._own_run_settings.get(name, type(self).RUN_SETTINGS[name])
 
     def _apply_run_setting(self, name: str, value: Any) -> None:
-        """Run with ``value`` for run setting ``name``, as a network sets it; None runs with the own value."""
+        """Hold ``value`` for run setting ``name``, as a network sets it; None holds the own value."""
 
         self._run_setting_values[name] = self._own_run_setting(name) if value is None else value
 

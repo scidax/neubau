@@ -348,7 +348,7 @@ def test_cache_network_raises_where_it_would_run_without_the_cache() -> None:
     host.link("calls", "out")
     with pytest.raises(ValueError, match="would run without its cache, as it does inside another network"):
         host(x=torch.zeros(1, 2))
-    # A torch.compile wrapper traces the network without its run settings; fullgraph=True reports the error
+    # A torch.compile wrapper would compile prompts and steps alike; fullgraph=True reports the error
     torch._dynamo.reset()
     wrapped = torch.compile(cache.network, backend="eager", fullgraph=True)
     with pytest.raises(Exception) as raised, torch.no_grad():
@@ -358,7 +358,7 @@ def test_cache_network_raises_where_it_would_run_without_the_cache() -> None:
     while error is not None:
         messages.append(str(error))
         error = error.__cause__ or error.__context__
-    assert any("would run without its cache" in message for message in messages)
+    assert any("compile it with cache.compile()" in message for message in messages)
     torch._dynamo.reset()
     # A copy holds the cache, which has no buffers for its layers
     with pytest.raises(ValueError, match="is a copy of the cache's network"), torch.no_grad():

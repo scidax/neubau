@@ -365,7 +365,7 @@ def _rename_node_run_settings(network: Any, new_object_ids: dict[str, str]) -> N
     records = getattr(network, "_node_run_settings", None)
     if records:
         network._node_run_settings = {new_object_ids.get(key, key): values for key, values in records.items()}
-        network._run_settings_plan = None
+        network._plan_run_settings()
 
 
 def duplicate_loaded_checkpoint_objects(networks: Iterable[Any]) -> None:

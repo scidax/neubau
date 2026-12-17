@@ -19,7 +19,13 @@ from torch import Tensor
 from neubau.constants import WILDCARD_DIM
 from neubau.network import Network
 from neubau.node_types.attention import CrossAttentionNode, MultiHeadAttentionNode, SelfAttentionNode
-from neubau.node_types.base_node import _RUNNING_NETWORK, Node, validate_right_padded
+from neubau.node_types.base_node import (
+    _RUN_STATE,
+    Node,
+    _PassRunSettings,
+    _record_run_settings,
+    validate_right_padded,
+)
 from neubau.node_types.composite import CompositeNode
 from neubau.node_types.embeddings import PositionalEncodingNode
 from neubau.node_types.io import InputNode
@@ -87,21 +93,20 @@ class KVCache:
 
     Cached calls must not compute gradients: run them under ``torch.no_grad()``, otherwise a
     layer raises ``ValueError``. Dropout acts in training mode, so call ``network.eval()``
-    first unless it is wanted. ``cache.network`` sets the run settings that ``network`` had
-    when the cache was made, with ``kv_cache``, before every call, and afterwards leaves every
-    node with the values it held before the call, so the nodes run as before in other
-    networks, including networks wrapped with ``torch.compile``. ``network`` itself is not
+    first unless it is wanted. ``cache.network`` runs its nodes with the run settings that
+    ``network`` had when the cache was made, and ``kv_cache``, and leaves the values the nodes
+    hold as they are, so the nodes run as before outside its calls. ``network`` itself is not
     changed, and the cache is never saved. The buffers are on the devices of the layers'
     weights when the cache is made, in their dtype or in ``dtype``, for example
     ``torch.bfloat16`` under autocast.
 
     Call ``cache.network`` directly, and compile it with :meth:`compile`. A network sets its
-    run settings only when it is called outside other networks and outside a
-    ``torch.compile`` trace. Called inside another network's forward pass, ``cache.network``
-    would run without the cache, so it raises ``ValueError``. Wrapped with
-    ``torch.compile(cache.network)``, it raises the error while PyTorch traces it: with
-    ``fullgraph=True`` PyTorch reports it, and otherwise PyTorch runs the frames that raised
-    it without compiling them, where the network sets its run settings.
+    run settings only when it runs as the outermost network, so called inside another
+    network's forward pass, ``cache.network`` would run without the cache, and it raises
+    ``ValueError``. Wrapped with ``torch.compile(cache.network)``, it raises ``ValueError``
+    while PyTorch traces it, since the wrapper would compile prompts and steps alike and step
+    with the mixtures' own dispatch: with ``fullgraph=True`` PyTorch reports the error, and
+    otherwise PyTorch runs the frames that raised it without compiling them.
 
     Copying a node or network does not copy its cache: the copy holds the same cache, which
     has buffers for the original layers only, so a copy of ``cache.network`` or of a layer
@@ -223,7 +228,7 @@ class KVCache:
         limit, which a cache lifts, it computes the same outputs up to rounding. Calls of more
         tokens, such as prompts, keep each node's own dispatch, as the fixed dispatch runs every
         expert on all tokens of the call. The value depends only on the call's length, so it
-        adds no recompilation. After each call every node has its own dispatch back.
+        adds no recompilation. The nodes keep holding their own dispatch.
 
         An uncompiled cache on a CUDA device steps with the fixed dispatch too, if it holds at
         most 128 sequences. There the grouped dispatch's copy to the host stops the host from
@@ -372,9 +377,13 @@ class _CachedNetwork(Network):
     per sequence with the fixed dispatch (see :meth:`KVCache.compile`).
     """
 
-    # Class defaults, as Network.__init__ already applies the run settings
+    # Class defaults, as Network.__init__ already works out the run settings
     _compiled = False
     _fixed_dispatch = False
+    # The key under which the nodes keep their values for one-token calls with the fixed dispatch
+    _fixed_dispatch_key = ""
+    # Calls leave the values the nodes hold as they were, so the nodes run as before outside them
+    _leaves_run_settings = False
 
     def __init__(self, source: Network, cache: KVCache) -> None:
         seq_len = _sequence_length(source)
@@ -406,16 +415,21 @@ class _CachedNetwork(Network):
                 node._restore_schema_state(state)
         self._run_settings = {**source._run_settings, "kv_cache": cache}
         self._node_run_settings = {key: dict(values) for key, values in source._node_run_settings.items()}
-        self._run_settings_plan = None
+        self._plan_run_settings()
 
     def __call__(self, *args: Any, **kwargs: Any) -> Any:
-        """Run with the cache; afterwards every node holds the run settings it held before."""
+        """Run with the cache; the nodes keep holding the run-setting values they held before."""
 
-        if torch.compiler.is_compiling() or _RUNNING_NETWORK.get() is not None:
+        if torch.compiler.is_compiling():
+            if _RUN_STATE.settings is None:
+                raise ValueError(
+                    f"KVCache: network {self.name!r} is traced by torch.compile as the outermost network, which "
+                    "would compile its prompts and steps alike with the mixtures' own dispatch; call it directly, "
+                    "and compile it with cache.compile()"
+                )
             return super().__call__(*args, **kwargs)
-        if self._run_settings_plan is None:
-            self._run_settings_plan = self._build_run_settings_plan()
-        previous = [(node, name, node._run_setting_values[name]) for node, name, _ in self._run_settings_plan]
+        if _RUN_STATE.settings is not None:
+            return super().__call__(*args, **kwargs)
         self.kv_cache._next_slot = 0
         # Known before the call, so the compiled step sees the same dispatch every time
         fixed_steps = self._compiled or self.kv_cache._eager_fixed_dispatch
@@ -424,8 +438,6 @@ class _CachedNetwork(Network):
             return super().__call__(*args, **kwargs)
         finally:
             self._fixed_dispatch = False
-            for node, name, value in previous:
-                node._run_setting_values[name] = value
 
     def compile(self, *args: Any, **kwargs: Any) -> None:
         """Compile in place, after which calls of one token per sequence use the fixed dispatch."""
@@ -433,14 +445,23 @@ class _CachedNetwork(Network):
         super().compile(*args, **kwargs)
         self._compiled = True
 
-    def apply_run_settings(self) -> None:
-        """Set the values the nodes run with, and ``dispatch="fixed"`` for a one-token call that takes it."""
+    def _pass_run_settings(self) -> _PassRunSettings:
+        """Return the run settings of the forward pass, with ``dispatch="fixed"`` in a one-token call."""
 
-        super().apply_run_settings()
-        if self._fixed_dispatch:
-            for node, name, _ in self._run_settings_plan or []:
-                if name == "dispatch":
-                    node._apply_run_setting(name, "fixed")
+        network_values, key = super()._pass_run_settings()
+        return network_values, self._fixed_dispatch_key if self._fixed_dispatch else key
+
+    def _plan_run_settings(self) -> list[tuple[Any, dict[str, Any]]]:
+        """Work out the run settings as a network does, and those of calls with the fixed dispatch."""
+
+        members = super()._plan_run_settings()
+        fixed = [
+            (node, {**values, "dispatch": "fixed"} if "dispatch" in node.RUN_SETTINGS else values)
+            for node, values in members
+        ]
+        signature = (list(self.nodes), "fixed dispatch")
+        self._fixed_dispatch_key = _record_run_settings(signature, fixed)
+        return members
 
     def _call_length(self, inputs: dict[str, Any]) -> int | None:
         """Return the number of new tokens per sequence of a call, from its first sequence input."""
@@ -452,13 +473,13 @@ class _CachedNetwork(Network):
         return None
 
     def forward(self, **kwargs: Any) -> dict[str, Any]:
-        """Run the graph with the cache, or raise ``ValueError`` if the call did not set it on the layers.
+        """Run the graph with the cache, or raise ``ValueError`` if the forward pass does not give it to the layers.
 
         The check reads Python attributes only, so a compiled step stays one graph.
         """
 
-        if not torch.compiler.is_compiling() and _RUNNING_NETWORK.get() is None:
-            # Called directly: run as a call does, so that the nodes get their values back
+        if _RUN_STATE.settings is None:
+            # Called directly: run as a call does, which gives the layers the cache
             return self(**kwargs)
         cache = self.kv_cache
         if cache.network is not self:
@@ -469,8 +490,7 @@ class _CachedNetwork(Network):
         if any(layer.kv_cache is not cache for layer in cache._layers):
             raise ValueError(
                 f"KVCache: network {self.name!r} would run without its cache, as it does inside another "
-                "network's forward pass or wrapped with torch.compile; call it directly, and compile it with "
-                "cache.compile()"
+                "network's forward pass; call it directly, and compile it with cache.compile()"
             )
         return super().forward(**kwargs)
 

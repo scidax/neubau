@@ -257,12 +257,12 @@ def test_right_padding_check_first_checks_each_mode_and_network_on_their_own(kin
 
     # So do the batches of another network that shares the layer.
     _set_mode(layer, True)
-    token = base_node._RUNNING_NETWORK.set(types.SimpleNamespace(_run_key=base_node._RunKey()))
-    try:
-        with pytest.raises(ValueError, match="pad_mask must be right-padded"):
-            layer(x, _left_padded_batch(), causal_mask(SEQ_LEN))
-    finally:
-        base_node._RUNNING_NETWORK.reset(token)
+    other_network = types.SimpleNamespace(_run_key=base_node._RunKey())
+    with (
+        base_node._forward_run_settings(other_network, ({}, "")),
+        pytest.raises(ValueError, match="pad_mask must be right-padded"),
+    ):
+        layer(x, _left_padded_batch(), causal_mask(SEQ_LEN))
 
 
 @pytest.mark.parametrize("kind", LAYER_KINDS)

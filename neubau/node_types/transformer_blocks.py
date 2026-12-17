@@ -20,7 +20,7 @@ from neubau.node_types.base_node import (
     validate_kv_cache,
     validate_right_padded,
     _NO_NETWORK,
-    _RUNNING_NETWORK,
+    _RUN_STATE,
     _recompute_contexts,
     _RunKey,
     _attend,
@@ -566,8 +566,8 @@ class EncoderLayer(Node):
         if self.activation_checkpointing and self.self_attn.training and torch.is_grad_enabled():
             if torch.compiler.is_compiling():
                 return torch.utils.checkpoint.checkpoint(sublayers, *args, use_reentrant=False)
-            # Recompute with the run settings of the forward pass, which a network that shares
-            # this layer may have changed by the time backward runs
+            # Recompute with the run settings of the forward pass, which backward runs outside
+            # of, possibly in another thread
             return torch.utils.checkpoint.checkpoint(
                 sublayers, *args, use_reentrant=False, context_fn=functools.partial(_recompute_contexts, self)
             )
@@ -739,7 +739,7 @@ class CausalEncoderLayer(EncoderLayer):
             return
         if self._right_padding_checks is None:
             self._right_padding_checks = weakref.WeakKeyDictionary()
-        running = _RUNNING_NETWORK.get()
+        running = _RUN_STATE.network
         records = self._right_padding_checks.setdefault(_NO_NETWORK if running is None else running._run_key, {})
         training = bool(self.self_attn.training)
         checked = records.get(training, 0)
