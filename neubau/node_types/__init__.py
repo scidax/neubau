@@ -21,6 +21,7 @@ from neubau.node_types.embeddings import (
     TiedTokenProjectionNode,
 )
 from neubau.node_types.io import InputNode, OutputNode
+from neubau.node_types.layer_modules import GatedFeedForward, GroupedQueryAttention, LayerOptions
 from neubau.node_types.moe import (
     FFNExpertNode,
     MoELayerNode,
@@ -45,7 +46,7 @@ from neubau.node_types.transformer_blocks import (
     FeedForwardBlock,
 )
 from neubau.node_types.transformer_heads import MultiTokenPredictionHeadNode
-from neubau.node_types.vision import LayerNormNode, PatchEmbeddingNode, ReshapePatchesToImageNode
+from neubau.node_types.vision import LayerNormNode, PatchEmbeddingNode, RMSNormNode, ReshapePatchesToImageNode
 
 __all__ = [
     "BaseNode",
@@ -62,8 +63,11 @@ __all__ = [
     "FeedForwardBlock",
     "FlattenNode",
     "FullyConnectedNode",
+    "GatedFeedForward",
+    "GroupedQueryAttention",
     "InputNode",
     "LayerNormNode",
+    "LayerOptions",
     "LogSoftmaxNode",
     "MaskedTokenMeanPoolNode",
     "MaxPool2dNode",
@@ -75,6 +79,7 @@ __all__ = [
     "PatchEmbeddingNode",
     "PositionalEncodingNode",
     "PreprocessingNode",
+    "RMSNormNode",
     "ReLUNode",
     "ReshapePatchesToImageNode",
     "Schema",

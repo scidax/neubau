@@ -9,7 +9,7 @@ from torch import Tensor
 from neubau.node_types.base_node import Node, Schema, run_setting, validate_kv_cache
 from neubau.utils import ensure_int_list
 
-PositionalEncodingKind = Literal["sinusoidal", "learned"]
+PositionalEncodingKind = Literal["sinusoidal", "learned", "none"]
 POSITIONAL_ENCODING_KINDS: tuple[PositionalEncodingKind, ...] = get_args(PositionalEncodingKind)
 
 
@@ -125,8 +125,10 @@ class PositionalEncodingNode(Node):
     Transformer. It has no parameters, and its table is a non-persistent buffer, so the node
     saves no weights. ``encoding="learned"`` adds a trainable ``(max_len, d_model)`` table,
     looked up by position like GPT-2's ``wpe`` and initialised as GPT-2 does, from a normal
-    distribution with std 0.02; its weights are saved with the node. In both cases dropout
-    with ``dropout_p`` follows the addition (GPT-2's ``embd_pdrop``).
+    distribution with std 0.02; its weights are saved with the node. ``encoding="none"`` adds
+    nothing, for models whose positions enter elsewhere, such as the rotary positions of their
+    attention layers (Llama), or nowhere. In every case dropout with ``dropout_p`` follows the
+    addition (GPT-2's ``embd_pdrop``).
 
     An input longer than ``max_len`` raises a ``ValueError``. Under
     ``torch.compile(..., fullgraph=True)`` PyTorch raises ``torch._dynamo.exc.Unsupported``
@@ -165,6 +167,9 @@ class PositionalEncodingNode(Node):
             )
         self.encoding: PositionalEncodingKind = encoding
 
+        if self.encoding == "none":
+            self.model = torch.nn.Dropout(p=self.dropout_p)
+            return
         if self.encoding == "learned":
             position_embedding = torch.nn.Embedding(self.max_len, self.d_model)
             torch.nn.init.normal_(position_embedding.weight, mean=0.0, std=0.02)
@@ -240,6 +245,8 @@ class PositionalEncodingNode(Node):
             raise ValueError(f"PositionalEncodingNode {self.name!r} has no model")
         # A plain comparison, so torch.compile guards on the length instead of specialising it
         self._validate_length(x.shape[1])
+        if self.encoding == "none":
+            return (self.model(x),)
         # With a key-value cache, positions (batch, seq_len) after those each sequence holds
         cached_positions = None if self.kv_cache is None else self.kv_cache.positions(x)
         if self.encoding == "learned":

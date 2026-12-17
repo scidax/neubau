@@ -290,13 +290,21 @@ def test_gelu_tanh_activation_is_pytorchs_tanh_approximation() -> None:
 
 
 def test_unknown_activation_names_are_rejected_with_the_supported_names() -> None:
-    expected = r"activation must be one of \['relu', 'gelu', 'gelu_tanh'\], got 'silu'"
+    expected = r"activation must be one of \['relu', 'gelu', 'gelu_tanh', 'silu'\], got 'swish'"
     with pytest.raises(ValueError, match=expected):
-        validate_activation_name("silu")
+        validate_activation_name("swish")
     with pytest.raises(ValueError, match=expected):
-        get_activation_module("silu")
+        get_activation_module("swish")
     with pytest.raises(ValueError, match=expected):
-        build_causal_body(d_model=8, num_heads=2, d_ff=16, num_encoder_layers=1, activation="silu")
+        build_causal_body(d_model=8, num_heads=2, d_ff=16, num_encoder_layers=1, activation="swish")
+
+
+def test_silu_is_the_activation_of_gated_feed_forward_layers() -> None:
+    x = torch.linspace(-4, 4, 9)
+    activation = get_activation_module("silu")
+    assert isinstance(activation, torch.nn.SiLU)
+    torch.testing.assert_close(activation(x), x * torch.sigmoid(x))
+    assert validate_activation_name("silu") == "silu"
 
 
 def _is_tanh_gelu(module: torch.nn.Module) -> bool:

@@ -190,8 +190,20 @@ def _gpt2_parameters(network: Network) -> dict[str, tuple[Tensor, bool]]:
     layers: list[CausalEncoderLayer] = []
     while f"text_encoder_{len(layers)}" in nodes:
         layer = nodes[f"text_encoder_{len(layers)}"]
-        if not isinstance(layer, CausalEncoderLayer) or not layer.norm_first or layer.ffn_node is not None:
-            raise layout_error(f"{layer.name!r} must be a pre-norm CausalEncoderLayer with its own feed-forward layers")
+        if (
+            not isinstance(layer, CausalEncoderLayer)
+            or not layer.norm_first
+            or layer.ffn_node is not None
+            or not isinstance(layer.self_attn, torch.nn.MultiheadAttention)
+            or not layer.attention_bias
+            or layer.norm != "layer"
+            or layer.gated_ffn
+            or not layer.ffn_bias
+        ):
+            raise layout_error(
+                f"{layer.name!r} must be a pre-norm CausalEncoderLayer with layer norms, multi-head attention with "
+                "biases and dense feed-forward layers of its own with biases"
+            )
         layers.append(layer)
     if not layers:
         raise layout_error("it has no layer 'text_encoder_0'")
@@ -203,18 +215,20 @@ def _gpt2_parameters(network: Network) -> dict[str, tuple[Tensor, bool]]:
         "wpe.weight": (position_table.weight, False),
     }
     for index, layer in enumerate(layers):
-        attention = layer.self_attn
-        hidden, output = cast(torch.nn.Linear, layer.ffn[0]), cast(torch.nn.Linear, layer.ffn[3])
+        attention = cast(torch.nn.MultiheadAttention, layer.self_attn)
+        ffn = cast(torch.nn.Sequential, layer.ffn)
+        hidden, output = cast(torch.nn.Linear, ffn[0]), cast(torch.nn.Linear, ffn[3])
+        norm1, norm2 = cast(torch.nn.LayerNorm, layer.norm1), cast(torch.nn.LayerNorm, layer.norm2)
         parameters.update(
             {
-                f"h.{index}.ln_1.weight": (layer.norm1.weight, False),
-                f"h.{index}.ln_1.bias": (layer.norm1.bias, False),
+                f"h.{index}.ln_1.weight": (norm1.weight, False),
+                f"h.{index}.ln_1.bias": (norm1.bias, False),
                 f"h.{index}.attn.c_attn.weight": (attention.in_proj_weight, True),
                 f"h.{index}.attn.c_attn.bias": (attention.in_proj_bias, False),
                 f"h.{index}.attn.c_proj.weight": (attention.out_proj.weight, True),
                 f"h.{index}.attn.c_proj.bias": (attention.out_proj.bias, False),
-                f"h.{index}.ln_2.weight": (layer.norm2.weight, False),
-                f"h.{index}.ln_2.bias": (layer.norm2.bias, False),
+                f"h.{index}.ln_2.weight": (norm2.weight, False),
+                f"h.{index}.ln_2.bias": (norm2.bias, False),
                 f"h.{index}.mlp.c_fc.weight": (hidden.weight, True),
                 f"h.{index}.mlp.c_fc.bias": (hidden.bias, False),
                 f"h.{index}.mlp.c_proj.weight": (output.weight, True),

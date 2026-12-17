@@ -10,8 +10,9 @@ from typing import Any, Literal, cast, get_args
 import torch
 from torch import Tensor
 
-# Feed-forward activations: "gelu" is exact GELU, "gelu_tanh" its tanh approximation (GPT-2).
-ActivationName = Literal["relu", "gelu", "gelu_tanh"]
+# Feed-forward activations: "gelu" is exact GELU, "gelu_tanh" its tanh approximation (GPT-2),
+# "silu" the sigmoid-weighted linear unit (SwiGLU's gate in Llama).
+ActivationName = Literal["relu", "gelu", "gelu_tanh", "silu"]
 ACTIVATION_NAMES: tuple[ActivationName, ...] = get_args(ActivationName)
 
 
@@ -32,6 +33,8 @@ def get_activation_module(name: str) -> torch.nn.Module:
         return torch.nn.GELU()
     if name == "gelu_tanh":
         return torch.nn.GELU(approximate="tanh")
+    if name == "silu":
+        return torch.nn.SiLU()
     raise ValueError(f"activation must be one of {list(ACTIVATION_NAMES)}, got {name!r}")
 
 

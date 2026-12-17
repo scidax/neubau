@@ -26,6 +26,17 @@ from neubau.node_types.base_node import (
     _attend,
     run_setting,
 )
+from neubau.node_types.layer_modules import (
+    DEFAULT_NORM_EPS,
+    DEFAULT_ROTARY_BASE,
+    GatedFeedForward,
+    GroupedQueryAttention,
+    NormKind,
+    make_norm,
+    validate_norm,
+    validate_optional_count,
+    validate_positive_number,
+)
 from neubau.utils import (
     ActivationName,
     ensure_int_list,
@@ -161,6 +172,39 @@ class EncoderLayer(Node):
     masks and gradients are the same as without it. It is a run setting: a network that sets
     it (:meth:`~neubau.network.Network.set_run_settings`) saves it with the network, and it is
     no part of the layer's state ID.
+
+    Options of open models such as Llama, Mistral and Qwen, which all keep the layer of earlier
+    versions, weights and outputs included, at their defaults:
+
+    - ``num_kv_heads``: grouped-query attention, with fewer key and value heads than query heads
+      (default ``num_heads``), each serving ``num_heads // num_kv_heads`` consecutive query heads.
+      It must divide ``num_heads``. A key-value cache holds these heads only.
+    - ``head_dim``: the size of each head (default ``d_model // num_heads``); Qwen3's heads
+      together are wider than ``d_model``.
+    - ``qk_norm``: RMS normalisation of each query and key head over its ``head_dim`` features,
+      with learned scales and epsilon ``norm_eps``, before the rotary positions, as in Qwen3.
+    - ``rotary`` and ``rotary_base``: rotary position embeddings of the queries and keys, with
+      angles of base ``rotary_base`` (Llama's ``rope_theta``, default 10000), in the "rotate
+      half" convention of Llama, Mistral and Qwen in Hugging Face Transformers. Positions count
+      from 0 at the start of the input, and with a key-value cache from each sequence's own
+      position in it. Attention then depends on how far apart two positions are, not on where
+      they are, so left padding shifts no scores.
+    - ``attention_bias``: whether the query, key, value and output projections have biases
+      (Llama's have none).
+    - ``norm`` and ``norm_eps``: ``"layer"`` (``torch.nn.LayerNorm``, the default) or ``"rms"``
+      (``torch.nn.RMSNorm``, as in Llama) for ``norm1`` and ``norm2``, with epsilon ``norm_eps``
+      (default 1e-5, PyTorch's for LayerNorm).
+    - ``gated_ffn`` and ``ffn_bias``: a gated feed-forward layer, ``down(act(gate(x)) * up(x))``,
+      which is SwiGLU with ``activation="silu"``, as in Llama, with ``ffn_dropout_p`` on the
+      product; ``ffn_bias=False`` leaves out the biases of the feed-forward layers, dense or
+      gated. An attached ``ffn_node`` replaces either.
+
+    With ``num_kv_heads``, ``head_dim``, ``qk_norm`` or ``rotary`` set, ``self_attn`` is a
+    :class:`~neubau.node_types.layer_modules.GroupedQueryAttention`, which
+    ``torch.nn.MultiheadAttention`` cannot replace, and with ``gated_ffn=True`` ``ffn`` is a
+    :class:`~neubau.node_types.layer_modules.GatedFeedForward`. The layer saves these options
+    only where they differ from their defaults, so a layer that uses none of them keeps the
+    saved configuration and state ID it had before they existed.
     """
 
     RUN_SETTINGS: ClassVar[dict[str, Any]] = {"activation_checkpointing": False}
@@ -184,6 +228,16 @@ class EncoderLayer(Node):
         norm_first: bool = False,
         residual_dropout_p: float | None = None,
         activation_checkpointing: bool = False,
+        num_kv_heads: int | None = None,
+        head_dim: int | None = None,
+        qk_norm: bool = False,
+        rotary: bool = False,
+        rotary_base: float = DEFAULT_ROTARY_BASE,
+        attention_bias: bool = True,
+        norm: NormKind = "layer",
+        norm_eps: float = DEFAULT_NORM_EPS,
+        gated_ffn: bool = False,
+        ffn_bias: bool = True,
     ) -> None:
         """Create an encoder layer."""
 
@@ -202,26 +256,127 @@ class EncoderLayer(Node):
         self.norm_first = validate_flag("norm_first", norm_first)
         self.residual_dropout_p = validate_optional_probability("residual_dropout_p", residual_dropout_p)
         self.activation_checkpointing = activation_checkpointing
-        self.self_attn = torch.nn.MultiheadAttention(
-            self.d_model,
-            self.num_heads,
-            dropout=self.attention_dropout_p,
-            batch_first=True,
-        )
-        self.norm1 = torch.nn.LayerNorm(self.d_model)
-        self.norm2 = torch.nn.LayerNorm(self.d_model)
+        given_kv_heads = validate_optional_count("num_kv_heads", num_kv_heads)
+        given_head_dim = validate_optional_count("head_dim", head_dim)
+        self.num_kv_heads = self.num_heads if given_kv_heads is None else given_kv_heads
+        self.head_dim = self.d_model // self.num_heads if given_head_dim is None else given_head_dim
+        self.qk_norm = validate_flag("qk_norm", qk_norm)
+        self.rotary = validate_flag("rotary", rotary)
+        self.rotary_base = validate_positive_number("rotary_base", rotary_base)
+        self.attention_bias = validate_flag("attention_bias", attention_bias)
+        self.norm: NormKind = validate_norm(norm)
+        self.norm_eps = validate_positive_number("norm_eps", norm_eps)
+        self.gated_ffn = validate_flag("gated_ffn", gated_ffn)
+        self.ffn_bias = validate_flag("ffn_bias", ffn_bias)
+        self.self_attn: torch.nn.MultiheadAttention | GroupedQueryAttention
+        if self._uses_multihead_attention():
+            self.self_attn = torch.nn.MultiheadAttention(
+                self.d_model,
+                self.num_heads,
+                dropout=self.attention_dropout_p,
+                bias=self.attention_bias,
+                batch_first=True,
+            )
+        else:
+            if given_head_dim is None and self.d_model % self.num_heads:
+                raise ValueError(
+                    f"{type(self).__name__} {self.name!r}: d_model={self.d_model} must be divisible by "
+                    f"num_heads={self.num_heads} unless head_dim is given"
+                )
+            if self.num_heads % self.num_kv_heads:
+                raise ValueError(
+                    f"{type(self).__name__} {self.name!r}: num_kv_heads={self.num_kv_heads} must divide "
+                    f"num_heads={self.num_heads}"
+                )
+            if self.rotary and self.head_dim % 2:
+                raise ValueError(
+                    f"{type(self).__name__} {self.name!r}: rotary positions need an even head_dim, got {self.head_dim}"
+                )
+            self.self_attn = GroupedQueryAttention(
+                self.d_model,
+                self.num_heads,
+                num_kv_heads=self.num_kv_heads,
+                head_dim=self.head_dim,
+                dropout=self.attention_dropout_p,
+                bias=self.attention_bias,
+                qk_norm=self.qk_norm,
+                norm_eps=self.norm_eps,
+                rotary=self.rotary,
+                rotary_base=self.rotary_base,
+            )
+        self.norm1 = make_norm(self.norm, self.d_model, eps=self.norm_eps)
+        self.norm2 = make_norm(self.norm, self.d_model, eps=self.norm_eps)
         # Residual dropout on both sub-layer outputs
         self.dropout = torch.nn.Dropout(
             self.ffn_dropout_p if self.residual_dropout_p is None else self.residual_dropout_p
         )
-        self.ffn = torch.nn.Sequential(
-            torch.nn.Linear(self.d_model, self.d_ff),
-            get_activation_module(self.activation),
-            torch.nn.Dropout(self.ffn_dropout_p),
-            torch.nn.Linear(self.d_ff, self.d_model),
-        )
+        self.ffn: torch.nn.Module
+        if self.gated_ffn:
+            self.ffn = GatedFeedForward(
+                self.d_model,
+                self.d_ff,
+                activation=validate_activation_name(self.activation),
+                dropout_p=self.ffn_dropout_p,
+                bias=self.ffn_bias,
+            )
+        else:
+            self.ffn = torch.nn.Sequential(
+                torch.nn.Linear(self.d_model, self.d_ff, bias=self.ffn_bias),
+                get_activation_module(self.activation),
+                torch.nn.Dropout(self.ffn_dropout_p),
+                torch.nn.Linear(self.d_ff, self.d_model, bias=self.ffn_bias),
+            )
         self._build_model()
         self.trainable = True
+
+    def _uses_multihead_attention(self) -> bool:
+        """Whether ``torch.nn.MultiheadAttention`` computes the layer's attention options.
+
+        It does without grouped key and value heads, a head size of its own, QK-norm and rotary
+        positions, and with or without biases.
+        """
+
+        return (
+            self.num_kv_heads == self.num_heads
+            and self.num_heads * self.head_dim == self.d_model
+            and not self.qk_norm
+            and not self.rotary
+        )
+
+    @property
+    def _grouped_heads(self) -> bool:
+        """Whether the layer has fewer key and value heads than query heads."""
+
+        return self.num_kv_heads != self.num_heads
+
+    def _layer_options_config(self) -> dict[str, Any]:
+        """Return the options of open models that differ from their defaults, as saved with the layer.
+
+        Only those are saved, so a layer that uses none of them keeps the configuration, and
+        the state ID, it had before they existed.
+        """
+
+        options: dict[str, Any] = {}
+        if self.num_kv_heads != self.num_heads:
+            options["num_kv_heads"] = self.num_kv_heads
+        if self.num_heads * self.head_dim != self.d_model:
+            options["head_dim"] = self.head_dim
+        if self.qk_norm:
+            options["qk_norm"] = True
+        if self.rotary:
+            options["rotary"] = True
+            options["rotary_base"] = self.rotary_base
+        if not self.attention_bias:
+            options["attention_bias"] = False
+        if self.norm != "layer":
+            options["norm"] = self.norm
+        if self.norm_eps != DEFAULT_NORM_EPS:
+            options["norm_eps"] = self.norm_eps
+        if self.gated_ffn:
+            options["gated_ffn"] = True
+        if not self.ffn_bias:
+            options["ffn_bias"] = False
+        return options
 
     def _build_model(self) -> None:
         """Assemble the aggregate module registered for parameters/checkpoints.
@@ -286,6 +441,7 @@ class EncoderLayer(Node):
             "activation": self.activation,
             "norm_first": self.norm_first,
             "residual_dropout_p": self.residual_dropout_p,
+            **self._layer_options_config(),
         }
 
     @classmethod
@@ -307,6 +463,16 @@ class EncoderLayer(Node):
             "norm_first": bool(payload.get("norm_first", False)),
             "residual_dropout_p": payload.get("residual_dropout_p"),
             "activation_checkpointing": bool(payload.get("activation_checkpointing", False)),
+            "num_kv_heads": payload.get("num_kv_heads"),
+            "head_dim": payload.get("head_dim"),
+            "qk_norm": payload.get("qk_norm", False),
+            "rotary": payload.get("rotary", False),
+            "rotary_base": payload.get("rotary_base", DEFAULT_ROTARY_BASE),
+            "attention_bias": payload.get("attention_bias", True),
+            "norm": payload.get("norm", "layer"),
+            "norm_eps": payload.get("norm_eps", DEFAULT_NORM_EPS),
+            "gated_ffn": payload.get("gated_ffn", False),
+            "ffn_bias": payload.get("ffn_bias", True),
         }
 
     @classmethod
@@ -351,7 +517,9 @@ class EncoderLayer(Node):
         ``_attend``), so no path produces NaN and rows with a visible key get the same result
         as before.
         An input without positions, an empty batch or a zero-length sequence, gets an empty
-        output, which ``MultiheadAttention`` itself cannot produce.
+        output, which ``MultiheadAttention`` itself cannot produce. A
+        :class:`~neubau.node_types.layer_modules.GroupedQueryAttention` treats such rows in the
+        same way, with its rotary positions counted from the start of ``x``.
         """
 
         # Validate inputs
@@ -366,6 +534,8 @@ class EncoderLayer(Node):
         if empty is not None:
             return empty
 
+        if isinstance(self.self_attn, GroupedQueryAttention):
+            return cast(Tensor, self.self_attn(x, key_padding_mask=pad_mask, attn_mask=attn_mask))
         return _attend(self.self_attn, x, x, x, key_padding_mask=pad_mask, attn_mask=attn_mask)
 
     def _feed_forward(self, x: Tensor, pad_mask: Tensor | None) -> Tensor:
@@ -593,6 +763,7 @@ class CausalEncoderLayer(EncoderLayer):
             value,
             dropout_p=self.self_attn.dropout if self.self_attn.training else 0.0,
             is_causal=True,
+            enable_gqa=self._grouped_heads,
         )
         return self._project_output(attended)
 
@@ -600,7 +771,8 @@ class CausalEncoderLayer(EncoderLayer):
         """Attend from the new tokens ``x`` to the cached positions up to each one's own.
 
         Writes the keys and values of ``x`` into the layer's buffers of the key-value cache
-        first (see :class:`~neubau.generation.KVCache`).
+        first (see :class:`~neubau.generation.KVCache`). Rotary positions are the tokens'
+        positions in the cache, which continue from each sequence's length.
         """
 
         if pad_mask is not None:
@@ -611,7 +783,8 @@ class CausalEncoderLayer(EncoderLayer):
                 seq_len=int(x.shape[1]),
             )
         cache: KVCache = self.kv_cache
-        query, key, value = self._project_qkv(x)
+        rotary_positions = cache.new_positions(int(x.shape[1])) if self.rotary else None
+        query, key, value = self._project_qkv(x, rotary_positions)
         dropout_p = self.self_attn.dropout if self.self_attn.training else 0.0
         # Read before the append, since the last layer's append advances the lengths
         positions = (
@@ -629,13 +802,20 @@ class CausalEncoderLayer(EncoderLayer):
                 values.to(dtype=query.dtype),
                 attn_mask=visible,
                 dropout_p=dropout_p,
+                enable_gqa=self._grouped_heads,
             )
         return self._project_output(attended)
 
-    def _project_qkv(self, x: Tensor) -> tuple[Tensor, Tensor, Tensor]:
-        """Return the query, key and value of ``x``, each ``(B, heads, T, head_dim)``, with ``self_attn``'s weights."""
+    def _project_qkv(self, x: Tensor, positions: Tensor | None = None) -> tuple[Tensor, Tensor, Tensor]:
+        """Return the query ``(B, heads, T, head_dim)``, key and value ``(B, kv_heads, T, head_dim)`` of ``x``.
+
+        Uses ``self_attn``'s weights, and with rotary positions turns the query and key by
+        ``positions``, ``(B, T)``, or by the positions from 0 when it is None.
+        """
 
         attention = self.self_attn
+        if isinstance(attention, GroupedQueryAttention):
+            return attention.project_qkv(x, positions)
         batch_size, seq_len, _ = x.shape
         head_dim = self.d_model // self.num_heads
         # (B, T, 3 * D) -> query, key and value, each (B, heads, T, head_dim)
@@ -649,6 +829,8 @@ class CausalEncoderLayer(EncoderLayer):
         """Merge the heads of ``attended``, ``(B, heads, T, head_dim)``, and apply ``self_attn``'s output projection."""
 
         attention = self.self_attn
+        if isinstance(attention, GroupedQueryAttention):
+            return attention.project_output(attended)
         batch_size, _, seq_len, _ = attended.shape
         merged = attended.transpose(1, 2).reshape(batch_size, seq_len, self.d_model)
         return torch.nn.functional.linear(merged, attention.out_proj.weight, attention.out_proj.bias)

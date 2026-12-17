@@ -20,7 +20,7 @@ from neubau.factories.specs import spec_fingerprint
         (lambda: ModelFactorySpec(mtp_head_offsets=()), "mtp_head_offsets"),
         (lambda: ModelFactorySpec(mtp_adapter_type="mlp"), "mtp_adapter_type"),
         (lambda: ModelFactorySpec(norm_first=1), "norm_first"),
-        (lambda: ModelFactorySpec(activation="silu"), "activation"),
+        (lambda: ModelFactorySpec(activation="swish"), "activation"),
         (lambda: ModelFactorySpec(positional_encoding="rotary"), "positional_encoding"),
         (lambda: ModelFactorySpec(embedding_scale=0), "embedding_scale"),
         (lambda: ModelFactorySpec(embedding_dropout_p=1.5), "embedding_dropout_p"),
@@ -36,7 +36,7 @@ from neubau.factories.specs import spec_fingerprint
         (lambda: MoeFactorySpec(activation="tanh"), "activation"),
         (lambda: PopulationFactorySpec(top_k=0), "top_k"),
         (lambda: PopulationFactorySpec(num_experts=2, top_k=3), "num_experts"),
-        (lambda: PopulationFactorySpec(activation="silu"), "activation"),
+        (lambda: PopulationFactorySpec(activation="swish"), "activation"),
         (lambda: PopulationFactorySpec(residual_dropout_p=-0.1), "residual_dropout_p"),
     ],
 )

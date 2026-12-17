@@ -51,14 +51,16 @@ class KVCache:
     ``KVCache(network, batch_size=B, max_len=L)`` allocates, for every
     :class:`~neubau.node_types.transformer_blocks.CausalEncoderLayer` of ``network``
     (population layers included), a key and a value buffer of shape
-    ``(B, heads, L, head_dim)``, and ``lengths``, a ``(B,)`` tensor with the number of
+    ``(B, num_kv_heads, L, head_dim)``, with only the key and value heads of a layer with
+    grouped-query attention, and ``lengths``, a ``(B,)`` tensor with the number of
     positions each sequence holds. ``cache.network`` is a network over the same nodes whose
     inputs take any sequence length, and it runs them with the cache: it sets the run setting
     ``kv_cache``. Each call of it takes the next tokens of every sequence, the prompts first
     and then one token per sequence, and returns outputs for those tokens only, equal up to
     rounding to the outputs of the whole sequence at their positions:
 
-    - positional encodings continue from each sequence's length;
+    - positional encodings continue from each sequence's length, and so do the rotary positions
+      of causal layers;
     - each causal layer writes the keys and values of the new tokens at their positions and
       attends from each new token to the cached positions up to its own;
     - a sparse mixture applies no capacity limit (see
@@ -139,7 +141,8 @@ class KVCache:
         self._values: list[Tensor] = []
         for slot, layer in enumerate(layers):
             weight = layer.self_attn.in_proj_weight
-            shape = (self.batch_size, layer.num_heads, self.max_len, layer.d_model // layer.num_heads)
+            # Grouped-query attention caches its key and value heads only, not their copies per query head
+            shape = (self.batch_size, layer.num_kv_heads, self.max_len, layer.head_dim)
             # Zeros, not empty memory: masked positions must hold finite values, since a masked
             # NaN value would still spread through the attention weights' zeros
             buffer_dtype = weight.dtype if dtype is None else dtype
@@ -270,14 +273,23 @@ class KVCache:
 
         seq_len = int(x.shape[1])
         self._check_call(int(x.shape[0]), seq_len)
+        return self.new_positions(seq_len)
+
+    def new_positions(self, seq_len: int) -> Tensor:
+        """Return the positions, ``(batch, seq_len)``, that ``seq_len`` new tokens of every sequence take.
+
+        Unlike :meth:`positions` this checks nothing, so it reads no tensor on the host; a
+        causal layer with rotary positions turns its queries and keys by these positions.
+        """
+
         return self.lengths[:, None] + torch.arange(seq_len, device=self.lengths.device)
 
     def append(self, layer: Node, key: Tensor, value: Tensor, pad_mask: Tensor | None) -> tuple[Tensor, Tensor, Tensor]:
         """Write a causal layer's keys and values of the new tokens; return what the layer attends to.
 
-        ``key`` and ``value`` are ``(batch, heads, seq_len, head_dim)``, and ``pad_mask`` is
+        ``key`` and ``value`` are ``(batch, kv_heads, seq_len, head_dim)``, and ``pad_mask`` is
         ``(batch, seq_len)``, True for padding, or None. Returns the layer's key and value
-        buffers, ``(batch, heads, max_len, head_dim)``, and a boolean ``(batch, 1, seq_len,
+        buffers, ``(batch, kv_heads, max_len, head_dim)``, and a boolean ``(batch, 1, seq_len,
         max_len)`` mask of the positions each new token attends to: its own and the earlier
         ones. The layers call this in the order of the network; the last one advances
         ``lengths``.
@@ -305,7 +317,7 @@ class KVCache:
                 validate_right_padded(pad_mask)
 
         device = self.lengths.device
-        positions = self.lengths[:, None] + torch.arange(seq_len, device=device)
+        positions = self.new_positions(seq_len)
         # Row b, head h and new token s go to position positions[b, s]. index_put_, unlike
         # scatter_, is written in place by torch.compile; a compiled scatter_ into the buffer
         # would copy all of it in every call
