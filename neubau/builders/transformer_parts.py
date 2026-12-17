@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+from typing import Unpack
+
+from neubau.node_types.layer_modules import DEFAULT_NORM_EPS, LayerOptions, NormKind, validate_norm
 from neubau.node_types.moe import DispatchName, RouterDType
 from neubau.node_types.transformer_blocks import PaddingSide, RightPaddingCheck
 from neubau.node_types import (
@@ -10,12 +13,27 @@ from neubau.node_types import (
     LayerNormNode,
     Node,
     PositionalEncodingNode,
+    RMSNormNode,
     SoftmaxGatingNode,
     SparseTopKMoELayerNode,
     SparseTopKCausalEncoderPopulationLayerNode,
     SparseTopKEncoderPopulationLayerNode,
 )
 from neubau.utils import ActivationName, validate_activation_name
+
+
+def build_norm_node(
+    name: str, *, d_model: int, norm: NormKind = "layer", norm_eps: float = DEFAULT_NORM_EPS
+) -> LayerNormNode | RMSNormNode:
+    """Create the norm node of kind ``norm``: a :class:`LayerNormNode` or, for ``"rms"``, an :class:`RMSNormNode`.
+
+    The builders use it for the trailing norm of a stack, with the ``norm`` and ``norm_eps``
+    of the stack's layers.
+    """
+
+    if validate_norm(norm) == "rms":
+        return RMSNormNode(name=name, normalized_shape=int(d_model), eps=norm_eps)
+    return LayerNormNode(name=name, normalized_shape=int(d_model), eps=norm_eps)
 
 
 def build_shared_encoder_nodes(
@@ -33,12 +51,14 @@ def build_shared_encoder_nodes(
     norm_first: bool = False,
     residual_dropout_p: float | None = None,
     activation_checkpointing: bool = False,
+    **layer_options: Unpack[LayerOptions],
 ) -> dict[str, Node]:
     """Create a non-causal Transformer encoder stack and optional trailing norm.
 
-    ``norm_first``, ``residual_dropout_p`` and ``activation_checkpointing`` are passed to
+    ``norm_first``, ``residual_dropout_p``, ``activation_checkpointing`` and the layer options
+    of open models (see :class:`~neubau.node_types.layer_modules.LayerOptions`) are passed to
     every :class:`EncoderLayer`. A pre-norm stack needs the trailing norm unless the caller
-    appends its own.
+    appends its own; it is an RMS norm for ``norm="rms"``, with the layers' ``norm_eps``.
     """
 
     # Validate inputs
@@ -74,12 +94,18 @@ def build_shared_encoder_nodes(
             norm_first=norm_first,
             residual_dropout_p=residual_dropout_p,
             activation_checkpointing=activation_checkpointing,
+            **layer_options,
         )
 
     # Assemble outputs
     if include_trailing_layer_norm:
         norm_name = f"{prefix}encoder_ln"
-        nodes[norm_name] = LayerNormNode(name=norm_name, normalized_shape=int(d_model))
+        nodes[norm_name] = build_norm_node(
+            norm_name,
+            d_model=int(d_model),
+            norm=layer_options.get("norm", "layer"),
+            norm_eps=layer_options.get("norm_eps", DEFAULT_NORM_EPS),
+        )
     return nodes
 
 
@@ -100,12 +126,15 @@ def build_causal_encoder_nodes(
     padding_side: PaddingSide = "any",
     right_padding_check: RightPaddingCheck = "first",
     activation_checkpointing: bool = False,
+    **layer_options: Unpack[LayerOptions],
 ) -> dict[str, Node]:
     """Create a causal Transformer encoder stack and optional trailing norm.
 
-    ``norm_first``, ``residual_dropout_p``, ``padding_side``,
-    ``right_padding_check`` and ``activation_checkpointing`` are passed to every :class:`CausalEncoderLayer`.
-    A pre-norm stack needs the trailing norm unless the caller appends its own.
+    ``norm_first``, ``residual_dropout_p``, ``padding_side``, ``right_padding_check``,
+    ``activation_checkpointing`` and the layer options of open models (see
+    :class:`~neubau.node_types.layer_modules.LayerOptions`) are passed to every
+    :class:`CausalEncoderLayer`. A pre-norm stack needs the trailing norm unless the caller
+    appends its own; it is an RMS norm for ``norm="rms"``, with the layers' ``norm_eps``.
     """
 
     # Validate inputs
@@ -143,12 +172,18 @@ def build_causal_encoder_nodes(
             padding_side=padding_side,
             right_padding_check=right_padding_check,
             activation_checkpointing=activation_checkpointing,
+            **layer_options,
         )
 
     # Assemble outputs
     if include_trailing_layer_norm:
         norm_name = f"{prefix}encoder_ln"
-        nodes[norm_name] = LayerNormNode(name=norm_name, normalized_shape=int(d_model))
+        nodes[norm_name] = build_norm_node(
+            norm_name,
+            d_model=int(d_model),
+            norm=layer_options.get("norm", "layer"),
+            norm_eps=layer_options.get("norm_eps", DEFAULT_NORM_EPS),
+        )
     return nodes
 
 
@@ -504,6 +539,7 @@ def build_causal_body(
     padding_side: PaddingSide = "any",
     right_padding_check: RightPaddingCheck = "first",
     activation_checkpointing: bool = False,
+    **layer_options: Unpack[LayerOptions],
 ) -> list[Node]:
     """Build an ordered list of causal-encoder body nodes with trailing norm.
 
@@ -527,6 +563,7 @@ def build_causal_body(
             padding_side=padding_side,
             right_padding_check=right_padding_check,
             activation_checkpointing=activation_checkpointing,
+            **layer_options,
         ).values()
     )
 
@@ -544,10 +581,12 @@ def build_encoder_body(
     norm_first: bool = False,
     residual_dropout_p: float | None = None,
     activation_checkpointing: bool = False,
+    **layer_options: Unpack[LayerOptions],
 ) -> list[Node]:
     """Build an ordered list of non-causal encoder body nodes with trailing norm.
 
-    The trailing ``{prefix}encoder_ln`` is kept for both norm placements.
+    The trailing ``{prefix}encoder_ln`` is kept for both norm placements. The layer options
+    are passed to :func:`build_shared_encoder_nodes`.
     """
 
     return list(
@@ -563,6 +602,7 @@ def build_encoder_body(
             norm_first=norm_first,
             residual_dropout_p=residual_dropout_p,
             activation_checkpointing=activation_checkpointing,
+            **layer_options,
         ).values()
     )
 
@@ -571,6 +611,7 @@ __all__ = [
     "build_causal_body",
     "build_causal_encoder_nodes",
     "build_encoder_body",
+    "build_norm_node",
     "build_shared_encoder_nodes",
     "build_sparse_top2_moe_ffn_node",
     "build_sparse_top2_moe_ffn_nodes",

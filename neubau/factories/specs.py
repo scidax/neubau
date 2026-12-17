@@ -5,23 +5,40 @@ import json
 import math
 from numbers import Integral, Real
 from dataclasses import asdict, dataclass, field, fields, is_dataclass
-from typing import Any
+from typing import Any, ClassVar, Literal, cast, get_args
 
-from neubau.node_types.embeddings import POSITIONAL_ENCODING_KINDS, PositionalEncodingKind
+from neubau.node_types.embeddings import PositionalEncodingKind
+from neubau.node_types.layer_modules import (
+    DEFAULT_NORM_EPS,
+    DEFAULT_ROTARY_BASE,
+    NORM_KINDS,
+    LayerOptions,
+    NormKind,
+)
 from neubau.node_types.moe import DISPATCH_NAMES, DispatchName, RouterDType
 from neubau.node_types.transformer_blocks import PADDING_SIDES, RIGHT_PADDING_CHECKS, PaddingSide, RightPaddingCheck
 from neubau.utils import ACTIVATION_NAMES, ActivationName
 
+# Positions of the token inputs: a table added to the token embeddings ("sinusoidal" or
+# "learned"), rotary positions in the attention of the text layers ("rotary"), or none
+TextPositions = Literal["sinusoidal", "learned", "rotary", "none"]
+TEXT_POSITIONS: tuple[TextPositions, ...] = get_args(TextPositions)
+
 
 def spec_fingerprint(spec: Any) -> str:
-    """Return a deterministic SHA-256 fingerprint for a dataclass spec."""
+    """Return a deterministic SHA-256 fingerprint for a dataclass spec.
+
+    Fields that a spec class lists in ``FINGERPRINT_ONLY_WHEN_SET`` count only where they
+    differ from their defaults, so a spec that leaves them alone keeps the fingerprint it had
+    before they were added.
+    """
 
     if not is_dataclass(spec) or isinstance(spec, type):
         raise ValueError(f"Factory spec must be a dataclass instance, got {spec!r}")
     spec_type = type(spec)
     payload = {
         "class": f"{spec_type.__module__}.{spec_type.__qualname__}",
-        "fields": asdict(spec),
+        "fields": _fingerprint_fields(spec),
     }
     serialized = json.dumps(
         payload,
@@ -31,6 +48,43 @@ def spec_fingerprint(spec: Any) -> str:
         allow_nan=False,
     )
     return hashlib.sha256(serialized.encode("utf-8")).hexdigest()
+
+
+def _fingerprint_fields(spec: Any) -> dict[str, Any]:
+    """Return ``asdict(spec)`` without the fields listed in ``FINGERPRINT_ONLY_WHEN_SET`` that hold their defaults.
+
+    Nested specs, such as the ``base`` of a MoE spec, lose theirs too.
+    """
+
+    values = asdict(spec)
+    _drop_unset_fields(spec, values)
+    return values
+
+
+def _drop_unset_fields(spec: Any, values: dict[str, Any]) -> None:
+    """Remove from ``values``, the ``asdict`` of ``spec``, the late fields that hold their defaults."""
+
+    only_when_set: frozenset[str] = getattr(type(spec), "FINGERPRINT_ONLY_WHEN_SET", frozenset())
+    for spec_field in fields(spec):
+        value = getattr(spec, spec_field.name)
+        if is_dataclass(value) and not isinstance(value, type):
+            _drop_unset_fields(value, values[spec_field.name])
+        elif spec_field.name in only_when_set and value == spec_field.default:
+            del values[spec_field.name]
+
+
+def _validate_bool(spec_name: str, field_name: str, value: Any) -> None:
+    """Validate one boolean factory field."""
+
+    if not isinstance(value, bool):
+        raise ValueError(f"{spec_name}.{field_name} must be bool; got {value!r}")
+
+
+def _validate_positive_number(spec_name: str, field_name: str, value: Any) -> None:
+    """Validate one finite number > 0."""
+
+    if isinstance(value, bool) or not isinstance(value, Real) or not math.isfinite(float(value)) or value <= 0:
+        raise ValueError(f"{spec_name}.{field_name} must be finite and > 0; got {value!r}")
 
 
 def _builtin_numbers(value: Any) -> Any:
@@ -123,7 +177,11 @@ class ModelFactorySpec:
     population specs can set their own instead.
     ``positional_encoding`` (``"sinusoidal"`` or ``"learned"``) and ``embedding_scale``
     (multiply token embeddings by ``sqrt(d_model)``) configure the token inputs of every
-    family; vision inputs keep sinusoidal positions. ``padding_idx`` names a padding token
+    family; vision inputs keep sinusoidal positions. ``positional_encoding="rotary"`` adds no
+    positions to the token embeddings and turns the queries and keys of the text layers by
+    their positions instead, with base ``rotary_base`` (see
+    :class:`~neubau.node_types.EncoderLayer`); ``"none"`` gives the token inputs no positions
+    at all. ``padding_idx`` names a padding token
     whose embedding starts at zero and is not trained; the default ``None`` trains every
     token, since the pad mask already marks padding.
 
@@ -152,7 +210,42 @@ class ModelFactorySpec:
     says which batches those layers check for right padding. It matters only with
     ``padding_side="right"``, and networks without a text pathway record neither.
     ``activation_checkpointing`` applies to every Transformer encoder layer.
+
+    Layer options of open models such as Llama and Qwen, all off by default, apply to every
+    Transformer encoder layer of the default and MoE families, text and vision (see
+    :class:`~neubau.node_types.EncoderLayer`): ``num_kv_heads`` (grouped-query attention),
+    ``head_dim``, ``qk_norm``, ``attention_bias``, ``norm`` (``"layer"`` or ``"rms"``) and
+    ``norm_eps``, which the trailing norms of the bodies take too, and ``gated_ffn`` and
+    ``ffn_bias``, which the default family's layers take; the MoE family's experts are dense
+    feed-forward layers with biases, so it refuses ``gated_ffn=True`` and ``ffn_bias=False``,
+    and the population family refuses all of these options. ``activation="silu"`` with
+    ``gated_ffn=True`` is SwiGLU. ``tie_embeddings=False`` gives the language model an output
+    projection of its own (``lm_head``, a bias-free
+    :class:`~neubau.node_types.FullyConnectedNode`) instead of the token embedding; the
+    multi-token heads keep projecting with the token embedding. With ``positional_encoding="rotary"``,
+    ``norm_first=True``, ``norm="rms"``, ``activation="silu"``, ``gated_ffn=True``,
+    ``attention_bias=False``, ``ffn_bias=False``, ``embedding_scale=False`` and no dropout, the
+    default language model has Llama's layout; :func:`~neubau.factories.build_llama_lm` builds
+    it from Llama's configuration values and loads Llama's weights into it. These options count
+    in :func:`spec_fingerprint` only where they are set, so specs that leave them alone keep
+    their fingerprints.
     """
+
+    # The fields added for open models, which count in the fingerprint only where they are set
+    FINGERPRINT_ONLY_WHEN_SET: ClassVar[frozenset[str]] = frozenset(
+        {
+            "rotary_base",
+            "num_kv_heads",
+            "head_dim",
+            "qk_norm",
+            "attention_bias",
+            "norm",
+            "norm_eps",
+            "gated_ffn",
+            "ffn_bias",
+            "tie_embeddings",
+        }
+    )
 
     vocab_size: int = 32
     d_model: int = 8
@@ -171,7 +264,7 @@ class ModelFactorySpec:
     mtp_adapter_hidden_dim: int = 8
     norm_first: bool = False
     activation: ActivationName = "gelu"
-    positional_encoding: PositionalEncodingKind = "sinusoidal"
+    positional_encoding: TextPositions = "sinusoidal"
     embedding_scale: bool = True
     padding_idx: int | None = None
     embedding_dropout_p: float = 0.0
@@ -181,6 +274,16 @@ class ModelFactorySpec:
     padding_side: PaddingSide = "any"
     right_padding_check: RightPaddingCheck = "first"
     activation_checkpointing: bool = False
+    rotary_base: float = DEFAULT_ROTARY_BASE
+    num_kv_heads: int | None = None
+    head_dim: int | None = None
+    qk_norm: bool = False
+    attention_bias: bool = True
+    norm: NormKind = "layer"
+    norm_eps: float = DEFAULT_NORM_EPS
+    gated_ffn: bool = False
+    ffn_bias: bool = True
+    tie_embeddings: bool = True
 
     def __post_init__(self) -> None:
         """Validate shared model dimensions and task configuration."""
@@ -203,7 +306,7 @@ class ModelFactorySpec:
         _validate_int_at_least(spec_name, "max_seq_len", self.max_seq_len, 2)
         _validate_int_at_least(spec_name, "patch_size", self.patch_size, 1)
 
-        if self.d_model % self.num_heads != 0:
+        if self.head_dim is None and self.d_model % self.num_heads != 0:
             raise ValueError(
                 f"{spec_name}.d_model must be divisible by num_heads; "
                 f"got d_model={self.d_model}, num_heads={self.num_heads}"
@@ -241,7 +344,7 @@ class ModelFactorySpec:
         if not isinstance(self.norm_first, bool):
             raise ValueError(f"{spec_name}.norm_first must be bool; got {self.norm_first!r}")
         _validate_choice(spec_name, "activation", self.activation, set(ACTIVATION_NAMES))
-        _validate_choice(spec_name, "positional_encoding", self.positional_encoding, set(POSITIONAL_ENCODING_KINDS))
+        _validate_choice(spec_name, "positional_encoding", self.positional_encoding, set(TEXT_POSITIONS))
         if not isinstance(self.embedding_scale, bool):
             raise ValueError(f"{spec_name}.embedding_scale must be bool; got {self.embedding_scale!r}")
         if self.padding_idx is not None and (
@@ -263,6 +366,81 @@ class ModelFactorySpec:
             raise ValueError(
                 f"{spec_name}.activation_checkpointing must be bool; got {self.activation_checkpointing!r}"
             )
+        self._validate_layer_options(spec_name)
+
+    def _validate_layer_options(self, spec_name: str) -> None:
+        """Validate the layer options of open models."""
+
+        _validate_positive_number(spec_name, "rotary_base", self.rotary_base)
+        if self.num_kv_heads is not None:
+            _validate_int_at_least(spec_name, "num_kv_heads", self.num_kv_heads, 1)
+            if self.num_heads % self.num_kv_heads != 0:
+                raise ValueError(
+                    f"{spec_name}.num_kv_heads must divide num_heads; "
+                    f"got num_kv_heads={self.num_kv_heads}, num_heads={self.num_heads}"
+                )
+        if self.head_dim is not None:
+            _validate_int_at_least(spec_name, "head_dim", self.head_dim, 1)
+        if self.positional_encoding == "rotary" and self.effective_head_dim() % 2 != 0:
+            raise ValueError(
+                f"{spec_name}: rotary positions need an even head size; got head_dim={self.effective_head_dim()}"
+            )
+        for field_name in ("qk_norm", "attention_bias", "gated_ffn", "ffn_bias", "tie_embeddings"):
+            _validate_bool(spec_name, field_name, getattr(self, field_name))
+        _validate_choice(spec_name, "norm", self.norm, set(NORM_KINDS))
+        _validate_positive_number(spec_name, "norm_eps", self.norm_eps)
+
+    def effective_head_dim(self) -> int:
+        """Return ``head_dim``, or ``d_model // num_heads`` when it is None."""
+
+        return self.d_model // self.num_heads if self.head_dim is None else int(self.head_dim)
+
+    def token_positional_encoding(self) -> PositionalEncodingKind:
+        """Return the encoding of the token inputs' positional-encoding node.
+
+        That is ``positional_encoding``, except ``"none"`` for rotary positions, which enter
+        in the attention of the text layers instead.
+        """
+
+        return (
+            "none" if self.positional_encoding == "rotary" else cast(PositionalEncodingKind, self.positional_encoding)
+        )
+
+    def layer_options(self, *, text: bool) -> LayerOptions:
+        """Return the layer options of open models for the encoder layers the factories build.
+
+        ``text`` says whether the layers process the token inputs; only those take rotary
+        positions.
+        """
+
+        return LayerOptions(
+            num_kv_heads=self.num_kv_heads,
+            head_dim=self.head_dim,
+            qk_norm=self.qk_norm,
+            rotary=text and self.positional_encoding == "rotary",
+            rotary_base=self.rotary_base,
+            attention_bias=self.attention_bias,
+            norm=self.norm,
+            norm_eps=self.norm_eps,
+            gated_ffn=self.gated_ffn,
+            ffn_bias=self.ffn_bias,
+        )
+
+    def set_layer_options(self) -> list[str]:
+        """Return the names of the layer options of open models that the spec sets, rotary positions included.
+
+        ``rotary_base`` counts with rotary positions only, which it alone configures.
+        """
+
+        defaults = ModelFactorySpec()
+        names = [
+            name
+            for name in sorted(self.FINGERPRINT_ONLY_WHEN_SET - {"rotary_base", "tie_embeddings"})
+            if getattr(self, name) != getattr(defaults, name)
+        ]
+        if self.positional_encoding == "rotary":
+            names.insert(0, "positional_encoding='rotary'")
+        return names
 
 
 @dataclass(frozen=True, slots=True)
@@ -338,6 +516,12 @@ class MoeFactorySpec:
         _validate_layer_overrides(spec_name, "output_layers", self.output_layers)
         if self.residual_dropout_p is not None:
             _validate_probability(spec_name, "residual_dropout_p", self.residual_dropout_p)
+        if self.base.gated_ffn or not self.base.ffn_bias:
+            raise ValueError(
+                f"{spec_name}: the experts of the MoE family are dense feed-forward layers with biases, so "
+                f"base.gated_ffn must be False and base.ffn_bias True; got gated_ffn={self.base.gated_ffn}, "
+                f"ffn_bias={self.base.ffn_bias}"
+            )
 
     def effective_activation(self) -> ActivationName:
         """Return ``activation``, or ``base.activation`` when it is None."""
@@ -371,7 +555,10 @@ class PopulationFactorySpec:
     tokens each of its experts takes; 0 turns the limit off (see
     :class:`~neubau.node_types.SparseTopKMoELayerNode`). With ``"grouped"`` the layers share one
     bfloat16 copy of the pool's weights for backward in each forward pass, as ``"loop"`` does
-    under bfloat16 autocast.
+    under bfloat16 autocast. The population layers take none of the layer options of open
+    models of :class:`ModelFactorySpec` (rotary positions, grouped-query attention, RMSNorm,
+    gated feed-forward layers and the others), so ``base`` must leave them at their defaults;
+    ``tie_embeddings`` applies.
     """
 
     base: ModelFactorySpec = field(default_factory=ModelFactorySpec)
@@ -410,6 +597,12 @@ class PopulationFactorySpec:
             raise ValueError(f"{spec_name}.use_noisy_gating must be bool; got {self.use_noisy_gating!r}")
         if self.residual_dropout_p is not None:
             _validate_probability(spec_name, "residual_dropout_p", self.residual_dropout_p)
+        layer_options = self.base.set_layer_options()
+        if layer_options:
+            raise ValueError(
+                f"{spec_name}: population layers take none of the layer options of open models, but base sets "
+                f"{', '.join(layer_options)}"
+            )
 
     def effective_activation(self) -> ActivationName:
         """Return ``activation``, or ``base.activation`` when it is None."""

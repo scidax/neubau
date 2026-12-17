@@ -55,7 +55,7 @@ def get_or_build_text_inputs(spec: ModelFactorySpec, state: FactoryState) -> dic
             d_model=spec.d_model,
             max_seq_len=spec.max_seq_len,
             dropout_p=spec.embedding_dropout_p,
-            positional_encoding=spec.positional_encoding,
+            positional_encoding=spec.token_positional_encoding(),
             embedding_scale=spec.embedding_scale,
             padding_idx=spec.padding_idx,
         )
@@ -74,17 +74,34 @@ def build_vision_inputs(spec: ModelFactorySpec) -> dict[str, Node]:
     )
 
 
-def build_lm_head(spec: ModelFactorySpec, text_inputs: dict[str, Node]) -> dict[str, Node]:
-    """Build tied token projection and logits output nodes."""
+def build_lm_head(
+    spec: ModelFactorySpec, text_inputs: dict[str, Node], state: FactoryState | None = None
+) -> dict[str, Node]:
+    """Build the language model's output projection and logits output nodes.
 
-    return {
-        "lm_head": TiedTokenProjectionNode(
+    The projection is tied to the token embedding, or with ``spec.tie_embeddings=False`` a
+    bias-free :class:`FullyConnectedNode` of its own, which ``state`` keeps, so that the
+    language models built with one state share it.
+    """
+
+    head: Node
+    if spec.tie_embeddings:
+        head = TiedTokenProjectionNode(
             name="lm_head",
             embedding_node=cast(EmbeddingNode, text_inputs["text_embed"]),
             d_model=spec.d_model,
-        ),
-        "logits": OutputNode(name="logits"),
-    }
+        )
+    else:
+        cache_key = None if state is None else state.cache_key("lm_head")
+        cached = None if cache_key is None or state is None else state.shared_nodes.get(cache_key)
+        head = (
+            cached
+            if cached is not None
+            else FullyConnectedNode(name="lm_head", in_features=spec.d_model, out_features=spec.vocab_size, bias=False)
+        )
+        if cache_key is not None and state is not None:
+            state.shared_nodes[cache_key] = head
+    return {"lm_head": head, "logits": OutputNode(name="logits")}
 
 
 def build_mtp_heads(spec: ModelFactorySpec, text_inputs: dict[str, Node]) -> dict[str, Node]:
@@ -165,7 +182,7 @@ def build_contrastive_text_inputs(spec: ModelFactorySpec) -> dict[str, Node]:
         max_seq_len=spec.max_seq_len,
         seq_len=text_seq_len,
         dropout_p=spec.embedding_dropout_p,
-        positional_encoding=spec.positional_encoding,
+        positional_encoding=spec.token_positional_encoding(),
         embedding_scale=spec.embedding_scale,
         padding_idx=spec.padding_idx,
     )

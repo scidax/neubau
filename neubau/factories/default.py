@@ -54,6 +54,7 @@ def _shared_causal_body(spec: ModelFactorySpec, state: FactoryState) -> list[Nod
         prefix="text_",
         norm_first=spec.norm_first,
         residual_dropout_p=spec.residual_dropout_p,
+        **spec.layer_options(text=True),
     )
     state.shared_nodes[cache_key] = body
     return body
@@ -77,6 +78,7 @@ def _shared_vision_body(spec: ModelFactorySpec, state: FactoryState, *, processi
         prefix=f"{processing_name}_",
         norm_first=spec.norm_first,
         residual_dropout_p=spec.residual_dropout_p,
+        **spec.layer_options(text=False),
     )
     state.shared_nodes[cache_key] = body
     return body
@@ -88,7 +90,7 @@ def build_default_lm(spec: ModelFactorySpec, state: FactoryState | None = None) 
     factory_state = _state(state, spec)
     shared_text = get_or_build_text_inputs(spec, factory_state)
     body = _shared_causal_body(spec, factory_state)
-    output_head_nodes = build_lm_head(spec, shared_text)
+    output_head_nodes = build_lm_head(spec, shared_text, factory_state)
     network = build_lm_network(
         network_name="lm",
         input_nodes=shared_text,

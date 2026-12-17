@@ -2,19 +2,39 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
+from dataclasses import replace
 import math
+from pathlib import Path
 from typing import Any
 
 import pytest
 import torch
 
+from neubau import KVCache, Network, generate, load_network, load_node, save_network, save_node
+from neubau.builders import build_causal_encoder_nodes, build_norm_node, build_shared_encoder_nodes
+from neubau.factories import (
+    FactoryState,
+    ModelFactorySpec,
+    MoeFactorySpec,
+    PopulationFactorySpec,
+    build_default_lm,
+    build_default_multi_token_lm,
+    build_default_networks,
+    build_moe_lm,
+    gpt2_state_dict,
+)
+from neubau.factories.specs import spec_fingerprint
 from neubau.node_types import (
     CausalEncoderLayer,
     EncoderLayer,
+    FullyConnectedNode,
     GatedFeedForward,
     GroupedQueryAttention,
+    LayerNormNode,
     PositionalEncodingNode,
     RMSNormNode,
+    TiedTokenProjectionNode,
 )
 from neubau.node_types.layer_modules import apply_rotary, rotary_angles
 from neubau.utils import make_causal_mask
@@ -62,6 +82,30 @@ OPTIONS: dict[str, dict[str, Any]] = {
         "ffn_bias": False,
     },
 }
+VOCAB = 40
+LLAMA_SPEC = ModelFactorySpec(
+    vocab_size=VOCAB,
+    d_model=D_MODEL,
+    num_heads=HEADS,
+    d_ff=D_FF,
+    num_encoder_layers=2,
+    max_seq_len=12,
+    norm_first=True,
+    activation="silu",
+    positional_encoding="rotary",
+    embedding_scale=False,
+    attention_dropout_p=0.0,
+    ffn_dropout_p=0.0,
+    num_kv_heads=2,
+    attention_bias=False,
+    norm="rms",
+    norm_eps=1e-6,
+    gated_ffn=True,
+    ffn_bias=False,
+    tie_embeddings=False,
+)
+QWEN3_SPEC = replace(LLAMA_SPEC, num_kv_heads=1, head_dim=6, qk_norm=True, rotary_base=1e6, tie_embeddings=True)
+SPECS = {"llama": LLAMA_SPEC, "qwen3": QWEN3_SPEC}
 
 
 def _layer(layer_type: type[EncoderLayer], **options: Any) -> EncoderLayer:
@@ -74,6 +118,20 @@ def _layer(layer_type: type[EncoderLayer], **options: Any) -> EncoderLayer:
 
 def _right_padded(lengths: list[int], seq_len: int) -> torch.Tensor:
     return torch.arange(seq_len)[None, :] >= torch.tensor(lengths)[:, None]
+
+
+def _lm(spec: ModelFactorySpec, **changes: Any) -> Network:
+    torch.manual_seed(0)
+    return build_default_lm(replace(spec, **changes)).eval()
+
+
+def _lm_inputs(spec: ModelFactorySpec, lengths: list[int]) -> dict[str, torch.Tensor]:
+    torch.manual_seed(1)
+    return {
+        "input_ids": torch.randint(0, spec.vocab_size, (len(lengths), spec.max_seq_len)),
+        "pad_mask": _right_padded(lengths, spec.max_seq_len),
+        "causal_mask": make_causal_mask(spec.max_seq_len),
+    }
 
 
 # Layers
@@ -305,3 +363,292 @@ def test_norm_nodes_and_positions_without_a_table() -> None:
     assert positions.model is not None and positions.model.state_dict() == {}
     assert torch.equal(positions(x)[0], x)
     assert positions.to_persisted_config()["encoding"] == "none"
+
+
+# Builders and language models
+
+
+def test_builders_pass_the_options_to_every_layer_and_the_trailing_norm() -> None:
+    options = OPTIONS["qwen3"]
+    layer_options = {key: value for key, value in options.items() if key != "activation"}
+    causal = build_causal_encoder_nodes(
+        d_model=D_MODEL, num_heads=HEADS, d_ff=D_FF, num_encoder_layers=2, activation="silu", **layer_options
+    )
+    encoder = build_shared_encoder_nodes(
+        d_model=D_MODEL, num_heads=HEADS, d_ff=D_FF, num_encoder_layers=2, activation="silu", **layer_options
+    )
+    for nodes in (causal, encoder):
+        layers = [node for node in nodes.values() if isinstance(node, EncoderLayer)]
+        assert len(layers) == 2
+        assert all(layer.qk_norm and layer.rotary and layer.num_kv_heads == 1 for layer in layers)
+        trailing = nodes["encoder_ln"]
+        assert isinstance(trailing, RMSNormNode) and trailing.eps == 1e-6
+
+    layer_norm = build_norm_node("norm", d_model=D_MODEL)
+    assert isinstance(layer_norm, LayerNormNode) and layer_norm.eps == 1e-5
+
+
+@pytest.mark.parametrize("spec_name", list(SPECS))
+def test_lm_in_the_layout_of_open_models(spec_name: str) -> None:
+    spec = SPECS[spec_name]
+    lm = _lm(spec)
+
+    positions = lm.nodes["text_pos"]
+    assert isinstance(positions, PositionalEncodingNode) and positions.encoding == "none"
+    assert isinstance(lm.nodes["text_encoder_ln"], RMSNormNode)
+    head = lm.nodes["lm_head"]
+    if spec.tie_embeddings:
+        assert isinstance(head, TiedTokenProjectionNode)
+    else:
+        assert isinstance(head, FullyConnectedNode) and head.model is not None
+        assert head.model.bias is None and tuple(head.model.weight.shape) == (VOCAB, D_MODEL)
+    layer = lm.nodes["text_encoder_0"]
+    assert isinstance(layer, CausalEncoderLayer) and layer.rotary and layer.gated_ffn
+    with torch.no_grad():
+        logits = lm(**_lm_inputs(spec, [12, 7]))["logits"]
+    assert logits.shape == (2, 12, VOCAB) and torch.isfinite(logits).all()
+
+
+@pytest.mark.parametrize("spec_name", list(SPECS))
+def test_cached_calls_of_open_models_compute_what_the_whole_sequence_computes(spec_name: str) -> None:
+    spec = SPECS[spec_name]
+    lm = _lm(spec)
+    inputs = _lm_inputs(spec, [9, 9, 9])
+    sequences, prompt_lengths = inputs["input_ids"][:, :9], [5, 2, 7]
+    cache = KVCache(lm, batch_size=3, max_len=10)
+    # The cache holds the key and value heads only
+    head_dim = spec.effective_head_dim()
+    assert [tuple(keys.shape) for keys in cache._keys] == [(3, spec.num_kv_heads, 10, head_dim)] * 2
+
+    cached = torch.full((3, 9, VOCAB), float("nan"))
+    prompts = torch.zeros(3, 7, dtype=torch.long)
+    for row, count in enumerate(prompt_lengths):
+        prompts[row, :count] = sequences[row, :count]
+    with torch.no_grad():
+        output = cache.network(
+            input_ids=prompts, pad_mask=_right_padded(prompt_lengths, 7), causal_mask=make_causal_mask(7)
+        )["logits"]
+        for row, count in enumerate(prompt_lengths):
+            cached[row, :count] = output[row, :count]
+        for step in range(9 - min(prompt_lengths)):
+            positions = [count + step for count in prompt_lengths]
+            tokens = torch.tensor([[sequences[row, min(position, 8)]] for row, position in enumerate(positions)])
+            pad_mask = torch.tensor([[position >= 9] for position in positions])
+            output = cache.network(input_ids=tokens, pad_mask=pad_mask, causal_mask=make_causal_mask(1))["logits"]
+            for row, position in enumerate(positions):
+                if position < 9:
+                    cached[row, position] = output[row, 0]
+        full = lm(**inputs)["logits"][:, :9]
+
+    torch.testing.assert_close(cached, full, rtol=1e-4, atol=1e-5)
+
+
+@pytest.mark.parametrize("spec_name", list(SPECS))
+def test_generate_greedily_extends_prompts_of_open_models(spec_name: str) -> None:
+    spec = SPECS[spec_name]
+    lm = _lm(spec)
+    inputs = _lm_inputs(spec, [5, 2, 4])
+    input_ids, pad_mask = inputs["input_ids"][:, :5], inputs["pad_mask"][:, :5]
+
+    tokens, _ = generate(lm, input_ids, pad_mask=pad_mask, max_new_tokens=5)
+
+    # Recomputed from whole sequences, right-padded to the network's length
+    for row, length in enumerate([5, 2, 4]):
+        sequence = input_ids[row, :length].tolist()
+        for _ in range(5):
+            ids = torch.zeros(1, spec.max_seq_len, dtype=torch.long)
+            ids[0, : len(sequence)] = torch.tensor(sequence)
+            with torch.no_grad():
+                logits = lm(
+                    input_ids=ids,
+                    pad_mask=_right_padded([len(sequence)], spec.max_seq_len),
+                    causal_mask=make_causal_mask(spec.max_seq_len),
+                )["logits"]
+            sequence.append(int(logits[0, len(sequence) - 1].argmax()))
+        assert tokens[row].tolist() == sequence[length:]
+
+
+@pytest.fixture
+def _fresh_compiler_caches() -> Any:
+    torch.compiler.reset()
+    yield
+    torch.compiler.reset()
+
+
+def _train_step(lm: Network, call: Callable[..., Any], inputs: dict[str, torch.Tensor]) -> list[torch.Tensor]:
+    lm.zero_grad(set_to_none=True)
+    torch.manual_seed(1)
+    logits = call(**inputs)["logits"]
+    logits[~inputs["pad_mask"]].square().mean().backward()
+    grads = [parameter.grad for _, parameter in lm.named_parameters()]
+    assert all(grad is not None for grad in grads)
+    return [logits.detach(), *(grad for grad in grads if grad is not None)]
+
+
+@pytest.mark.usefixtures("_fresh_compiler_caches")
+@pytest.mark.parametrize("padding_side", ["any", "right"])
+@pytest.mark.parametrize("spec_name", list(SPECS))
+def test_open_models_compile_to_one_graph_that_trains_like_eager(spec_name: str, padding_side: str) -> None:
+    spec = replace(SPECS[spec_name], attention_dropout_p=0.1, embedding_dropout_p=0.1, padding_side=padding_side)
+    eager_lm, compiled_lm = _lm(spec), _lm(spec)
+    eager_lm.train()
+    compiled_lm.train()
+    # fullgraph=True raises on any graph break, so the whole forward pass is one graph.
+    compiled = torch.compile(compiled_lm, backend="aot_eager", fullgraph=True)
+    inputs = _lm_inputs(spec, [12, 8])
+
+    for actual, expected in zip(
+        _train_step(compiled_lm, compiled, inputs), _train_step(eager_lm, eager_lm, inputs), strict=True
+    ):
+        torch.testing.assert_close(actual, expected)
+
+
+@pytest.mark.usefixtures("_fresh_compiler_caches")
+@pytest.mark.parametrize("spec_name", list(SPECS))
+def test_a_compiled_cache_of_an_open_model_steps_in_one_graph_written_in_place(spec_name: str) -> None:
+    from torch._dynamo.backends.common import aot_autograd
+    from torch._functorch.aot_autograd import make_boxed_func
+
+    targets: list[list[str]] = []
+
+    def record(graph: torch.fx.GraphModule, example_inputs: list[torch.Tensor]) -> Callable[..., object]:
+        targets.append([str(node.target) for node in graph.graph.nodes if node.op == "call_function"])
+        return make_boxed_func(graph.forward)
+
+    spec = SPECS[spec_name]
+    lm = _lm(spec)
+    inputs = _lm_inputs(spec, [4, 2])
+    prompts, pad_mask = inputs["input_ids"][:, :4], inputs["pad_mask"][:, :4]
+    expected, _ = generate(lm, prompts, pad_mask=pad_mask, max_new_tokens=6)
+    cache = KVCache(lm, batch_size=2, max_len=10)
+    cache.compile(backend=aot_autograd(fw_compiler=record), fullgraph=True)
+
+    tokens, _ = generate(lm, prompts, pad_mask=pad_mask, max_new_tokens=6, cache=cache)
+
+    assert torch.equal(tokens, expected)
+    # One graph for every step, writing the keys and values of both layers into the buffers
+    assert len(targets) == 1
+    assert targets[0].count("aten.index_put.default") == 4
+    assert not any("scatter" in target for target in targets[0])
+
+
+def test_open_models_survive_a_save_and_load(tmp_path: Path) -> None:
+    lm = _lm(LLAMA_SPEC)
+    save_network(lm, parts_dir=tmp_path)
+    loaded = load_network(lm.object_id, parts_dir=tmp_path).eval()
+    inputs = _lm_inputs(LLAMA_SPEC, [12, 6])
+
+    with torch.no_grad():
+        torch.testing.assert_close(loaded(**inputs)["logits"], lm(**inputs)["logits"])
+    layer = loaded.nodes["text_encoder_1"]
+    assert isinstance(layer, CausalEncoderLayer) and isinstance(layer.self_attn, GroupedQueryAttention)
+    assert isinstance(loaded.nodes["text_encoder_ln"], RMSNormNode)
+
+    node = _layer(CausalEncoderLayer, **OPTIONS["qwen3"])
+    save_node(node, parts_dir=tmp_path)
+    loaded_node = load_node(node.object_id, parts_dir=tmp_path)
+    assert loaded_node.to_persisted_config() == node.to_persisted_config()
+    assert loaded_node.state_id == node.state_id
+
+
+def test_gpt2_export_refuses_networks_with_the_options_of_open_models() -> None:
+    gpt2_like = ModelFactorySpec(norm_first=True, positional_encoding="learned", embedding_scale=False)
+    gpt2_state_dict(build_default_lm(gpt2_like))
+    with pytest.raises(ValueError, match="multi-head attention with biases"):
+        gpt2_state_dict(build_default_lm(replace(gpt2_like, num_kv_heads=1)))
+    with pytest.raises(ValueError, match="'text_encoder_ln' must be a LayerNormNode"):
+        gpt2_state_dict(build_default_lm(replace(gpt2_like, norm="rms")))
+
+
+# Factory specs
+
+
+def test_spec_fingerprints_stay_the_same_unless_an_option_is_set() -> None:
+    # The fingerprints the specs had before the options existed
+    assert spec_fingerprint(ModelFactorySpec()) == "cf27f2b64a18f97d0970693032b40cd185468222f2cf83bc635e005614c00d3e"
+    assert spec_fingerprint(MoeFactorySpec()) == "4ffb5be747a8b74d016e9365240f9131cfb2e56606b93c9e70bc077d5ecb5064"
+    assert spec_fingerprint(PopulationFactorySpec()) == (
+        "29b7821b9b493021b214fb85d9ab715df8647c76a6bdc286bf5024d0e0f7370b"
+    )
+    fingerprints = {spec_fingerprint(ModelFactorySpec())}
+    for changes in ({"num_kv_heads": 1}, {"norm": "rms"}, {"tie_embeddings": False}, {"positional_encoding": "rotary"}):
+        fingerprints.add(spec_fingerprint(ModelFactorySpec(**changes)))
+        fingerprints.add(spec_fingerprint(MoeFactorySpec(base=ModelFactorySpec(**changes))))
+    assert len(fingerprints) == 9
+
+
+@pytest.mark.parametrize(
+    ("changes", "message"),
+    [
+        ({"num_kv_heads": 3}, "num_kv_heads must divide num_heads"),
+        ({"num_kv_heads": 0}, "num_kv_heads must be an integer >= 1"),
+        ({"head_dim": 0}, "head_dim must be an integer >= 1"),
+        ({"positional_encoding": "rotary", "head_dim": 3}, "rotary positions need an even head size"),
+        ({"rotary_base": -1.0}, "rotary_base must be finite and > 0"),
+        ({"qk_norm": 1}, "qk_norm must be bool"),
+        ({"tie_embeddings": "no"}, "tie_embeddings must be bool"),
+        ({"norm": "Layer"}, "ModelFactorySpec.norm must be one of"),
+        ({"norm_eps": 0.0}, "norm_eps must be finite and > 0"),
+    ],
+)
+def test_specs_refuse_invalid_layer_options(changes: dict[str, Any], message: str) -> None:
+    with pytest.raises(ValueError, match=message):
+        ModelFactorySpec(**changes)
+
+
+def test_specs_with_a_head_size_of_their_own_need_not_divide_d_model() -> None:
+    spec = ModelFactorySpec(d_model=10, num_heads=4, head_dim=4)
+    assert spec.effective_head_dim() == 4
+    assert build_default_lm(spec).nodes["text_encoder_0"].head_dim == 4  # type: ignore[attr-defined]
+
+
+def test_default_networks_take_the_layer_options_and_only_text_layers_turn_by_position() -> None:
+    networks = build_default_networks(replace(LLAMA_SPEC, image_size=(8, 8), patch_size=4))
+    text_layer = networks["lm"].nodes["text_encoder_0"]
+    vision_layer = networks["image_cls"].nodes["image_cls_encoder_0"]
+    assert isinstance(text_layer, CausalEncoderLayer) and text_layer.rotary
+    assert isinstance(vision_layer, EncoderLayer) and not vision_layer.rotary
+    assert vision_layer.num_kv_heads == 2 and vision_layer.gated_ffn and vision_layer.norm == "rms"
+    # The multi-token heads keep projecting with the token embedding
+    assert isinstance(networks["multi_token_lm"].nodes["mtp_head_0"], TiedTokenProjectionNode)
+
+
+def test_language_models_of_one_state_share_an_untied_head() -> None:
+    state = FactoryState()
+    first, second = build_default_lm(LLAMA_SPEC, state), build_default_lm(LLAMA_SPEC, state)
+    assert first.nodes["lm_head"] is second.nodes["lm_head"]
+    assert build_default_lm(LLAMA_SPEC).nodes["lm_head"] is not first.nodes["lm_head"]
+    build_default_multi_token_lm(LLAMA_SPEC, state)
+
+
+def test_moe_family_takes_the_attention_and_norm_options() -> None:
+    base = replace(LLAMA_SPEC, gated_ffn=False, ffn_bias=True, activation="gelu")
+    torch.manual_seed(0)
+    lm = build_moe_lm(MoeFactorySpec(base=base, num_experts=2, capacity_factor=0.0)).eval()
+    layers = [node for node in lm.nodes.values() if isinstance(node, CausalEncoderLayer)]
+    assert layers and all(layer.rotary and layer.num_kv_heads == 2 and layer.norm == "rms" for layer in layers)
+    assert all(isinstance(node, RMSNormNode) for name, node in lm.nodes.items() if name.endswith("_ln"))
+    inputs = _lm_inputs(base, [12, 12])
+    prompts = inputs["input_ids"][:, :4]
+    tokens, _ = generate(lm, prompts, max_new_tokens=4)
+    assert tokens.shape == (2, 4)
+
+    for changes in ({"gated_ffn": True}, {"ffn_bias": False}):
+        with pytest.raises(ValueError, match="experts of the MoE family are dense feed-forward layers"):
+            MoeFactorySpec(base=replace(base, **changes))
+
+
+@pytest.mark.parametrize(
+    ("changes", "named"),
+    [
+        ({"positional_encoding": "rotary"}, "positional_encoding='rotary'"),
+        ({"num_kv_heads": 1}, "num_kv_heads"),
+        ({"norm": "rms", "norm_eps": 1e-6}, "norm, norm_eps"),
+        ({"gated_ffn": True}, "gated_ffn"),
+    ],
+)
+def test_population_family_refuses_the_layer_options(changes: dict[str, Any], named: str) -> None:
+    with pytest.raises(ValueError, match=f"population layers take none of the layer options .* sets {named}"):
+        PopulationFactorySpec(base=ModelFactorySpec(**changes))
+    # Rotary base and untied heads alone change no population layer
+    PopulationFactorySpec(base=ModelFactorySpec(rotary_base=500.0, tie_embeddings=False))

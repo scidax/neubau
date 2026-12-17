@@ -7,6 +7,7 @@ from neubau.builders import (
     build_image_text_contrastive_network,
     build_lm_network,
     build_multi_token_lm_network,
+    build_norm_node,
     build_rl_policy_network,
     build_shared_encoder_nodes,
     build_sparse_top2_moe_ffn_nodes,
@@ -28,7 +29,6 @@ from neubau.network import Network
 from neubau.node_types import (
     FullyConnectedNode,
     InputNode,
-    LayerNormNode,
     LogSoftmaxNode,
     Node,
     OutputNode,
@@ -109,6 +109,7 @@ def _build_encoder_block(
             include_trailing_layer_norm=False,
             norm_first=spec.base.norm_first,
             residual_dropout_p=spec.residual_dropout_p,
+            **spec.base.layer_options(text=True),
         )
     elif encoder_kind == "encoder":
         nodes = build_shared_encoder_nodes(
@@ -124,6 +125,7 @@ def _build_encoder_block(
             include_trailing_layer_norm=False,
             norm_first=spec.base.norm_first,
             residual_dropout_p=spec.residual_dropout_p,
+            **spec.base.layer_options(text=False),
         )
     else:
         raise ValueError(f"encoder_kind must be 'causal' or 'encoder', got {encoder_kind!r}")
@@ -174,7 +176,9 @@ def _get_or_build_processing_block(
         num_layers=num_layers,
         ffn_nodes=list(child_nodes),
     )
-    body_nodes = body_nodes + [LayerNormNode(name=f"{prefix}ln", normalized_shape=spec.base.d_model)]
+    body_nodes = body_nodes + [
+        build_norm_node(f"{prefix}ln", d_model=spec.base.d_model, norm=spec.base.norm, norm_eps=spec.base.norm_eps)
+    ]
     state.shared_nodes[body_key] = body_nodes
     state.shared_nodes[children_key] = child_nodes
     return body_nodes, child_nodes
@@ -247,7 +251,7 @@ def build_moe_lm(spec: MoeFactorySpec, state: FactoryState | None = None) -> Net
     )
     factory_state.shared_nodes[factory_state.cache_key("lm_body")] = body_nodes
     factory_state.shared_nodes[factory_state.cache_key("lm_children")] = child_nodes
-    output_head_nodes = build_lm_head(spec.base, shared_text)
+    output_head_nodes = build_lm_head(spec.base, shared_text, factory_state)
     network = build_lm_network(
         network_name="lm",
         input_nodes=shared_text,

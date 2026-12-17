@@ -21,7 +21,7 @@ from neubau.factories.specs import spec_fingerprint
         (lambda: ModelFactorySpec(mtp_adapter_type="mlp"), "mtp_adapter_type"),
         (lambda: ModelFactorySpec(norm_first=1), "norm_first"),
         (lambda: ModelFactorySpec(activation="swish"), "activation"),
-        (lambda: ModelFactorySpec(positional_encoding="rotary"), "positional_encoding"),
+        (lambda: ModelFactorySpec(positional_encoding="alibi"), "positional_encoding"),
         (lambda: ModelFactorySpec(embedding_scale=0), "embedding_scale"),
         (lambda: ModelFactorySpec(embedding_dropout_p=1.5), "embedding_dropout_p"),
         (lambda: ModelFactorySpec(attention_dropout_p=-0.1), "attention_dropout_p"),
