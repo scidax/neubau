@@ -15,7 +15,7 @@ import weakref
 import torch
 
 from neubau.history import NodeHistory, StateRef, _HistoryState, record_training
-from neubau.utils import clone_node_mapping, ensure_int_list, walk_child_nodes
+from neubau.utils import clone_node_mapping, ensure_int_list, validate_flag, walk_child_nodes
 
 Schema = list[int]
 Schemas = list[Schema]
@@ -380,6 +380,11 @@ class Node:
     RUN_SETTINGS: ClassVar[dict[str, Any]] = {}
     _own_run_settings: dict[str, Any]
     _run_setting_values: dict[str, Any]
+    # The statistics this node type counts while it trains (see `statistics`); none by default.
+    # They are no part of the state ID or the weights.
+    STATISTICS: ClassVar[tuple[str, ...]] = ()
+    _statistics_enabled: bool = False
+    _statistics_counters: dict[str, torch.Tensor]
 
     def __init__(self, name: str, func: Callable[..., Any] | None = None) -> None:
         """Create a node with optional callable behaviour."""
@@ -637,7 +642,8 @@ class Node:
         The record goes into the history (see :attr:`history`) of this node and of each of its child
         nodes that trains, once each: a node trains if it or one of its child nodes has a parameter
         that requires gradients. ``tokens`` counts the tokens of the training data, not those that
-        reached the node. ``steps`` is the number of optimiser steps the record covers. Records of the same sources and tasks add up until the node is saved
+        reached the node, which a mixture's statistics count. ``steps`` is the number of optimiser
+        steps the record covers. Records of the same sources and tasks add up until the node is saved
         as a new state, whose history then holds them. Record each batch once, on the node or
         network that trained on it (see :meth:`neubau.network.Network.record_training`).
         """
@@ -650,14 +656,16 @@ class Node:
 
         Its parent is the state this node was last saved as or loaded from, or that its original was,
         for a copy; None for a node that has never been either. Its training is what was recorded
-        since (see :meth:`record_training`), and its total adds that to the parent's total. Saving
-        the node as a new state writes this history with the state, and the state becomes the parent of the training to come. Saving it
+        since (see :meth:`record_training`), its total adds that to the parent's total, and its
+        statistics are those counted since the parent state was saved or loaded, whatever resets came
+        between; reading them waits for the device. Saving the node as a new state writes this
+        history with the state, and the state becomes the parent of the training to come. Saving it
         unchanged, as its parent state, keeps that state's history and the records since. A state's
         history is written once, when the state is: it is no part of the state ID, which depends on
         the node's configuration and weights alone.
         """
 
-        return self._history_state.history({})
+        return self._history_state.history(self._describe_counts(self._statistics_since_parent()))
 
     @property
     def _history_state(self) -> _HistoryState:
@@ -679,12 +687,147 @@ class Node:
         """Note that this node was saved as, or loaded from, ``state`` with ``history``.
 
         Unless ``state`` is the parent state already, it becomes the parent of the training to come,
-        whose records start from zero.
+        whose records and statistics start from zero.
         """
 
         if state == self._history_state.parent:
             return
         self._history_state.saved(state, history)
+        self.__dict__["_statistics_reset"] = {}
+        self.__dict__["_statistics_saved"] = self._statistics_counter_values()
+
+    @property
+    def statistics_enabled(self) -> bool:
+        """Whether this node counts its statistics while it trains; False by default (see :meth:`statistics`)."""
+
+        return self._statistics_enabled
+
+    @statistics_enabled.setter
+    def statistics_enabled(self, value: bool) -> None:
+        enabled = validate_flag("statistics_enabled", value)
+        if enabled and not type(self).STATISTICS:
+            raise ValueError(f"{type(self).__name__} {self.name!r} counts no statistics")
+        self.__dict__.setdefault("_statistics_counters", {})
+        if enabled:
+            # Made here, outside compiled code, on the node's device
+            device = self.device or torch.device("cpu")
+            for name, shape in self._statistics_counter_shapes().items():
+                self._statistics_counter(name, shape, device)
+        self._statistics_enabled = enabled
+
+    def statistics(self) -> dict[str, Any]:
+        """Return the statistics this node counted while it trained, since they were last reset.
+
+        Node types that count statistics list them in ``STATISTICS``, such as the tokens each expert
+        of a :class:`~neubau.node_types.moe.SparseTopKMoELayerNode` received; for the others this is
+        empty. A node counts while ``statistics_enabled`` is set and its module is in training mode,
+        so evaluation and generation leave the counts unchanged. It adds to counters on its device in
+        place, so counting copies nothing to the host and adds no graph break under
+        ``torch.compile``; reading the statistics copies the counters to the host, which waits for
+        the device. Enabling the statistics makes the counters on the node's device, and a call on
+        another device moves them there, except inside a compiled graph with activation
+        checkpointing, which cannot: enable them after moving the node or network to its device.
+        The counters are no part of the node's weights or state ID; the history of each state that
+        saving writes records the statistics counted since its parent state.
+        """
+
+        if not type(self).STATISTICS:
+            return {}
+        return self._describe_counts(self._statistics_counter_values()) or self._describe_statistics({})
+
+    def reset_statistics(self) -> None:
+        """Set this node's statistics to zero, in place.
+
+        The counts since the parent state stay with the node's history all the same, so the next
+        state that saving writes records them.
+        """
+
+        counters: dict[str, torch.Tensor] = self.__dict__.get("_statistics_counters", {})
+        if not counters:
+            return
+        self.__dict__["_statistics_reset"] = self._statistics_since_parent()
+        self.__dict__["_statistics_saved"] = {}
+        for counter in counters.values():
+            counter.zero_()
+
+    def _counts_statistics(self) -> bool:
+        """Return whether this node counts its statistics in the current call: enabled, and training.
+
+        A call that backward runs, as activation checkpointing recomputes a forward pass, counts
+        nothing, since its forward pass counted already. Compiled code recomputes inside the compiled
+        backward pass, which leaves the counters alone.
+        """
+
+        if not (self._statistics_enabled and self.model is not None and self.model.training):
+            return False
+        return torch.compiler.is_compiling() or torch._C._current_graph_task_id() == -1
+
+    def _statistics_counter(self, name: str, shape: tuple[int, ...], device: torch.device) -> torch.Tensor:
+        """Return the counter ``name`` to add a call's counts to in place, zeros of ``shape`` at first.
+
+        A counter of another shape, after a change of the node's structure, starts again from zero; one
+        on another device moves there with its counts. Only a node with ``statistics_enabled`` set
+        counts, and setting it made the mapping of counters and the counters that
+        ``_statistics_counter_shapes`` names.
+        """
+
+        counters = self._statistics_counters
+        counter = counters.get(name)
+        if counter is None or tuple(counter.shape) != shape:
+            counter = counters[name] = torch.zeros(shape, dtype=torch.long, device=device)
+        elif counter.device != device:
+            counter = counters[name] = counter.to(device)
+        return counter
+
+    def _statistics_counter_values(self) -> dict[str, torch.Tensor]:
+        """Return copies of this node's counters on the host."""
+
+        counters: dict[str, torch.Tensor] = self.__dict__.get("_statistics_counters", {})
+        return {name: counter.to("cpu", copy=True) for name, counter in counters.items()}
+
+    def _statistics_since_parent(self) -> dict[str, torch.Tensor]:
+        """Return the counts since the parent state, on the host.
+
+        They are the counts that resets since have set aside, and the counters less what the
+        parent's history holds of them. Counts of another shape than the counter's are dropped.
+        """
+
+        reset: dict[str, torch.Tensor] = self.__dict__.get("_statistics_reset", {})
+        saved: dict[str, torch.Tensor] = self.__dict__.get("_statistics_saved", {})
+        counts: dict[str, torch.Tensor] = {}
+        for name, value in self._statistics_counter_values().items():
+            if name in saved and saved[name].shape == value.shape:
+                value = value - saved[name]
+            if name in reset and reset[name].shape == value.shape:
+                value = value + reset[name]
+            counts[name] = value
+        for name, value in reset.items():
+            counts.setdefault(name, value)
+        return counts
+
+    def _describe_counts(self, counts: dict[str, torch.Tensor]) -> dict[str, Any]:
+        """Return the statistics that the host counts ``counts`` give, or an empty mapping for none."""
+
+        if not counts:
+            return {}
+        return self._describe_statistics({name: value.tolist() for name, value in counts.items()})
+
+    def _statistics_counter_shapes(self) -> dict[str, tuple[int, ...]]:
+        """Return the names and shapes of the counters this node counts its statistics in.
+
+        Node types that count statistics override this.
+        """
+
+        return {}
+
+    def _describe_statistics(self, counts: dict[str, Any]) -> dict[str, Any]:
+        """Return the statistics named in ``STATISTICS`` from the counters' values as Python numbers.
+
+        ``counts`` maps counter names to values, and lacks the counters that have not counted yet.
+        Node types that count statistics override this.
+        """
+
+        return dict(counts)
 
     def __call__(self, *args: Any) -> tuple[Any, ...]:
         """Execute the callable or return the first argument unchanged."""

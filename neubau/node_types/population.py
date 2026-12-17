@@ -13,11 +13,14 @@ from neubau.node_types.base_node import (
     validate_causal_mask,
 )
 from neubau.node_types.moe import (
+    ROUTING_STATISTICS,
     DispatchName,
     RouterDType,
     FFNExpertNode,
     SoftmaxGatingNode,
     SparseTopKMoELayerNode,
+    _count_routing,
+    _describe_routing,
 )
 from neubau.node_types.transformer_blocks import CausalEncoderLayer, EncoderLayer, PaddingSide, RightPaddingCheck
 from neubau.utils import (
@@ -45,9 +48,15 @@ class SparseTopKEncoderPopulationLayerNode(EncoderLayer):
     mixed with normalised router probabilities.
 
     Its experts take the run setting ``activation_checkpointing``; the layer itself takes none.
+
+    With ``statistics_enabled`` set, the layer counts in training mode the routing statistics of
+    :class:`SparseTopKMoELayerNode`: ``tokens``, the tokens of its sequences, padding excluded, and
+    for each expert ``expert_tokens``, the tokens of the sequences routed to it. It has no capacity
+    limit, so ``dropped_tokens`` stay zero.
     """
 
     RUN_SETTINGS: ClassVar[dict[str, Any]] = {}
+    STATISTICS: ClassVar[tuple[str, ...]] = ROUTING_STATISTICS
 
     def __init__(
         self,
@@ -248,6 +257,16 @@ class SparseTopKEncoderPopulationLayerNode(EncoderLayer):
             expert_nodes=[cast(EncoderLayer, expert) for expert in experts],
         )
 
+    def _statistics_counter_shapes(self) -> dict[str, tuple[int, ...]]:
+        """Return the routing counter: the tokens routed to each expert and those it kept."""
+
+        return {"routing": (2, self.num_experts)}
+
+    def _describe_statistics(self, counts: dict[str, Any]) -> dict[str, Any]:
+        """Return the routing statistics (see the class docstring) from the counter's values."""
+
+        return _describe_routing(counts, num_experts=self.num_experts, top_k=self.top_k)
+
     def _router_scores_and_logits(self, router_input: Tensor) -> tuple[Tensor, Tensor]:
         """Return softmax scores and raw logits from the gating node."""
 
@@ -333,6 +352,13 @@ class SparseTopKEncoderPopulationLayerNode(EncoderLayer):
         scores, logits = self._router_scores_and_logits(router_input)
         topk_probs, topk_indices = torch.topk(scores, k=self.top_k, dim=-1, sorted=True)
         topk_probs = topk_probs / topk_probs.sum(dim=-1, keepdim=True).clamp(min=1e-20)
+        if self._counts_statistics():
+            # Each expert receives the tokens of the sequences routed to it; there is no capacity limit
+            sequence_tokens = (~src_pad_mask).sum(dim=1)
+            routed = torch.zeros(self.num_experts, dtype=torch.long, device=x.device).scatter_add_(
+                0, topk_indices.reshape(-1), sequence_tokens.unsqueeze(-1).expand(-1, self.top_k).reshape(-1)
+            )
+            _count_routing(self, routed, None)
 
         output = torch.zeros_like(x)
         for expert_index, expert_node in enumerate(self.expert_nodes):
@@ -383,7 +409,8 @@ class SparseTopKCausalEncoderPopulationLayerNode(CausalEncoderLayer):
     says which batches such a layer checks for right padding, as in :class:`CausalEncoderLayer`.
     ``activation_checkpointing`` recomputes attention, routing and experts in backward.
     ``dispatch`` selects how a mixture the layer builds itself sends tokens to its experts (see
-    :class:`SparseTopKMoELayerNode`); a given ``moe_node`` keeps its own.
+    :class:`SparseTopKMoELayerNode`); a given ``moe_node`` keeps its own. The mixture, ``moe_node``,
+    counts the routing statistics, with ``statistics_enabled`` set on it.
     """
 
     def __init__(

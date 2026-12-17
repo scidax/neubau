@@ -962,7 +962,7 @@ class Network(torch.nn.Module):
         self.apply_run_settings()
 
     # ------------------------------------------------------------------
-    # Training history
+    # Training history and statistics
     # ------------------------------------------------------------------
 
     def record_training(
@@ -984,6 +984,42 @@ class Network(torch.nn.Module):
         """
 
         record_training(self.nodes.values(), tokens=tokens, sources=sources, tasks=tasks, steps=steps)
+
+    def enable_statistics(self, enabled: bool = True) -> None:
+        """Make every node of the network that counts statistics count them while it trains, or stop.
+
+        Counting is off by default; ``enable_statistics(False)`` turns it off again. The nodes include
+        child nodes and the nodes of composite nodes. A node that several networks share counts
+        whenever it trains, in any of them (see :meth:`neubau.node_types.base_node.Node.statistics`).
+        """
+
+        for node in self._nodes_with_statistics():
+            node.statistics_enabled = enabled
+
+    def statistics(self) -> dict[str, dict[str, Any]]:
+        """Return the statistics of every node of the network that counts statistics, by node name.
+
+        Reading them copies the counters to the host, which waits for the device. Two nodes with the
+        same name that both count statistics raise a ``ValueError``; read them from the nodes then.
+        """
+
+        statistics: dict[str, dict[str, Any]] = {}
+        for node in self._nodes_with_statistics():
+            if node.name in statistics:
+                raise ValueError(f"Network '{self.name}' has several nodes named {node.name!r} that count statistics")
+            statistics[node.name] = node.statistics()
+        return statistics
+
+    def reset_statistics(self) -> None:
+        """Set the statistics of every node of the network to zero (see ``Node.reset_statistics``)."""
+
+        for node in self._nodes_with_statistics():
+            node.reset_statistics()
+
+    def _nodes_with_statistics(self) -> list[BaseNode]:
+        """Return the nodes of the network's hierarchy whose types count statistics, each once."""
+
+        return [visit.node for visit in walk_child_nodes(self.nodes.values()) if visit.node.STATISTICS]
 
     def export_graph_repr(self) -> dict[str, Any]:
         """Return a JSON-friendly graph representation."""

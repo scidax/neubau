@@ -85,8 +85,8 @@ class NodeHistory:
     started from its initialisation or from a file without a history. ``training`` holds the training
     since ``parent``, one record per combination of data sources and tasks; ``total`` adds it to the
     parent's own total, so it covers every recorded state of the lineage, also after old states have
-    been pruned. ``statistics`` are the statistics the node counted in that training, empty if it counted
-    none.
+    been pruned. ``statistics`` are the statistics the node counted in that training (see
+    :meth:`~neubau.node_types.base_node.Node.statistics`), empty if it counted none.
     """
 
     parent: StateRef | None = None

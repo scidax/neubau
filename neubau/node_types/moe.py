@@ -270,6 +270,8 @@ class MoELayerNode(Node):
 RouterDType = Literal["fp32", "fp64"]
 DispatchName = Literal["grouped", "loop", "fixed"]
 DISPATCH_NAMES: tuple[DispatchName, ...] = ("grouped", "loop", "fixed")
+# The statistics of token-routed mixtures (see SparseTopKMoELayerNode)
+ROUTING_STATISTICS: tuple[str, ...] = ("tokens", "expert_tokens", "dropped_tokens")
 
 
 def validate_dispatch(dispatch: Any) -> DispatchName:
@@ -337,9 +339,17 @@ class SparseTopKMoELayerNode(MoELayerNode):
     other tokens than the whole sequence does, and the cached keys and values of earlier
     positions would no longer match. Cached generation therefore computes what the whole
     sequence computes with ``capacity_factor=0``, for every batch and prompt length.
+
+    With ``statistics_enabled`` set, the layer counts in training mode how its tokens were routed
+    (see :meth:`~neubau.node_types.base_node.Node.statistics`): ``tokens``, the tokens it routed, and
+    for each expert ``expert_tokens``, the tokens it received, and ``dropped_tokens``, those routed to
+    it that it dropped over the capacity limit. Each token counts once per expert it was routed to,
+    so the counts of the experts add up to ``top_k`` times ``tokens``; padding counts nowhere. The
+    three dispatches count the same.
     """
 
     RUN_SETTINGS: ClassVar[dict[str, Any]] = {"dispatch": "grouped", "kv_cache": None}
+    STATISTICS: ClassVar[tuple[str, ...]] = ROUTING_STATISTICS
     dispatch = run_setting(
         "dispatch",
         validate_dispatch,
@@ -551,6 +561,9 @@ class SparseTopKMoELayerNode(MoELayerNode):
         the weighted sum of expert outputs per token.
         """
 
+        if self._counts_statistics():
+            routed = _pairs_per_expert(flat_indices, len(self.expert_nodes))
+            _count_routing(self, routed, None if capacity is None else routed.clamp(max=capacity))
         routed_output = torch.zeros_like(routed_x)
         for expert_index, expert in enumerate(self.expert_nodes):
             selected = flat_indices == expert_index
@@ -601,6 +614,7 @@ class SparseTopKMoELayerNode(MoELayerNode):
         expert_order = [index for members, _ in runs for index in members]
         num_tokens, k = flat_indices.shape
         expert_ids = flat_indices.reshape(-1)
+        position_of: Tensor | None = None
         if expert_order != list(range(len(expert_order))):
             positions = [0] * len(expert_order)
             for position, index in enumerate(expert_order):
@@ -621,6 +635,10 @@ class SparseTopKMoELayerNode(MoELayerNode):
         expert_ids = expert_ids.index_select(0, order)
         counts = torch.zeros(len(self.expert_nodes), dtype=torch.long, device=expert_ids.device)
         counts.scatter_add_(0, expert_ids, torch.ones_like(expert_ids))
+        if self._counts_statistics():
+            # The counts are by position in the experts' order; the statistics are by expert
+            routed = counts if position_of is None else counts.index_select(0, position_of)
+            _count_routing(self, routed, None if capacity is None else routed.clamp(max=capacity))
         return self._run_sorted_pairs(runs, routed_x, token_ids, pair_weights, expert_ids, order, counts, capacity)
 
     @torch.compiler.disable
@@ -834,6 +852,9 @@ class SparseTopKMoELayerNode(MoELayerNode):
         if capacity is not None and valid is not None:
             # The limit counts the tokens, as the other dispatches, which see only them, do
             kept = torch.minimum(kept, self._token_capacity(valid, k, num_experts))
+        if self._counts_statistics():
+            # A block holds at most block_size pairs, which is the capacity limit without padding
+            _count_routing(self, counts[:num_experts], None if capacity is None else kept.clamp(max=block_size))
 
         # Fill each expert's block with the first pairs it keeps, then with filler
         block_rows = torch.arange(block_size, device=expert_ids.device)
@@ -951,6 +972,16 @@ class SparseTopKMoELayerNode(MoELayerNode):
         zero_scalar = x.reshape(-1)[:0].sum().float()
         zero_experts = torch.zeros(self.num_experts, dtype=torch.float32, device=x.device)
         return zero_experts, zero_experts.clone(), zero_scalar, zero_scalar.clone()
+
+    def _statistics_counter_shapes(self) -> dict[str, tuple[int, ...]]:
+        """Return the routing counter: the tokens routed to each expert and those it kept."""
+
+        return {"routing": (2, len(self.expert_nodes))}
+
+    def _describe_statistics(self, counts: dict[str, Any]) -> dict[str, Any]:
+        """Return the routing statistics (see the class docstring) from the counter's values."""
+
+        return _describe_routing(counts, num_experts=len(self.expert_nodes), top_k=self.top_k)
 
 
 def _grouped_class(expert: Node, x: Tensor, dtype: torch.dtype | None) -> tuple[Any, ...] | None:
@@ -1136,6 +1167,36 @@ def _stacked_expert_weights(weight_lists: list[list[Tensor]], counts: list[int],
     return stacks
 
 
+def _pairs_per_expert(expert_indices: Tensor, num_experts: int) -> Tensor:
+    """Return how many of the token-expert pairs ``expert_indices`` name each expert, on their device."""
+
+    flat = expert_indices.reshape(-1)
+    return torch.zeros(num_experts, dtype=torch.long, device=flat.device).scatter_add_(0, flat, torch.ones_like(flat))
+
+
+def _count_routing(node: Node, routed: Tensor, kept: Tensor | None) -> None:
+    """Add one call's routing to the statistics of ``node``, in place on the device.
+
+    ``routed`` holds the tokens routed to each expert, ``kept`` those of them that it kept (None:
+    all). The counter ``routing`` holds both, as rows of ``(2, num_experts)``.
+    """
+
+    counter = node._statistics_counter("routing", (2, routed.shape[0]), routed.device)
+    # Without a limit both rows add the same counts, by broadcasting
+    counter.add_(routed if kept is None else torch.stack((routed, kept)))
+
+
+def _describe_routing(counts: dict[str, Any], *, num_experts: int, top_k: int) -> dict[str, Any]:
+    """Return the routing statistics from the values of the counter ``routing``, zeros without it."""
+
+    routed, kept = counts.get("routing", [[0] * num_experts] * 2)
+    return {
+        "tokens": sum(routed) // top_k,
+        "expert_tokens": list(kept),
+        "dropped_tokens": [routed_count - kept_count for routed_count, kept_count in zip(routed, kept, strict=True)],
+    }
+
+
 def _capacity_order(combine_weights: Tensor, router_probs: Tensor) -> Tensor:
     """Return the order in which an expert keeps candidates when its capacity is reached.
 
@@ -1240,6 +1301,7 @@ __all__ = [
     "DispatchName",
     "FFNExpertNode",
     "MoELayerNode",
+    "ROUTING_STATISTICS",
     "RouterDType",
     "SoftmaxGatingNode",
     "SparseTopKMoELayerNode",
