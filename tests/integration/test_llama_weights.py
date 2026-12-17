@@ -1,0 +1,349 @@
+"""Llama's and Qwen3's weights in NEUBAU's layers, checked against a plain PyTorch Llama."""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+import math
+from pathlib import Path
+from typing import Any
+
+import pytest
+import torch
+from torch import Tensor
+
+from neubau import CausalEncoderLayer, GroupedQueryAttention, InputNode, Network, generate, load_network, save_network
+from neubau.factories import (
+    ModelFactorySpec,
+    build_default_lm,
+    build_gpt2_lm,
+    build_llama_lm,
+    build_qwen3_lm,
+    gpt2_state_dict,
+    llama_state_dict,
+)
+from neubau.utils import make_causal_mask
+
+# A small Llama with grouped-query attention: 4 query heads share 2 key and value heads
+LLAMA: dict[str, Any] = {
+    "vocab_size": 61,
+    "hidden_size": 32,
+    "intermediate_size": 40,
+    "num_hidden_layers": 2,
+    "num_attention_heads": 4,
+    "num_key_value_heads": 2,
+    "max_position_embeddings": 16,
+    "rms_norm_eps": 1e-6,
+    "rope_theta": 500.0,
+}
+# A small Qwen3: one key and value head, and heads wider than hidden_size / heads
+QWEN3: dict[str, Any] = {**LLAMA, "num_key_value_heads": 1, "head_dim": 12, "rope_theta": 1e6}
+SEQ_LEN = 9
+
+
+def _random_weights(config: dict[str, Any], *, qk_norm: bool = False, biases: bool = False) -> dict[str, Tensor]:
+    """Random weights under Llama's names, norms included, for ``config``; the head is untied."""
+
+    generator = torch.Generator().manual_seed(0)
+
+    def normal(*shape: int) -> Tensor:
+        return torch.randn(*shape, generator=generator) * 0.2
+
+    hidden, heads = config["hidden_size"], config["num_attention_heads"]
+    head_dim = config.get("head_dim") or hidden // heads
+    kv_heads = config.get("num_key_value_heads") or heads
+    sizes = {"q_proj": heads * head_dim, "k_proj": kv_heads * head_dim, "v_proj": kv_heads * head_dim}
+    weights = {"model.embed_tokens.weight": normal(config["vocab_size"], hidden)}
+    for index in range(config["num_hidden_layers"]):
+        prefix = f"model.layers.{index}."
+        for name, size in sizes.items():
+            weights[f"{prefix}self_attn.{name}.weight"] = normal(size, hidden)
+            if biases:
+                weights[f"{prefix}self_attn.{name}.bias"] = normal(size)
+        weights[f"{prefix}self_attn.o_proj.weight"] = normal(hidden, heads * head_dim)
+        if biases:
+            weights[f"{prefix}self_attn.o_proj.bias"] = normal(hidden)
+        if qk_norm:
+            weights[f"{prefix}self_attn.q_norm.weight"] = 1 + normal(head_dim)
+            weights[f"{prefix}self_attn.k_norm.weight"] = 1 + normal(head_dim)
+        for name, shape in (
+            ("gate_proj", (config["intermediate_size"], hidden)),
+            ("up_proj", (config["intermediate_size"], hidden)),
+            ("down_proj", (hidden, config["intermediate_size"])),
+        ):
+            weights[f"{prefix}mlp.{name}.weight"] = normal(*shape)
+            if biases:
+                weights[f"{prefix}mlp.{name}.bias"] = normal(shape[0])
+        weights[f"{prefix}input_layernorm.weight"] = 1 + normal(hidden)
+        weights[f"{prefix}post_attention_layernorm.weight"] = 1 + normal(hidden)
+    weights["model.norm.weight"] = 1 + normal(hidden)
+    weights["lm_head.weight"] = normal(config["vocab_size"], hidden)
+    return weights
+
+
+def _rms_norm(x: Tensor, weight: Tensor, eps: float) -> Tensor:
+    return weight * (x * torch.rsqrt(x.square().mean(dim=-1, keepdim=True) + eps))
+
+
+def _linear(x: Tensor, weights: dict[str, Tensor], name: str) -> Tensor:
+    output = x @ weights[f"{name}.weight"].T
+    bias = weights.get(f"{name}.bias")
+    return output if bias is None else output + bias
+
+
+def _reference_logits(weights: dict[str, Tensor], config: dict[str, Any], input_ids: Tensor) -> Tensor:
+    """Llama's forward pass in plain PyTorch: no padding, positions from 0, QK-norm where given."""
+
+    batch_size, seq_len = input_ids.shape
+    hidden, heads = config["hidden_size"], config["num_attention_heads"]
+    head_dim = config.get("head_dim") or hidden // heads
+    kv_heads = config.get("num_key_value_heads") or heads
+    eps = config["rms_norm_eps"]
+    inverse_frequencies = 1.0 / (config["rope_theta"] ** (torch.arange(0, head_dim, 2).float() / head_dim))
+    angles = torch.arange(seq_len).float()[:, None] * inverse_frequencies
+    cos, sin = torch.cat((angles, angles), dim=-1).cos(), torch.cat((angles, angles), dim=-1).sin()
+
+    def rotate(x: Tensor) -> Tensor:
+        half = head_dim // 2
+        return x * cos + torch.cat((-x[..., half:], x[..., :half]), dim=-1) * sin
+
+    blocked = torch.ones(seq_len, seq_len, dtype=torch.bool).triu(1)
+    x = weights["model.embed_tokens.weight"][input_ids]
+    for index in range(config["num_hidden_layers"]):
+        prefix = f"model.layers.{index}."
+        h = _rms_norm(x, weights[f"{prefix}input_layernorm.weight"], eps)
+        query = _linear(h, weights, f"{prefix}self_attn.q_proj").view(batch_size, seq_len, heads, head_dim)
+        key = _linear(h, weights, f"{prefix}self_attn.k_proj").view(batch_size, seq_len, kv_heads, head_dim)
+        value = _linear(h, weights, f"{prefix}self_attn.v_proj").view(batch_size, seq_len, kv_heads, head_dim)
+        if f"{prefix}self_attn.q_norm.weight" in weights:
+            query = _rms_norm(query, weights[f"{prefix}self_attn.q_norm.weight"], eps)
+            key = _rms_norm(key, weights[f"{prefix}self_attn.k_norm.weight"], eps)
+        query, key, value = (tensor.transpose(1, 2) for tensor in (query, key, value))
+        query, key = rotate(query), rotate(key)
+        key = key.repeat_interleave(heads // kv_heads, dim=1)
+        value = value.repeat_interleave(heads // kv_heads, dim=1)
+        scores = (query @ key.transpose(-1, -2) / math.sqrt(head_dim)).masked_fill(blocked, float("-inf"))
+        attended = (scores.softmax(dim=-1) @ value).transpose(1, 2).reshape(batch_size, seq_len, heads * head_dim)
+        x = x + _linear(attended, weights, f"{prefix}self_attn.o_proj")
+        h = _rms_norm(x, weights[f"{prefix}post_attention_layernorm.weight"], eps)
+        gated = torch.nn.functional.silu(_linear(h, weights, f"{prefix}mlp.gate_proj"))
+        x = x + _linear(gated * _linear(h, weights, f"{prefix}mlp.up_proj"), weights, f"{prefix}mlp.down_proj")
+    x = _rms_norm(x, weights["model.norm.weight"], eps)
+    return x @ weights.get("lm_head.weight", weights["model.embed_tokens.weight"]).T
+
+
+def _logits(network: Network, input_ids: Tensor, pad_mask: Tensor | None = None) -> Tensor:
+    if pad_mask is None:
+        pad_mask = torch.zeros_like(input_ids, dtype=torch.bool)
+    with torch.no_grad():
+        return network(input_ids=input_ids, pad_mask=pad_mask, causal_mask=make_causal_mask(input_ids.shape[1]))[
+            "logits"
+        ]
+
+
+MODELS: dict[str, tuple[Callable[..., Network], dict[str, Any], dict[str, Any]]] = {
+    "llama": (build_llama_lm, LLAMA, {}),
+    "llama_tied": (build_llama_lm, {**LLAMA, "tie_word_embeddings": True}, {}),
+    "llama_biases": (build_llama_lm, {**LLAMA, "attention_bias": True, "mlp_bias": True}, {"biases": True}),
+    "qwen3": (build_qwen3_lm, QWEN3, {"qk_norm": True}),
+}
+
+
+def _model(name: str) -> tuple[Network, dict[str, Tensor], dict[str, Any]]:
+    build, config, weight_options = MODELS[name]
+    weights = _random_weights(config, **weight_options)
+    if config.get("tie_word_embeddings"):
+        del weights["lm_head.weight"]
+    return build(weights, **config).eval(), weights, config
+
+
+@pytest.mark.parametrize("name", list(MODELS))
+def test_weights_load_and_give_the_logits_of_a_plain_pytorch_llama(name: str) -> None:
+    lm, weights, config = _model(name)
+    input_ids = torch.randint(0, config["vocab_size"], (2, SEQ_LEN))
+
+    torch.testing.assert_close(_logits(lm, input_ids), _reference_logits(weights, config, input_ids))
+
+
+def test_older_checkpoints_load_with_their_rotary_buffers_and_tied_heads() -> None:
+    config = {**LLAMA, "tie_word_embeddings": True}
+    weights = _random_weights(config)
+    weights["lm_head.weight"] = weights["model.embed_tokens.weight"].clone()
+    weights["model.layers.1.self_attn.rotary_emb.inv_freq"] = torch.ones(4)
+    lm = build_llama_lm(weights, **config).eval()
+    input_ids = torch.randint(0, config["vocab_size"], (2, SEQ_LEN))
+    torch.testing.assert_close(_logits(lm, input_ids), _reference_logits(weights, config, input_ids))
+
+
+@pytest.mark.parametrize("name", list(MODELS))
+def test_llama_state_dict_gives_back_the_loaded_weights_as_views_of_the_network(name: str) -> None:
+    lm, weights, _ = _model(name)
+    exported = llama_state_dict(lm)
+
+    expected_names = set(weights) | {"lm_head.weight"}
+    assert set(exported) == expected_names
+    for key, tensor in weights.items():
+        assert torch.equal(exported[key], tensor), key
+    if "lm_head.weight" not in weights:
+        assert exported["lm_head.weight"] is exported["model.embed_tokens.weight"]
+    # The query, key and value projections are slices of the fused projection
+    layer = lm.nodes["text_encoder_0"]
+    assert isinstance(layer, CausalEncoderLayer) and isinstance(layer.self_attn, GroupedQueryAttention)
+    fused = layer.self_attn.in_proj_weight
+    key = exported["model.layers.0.self_attn.k_proj.weight"]
+    assert key.untyped_storage().data_ptr() == fused.untyped_storage().data_ptr() and not key.requires_grad
+
+
+def test_llama_lm_takes_any_length_up_to_its_positions_and_right_padding() -> None:
+    lm, weights, config = _model("llama")
+    input_ids = torch.randint(0, config["vocab_size"], (2, 5))
+    torch.testing.assert_close(_logits(lm, input_ids), _reference_logits(weights, config, input_ids))
+    # A right-padded sequence computes at its tokens what it computes alone
+    padded = torch.cat((input_ids, torch.zeros(2, 3, dtype=torch.long)), dim=1)
+    pad_mask = torch.arange(8)[None, :] >= torch.tensor([[5], [3]])
+    logits = _logits(lm, padded, pad_mask)
+    torch.testing.assert_close(logits[0, :5], _logits(lm, input_ids)[0])
+    torch.testing.assert_close(logits[1, :3], _logits(lm, input_ids[1:, :3])[0])
+    with pytest.raises(ValueError, match="encodes at most max_len=16 positions"):
+        _logits(lm, torch.zeros(1, 17, dtype=torch.long))
+
+
+def test_llama_generates_with_a_cache_of_its_key_and_value_heads() -> None:
+    lm, weights, config = _model("qwen3")
+    prompts = torch.randint(0, config["vocab_size"], (2, 4))
+    pad_mask = torch.tensor([[False] * 4, [False, False, True, True]])
+
+    tokens, _ = generate(lm, prompts, pad_mask=pad_mask, max_new_tokens=5)
+
+    for row, length in enumerate([4, 2]):
+        sequence = prompts[row : row + 1, :length]
+        for _ in range(5):
+            next_token = _reference_logits(weights, config, sequence)[:, -1].argmax(dim=-1, keepdim=True)
+            sequence = torch.cat((sequence, next_token), dim=1)
+        assert tokens[row].tolist() == sequence[0, length:].tolist()
+
+
+def test_llama_lm_is_the_default_lm_in_llama_layout() -> None:
+    weights = _random_weights(LLAMA)
+    lm = build_llama_lm(weights, **{**LLAMA, "attention_dropout": 0.1})
+    spec = ModelFactorySpec(
+        vocab_size=61,
+        d_model=32,
+        num_heads=4,
+        d_ff=40,
+        num_encoder_layers=2,
+        max_seq_len=16,
+        norm_first=True,
+        activation="silu",
+        positional_encoding="rotary",
+        rotary_base=500.0,
+        embedding_scale=False,
+        attention_dropout_p=0.1,
+        ffn_dropout_p=0.0,
+        residual_dropout_p=0.0,
+        num_kv_heads=2,
+        attention_bias=False,
+        norm="rms",
+        norm_eps=1e-6,
+        gated_ffn=True,
+        ffn_bias=False,
+        tie_embeddings=False,
+    )
+    default = build_default_lm(spec)
+    assert lm.name == "llama" and set(lm.nodes) == set(default.nodes)
+    # The same nodes, except that the inputs take any length
+    for key, node in default.nodes.items():
+        if not isinstance(node, InputNode):
+            assert node.to_persisted_config() == lm.nodes[key].to_persisted_config(), key
+    default.load_state_dict(lm.state_dict())
+    assert llama_state_dict(default).keys() == llama_state_dict(lm).keys()
+
+    input_ids = torch.randint(0, LLAMA["vocab_size"], (2, LLAMA["max_position_embeddings"]))
+    assert torch.equal(_logits(default.eval(), input_ids), _logits(lm.eval(), input_ids))
+    # The same dropout too: in training mode both draw the same masks from the same seed
+    default.train()
+    lm.train()
+    torch.manual_seed(3)
+    default_logits = _logits(default, input_ids)
+    torch.manual_seed(3)
+    assert torch.equal(_logits(lm, input_ids), default_logits)
+
+
+def test_loaded_llama_survives_save_and_load(tmp_path: Path) -> None:
+    lm, weights, config = _model("qwen3")
+    save_network(lm, parts_dir=tmp_path)
+    loaded = load_network(lm.object_id, parts_dir=tmp_path).eval()
+    input_ids = torch.randint(0, config["vocab_size"], (2, SEQ_LEN))
+    torch.testing.assert_close(_logits(loaded, input_ids), _logits(lm, input_ids))
+    assert set(llama_state_dict(loaded)) == set(weights) | {"lm_head.weight"}
+
+
+def _drop(name: str) -> Callable[[dict[str, Tensor]], None]:
+    def drop(weights: dict[str, Tensor]) -> None:
+        del weights[name]
+
+    return drop
+
+
+@pytest.mark.parametrize(
+    ("change", "message"),
+    [
+        (_drop("model.layers.1.mlp.up_proj.weight"), r"missing model\.layers\.1\.mlp\.up_proj\.weight"),
+        (_drop("lm_head.weight"), r"missing lm_head\.weight"),
+        (lambda weights: weights.update(extra=torch.zeros(1)), "unexpected extra"),
+        (
+            lambda weights: weights.update({"model.layers.0.self_attn.k_proj.weight": torch.zeros(32, 32)}),
+            r"model\.layers\.0\.self_attn\.k_proj\.weight \(32, 32\), expected \(16, 32\)",
+        ),
+        (
+            lambda weights: weights.update({"model.norm.weight": torch.ones(32, dtype=torch.long)}),
+            "must be floating point",
+        ),
+        (lambda weights: weights.update({"model.norm.weight": [1.0] * 32}), "must be a tensor, got list"),
+    ],
+)
+def test_llama_lm_refuses_state_dicts_that_do_not_fit(change: Callable[[dict[str, Any]], None], message: str) -> None:
+    weights: dict[str, Any] = _random_weights(LLAMA)
+    change(weights)
+    with pytest.raises(ValueError, match=message):
+        build_llama_lm(weights, **LLAMA)
+
+
+def test_llama_lm_names_the_configuration_a_state_dict_does_not_fit() -> None:
+    weights = _random_weights(LLAMA)
+    with pytest.raises(ValueError, match="num_key_value_heads=4, head_dim=8, tie_word_embeddings=False"):
+        build_llama_lm(weights, **{**LLAMA, "num_key_value_heads": 4})
+    with pytest.raises(ValueError, match="differs from 'model.embed_tokens.weight'.*tie_word_embeddings=False"):
+        build_llama_lm(weights, **{**LLAMA, "tie_word_embeddings": True})
+
+
+@pytest.mark.parametrize(
+    ("build", "options", "message"),
+    [
+        (build_llama_lm, {"hidden_act": "tanh"}, "hidden_act must be one of"),
+        (build_llama_lm, {"rope_scaling": {"rope_type": "llama3", "factor": 8.0}}, "rope_type must be 'default'"),
+        (build_llama_lm, {"rope_parameters": {"rope_type": "yarn"}}, "got 'yarn'"),
+        (build_qwen3_lm, {"use_sliding_window": True}, "not to a sliding window"),
+        (build_qwen3_lm, {"layer_types": ["full_attention", "sliding_attention"]}, "not to a sliding window"),
+        (build_llama_lm, {"num_key_value_heads": 3}, "num_kv_heads must divide num_heads"),
+    ],
+)
+def test_llama_lm_refuses_configurations_it_cannot_build(
+    build: Callable[..., Network], options: dict[str, Any], message: str
+) -> None:
+    with pytest.raises(ValueError, match=message):
+        build(**{**LLAMA, **options})
+
+
+def test_rotary_parameters_give_the_rotary_base() -> None:
+    lm = build_llama_lm(**{**LLAMA, "rope_parameters": {"rope_type": "default", "rope_theta": 123.0}})
+    layer = lm.nodes["text_encoder_0"]
+    assert isinstance(layer, CausalEncoderLayer) and layer.rotary_base == 123.0
+
+
+def test_llama_state_dict_and_gpt2_state_dict_refuse_each_others_networks() -> None:
+    gpt2 = build_gpt2_lm(n_layer=1, n_head=2, n_embd=8, n_positions=8, vocab_size=11)
+    with pytest.raises(ValueError, match="is not in Llama's layout: 'text_pos' must be a PositionalEncodingNode"):
+        llama_state_dict(gpt2)
+    llama = build_llama_lm(**LLAMA)
+    with pytest.raises(ValueError, match="is not in GPT-2's layout"):
+        gpt2_state_dict(llama)

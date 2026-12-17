@@ -1,0 +1,170 @@
+"""Llama and Qwen3 from Hugging Face Transformers, loaded into NEUBAU's layers."""
+
+from __future__ import annotations
+
+from typing import Any
+
+import pytest
+import torch
+
+from neubau import KVCache, Network, generate
+from neubau.factories import build_llama_lm, build_qwen3_lm, llama_state_dict
+from neubau.utils import make_causal_mask
+
+# Hugging Face Transformers is no dependency of NEUBAU; CI installs it in a job of its own
+transformers = pytest.importorskip("transformers")
+
+# Small models built from configs with random weights (no download): 4 query heads share 2 key
+# and value heads in Llama and 1 in Qwen3, whose heads are wider than hidden_size / heads
+LLAMA: dict[str, Any] = {
+    "vocab_size": 101,
+    "hidden_size": 32,
+    "intermediate_size": 56,
+    "num_hidden_layers": 2,
+    "num_attention_heads": 4,
+    "num_key_value_heads": 2,
+    "max_position_embeddings": 32,
+    "rms_norm_eps": 1e-6,
+}
+QWEN3: dict[str, Any] = {**LLAMA, "num_key_value_heads": 1, "head_dim": 16}
+MODELS: dict[str, dict[str, Any]] = {
+    "llama": {"config": LLAMA, "rope_theta": 500000.0},
+    "llama_tied_with_biases": {
+        "config": {**LLAMA, "tie_word_embeddings": True, "attention_bias": True, "mlp_bias": True},
+        "rope_theta": 10000.0,
+    },
+    "qwen3": {"config": {**QWEN3, "tie_word_embeddings": True}, "rope_theta": 1000000.0},
+}
+SEQ_LEN = 10
+
+
+def _transformers_model(name: str, attn_implementation: str = "eager") -> Any:
+    """A randomly initialised ``LlamaForCausalLM`` or ``Qwen3ForCausalLM``, with random norms and biases."""
+
+    torch.manual_seed(0)
+    model = MODELS[name]
+    qwen3 = name.startswith("qwen3")
+    config_type = transformers.Qwen3Config if qwen3 else transformers.LlamaConfig
+    config = config_type(**model["config"], rope_parameters={"rope_type": "default", "rope_theta": model["rope_theta"]})
+    config._attn_implementation = attn_implementation
+    reference = (transformers.Qwen3ForCausalLM if qwen3 else transformers.LlamaForCausalLM)(config)
+    # Transformers starts norms at 1 and biases at 0, which would hide a misplaced one
+    with torch.no_grad():
+        for parameter_name, parameter in reference.named_parameters():
+            if "norm" in parameter_name:
+                parameter.uniform_(0.5, 1.5)
+            elif parameter_name.endswith(".bias"):
+                parameter.normal_(std=0.1)
+    return reference.eval()
+
+
+def _neubau_model(name: str, state_dict: dict[str, torch.Tensor] | None) -> Network:
+    model = MODELS[name]
+    build = build_qwen3_lm if name.startswith("qwen3") else build_llama_lm
+    return build(state_dict, **model["config"], rope_theta=model["rope_theta"]).eval()
+
+
+def _attention_mask(padding: str) -> torch.Tensor:
+    """Transformers' attention mask (1 at tokens) for three sequences of ``SEQ_LEN``."""
+
+    mask = torch.ones(3, SEQ_LEN, dtype=torch.long)
+    if padding == "right":
+        mask[1, 7:] = 0
+        mask[2, 3:] = 0
+    elif padding == "left":
+        mask[1, :3] = 0
+        mask[2, :7] = 0
+    return mask
+
+
+def _logits(network: Network, input_ids: torch.Tensor, attention_mask: torch.Tensor) -> torch.Tensor:
+    """NEUBAU's logits for Transformers' inputs: the pad mask is True where the attention mask is 0."""
+
+    causal_mask = make_causal_mask(input_ids.shape[1])
+    with torch.no_grad():
+        return network(input_ids=input_ids, pad_mask=attention_mask == 0, causal_mask=causal_mask)["logits"]
+
+
+@pytest.mark.parametrize("padding", ["none", "right", "left"])
+@pytest.mark.parametrize("attn_implementation", ["eager", "sdpa"])
+@pytest.mark.parametrize("name", list(MODELS))
+def test_models_loaded_from_transformers_give_their_logits(name: str, attn_implementation: str, padding: str) -> None:
+    reference = _transformers_model(name, attn_implementation)
+    lm = _neubau_model(name, reference.state_dict())
+
+    input_ids = torch.randint(0, LLAMA["vocab_size"], (3, SEQ_LEN))
+    attention_mask = _attention_mask(padding)
+    # Transformers counts positions from the start of the input, as NEUBAU does
+    position_ids = torch.arange(SEQ_LEN).expand(3, -1)
+    with torch.no_grad():
+        expected = reference(input_ids=input_ids, attention_mask=attention_mask, position_ids=position_ids).logits
+    logits = _logits(lm, input_ids, attention_mask)
+    # Only token positions are compared: each library gives padded positions values of its own
+    tokens = attention_mask.bool()
+    assert logits.shape == expected.shape
+    torch.testing.assert_close(logits[tokens], expected[tokens], atol=1e-5, rtol=1e-5)
+    assert torch.isfinite(logits).all()
+
+
+@pytest.mark.parametrize("name", list(MODELS))
+def test_cached_logits_equal_transformers_full_forward(name: str) -> None:
+    reference = _transformers_model(name)
+    lm = _neubau_model(name, reference.state_dict())
+    input_ids = torch.randint(0, LLAMA["vocab_size"], (2, SEQ_LEN))
+    with torch.no_grad():
+        expected = reference(input_ids=input_ids).logits
+
+    # A prompt of 4 tokens, then one token per call: rotary positions continue from the cache
+    cache = KVCache(lm, batch_size=2, max_len=SEQ_LEN)
+    no_padding = torch.zeros(2, SEQ_LEN, dtype=torch.bool)
+    with torch.no_grad():
+        logits = [
+            cache.network(input_ids=input_ids[:, :4], pad_mask=no_padding[:, :4], causal_mask=make_causal_mask(4))[
+                "logits"
+            ]
+        ]
+        for position in range(4, SEQ_LEN):
+            step = slice(position, position + 1)
+            outputs = cache.network(
+                input_ids=input_ids[:, step], pad_mask=no_padding[:, step], causal_mask=make_causal_mask(1)
+            )
+            logits.append(outputs["logits"])
+
+    torch.testing.assert_close(torch.cat(logits, dim=1), expected, atol=1e-5, rtol=1e-5)
+
+
+@pytest.mark.parametrize("compiled", [False, True], ids=["eager", "compiled"])
+@pytest.mark.parametrize("name", list(MODELS))
+def test_greedy_generation_gives_transformers_tokens(name: str, compiled: bool) -> None:
+    reference = _transformers_model(name)
+    lm = _neubau_model(name, reference.state_dict())
+    lengths = [7, 3, 5]
+    input_ids = torch.randint(1, LLAMA["vocab_size"], (3, 7))
+    pad_mask = torch.arange(7)[None, :] >= torch.tensor(lengths)[:, None]
+    cache = KVCache(lm, batch_size=3, max_len=7 + 8)
+    if compiled:
+        torch.compiler.reset()
+        cache.compile(backend="aot_eager", fullgraph=True)
+
+    tokens, _ = generate(lm, input_ids, pad_mask=pad_mask, max_new_tokens=8, cache=cache)
+    if compiled:
+        torch.compiler.reset()
+
+    for row, length in enumerate(lengths):
+        prompt = input_ids[row : row + 1, :length]
+        expected = reference.generate(prompt, max_new_tokens=8, do_sample=False, pad_token_id=0)[0, length:]
+        assert tokens[row].tolist() == expected.tolist()
+
+
+@pytest.mark.parametrize("name", list(MODELS))
+def test_llama_state_dict_loads_into_transformers_and_gives_neubaus_logits(name: str) -> None:
+    torch.manual_seed(1)
+    lm = _neubau_model(name, None)
+    reference = _transformers_model(name)
+    reference.load_state_dict(llama_state_dict(lm), strict=True)
+
+    input_ids = torch.randint(0, LLAMA["vocab_size"], (2, SEQ_LEN))
+    attention_mask = _attention_mask("none")[:2]
+    with torch.no_grad():
+        expected = reference(input_ids=input_ids).logits
+    torch.testing.assert_close(_logits(lm, input_ids, attention_mask), expected, atol=1e-5, rtol=1e-5)

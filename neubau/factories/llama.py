@@ -1,0 +1,442 @@
+"""Language models in the layout of Llama and Qwen3, and their published weights.
+
+Llama, and the many models that share its layout (Mistral, TinyLlama, SmolLM, Qwen3 with
+QK-norm), are pre-norm Transformers with RMSNorm, rotary positions, grouped-query attention
+and SwiGLU feed-forward layers. :func:`build_llama_lm` and :func:`build_qwen3_lm` build NEUBAU's
+default language model with these layer options (see
+:class:`~neubau.factories.ModelFactorySpec`) and load the weights of Hugging Face Transformers'
+``LlamaForCausalLM`` and ``Qwen3ForCausalLM`` into it; :func:`llama_state_dict` returns a
+network's weights under those names.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+import re
+from typing import Any, cast
+
+import torch
+from torch import Tensor
+
+from neubau.factories.default import build_default_lm
+from neubau.factories.gpt2 import _listed, _with_any_length_inputs
+from neubau.factories.specs import ModelFactorySpec
+from neubau.network import Network
+from neubau.node_types import (
+    CausalEncoderLayer,
+    EmbeddingNode,
+    FullyConnectedNode,
+    GatedFeedForward,
+    GroupedQueryAttention,
+    PositionalEncodingNode,
+    RMSNormNode,
+    TiedTokenProjectionNode,
+)
+from neubau.utils import ActivationName
+
+# Transformers' hidden_act values and the NEUBAU activations that compute them
+_ACTIVATIONS: dict[str, ActivationName] = {
+    "silu": "silu",
+    "swish": "silu",
+    "gelu": "gelu",
+    "gelu_pytorch_tanh": "gelu_tanh",
+    "relu": "relu",
+}
+# The rotary frequencies of older checkpoints, which Transformers now computes instead of saving
+_IGNORED_NAMES = re.compile(r"model\.layers\.\d+\.self_attn\.rotary_emb\.inv_freq")
+_HEAD_NAME = "lm_head.weight"
+_EMBEDDING_NAME = "model.embed_tokens.weight"
+
+
+def build_llama_lm(
+    state_dict: Mapping[str, Tensor] | None = None,
+    *,
+    vocab_size: int = 32000,
+    hidden_size: int = 4096,
+    intermediate_size: int = 11008,
+    num_hidden_layers: int = 32,
+    num_attention_heads: int = 32,
+    num_key_value_heads: int | None = None,
+    head_dim: int | None = None,
+    max_position_embeddings: int = 2048,
+    rms_norm_eps: float = 1e-6,
+    rope_theta: float = 10000.0,
+    rope_parameters: Mapping[str, Any] | None = None,
+    rope_scaling: Mapping[str, Any] | None = None,
+    tie_word_embeddings: bool = False,
+    attention_bias: bool = False,
+    mlp_bias: bool = False,
+    hidden_act: str = "silu",
+    attention_dropout: float = 0.0,
+) -> Network:
+    """Build a language model in Llama's layout and load Llama's weights into it.
+
+    The keyword arguments are the values of the same names in Hugging Face Transformers'
+    ``LlamaConfig``, with its defaults (those of Llama 2 7B), and the network is the one
+    :func:`~neubau.factories.build_default_lm` builds in Llama's layout: pre-norm layers with
+    RMSNorm of epsilon ``rms_norm_eps``, rotary positions of base ``rope_theta``, grouped-query
+    attention with ``num_key_value_heads`` key and value heads (default
+    ``num_attention_heads``) of ``head_dim`` features (default
+    ``hidden_size // num_attention_heads``), SwiGLU feed-forward layers of
+    ``intermediate_size``, a final RMSNorm, and an output head of its own or, with
+    ``tie_word_embeddings=True``, the token embedding. ``attention_bias`` and ``mlp_bias`` give
+    the attention projections and the feed-forward layers biases. ``rope_parameters`` (from
+    Transformers 5) or ``rope_scaling`` (from earlier versions) may give ``rope_theta`` and must
+    have ``rope_type`` ``"default"``: NEUBAU does not scale rotary positions. Llama 2, Llama 3
+    8B, Mistral 7B v0.2 and TinyLlama do not scale them either; Llama 3.1 and later do. There is
+    no dropout except ``attention_dropout`` on the attention weights.
+
+    Its inputs ``input_ids``, ``pad_mask`` and ``causal_mask`` take sequences of any length up to
+    ``max_position_embeddings``, and it returns ``logits``. NEUBAU's ``pad_mask`` is True at
+    padding, where Transformers' ``attention_mask`` is 1 at tokens. Positions count from the
+    start of the input, as in Transformers without ``position_ids``; since rotary attention
+    depends only on how far apart two positions are, left padding changes no output at a
+    token. :func:`~neubau.generation.generate` continues a batch of prompts with a key-value
+    cache that holds the key and value heads only. Like every PyTorch module, the network
+    starts in training mode; call ``eval()`` for the model's outputs without dropout.
+
+    ``state_dict`` maps Llama's parameter names to tensors, as ``LlamaForCausalLM.state_dict()``
+    or a published ``model.safetensors`` holds them. With ``tie_word_embeddings=True`` it may
+    leave out ``lm_head.weight``, which must otherwise equal ``model.embed_tokens.weight``. The
+    rotary frequencies that older checkpoints save (``rotary_emb.inv_freq``) are ignored. The
+    tensors are copied into the network's parameters, which keep their dtype: the query, key
+    and value projections into one fused projection per layer, and the gate and up projections
+    into one per feed-forward layer. NEUBAU reads no files and depends on no Hugging Face
+    package: read them with ``safetensors.torch.load_file(path)``, or take
+    ``LlamaForCausalLM.from_pretrained(name).state_dict()``. Without ``state_dict`` the network
+    keeps NEUBAU's initial weights.
+
+    Raises ``ValueError`` for missing, unexpected or mis-shaped tensors, for a ``hidden_act``
+    other than ``"silu"``, ``"swish"``, ``"gelu"``, ``"gelu_pytorch_tanh"`` and ``"relu"``, and
+    for scaled rotary positions.
+    """
+
+    return _build_llama_layout(
+        state_dict,
+        name="llama",
+        vocab_size=vocab_size,
+        hidden_size=hidden_size,
+        intermediate_size=intermediate_size,
+        num_hidden_layers=num_hidden_layers,
+        num_attention_heads=num_attention_heads,
+        num_key_value_heads=num_key_value_heads,
+        head_dim=head_dim,
+        max_position_embeddings=max_position_embeddings,
+        rms_norm_eps=rms_norm_eps,
+        rope_theta=_rope_theta(rope_theta, rope_parameters, rope_scaling),
+        tie_word_embeddings=tie_word_embeddings,
+        attention_bias=attention_bias,
+        mlp_bias=mlp_bias,
+        hidden_act=hidden_act,
+        attention_dropout=attention_dropout,
+        qk_norm=False,
+    )
+
+
+def build_qwen3_lm(
+    state_dict: Mapping[str, Tensor] | None = None,
+    *,
+    vocab_size: int = 151936,
+    hidden_size: int = 4096,
+    intermediate_size: int = 22016,
+    num_hidden_layers: int = 32,
+    num_attention_heads: int = 32,
+    num_key_value_heads: int | None = 32,
+    head_dim: int = 128,
+    max_position_embeddings: int = 32768,
+    rms_norm_eps: float = 1e-6,
+    rope_theta: float = 10000.0,
+    rope_parameters: Mapping[str, Any] | None = None,
+    rope_scaling: Mapping[str, Any] | None = None,
+    tie_word_embeddings: bool = False,
+    attention_bias: bool = False,
+    hidden_act: str = "silu",
+    attention_dropout: float = 0.0,
+    use_sliding_window: bool = False,
+    layer_types: list[str] | None = None,
+) -> Network:
+    """Build a language model in Qwen3's layout and load Qwen3's weights into it.
+
+    Qwen3's dense models have Llama's layout (see :func:`build_llama_lm`) with QK-norm: each
+    query and key head is normalised with RMSNorm over its ``head_dim`` features, with learned
+    scales and epsilon ``rms_norm_eps``, before the rotary positions. The keyword arguments are
+    the values of the same names in Transformers' ``Qwen3Config``, with its defaults, and
+    ``state_dict`` holds the weights of ``Qwen3ForCausalLM`` under its names, which are Llama's
+    and ``self_attn.q_norm.weight`` and ``self_attn.k_norm.weight`` in every layer. Its
+    feed-forward layers have no biases. :func:`llama_state_dict` returns the weights of the
+    network under these names.
+
+    Raises ``ValueError`` as :func:`build_llama_lm` does, and for sliding-window attention
+    (``use_sliding_window=True`` or a layer type ``"sliding_attention"``), which NEUBAU's layers
+    do not compute.
+    """
+
+    if use_sliding_window or any(layer_type != "full_attention" for layer_type in layer_types or []):
+        raise ValueError(
+            "build_qwen3_lm: NEUBAU's layers attend to every earlier position, not to a sliding window; got "
+            f"use_sliding_window={use_sliding_window!r}, layer_types={layer_types!r}"
+        )
+    return _build_llama_layout(
+        state_dict,
+        name="qwen3",
+        vocab_size=vocab_size,
+        hidden_size=hidden_size,
+        intermediate_size=intermediate_size,
+        num_hidden_layers=num_hidden_layers,
+        num_attention_heads=num_attention_heads,
+        num_key_value_heads=num_key_value_heads,
+        head_dim=head_dim,
+        max_position_embeddings=max_position_embeddings,
+        rms_norm_eps=rms_norm_eps,
+        rope_theta=_rope_theta(rope_theta, rope_parameters, rope_scaling),
+        tie_word_embeddings=tie_word_embeddings,
+        attention_bias=attention_bias,
+        mlp_bias=False,
+        hidden_act=hidden_act,
+        attention_dropout=attention_dropout,
+        qk_norm=True,
+    )
+
+
+def llama_state_dict(network: Network) -> dict[str, Tensor]:
+    """Return the weights of a language model in Llama's or Qwen3's layout under their names.
+
+    The names are those of ``LlamaForCausalLM.state_dict()`` in Hugging Face Transformers, and
+    for a network with QK-norm, such as one from :func:`build_qwen3_lm`, those of
+    ``Qwen3ForCausalLM.state_dict()``, so the model with the matching configuration loads them
+    with ``load_state_dict``. ``lm_head.weight`` is the tensor of
+    ``model.embed_tokens.weight`` when the head is tied to the token embedding. ``network`` is a
+    network from :func:`build_llama_lm` or :func:`build_qwen3_lm`, or from
+    :func:`~neubau.factories.build_default_lm` in Llama's layout. As in ``state_dict()``, the
+    tensors are detached and share memory with the network: the query, key and value
+    projections, and the gate and up projections, are slices of NEUBAU's fused ones. Raises
+    ``ValueError`` for a network in another layout.
+    """
+
+    weights = _llama_parameters(network)
+    weights.setdefault(_HEAD_NAME, weights[_EMBEDDING_NAME])
+    return weights
+
+
+def _build_llama_layout(
+    state_dict: Mapping[str, Tensor] | None,
+    *,
+    name: str,
+    vocab_size: int,
+    hidden_size: int,
+    intermediate_size: int,
+    num_hidden_layers: int,
+    num_attention_heads: int,
+    num_key_value_heads: int | None,
+    head_dim: int | None,
+    max_position_embeddings: int,
+    rms_norm_eps: float,
+    rope_theta: float,
+    tie_word_embeddings: bool,
+    attention_bias: bool,
+    mlp_bias: bool,
+    hidden_act: str,
+    attention_dropout: float,
+    qk_norm: bool,
+) -> Network:
+    """Build the default language model in Llama's layout, with QK-norm or without, and load ``state_dict``."""
+
+    if hidden_act not in _ACTIVATIONS:
+        raise ValueError(f"hidden_act must be one of {sorted(_ACTIVATIONS)}, got {hidden_act!r}")
+    # Leave out the values that equal the defaults of the layer options
+    if num_key_value_heads == num_attention_heads:
+        num_key_value_heads = None
+    if head_dim is not None and head_dim * num_attention_heads == hidden_size:
+        head_dim = None
+    spec = ModelFactorySpec(
+        vocab_size=vocab_size,
+        d_model=hidden_size,
+        num_heads=num_attention_heads,
+        d_ff=intermediate_size,
+        num_encoder_layers=num_hidden_layers,
+        max_seq_len=max_position_embeddings,
+        norm_first=True,
+        activation=_ACTIVATIONS[hidden_act],
+        positional_encoding="rotary",
+        embedding_scale=False,
+        embedding_dropout_p=0.0,
+        attention_dropout_p=attention_dropout,
+        ffn_dropout_p=0.0,
+        residual_dropout_p=0.0,
+        rotary_base=rope_theta,
+        num_kv_heads=num_key_value_heads,
+        head_dim=head_dim,
+        qk_norm=qk_norm,
+        attention_bias=attention_bias,
+        norm="rms",
+        norm_eps=rms_norm_eps,
+        gated_ffn=True,
+        ffn_bias=mlp_bias,
+        tie_embeddings=tie_word_embeddings,
+    )
+    network = _with_any_length_inputs(build_default_lm(spec), name=name)
+    if state_dict is not None:
+        _load_llama_state_dict(network, state_dict)
+    return network
+
+
+def _rope_theta(rope_theta: float, *parameters: Mapping[str, Any] | None) -> float:
+    """Return the rotary base from ``rope_theta`` or the rotary parameters, refusing scaled positions."""
+
+    for values in parameters:
+        if values is None:
+            continue
+        rope_type = values.get("rope_type", values.get("type", "default"))
+        if rope_type != "default":
+            raise ValueError(
+                f"NEUBAU's rotary positions are not scaled, so rope_type must be 'default'; got {rope_type!r}"
+            )
+        rope_theta = values.get("rope_theta", rope_theta)
+    return float(rope_theta)
+
+
+def _llama_parameters(network: Network) -> dict[str, Tensor]:
+    """Map Llama's parameter names to the parameters of ``network``, or to slices of its fused ones.
+
+    The head is listed only when it is a projection of its own.
+    """
+
+    # Validate the layout
+    def layout_error(problem: str) -> ValueError:
+        return ValueError(f"Network {network.name!r} is not in Llama's layout: {problem}")
+
+    nodes = network.nodes
+    embedding = nodes.get("text_embed")
+    if not isinstance(embedding, EmbeddingNode) or embedding.scale:
+        raise layout_error("'text_embed' must be an EmbeddingNode with scale=False")
+    positions = nodes.get("text_pos")
+    if not isinstance(positions, PositionalEncodingNode) or positions.encoding != "none":
+        raise layout_error("'text_pos' must be a PositionalEncodingNode with encoding='none'")
+    head = nodes.get("lm_head")
+    tied = isinstance(head, TiedTokenProjectionNode) and head.embedding_node is embedding
+    if not tied and not (isinstance(head, FullyConnectedNode) and cast(torch.nn.Linear, head.model).bias is None):
+        raise layout_error("'lm_head' must be tied to 'text_embed' or a FullyConnectedNode without bias")
+    final_norm = nodes.get("text_encoder_ln")
+    if not isinstance(final_norm, RMSNormNode):
+        raise layout_error("'text_encoder_ln' must be an RMSNormNode")
+    layers: list[CausalEncoderLayer] = []
+    while f"text_encoder_{len(layers)}" in nodes:
+        layer = nodes[f"text_encoder_{len(layers)}"]
+        if (
+            not isinstance(layer, CausalEncoderLayer)
+            or not layer.norm_first
+            or layer.ffn_node is not None
+            or layer.norm != "rms"
+            or not layer.rotary
+            or not layer.gated_ffn
+        ):
+            raise layout_error(
+                f"{layer.name!r} must be a pre-norm CausalEncoderLayer with RMS norms, rotary positions and a gated "
+                "feed-forward layer of its own"
+            )
+        layers.append(layer)
+    if not layers:
+        raise layout_error("it has no layer 'text_encoder_0'")
+
+    # Assemble the mapping
+    parameters: dict[str, Tensor] = {_EMBEDDING_NAME: cast(torch.nn.Embedding, embedding.model).weight}
+    for index, layer in enumerate(layers):
+        prefix = f"model.layers.{index}."
+        attention = cast(GroupedQueryAttention, layer.self_attn)
+        ffn = cast(GatedFeedForward, layer.ffn)
+        query_size = attention.num_heads * attention.head_dim
+        key_size = attention.num_kv_heads * attention.head_dim
+        projections = {
+            "q_proj": (0, query_size),
+            "k_proj": (query_size, key_size),
+            "v_proj": (query_size + key_size, key_size),
+        }
+        for projection, (start, size) in projections.items():
+            parameters[f"{prefix}self_attn.{projection}.weight"] = attention.in_proj_weight.narrow(0, start, size)
+            if attention.in_proj_bias is not None:
+                parameters[f"{prefix}self_attn.{projection}.bias"] = attention.in_proj_bias.narrow(0, start, size)
+        parameters[f"{prefix}self_attn.o_proj.weight"] = attention.out_proj.weight
+        if attention.out_proj.bias is not None:
+            parameters[f"{prefix}self_attn.o_proj.bias"] = attention.out_proj.bias
+        if attention.q_norm is not None and attention.k_norm is not None:
+            parameters[f"{prefix}self_attn.q_norm.weight"] = attention.q_norm.weight
+            parameters[f"{prefix}self_attn.k_norm.weight"] = attention.k_norm.weight
+        for projection, start in (("gate_proj", 0), ("up_proj", ffn.d_ff)):
+            parameters[f"{prefix}mlp.{projection}.weight"] = ffn.gate_up_proj.weight.narrow(0, start, ffn.d_ff)
+            if ffn.gate_up_proj.bias is not None:
+                parameters[f"{prefix}mlp.{projection}.bias"] = ffn.gate_up_proj.bias.narrow(0, start, ffn.d_ff)
+        parameters[f"{prefix}mlp.down_proj.weight"] = ffn.down_proj.weight
+        if ffn.down_proj.bias is not None:
+            parameters[f"{prefix}mlp.down_proj.bias"] = ffn.down_proj.bias
+        parameters[f"{prefix}input_layernorm.weight"] = cast(torch.nn.RMSNorm, layer.norm1).weight
+        parameters[f"{prefix}post_attention_layernorm.weight"] = cast(torch.nn.RMSNorm, layer.norm2).weight
+    parameters["model.norm.weight"] = cast(torch.nn.RMSNorm, final_norm.model).weight
+    if not tied:
+        parameters[_HEAD_NAME] = cast(torch.nn.Linear, cast(FullyConnectedNode, head).model).weight
+    # Detached, so that copying into a slice of a fused parameter needs no autograd
+    return {name: tensor.detach() for name, tensor in parameters.items()}
+
+
+def _load_llama_state_dict(network: Network, state_dict: Mapping[str, Tensor]) -> None:
+    """Copy a Llama state dict into a network in Llama's layout, after checking every tensor."""
+
+    targets = _llama_parameters(network)
+    tied = _HEAD_NAME not in targets
+
+    tensors: dict[str, Tensor] = {}
+    head: Tensor | None = None
+    unexpected: list[str] = []
+    for key, value in state_dict.items():
+        if not isinstance(value, Tensor):
+            raise ValueError(f"Llama state dict entry {key!r} must be a tensor, got {type(value).__name__}")
+        if _IGNORED_NAMES.fullmatch(key):
+            continue
+        if tied and key == _HEAD_NAME:
+            head = value
+            continue
+        if key not in targets:
+            unexpected.append(key)
+            continue
+        tensors[key] = value
+
+    # Validate names, shapes and dtypes
+    layers = sum(1 for name in targets if name.endswith(".input_layernorm.weight"))
+    embedding_shape = tuple(targets[_EMBEDDING_NAME].shape)
+    first = cast(CausalEncoderLayer, network.nodes["text_encoder_0"])
+    configuration = (
+        f"num_hidden_layers={layers}, vocab_size={embedding_shape[0]}, hidden_size={embedding_shape[1]}, "
+        f"intermediate_size={first.d_ff}, num_attention_heads={first.num_heads}, "
+        f"num_key_value_heads={first.num_kv_heads}, head_dim={first.head_dim}, "
+        f"tie_word_embeddings={tied}"
+    )
+    missing = [name for name in targets if name not in tensors]
+    if missing or unexpected:
+        problems = [f"missing {_listed(missing)}"] if missing else []
+        problems += [f"unexpected {_listed(unexpected)}"] if unexpected else []
+        raise ValueError(
+            f"Llama state dict does not fit a model with {configuration}: {'; '.join(problems)}. "
+            "Pass the configuration values of the checkpoint."
+        )
+    mis_shaped = []
+    for name, target in targets.items():
+        value = tensors[name]
+        if tuple(value.shape) != tuple(target.shape):
+            mis_shaped.append(f"{name} {tuple(value.shape)}, expected {tuple(target.shape)}")
+        elif not value.is_floating_point():
+            raise ValueError(f"Llama state dict entry {name!r} must be floating point, got {value.dtype}")
+    if mis_shaped:
+        raise ValueError(f"Llama state dict tensors do not fit a model with {configuration}: {_listed(mis_shaped)}")
+    token_embedding = tensors[_EMBEDDING_NAME]
+    if head is not None and head is not token_embedding and not torch.equal(head, token_embedding):
+        raise ValueError(
+            f"Llama state dict entry {_HEAD_NAME!r} differs from {_EMBEDDING_NAME!r}, but the model ties its output "
+            "head to the token embedding; pass tie_word_embeddings=False"
+        )
+
+    # Copy the weights
+    with torch.no_grad():
+        for name, target in targets.items():
+            target.copy_(tensors[name])
+
+
+__all__ = ["build_llama_lm", "build_qwen3_lm", "llama_state_dict"]
