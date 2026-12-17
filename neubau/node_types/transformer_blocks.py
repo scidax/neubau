@@ -786,15 +786,14 @@ class CausalEncoderLayer(EncoderLayer):
         rotary_positions = cache.new_positions(int(x.shape[1])) if self.rotary else None
         query, key, value = self._project_qkv(x, rotary_positions)
         dropout_p = self.self_attn.dropout if self.self_attn.training else 0.0
-        # Read before the append, since the last layer's append advances the lengths
-        positions = (
-            cache.positions(x)
-            if cache.decode_attention == "flex" and use_flex_decoding(query, dropout_p=dropout_p)
-            else None
-        )
-        keys, values, visible = cache.append(self, key, value, pad_mask)
-        if positions is not None:
-            attended = flex_decode_attention(query, keys.to(dtype=query.dtype), values.to(dtype=query.dtype), positions)
+        flex = cache.decode_attention == "flex" and use_flex_decoding(query, dropout_p=dropout_p)
+        # Flex attention reads the lengths, so the last layer counts the new tokens after it
+        keys, values, visible = cache.append(self, key, value, pad_mask, advance=not flex)
+        if flex:
+            attended = flex_decode_attention(
+                query, keys.to(dtype=query.dtype), values.to(dtype=query.dtype), cache.lengths
+            )
+            cache.advance(self, int(x.shape[1]), pad_mask)
         else:
             attended = torch.nn.functional.scaled_dot_product_attention(
                 query,

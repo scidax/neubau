@@ -284,7 +284,9 @@ class KVCache:
 
         return self.lengths[:, None] + torch.arange(seq_len, device=self.lengths.device)
 
-    def append(self, layer: Node, key: Tensor, value: Tensor, pad_mask: Tensor | None) -> tuple[Tensor, Tensor, Tensor]:
+    def append(
+        self, layer: Node, key: Tensor, value: Tensor, pad_mask: Tensor | None, *, advance: bool = True
+    ) -> tuple[Tensor, Tensor, Tensor]:
         """Write a causal layer's keys and values of the new tokens; return what the layer attends to.
 
         ``key`` and ``value`` are ``(batch, kv_heads, seq_len, head_dim)``, and ``pad_mask`` is
@@ -292,7 +294,7 @@ class KVCache:
         buffers, ``(batch, kv_heads, max_len, head_dim)``, and a boolean ``(batch, 1, seq_len,
         max_len)`` mask of the positions each new token attends to: its own and the earlier
         ones. The layers call this in the order of the network; the last one advances
-        ``lengths``.
+        ``lengths`` (see :meth:`advance`).
         """
 
         slot = self._slots.get(str(layer.object_id))
@@ -330,10 +332,20 @@ class KVCache:
         keys.index_put_(index, key.to(dtype=keys.dtype))
         values.index_put_(index, value.to(dtype=values.dtype))
         visible = self._key_positions <= positions[:, None, :, None]
-        if slot == len(self._keys) - 1:
+        if advance:
+            self.advance(layer, seq_len, pad_mask)
+        return keys, values, visible
+
+    def advance(self, layer: Node, seq_len: int, pad_mask: Tensor | None) -> None:
+        """Count a call's new tokens in ``lengths`` if ``layer`` is the network's last causal layer.
+
+        :meth:`append` calls this unless given ``advance=False``, which a layer passes that still
+        reads ``lengths`` after writing its keys and values; it then calls this itself.
+        """
+
+        if self._slots.get(str(layer.object_id)) == len(self._keys) - 1:
             # Padding does not count, so the next real token takes the first padded position
             self.lengths.add_(seq_len if pad_mask is None else (~pad_mask).sum(dim=1))
-        return keys, values, visible
 
     def _check_call(self, batch_size: int, seq_len: int) -> None:
         """Raise ``ValueError`` for another batch size and, in eager mode, for a call that does not fit."""

@@ -41,27 +41,29 @@ def use_flex_decoding(query: Tensor, *, dropout_p: float) -> bool:
     )
 
 
-def decode_block_mask(positions: Tensor, max_len: int) -> BlockMask:
-    """Return the block mask under which the new token of each sequence sees its positions up to ``positions[b]``.
+def decode_block_mask(lengths: Tensor, max_len: int) -> BlockMask:
+    """Return the block mask under which the new token of each sequence sees its positions up to ``lengths[b]``.
 
-    ``positions`` is ``(batch, 1)``: the position of each sequence's new token, the first one
-    past those it held before the call. The blocks wholly at or before it are read without the
-    mask; the block it falls in, if it is not whole, with the mask; the rest not at all.
+    ``lengths`` is ``(batch,)``: how many positions each sequence held before the call, which
+    is the position of its new token. The blocks wholly at or before that position are read
+    without the mask; the block it falls in, if it is not whole, with the mask; the rest not at
+    all. The mask reads ``lengths`` itself: ``torch.compile`` lowers flex attention only for a
+    mask that reads an input of the graph, not a tensor computed in it (PyTorch 2.15).
     """
 
-    batch = int(positions.shape[0])
+    batch = int(lengths.shape[0])
     blocks = -(-max_len // BLOCK_SIZE)
-    position = positions[:, 0]
+    position = lengths
     # Blocks wholly visible, and blocks holding any visible position: the difference is 0 or 1
     full = torch.div(position + 1, BLOCK_SIZE, rounding_mode="floor")
     touched = torch.div(position + BLOCK_SIZE, BLOCK_SIZE, rounding_mode="floor")
-    order = torch.arange(blocks, device=positions.device)
+    order = torch.arange(blocks, device=lengths.device)
     full_indices = order.to(torch.int32).expand(batch, 1, 1, blocks).contiguous()
     # The partial block first; the indices after a row's count are not read
     partial_indices = (order + full[:, None]).clamp(max=blocks - 1)[:, None, None, :].to(torch.int32)
 
     def visible(b: Tensor, h: Tensor, q: Tensor, kv: Tensor) -> Tensor:
-        return kv <= positions[b, q]
+        return kv <= lengths[b]
 
     return BlockMask.from_kv_blocks(
         (touched - full)[:, None, None].to(torch.int32),
@@ -75,17 +77,18 @@ def decode_block_mask(positions: Tensor, max_len: int) -> BlockMask:
     )
 
 
-def flex_decode_attention(query: Tensor, keys: Tensor, values: Tensor, positions: Tensor) -> Tensor:
+def flex_decode_attention(query: Tensor, keys: Tensor, values: Tensor, lengths: Tensor) -> Tensor:
     """Attend from one new token per sequence to the cached positions up to each one's own.
 
     ``query`` is ``(batch, heads, 1, head_dim)``; ``keys`` and ``values`` are the cache's
     buffers, ``(batch, kv_heads, max_len, head_dim)``, in the query's dtype, with ``kv_heads``
-    dividing ``heads``; ``positions`` is ``(batch, 1)``, each new token's position. Returns
-    ``(batch, heads, 1, head_dim)``, the same as scaled dot-product attention with the mask
-    ``positions_in_buffer <= positions[b]``, up to rounding.
+    dividing ``heads``; ``lengths`` is ``(batch,)``, the positions each sequence held before
+    the call, so its new token's position. Returns ``(batch, heads, 1, head_dim)``, the same as
+    scaled dot-product attention with the mask ``positions_in_buffer <= lengths[b]``, up to
+    rounding.
     """
 
-    block_mask = decode_block_mask(positions, int(keys.shape[2]))
+    block_mask = decode_block_mask(lengths, int(keys.shape[2]))
     attended = flex_attention(
         query, keys, values, block_mask=block_mask, enable_gqa=int(query.shape[1]) != int(keys.shape[1])
     )

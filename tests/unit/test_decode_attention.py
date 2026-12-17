@@ -40,14 +40,14 @@ def _visible_through_blocks(positions: torch.Tensor, max_len: int) -> torch.Tens
 
 @pytest.mark.parametrize("max_len", [100, 256, 300])
 def test_the_block_mask_shows_each_row_its_positions_up_to_its_own(max_len: int) -> None:
-    positions = torch.tensor([p for p in POSITIONS if p < max_len])[:, None]
+    positions = torch.tensor([p for p in POSITIONS if p < max_len])
     block_mask = decode_block_mask(positions, max_len)
 
-    expected = torch.arange(max_len)[None, :] <= positions
+    expected = torch.arange(max_len)[None, :] <= positions[:, None]
     assert torch.equal(_visible_through_blocks(positions, max_len), expected)
     assert block_mask.full_kv_num_blocks is not None
     # Every block a row reads in full is wholly visible, and it reads at most one block with the mask
-    assert torch.equal(block_mask.full_kv_num_blocks[:, 0, 0], (positions[:, 0] + 1) // BLOCK_SIZE)
+    assert torch.equal(block_mask.full_kv_num_blocks[:, 0, 0], (positions + 1) // BLOCK_SIZE)
     assert int(block_mask.kv_num_blocks.max()) <= 1
 
 
@@ -56,12 +56,12 @@ def test_the_block_mask_shows_each_row_its_positions_up_to_its_own(max_len: int)
 def test_flex_decoding_attends_as_a_masked_scaled_dot_product_attention(heads: int, kv_heads: int) -> None:
     torch.manual_seed(0)
     max_len = 300
-    positions = torch.tensor(POSITIONS)[:, None]
+    positions = torch.tensor(POSITIONS)
     batch = int(positions.shape[0])
     query = torch.randn(batch, heads, 1, 16)
     keys = torch.randn(batch, kv_heads, max_len, 16)
     values = torch.randn(batch, kv_heads, max_len, 16)
-    visible = torch.arange(max_len)[None, None, None, :] <= positions[:, None, :, None]
+    visible = torch.arange(max_len)[None, None, None, :] <= positions[:, None, None, None]
 
     attended = flex_decode_attention(query, keys, values, positions)
 
@@ -102,12 +102,12 @@ def test_compiled_flex_decoding_attends_as_sdpa_on_cuda(dtype: torch.dtype, head
     torch.manual_seed(0)
     device = torch.device("cuda")
     max_len = 300
-    positions = torch.tensor(POSITIONS, device=device)[:, None]
+    positions = torch.tensor(POSITIONS, device=device)
     batch = int(positions.shape[0])
     query = torch.randn(batch, heads, 1, 64, device=device, dtype=dtype)
     keys = torch.randn(batch, kv_heads, max_len, 64, device=device, dtype=dtype)
     values = torch.randn(batch, kv_heads, max_len, 64, device=device, dtype=dtype)
-    visible = torch.arange(max_len, device=device)[None, None, None, :] <= positions[:, None, :, None]
+    visible = torch.arange(max_len, device=device)[None, None, None, :] <= positions[:, None, None, None]
 
     attended = torch.compile(flex_decode_attention, fullgraph=True, dynamic=False)(query, keys, values, positions)
     torch._dynamo.reset()
