@@ -119,14 +119,32 @@ def test_compiled_flex_decoding_attends_as_sdpa_on_cuda(dtype: torch.dtype, head
     torch.testing.assert_close(attended.float(), expected, rtol=tolerance, atol=tolerance)
 
 
+# GPT-2's layout, and Llama's with Qwen3's QK-norm: grouped-query attention with heads of their own size
+CUDA_LAYOUTS = {
+    "learned": replace(CUDA_SPEC, positional_encoding="learned"),
+    "rotary_grouped": replace(
+        CUDA_SPEC,
+        positional_encoding="rotary",
+        num_kv_heads=2,
+        head_dim=32,
+        qk_norm=True,
+        norm="rms",
+        norm_first=True,
+        gated_ffn=True,
+        activation="silu",
+    ),
+}
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+@pytest.mark.parametrize("layout", list(CUDA_LAYOUTS))
 @pytest.mark.parametrize("mode", [None, "reduce-overhead"])
-def test_a_compiled_cache_steps_with_flex_decoding_on_cuda(mode: str | None) -> None:
+def test_a_compiled_cache_steps_with_flex_decoding_on_cuda(layout: str, mode: str | None) -> None:
     from torch._dynamo.utils import counters
 
     device = torch.device("cuda")
     torch.manual_seed(0)
-    lm = build_default_lm(replace(CUDA_SPEC, positional_encoding="learned")).eval().to(device)
+    lm = build_default_lm(CUDA_LAYOUTS[layout]).eval().to(device)
     # Rows of different lengths, right-padded, whose steps cross the first block boundary at
     # different times
     lengths = (120, 126, 131)
