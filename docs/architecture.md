@@ -200,26 +200,14 @@ synchronisation on, runs eagerly, also in a compiled network: the experts, their
 the combination of their outputs. Compiled code would be specialised to the block sizes, such
 as which experts get no pairs, and compiled again for most batches. A network compiled in place
 with `network.compile()` shares the stacks within a pass, as an eager one does; a network
-wrapped with `torch.compile(network)` stacks in each call, as outside a network, since the
-outermost network's Python code does not run on its compiled calls.
+wrapped with `torch.compile(network)` stacks in each call, as outside a network, since a traced
+call opens no forward pass: `torch.compile` cannot trace the context variable that holds it.
 
 A pass without gradients keeps a stack only while a call uses it, until a second call with the
 same weights shows that later calls need it too, so layers with experts of their own free their
 stacks as they go. Experts whose weights are inference tensors, which have no version to tell
 changes by, stack in each call. Under forward-mode automatic differentiation or a `torch.func`
 transform, which the grouped path does not support, every expert runs its own module.
-
-Experts on several devices are not supported yet. Distributed computation, which includes
-them, is on the [roadmap](roadmap.md) for an upcoming release, and the grouped dispatch
-already leaves one place for it. `SparseTopKMoELayerNode._run_expert_class` is where a class
-of experts meets its tokens: it gets the class's experts, their rows as contiguous blocks in
-that order and the block sizes, and returns the outputs in the same order. An implementation
-that places experts on several devices replaces it, sends each block to the device that holds
-its expert, runs the experts there in the same way and sends the outputs back; routing, the
-capacity and the combination of outputs stay as they are. A test runs each class in two
-halves, as two devices would, and checks the outputs and gradients against one class. A
-sharded setup that gathers the weights for each forward pass and frees them afterwards would
-gather into the stack, which checkpointed layers already rebuild in backward.
 
 `dispatch="fixed"` compiles into the graph around the layer. Each expert runs on a block of a
 fixed size: the capacity limit for all rows of the input, padded ones included, or one row per
@@ -259,6 +247,21 @@ grouped dispatch does. Because of the filler, these copies and the different gra
 experts without tokens, `"grouped"` stays the default; `"fixed"` is for networks that are
 compiled whole.
 
+`SparseTopKMoELayerNode.place_experts` puts experts on devices of their own, such as other
+GPUs (see "Devices and sharded weights" under "Networks"). Routing, the capacity limit and the
+combination of the outputs stay on the input's device. Each placed expert's rows go to its
+device and its outputs come back, in `_run_on_device`, and autograd sends the gradients the same
+way. The device is part of a class's key in the grouped and fixed dispatches, so the experts of
+a class share a device, and `_run_expert_class`, where a class of experts meets its tokens as
+contiguous blocks, runs each device's experts together; the loop dispatch runs each expert where
+it is. An expert on a device of another type computes under the autocast settings of the
+input's device. The transfers run eagerly, also in a compiled network: with the grouped
+dispatch they are part of its eager block dispatch, while the loop and fixed dispatches break
+the graph around each expert or class on another device, so `torch.compile(..., fullgraph=True)`
+refuses a fixed mixture with placed experts. Without placed experts every dispatch runs as
+before. The placement is no run setting: the mixture records it in `expert_devices`, and it is
+neither saved nor part of a state ID.
+
 By default (`padding_side="any"`) causal layers merge the pad mask into the causal mask,
 which allows padding anywhere but keeps PyTorch's fused flash attention kernel out of
 reach. With `padding_side="right"` they assume right-padded sequences, in which no real
@@ -270,10 +273,12 @@ right padding of the first batches only: for each network that runs the layer, i
 training and in evaluation mode, until a batch with padding has passed, and at most eight
 batches without padding. The code that builds the batches decides the padding, so a few
 batches test that code without a host sync in every step. `"always"` checks every batch,
-`"off"` none. This path calls `scaled_dot_product_attention` with the `self_attn`
-projection weights directly, so forward hooks on `self_attn` and wrappers that replace
-its forward, such as LoRA adapters or quantised attention, are bypassed; layers that use
-them need `padding_side="any"`.
+`"off"` none. This path projects with the `self_attn` weights itself, those of
+`torch.nn.MultiheadAttention` directly and through the projection modules of
+`GroupedQueryAttention`, which quantised layers keep (see "Weight-only quantisation" below), and
+calls `scaled_dot_product_attention`. Forward hooks on `self_attn` and wrappers that replace its
+forward, such as LoRA adapters, are therefore bypassed; layers that use them need
+`padding_side="any"`.
 
 Encoder layers with `activation_checkpointing=True` run their sub-layers (attention, the
 FFN or MoE child, and for population layers the routing) under non-reentrant
@@ -281,6 +286,46 @@ FFN or MoE child, and for population layers the routing) under non-reentrant
 with the forward pass's RNG state, so the option changes memory and compute but not
 outputs, gradients or weights. Input checks run again in the recomputation; the mask
 checks reuse their cached results there, so the repeat costs no host sync.
+
+### Layer options of open models
+
+`EncoderLayer` and `CausalEncoderLayer` take the options that open models such as Llama, Mistral
+and Qwen3 add to GPT-2's layer: `num_kv_heads`, `head_dim`, `qk_norm`, `rotary` with
+`rotary_base`, `attention_bias`, `norm` with `norm_eps`, `gated_ffn` and `ffn_bias`. They are
+options of the existing layers rather than layer types of their own, so the builders, the
+mixture wiring, the key-value cache and persistence serve them unchanged. Unlike the options
+above, they change what a layer computes and which weights it has, so the layer saves them with
+its configuration, each only where it differs from its default; layers that leave them alone
+save what they saved before and keep their state IDs.
+
+A layer keeps `torch.nn.MultiheadAttention` whenever its options allow it: as many key and value
+heads as query heads, heads that together are `d_model` wide, no QK-norm and no rotary positions,
+with or without biases. Existing layers therefore keep their modules, state-dict keys, outputs
+and PyTorch's fast path. Otherwise the layer's `self_attn` is a `GroupedQueryAttention`, which
+uses `MultiheadAttention`'s names: one fused `in_proj_weight` of
+`(num_heads + 2 * num_kv_heads) * head_dim` rows computes the queries, then the keys, then the
+values, and `out_proj` maps the merged heads back to `d_model`; `q_norm` and `k_norm` hold the
+scales of QK-norm. The causal paths read both modules in the same way, and the layer attends in
+one `scaled_dot_product_attention` call with `enable_gqa`, each key and value head serving
+`num_heads // num_kv_heads` consecutive query heads. QK-norm normalises each query and key head
+before the rotary positions turn it. The rotary angles follow the "rotate half" convention of
+Transformers' Llama and are computed in float32 from the positions in every call: a buffer of
+them would be rounded when the network is cast to bfloat16, and would be state to save. Positions
+count from the start of the input, or with a key-value cache from each sequence's own length
+(`KVCache.new_positions`); since rotary attention depends only on how far apart two positions
+are, left padding changes no output at a token. `GatedFeedForward` computes
+`down(act(gate(x)) * up(x))` with one fused `gate_up_proj`, whose rows hold the gate first, and
+drops out the product.
+
+The factories apply the options to every encoder layer of the default and MoE families, text and
+vision, and `norm` and `norm_eps` to the trailing norms of their bodies (`build_norm_node`). With
+`positional_encoding="rotary"` the text layers turn their queries and keys, and the token inputs'
+`PositionalEncodingNode` keeps only its dropout and length check (`encoding="none"`); vision
+inputs keep their sinusoidal patch positions. The MoE family's experts are `FFNExpertNode`s with
+biases, so it refuses `gated_ffn=True` and `ffn_bias=False`, and population layers take none of
+the options. The new spec fields count in `spec_fingerprint` only where they are set, so specs
+that leave them alone keep their fingerprints, and with them the keys under which a
+`FactoryState` shares nodes.
 
 ### Run settings
 
@@ -291,29 +336,55 @@ saves them in its own manifest, except `kv_cache`, which holds a key-value cache
 (see "Key-value cache" below). A node type lists the run settings it takes, with their
 defaults, in its `RUN_SETTINGS` class attribute, and makes each a property with
 `base_node.run_setting`. A node keeps two values of each: its own, from its constructor or an
-assignment to the property, which validates it, and the value it runs with, which the property
-returns.
+assignment to the property, which validates it, and the value it holds, which a network gives
+it. The property returns the value the node runs with: in a forward pass the running network's
+(see below), otherwise the value it holds.
 
 `Network.set_run_settings(**settings)` sets a value network-wide: for every node that takes the
 setting, child nodes included, replacing values set for single nodes.
 `Network.set_run_settings(nodes=[...], **settings)` sets it for the nodes with those keys and
-their children. Calls apply in order, as assignments do. The network sets the values its nodes
-run with when they are set, when nodes are added, on loading, and whenever it runs as the
-outermost network: its value for the node or network-wide, and otherwise the node's own value.
-A node that several networks share therefore runs with the settings of the network that runs
-it, whichever network ran it before. The network does this in `Network.__call__`, before
-PyTorch's module call, and in `Network.forward` called directly, so a network compiled in place
-with `network.compile()` does it on every call. A network wrapped with `torch.compile(network)`
-does not run that Python code on its compiled calls, so its nodes run with the values they
-hold, which another network that shares them may have set; `apply_run_settings()` sets them
-again. As the values a node runs with belong to the node, networks that share nodes must not
-run in several threads at once. The [roadmap](roadmap.md) plans to lift both limits.
+their children. Calls apply in order, as assignments do. Whenever a network runs as the
+outermost network, its nodes run with its value for the node or network-wide, and otherwise
+with their own value, so a node that several networks share runs with the settings of the
+network that runs it, whichever network ran it before.
 
-A checkpointed layer recomputes its activations in backward, possibly after another network
-that shares it has set other values. `torch.utils.checkpoint` then runs it with the values of
-its forward pass, inside the same outermost network, so its records per network, such as those
-of the right-padding check, stay that network's. Those records hold the network weakly and go
-with it.
+The network puts these values in state of the running thread (`base_node._RUN_STATE`, a
+`threading.local`), in `Network.__call__`, before PyTorch's module call, and in
+`Network.forward` called directly: its network-wide values and a key. Whenever its settings or
+nodes change, the network works out the key, eagerly, and has each of its nodes that takes run
+settings keep the values set for that node alone under the key (`Node._network_run_records`).
+The key is a hash of the network's node keys, the positions, types and values of those nodes,
+so networks of the same structure and settings get the same key; should a shared node keep
+other values under it already, for another network that holds it elsewhere, the network takes
+a key of its own. In a forward pass a node's property looks up the running key and returns the
+node's value under it, or else the network-wide value, or else the node's own value; a node
+without values under the key, which the running network does not hold, returns the value it
+holds. Networks that share nodes therefore run them with their own settings in several threads
+at once.
+
+`torch.compile` traces the reads of the thread's state into the graph without a graph break,
+also with `fullgraph=True`, both for a network compiled in place with `network.compile()` and
+for one wrapped with `torch.compile(network)`, which thereby runs with its own settings. The
+graph guards on the key, the network-wide values and the nodes' values under the key, not on
+the nodes' identities: it compiles again once when the settings change, a change back reuses
+the earlier graph, other threads reuse the graphs, and separately built networks of the same
+structure and settings share them. Two alternatives did not work: a `contextvars.ContextVar`
+breaks the graph at every read, and values kept by node object ID make the guards check every
+node's ID, so that each network compiles graphs of its own, all within the recompile limit that
+they share.
+
+Outside forward passes a node runs with, and its properties return, the values it holds. A
+network sets them when its settings are set, when nodes are added, on loading and when it runs
+in eager mode, unless the nodes hold its values already; `apply_run_settings()` sets them by
+hand, and a wrapped network leaves them as they are. A node keeps its values for each key of a
+network that held it; they are copied with the node, never saved and not pruned.
+
+A checkpointed layer recomputes its activations in backward, possibly in another thread or
+after the settings have changed. `torch.utils.checkpoint` then runs it with the values of its
+forward pass, which it reads in the forward pass and puts under a key of their own for the
+recomputation, inside the same outermost network, so its records per network, such as those of
+the right-padding check, stay that network's. Those records hold the network weakly and go with
+it.
 
 Saving writes the network-wide values and, keyed by node object ID, every node value that
 differs from what loading would give that node: the network-wide value, or the node type's
@@ -334,11 +405,14 @@ sequence again for every token. The cache is a mode of causal attention, set as 
 differently while it is set:
 
 - `CausalEncoderLayer`, population layers included, projects queries, keys and values for the
-  new tokens only, with the `self_attn` weights as the `padding_side="right"` path does. It
-  writes the keys and values into its own pair of cache buffers, `(batch, heads, max_len,
-  head_dim)`, at the tokens' positions, and attends with `scaled_dot_product_attention` from
-  each new token to the cached positions up to its own, through a boolean mask built from the
-  positions. The causal mask input must block exactly the future positions.
+  new tokens only, with the `self_attn` weights as the `padding_side="right"` path does; a layer
+  with rotary positions turns the queries and keys by their positions in the cache
+  (`KVCache.new_positions`). It writes the keys and values into its own pair of cache buffers,
+  `(batch, num_kv_heads, max_len, head_dim)`, which hold the key and value heads only, at the
+  tokens' positions, and attends with `scaled_dot_product_attention` from each new token to the
+  cached positions up to its own, through a boolean mask built from the positions, or in a
+  compiled step on a CUDA device with flex attention's decoding kernel (see below). The causal
+  mask input must block exactly the future positions.
 - `PositionalEncodingNode` takes each sequence's positions from the cache: its length, then one
   more for each further new token.
 - `SparseTopKMoELayerNode` applies no capacity limit (see below).
@@ -355,8 +429,10 @@ Without a capacity limit the fixed dispatch selects the same experts and compute
 outputs as the others. The choice depends only on whether the network is compiled and on the
 call's length, both known before the call, so the compiled step sees the same value every time
 and never recompiles for it. Calls of more tokens, such as prompts, keep each node's own
-dispatch, since the fixed dispatch runs every expert on all tokens of the call. Like `kv_cache`,
-the value is set before each call, and every node has its own one back after it.
+dispatch, since the fixed dispatch runs every expert on all tokens of the call. The cache
+network has a second key of run settings (see "Run settings" above), under which every node
+that takes `dispatch` keeps `"fixed"`, and it runs its one-token calls under that key, so the
+nodes keep holding their own dispatch.
 
 An uncompiled cache on a CUDA device takes the fixed dispatch for its one-token calls as well,
 if it holds at most 128 sequences. Without a graph to keep whole, the reason is the host: the
@@ -396,6 +472,44 @@ calls. CUDA graphs (`mode="reduce-overhead"`) need that to capture a step that w
 inputs, and skip it otherwise. The marks are unguarded, so a new cache of the same shape reuses
 the compiled step, and the CUDA graphs are recorded again for its buffers.
 
+A one-token step attends from one query per sequence to a buffer of `max_len` positions, of
+which each sequence holds its own number. `scaled_dot_product_attention` with a boolean mask
+over the whole buffer selects the memory-efficient kernel, which reads every position of the
+buffer, whatever the sequences hold, and splits the work only among sequences and heads: for
+one sequence, GPT-2's 12 heads leave most of a GPU idle. On an RTX 4070 the attention of
+GPT-2's bfloat16 step took 125 µs per token this way, against 59 µs in gpt-fast's loop.
+`neubau.decode_attention` therefore attends with flex attention's decoding kernel, which also
+splits the positions among the GPU's units. Its block mask (`decode_block_mask`) has it read
+the blocks of 128 positions wholly at or before each sequence's position in full, the block
+the position falls in with the mask `position <= lengths[b]`, and the rest not at all, so a
+step's attention takes time in proportion to the positions held rather than to `max_len`. The
+mask reads `KVCache.lengths` itself, an input of the compiled step: with PyTorch 2.15 Inductor
+failed to lower a mask that read a tensor computed in the graph. Since the last layer's append
+would otherwise advance the lengths before the attention reads them, a layer that attends with
+flex attention appends with `advance=False` and counts the new tokens with `KVCache.advance`
+afterwards. Grouped-query layers pass `enable_gqa`.
+
+The kernel serves only compiled one-token steps on a CUDA device, without dropout, with heads
+of a power of two of at least 16 features (`use_flex_decoding`): uncompiled, flex attention
+computes the whole score matrix, its compiled CPU path does not lower calls of one query, and
+its blocks need such heads. Everything else, prompts included, keeps the boolean mask.
+`cache.compile(decode_attention="sdpa")` keeps it for the compiled steps too. On an RTX 4070,
+GPT-2 (124M parameters) in bfloat16, with the steps as CUDA graphs, extended 64-token prompts
+by 128 tokens at these rates:
+
+| Sequences | Cache positions | Flex attention | Scaled dot-product attention |
+| ---: | ---: | ---: | ---: |
+| 1 | 192 | 1,079 tokens/s | 1,024 tokens/s |
+| 1 | 384 | 1,115 tokens/s | 914 tokens/s |
+| 16 | 192 | 11,083 tokens/s | 10,192 tokens/s |
+| 16 | 384 | 10,815 tokens/s | 8,192 tokens/s |
+
+Flex attention was the faster kernel in every case measured, and more so in the longer cache,
+whose unused positions it skips. In float32, 16 sequences generated 7,913 against 5,873 tokens
+per second, with the same tokens in every row. In bfloat16, 3 of the 16 rows parted from scaled
+dot-product attention's tokens from their third new token on: the kernels round differently,
+and greedy decoding follows a different token as soon as two candidates swap places.
+
 Padding is on the right, with a length per sequence. The new tokens of a sequence take the
 positions from its length on, and padding in a call follows its real tokens, as in a
 right-padded training batch, so the causal order keeps padding from every real token. After a
@@ -421,18 +535,18 @@ called without a cache, it still drops tokens at capacity, also in evaluation mo
 connections and new input nodes whose sequence dimensions are wildcards. It copies the source's
 run settings when the cache is made and adds `kv_cache`. Making it configures the nodes for any
 length and then restores their schema state, so the source network, its summaries and every
-state ID stay as they were. On each call it sets its run settings, runs, and afterwards gives
-every node back the values it held, so the nodes run as before in other networks, also in
-networks wrapped with `torch.compile`, which do not set run settings themselves. `cache.compile()`
-compiles it in place with `dynamic=False`. A network sets its run settings only when it runs
-outside other networks and outside a `torch.compile` trace, so `cache.network` would run without
-the cache inside another network's forward pass or wrapped with `torch.compile(cache.network)`.
-Its forward pass therefore checks that the cached layers hold the cache and raises otherwise; the
-check reads Python attributes only, so the compiled step stays one graph. Under a wrapper the
-error is raised while PyTorch traces the network: with `fullgraph=True` PyTorch reports it, and
-otherwise it runs the frames that raised it without compiling them, where the network sets its
-run settings. Copies of `cache.network` raise as well, since the cache holds buffers for the
-original layers only.
+state ID stay as they were. Each call runs the nodes with these settings, under its keys (see
+"Run settings" above), and leaves the values the nodes hold as they are, so the nodes run as
+before in other networks. `cache.compile()` compiles it in place with `dynamic=False`. Called
+inside another network's forward pass, `cache.network` would run with that network's settings,
+without the cache, so its forward pass checks that the cached layers hold the cache and raises
+otherwise; the check reads Python attributes only, so the compiled step stays one graph.
+Wrapped with `torch.compile(cache.network)`, it raises a `ValueError` while PyTorch traces it,
+since the wrapper would compile prompts and steps alike and step with the mixtures' own
+dispatch, which the cache network chooses in Python before each call: with `fullgraph=True`
+PyTorch reports the error, and otherwise it runs the frames that raised it without compiling
+them. Copies of `cache.network` raise as well, since the cache holds buffers for the original
+layers only.
 
 The cache numbers its layers in the order the network runs them, recursing into composite nodes
 in the order their networks run their nodes. That order can differ from the order of a network's
@@ -446,6 +560,53 @@ steps with temperature and top-k, a stop token and a token limit. NEUBAU leaves 
 its users, but a cache must be driven in a particular way, which this loop shows and tests from
 end to end; callers who need other sampling, such as top-p, per-sequence generators or beam
 search, drive `cache.network` the same way.
+
+### Weight-only quantisation
+
+`neubau.quantize` stores the linear weights of a trained network in fewer bits for inference,
+in `QuantizedLinear` modules that dequantise in each matrix multiplication; activations stay in
+the network's dtype. With 8 bits a weight is a symmetric `int8` value with one scale per output
+feature, and the forward pass is `linear(x, weight.to(x.dtype)) * scales + bias`; in float16 or
+under autocast the scales multiply the weight instead, where the product could overflow. With
+4 bits two values share a byte, the even input feature in the high half, and each output
+feature has a scale and a zero point per `group_size` input features, `(q - 8) * scale + zero`,
+the layout of PyTorch's own int4 kernel. On CUDA in bfloat16 with compute capability 8.0 or
+newer, layers whose sizes it takes multiply with that kernel (`aten._weight_int4pack_mm`); its
+packed copy of the weights depends on the device, so it lives in buffers that are not saved and
+are built again on every move and load. Other 4-bit layers dequantise and then multiply.
+
+Quantised are the projections of encoder layers' attention, causal and population layers
+included, and every `torch.nn.Linear` of the nodes: dense and gated feed-forward layers,
+experts, fully connected nodes such as an untied head, and adapters. Routers, embeddings, norms,
+convolutions and biases keep their weights, as does the attention of decoder layers and
+attention nodes. A module changes its class in place, as `torch.nn.utils.parametrize` does, so
+the aggregate modules of mixtures, populations and composites, the nodes' attributes and the
+network's module registration keep referring to the same objects. `MultiheadAttention` reads its
+weights itself and cannot use a quantised module, so a layer that has one gets an equivalent
+`GroupedQueryAttention` over the same parameters, whose `in_proj` module then holds the
+quantised fused projection. `QuantizedLinear` is deliberately not a subclass of `Linear`: the
+grouped and fixed dispatches would otherwise stack its integer weights as floats, so mixtures run
+quantised experts with their own modules instead. A tied head projects with the token embedding,
+which lookups still need in full; `tied_heads=True` gives it a quantised copy of the embedding
+weight, which does not follow later changes of the embedding. Quantised weights cannot be
+trained, and the node transformations other than `post_norm_to_pre_norm` refuse quantised
+nodes, so a network is trained and transformed first and quantised last.
+
+A quantised node's configuration records each quantised module and its scheme under
+`"quantization"`, so loading builds the quantised modules, the attention swap and the head's
+copy included, before it loads the weights, and the record enters the state ID together with
+the integer weights and scales. Quantisation is deterministic, so the same weights quantised the
+same way give the same state ID, and nodes left as they were keep theirs.
+
+The head costs the most accuracy. GPT-2's final hidden states have a few outlier features, at
+most about 300 where the others stay below 2, which magnify every rounding of the head's
+weights. On an RTX 4070, over 256 LAMBADA passages, GPT-2 with 8-bit layers kept the most likely
+token of its bfloat16 model at 91.7 % of positions (mean KL divergence 0.025); with the head in
+8 bits too, at 77.9 %, and with it in 4 bits at 18 %. On a CPU, over 8 passages, 4-bit layers
+kept 77.7 % in groups of 128 and 81.0 % in groups of 32. On the RTX 4070, with the
+steps as CUDA graphs, one sequence generated 1,115 tokens per second in bfloat16, 1,628 with
+8-bit layers and head, and 2,005 with 4-bit layers and an 8-bit head. Batches of several
+sequences are currently slower quantised than in bfloat16.
 
 ### Adding a node type
 
@@ -555,6 +716,128 @@ The framework deliberately does not own a training loop. Training policy, losses
 optimisers, schedulers, mixed precision, and metric collection remain external PyTorch
 concerns.
 
+### Devices and sharded weights
+
+A network has one main device, that of every tensor of its nodes except the experts that a
+mixture placed on devices of their own, and in eager mode `Network.forward` checks that its
+tensor inputs are on it. Working the device out walks every parameter and buffer of every node,
+so the network keeps the device it worked out together with a mark (`_input_device_record`).
+The mark is one object for the whole process (`base_node._DEVICE_MARKER`), replaced whenever
+tensors of nodes may have moved: by `Network._apply` (`to`, `cuda`, `cpu`, `half`, `to_empty`
+and the others), by `Node.to`, also after a move that failed part of the way, by
+`Network._refresh_modules` on any change of a network's nodes, and by `place_experts`. It covers
+the whole process rather than one network, since nodes are shared between networks and nested
+in composite nodes: a move anywhere makes every network work its device out again on its next
+call, which costs one walk. Copies and unpickled networks hold a mark that is no longer
+current. A network that finds an input on another device works its device out again before it
+raises, so a kept device never gives a false error. Tensors moved or replaced directly through
+PyTorch, such as with `node.model.to(...)`, by assigning parameters or with
+`load_state_dict(assign=True)`, do not replace the mark: inputs on the device those tensors
+left then meet PyTorch's own device check, and inputs on their new device make the network work
+its device out again. The check is skipped while `torch.compile` traces, and `Network.device`
+still walks on every read. On one CPU thread, keeping the device made the forward pass without
+gradients of a 12-layer tiny `build_default_lm` take 1.65 ms instead of 2.00 ms, and a training
+step 5.70 ms instead of 6.01 ms.
+
+`SparseTopKMoELayerNode.place_experts` places a mixture's experts (see "Attention, expert and
+memory options"), and `spread_experts(network, devices)` gives expert `i` of `n` the device
+`devices[i * len(devices) // n]`, in every mixture of a network. The mixture records the
+devices, and the network checks that each placed expert is still on its device: moving the
+network or the mixture moves placed experts too, so they must be placed again afterwards.
+Keeping the placement through `Network._apply` would move the experts to the main device and
+back, with the memory that costs. An expert on another device that was not placed is still a
+node on another device, an error, so experts moved by mistake are still caught. The placement
+is not saved, and a loaded network has its tensors on one device.
+
+`neubau.shard_network` shards a network's weights across processes with FSDP2
+(`torch.distributed.fsdp.fully_shard`), node by node. Nodes read weights directly rather than
+only through their modules' `forward`: attention reads `in_proj_weight`, a tied head projects
+with the embedding's weight, and mixtures stack their experts' weights. Each top-level node,
+with its child nodes, therefore becomes one unit through a small module that calls the node,
+and the network calls the unit instead of the node (`Network._node_runners`), so the node's
+weights are full for its whole call and again for its backward pass. For the factory language
+models each encoder layer is a unit; a composite node that holds a whole stack is one. Weights
+that several nodes use, such as an embedding tied to the head, are sharded with the network as
+the root and gathered for its whole forward pass. The units are not registered as submodules,
+so the keys of `state_dict` stay as they are; each unit is therefore an FSDP root of its own,
+which is why `reshard_after_forward=True` is passed explicitly. A mixture's experts get other
+tokens on each process, and the capacity limit counts each process's own batch, as with
+`DistributedDataParallel`. Every process must reduce every weight, also that of an expert
+without tokens on one of them; `set_reduce_scatter_unused_params` does that, and without it
+gloo aborted the process, so on PyTorch 2.10, which lacks it, `shard_network` refuses
+networks with sparse mixtures.
+
+Files written from a sharded network are those of an unsharded one. `gathered_weights` swaps
+each sharded weight for a full one, once per weight so that ties stay tied, and clears the
+nodes' cached weight digests, which go by shape, dtype and version and could not tell a gathered
+weight from its shard. Saving, or working out a state ID, with sharded weights outside it
+raises. To load, every process loads the network and shards it again. A network has either
+placed experts or sharded weights, not both. Tests run two CPU processes with gloo; compiled
+networks, generation and key-value caches on sharded networks, and NCCL across several GPUs are
+not tested yet.
+
+### Transforming trained nodes
+
+`neubau.transformations` never changes a node in place: editing a node would leave stale
+module registrations in every network that holds it, and nothing to compare with. Each
+operation returns a `Transformation` holding a new node built from a copy, with fresh object
+IDs and the original's name, so the original keeps working in every network that holds it and
+`output_drift` can compare the two; child nodes that the operation leaves alone stay shared.
+`exact` means the same outputs in evaluation mode, up to rounding, at every position that is not
+padding: a mixture gives padding zero output, where a dense layer computes one. Copies keep the
+original's history; nodes built new start without one. Every operation but
+`post_norm_to_pre_norm`, which moves only norms, raises a `ValueError` for a node that has
+quantised layers or whose child nodes have, since it would have to resize or copy their integer
+weights and scales; a network is transformed before it is quantised.
+
+Widening adds hidden units whose output weights are zero. A zero-output layer has zero weights
+and biases in the output projection of its attention and in the output layer of its
+feed-forward stack, so in a pre-norm stack the residual stream passes through it unchanged,
+while in a post-norm stack its two norms still act.
+`dense_to_moe` copies the layer's weights into each expert's own module, so the experts load as
+saved, and since the combine weights of the selected experts add up to one, any routing gives
+the dense output. Its router starts from a fresh router's random weights: a zero router would be
+exact too, but would give every expert the same gradients, so they would never part.
+`split_expert` gives the new expert the split expert's router weights and lowers both router
+biases by ln 2, so each half gets half the probability and the other experts keep theirs; in a
+top-k mixture the selection changes, so only tokens that select neither half keep their output.
+`post_norm_to_pre_norm` moves the norms by half a layer: in a post-norm stack `norm1` normalises
+what the feed-forward layers read and `norm2` what the next layer's attention reads, so each
+copy's `norm2` takes its layer's `norm1` and its `norm1` the previous layer's `norm2`. On a
+trained model this moved the outputs less, and repaired faster, than keeping every norm where
+it was. `learned_to_rotary` gives the
+positional-encoding node the encoding `"none"` and its layers rotary positions, which swaps
+their `MultiheadAttention` for `GroupedQueryAttention` over the same weights; the result is the
+network the factory builds with `positional_encoding="rotary"`.
+
+`replace_node` and `insert_node` change a network's nodes and connections in one step: they
+configure schemas, register modules and apply run settings, and if anything fails they restore
+the previous state, schemas included. Run settings set for the replaced node, or for its child
+nodes at the same positions, carry over to the new node, which takes the network's training
+mode. `insert_node` wires the new node's other inputs from the sources of the node it follows,
+such as a stack's masks. Other networks and parent nodes that hold the old node keep it, and an
+optimiser must be built again for the new parameters.
+
+Measured on trained 3-layer language models (`d_model=32`, `d_ff=64`, a vocabulary of 64,
+learned positions) on a task that repeats the first half of each sequence, whose best loss is
+about 1.941; the pre-norm model reached 1.946 and the post-norm one 1.949, with logits up to
+about 13. The change is the largest absolute change of a logit, and repair steps are optimiser
+steps on the task:
+
+| Operation | Exact | Change | Loss after it, and after repair |
+| --- | --- | ---: | --- |
+| Widen `d_ff` from 64 to 128 | yes | 0 | 1.946 |
+| Prune by weight norm from 64 to 48 | no | 6.28 | 1.948; 1.942 after 30 steps |
+| Prune by weight norm from 64 to 32 | no | 8.96 | 1.960; 1.944 after 30 steps |
+| Deepen a pre-norm stack | yes | 0 | unchanged |
+| Deepen a post-norm stack between layers | no | 0.448 | 1.949; 1.946 after 30 steps |
+| Dense to 4 experts, top-2, no capacity limit | yes | 3.8e-6 | unchanged |
+| The same with gating noise 0.01 | no | 0.339 | 1.946 |
+| Split an expert of a top-2 mixture | no | 0.57 | 1.944; 1.943 after 30 steps |
+| Post-norm to pre-norm | no | 11.7 | 2.746; 2.025 after 30 steps, 1.963 after 100 |
+| Learned to rotary positions, pre-norm | no | 12.6 | 4.126; 2.656 after 100 steps, 2.019 after 300 |
+| Learned to rotary positions, post-norm | no | 14.8 | 4.196; 2.291 after 300 steps |
+
 ## Persistence
 
 ### Identity model
@@ -603,6 +886,37 @@ persisted objects.
 Load APIs accept a PyTorch `map_location` device and default to CPU. Reconstructed modules
 adopt persisted tensors rather than copying them into constructor-default tensors, so
 floating dtype and requested placement survive reload.
+
+### Training history and statistics
+
+A state ID covers a node's class, name, type, schemas, configuration, child state references,
+callable and metadata, and the digest of its weights. It does not cover the object ID, the time
+of writing, run settings, the history or statistics, so equal weights keep one state wherever
+they were trained. A node keeps the records of `record_training` in memory, merged by sources
+and tasks, until it is saved as a new state. That state's manifest then holds a `history`: the
+parent state (a `StateRef`, the state the node was last saved as or loaded from), the records
+since then, running totals and a snapshot of the statistics counted since the parent. The
+history is written once, with the state: saving unchanged weights again finds the state and
+leaves its history as it is, and the records wait for the next new state. Each total adds the
+records to the parent's total, so `node_lineage`, which follows the parents while their states
+are saved, ends at a pruned state with the totals of the whole lineage intact. Keeping the
+history in the weights or the metadata would give equal weights different state IDs, and
+keeping every record of the lineage in each state would grow without bound. Copies keep their
+original's parent and pending records under their own object IDs, and a shared node collects the
+records of every network that records training with it, so a batch is recorded once, on the
+network that trained on it. Manifests without a history, such as those of NEUBAU 0.2.0, load
+with an empty one, and 0.2.0 ignores the history of newer files.
+
+Statistics are counters that a node type names in `STATISTICS`. They are tensors outside the
+module tree, so they never enter the state dict, made on the node's device when counting is
+enabled and added to in place, in training mode only, so counting reads nothing on the host and
+breaks no graph. A mixture counts in one `(2, experts)` tensor the pairs routed to each expert
+and those it kept, from which `statistics()` gives `tokens`, `expert_tokens` and
+`dropped_tokens`. A recomputation by activation checkpointing in backward does not count
+(`torch._C._current_graph_task_id()` is -1 only outside backward). Counting is a switch of the
+node rather than a run setting, since run settings belong to networks, which cache networks
+copy, while the counts belong to the node; a mixture that several layers share counts every
+call.
 
 ### Network persistence
 
@@ -712,6 +1026,42 @@ are transposed. Every name, shape and dtype is checked before anything is copied
 NEUBAU does not depend on the libraries that publish weights: callers read the files and
 pass the tensors.
 
+On an RTX 4070, over 512 LAMBADA passages, GPT-2 (124M parameters) with GPT-2's weights gave in
+float32 the logits of Transformers' `GPT2LMHeadModel` in float32, with TF32 off, up to a largest
+absolute difference of 0.0098, with the same most likely token at every position and the same
+mean loss, 3.62579. In bfloat16 NEUBAU's model agreed with float32's most likely token at
+88.37 % of positions, with a mean KL divergence from float32 of 0.01827 and a mean loss of
+3.64068; Transformers' model in bfloat16 gave 88.58 %, 0.01830 and 3.64071. NEUBAU's bfloat16
+is thus as close to float32 as Transformers' own.
+
+`factories.llama` does the same for Llama's layout, which Mistral, TinyLlama, SmolLM and Qwen3
+share. `build_llama_lm` and `build_qwen3_lm` turn the values of Transformers' `LlamaConfig` and
+`Qwen3Config` into a `ModelFactorySpec` with the layer options of these models (see "Layer
+options of open models"), build it with `build_default_lm`, and copy a state dict with their
+names into the nodes:
+
+| Llama and Qwen3 | NEUBAU |
+| --- | --- |
+| `model.embed_tokens` | `text_embed`, without `embedding_scale` |
+| `model.layers.N.self_attn.q_proj`, `k_proj`, `v_proj` | slices of `self_attn.in_proj_weight` and `in_proj_bias` of the `CausalEncoderLayer` `text_encoder_N`: queries, then keys, then values |
+| `model.layers.N.self_attn.o_proj` | `self_attn.out_proj` |
+| `model.layers.N.self_attn.q_norm`, `k_norm` (Qwen3) | `self_attn.q_norm`, `self_attn.k_norm` |
+| `model.layers.N.mlp.gate_proj`, `up_proj` | slices of `ffn.gate_up_proj`, the gate first |
+| `model.layers.N.mlp.down_proj` | `ffn.down_proj` |
+| `model.layers.N.input_layernorm`, `post_attention_layernorm` | `norm1`, `norm2` |
+| `model.norm` | the trailing `RMSNormNode` `text_encoder_ln` |
+| `lm_head` | a bias-free `FullyConnectedNode` `lm_head`, or with `tie_word_embeddings` the tied head that reads `text_embed` |
+
+The token inputs' `text_pos` has the encoding `"none"`, as the positions enter as rotary
+positions in the layers. Every name and shape is checked, and every tensor must be floating
+point, before anything is copied; the rotary frequencies that older checkpoints save
+(`rotary_emb.inv_freq`) are ignored. Scaled rotary positions (`rope_type` other than
+`"default"`, as in Llama 3.1 and later) and Qwen3's sliding-window attention are refused, since
+the layers compute neither. `llama_state_dict` returns the parameters under these names, the
+slices as views of the fused tensors. Tests compare the networks with a Llama written in plain
+PyTorch and, where Transformers is installed, with `LlamaForCausalLM` and `Qwen3ForCausalLM` of
+small random configurations, to 1e-5.
+
 ## Architectural invariants
 
 Changes to core code should preserve these invariants:
@@ -723,6 +1073,8 @@ Changes to core code should preserve these invariants:
 - Shared node identity implies shared parameters and shared persistence identity.
 - Parent weight files never duplicate child-owned tensors.
 - Network manifests reference node states rather than owning node weights.
+- Histories, statistics and expert placements never enter state IDs; run settings enter only
+  the network's.
 - Checkpoint reload restores cross-network sharing.
 - Builders remain structural; training behaviour remains outside the graph core.
 - Factories express repeatable architecture policy through explicit specifications.
