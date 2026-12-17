@@ -150,6 +150,8 @@ def test_greedy_generation_gives_transformers_tokens(name: str, compiled: bool) 
     if compiled:
         torch.compiler.reset()
 
+    # Llama's configuration ends generation at token 2; NEUBAU's generate has no end token here
+    reference.generation_config.eos_token_id = None
     for row, length in enumerate(lengths):
         prompt = input_ids[row : row + 1, :length]
         expected = reference.generate(prompt, max_new_tokens=8, do_sample=False, pad_token_id=0)[0, length:]
