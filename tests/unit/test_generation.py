@@ -636,6 +636,96 @@ def test_a_compiled_cache_steps_as_a_cuda_graph() -> None:
     assert torch.equal(tokens, expected) and torch.equal(again, expected)
 
 
+def _counting_backend(graphs: list[str], name: str) -> Callable[..., object]:
+    def backend(graph: torch.fx.GraphModule, example_inputs: list[torch.Tensor]) -> Callable[..., object]:
+        graphs.append(name)
+        return graph.forward
+
+    return backend
+
+
+def test_a_cache_compiles_prompts_of_every_length_into_one_graph() -> None:
+    lm = _lm().eval()
+    graphs: list[str] = []
+    torch._dynamo.reset()
+    cache = KVCache(lm, batch_size=2, max_len=MAX_SEQ_LEN)
+    cache.compile(backend=_counting_backend(graphs, "step"), prompts={"backend": _counting_backend(graphs, "prompt")})
+    assert cache.compiles_prompts
+    for length in (3, 5, 2, 4):
+        prompts = torch.randint(0, VOCAB, (2, length))
+        expected, _ = generate(lm, prompts, max_new_tokens=4)
+        tokens, _ = generate(lm, prompts, max_new_tokens=4, cache=cache)
+        assert torch.equal(tokens, expected)
+    torch._dynamo.reset()
+
+    # The steps compile once, and so do the prompts, with dynamic shapes, whatever their length
+    assert sorted(graphs) == ["prompt", "step"]
+
+
+def test_a_cache_runs_prompts_eagerly_unless_it_compiles_them() -> None:
+    lm = _lm().eval()
+    graphs: list[str] = []
+    prompts = torch.randint(0, VOCAB, (2, 4))
+    torch._dynamo.reset()
+    cache = KVCache(lm, batch_size=2, max_len=MAX_SEQ_LEN)
+    with pytest.raises(TypeError, match="prompts must be a bool or a mapping of torch.compile options"):
+        cache.compile(prompts="yes")
+    assert not cache.compiles_prompts
+    # The prompts take the steps' backend
+    cache.compile(backend=_counting_backend(graphs, "first"), prompts=True)
+    generate(lm, prompts, max_new_tokens=3, cache=cache)
+    assert graphs == ["first", "first"]
+    # Compiled again without them, the cache runs prompts eagerly once more
+    cache.compile(backend=_counting_backend(graphs, "again"))
+    assert not cache.compiles_prompts
+    tokens, _ = generate(lm, prompts, max_new_tokens=3, cache=cache)
+    torch._dynamo.reset()
+
+    assert graphs == ["first", "first", "again"]
+    assert torch.equal(tokens, generate(lm, prompts, max_new_tokens=3)[0])
+
+
+@pytest.mark.parametrize("layout", ["moe_post_norm_sinusoidal", "population_post_norm_sinusoidal"])
+def test_compiled_prompts_of_mixtures_give_the_tokens_of_eager_ones(layout: str) -> None:
+    # The mixtures' dispatch breaks the prompts' graph into pieces, which compile one by one.
+    # A piece that reaches the recompile limit runs eagerly, in the middle of a layer
+    lm = _lm(layout).eval()
+    torch._dynamo.reset()
+    with torch._dynamo.config.patch(recompile_limit=1):
+        for batch_size in (2, 1):
+            prompts = torch.randint(0, VOCAB, (batch_size, 4))
+            expected, _ = generate(lm, prompts, max_new_tokens=4)
+            cache = KVCache(lm, batch_size=batch_size, max_len=MAX_SEQ_LEN)
+            cache.compile(backend="eager", prompts=True)
+            tokens, _ = generate(lm, prompts, max_new_tokens=4, cache=cache)
+            assert torch.equal(tokens, expected)
+    torch._dynamo.reset()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+def test_a_cache_compiles_prompts_on_cuda_once_for_every_length() -> None:
+    from torch._dynamo.utils import counters
+
+    device = torch.device("cuda")
+    lm = _lm().to(device).eval()
+    torch._dynamo.reset()
+    counters.clear()
+    cache = KVCache(lm, batch_size=2, max_len=MAX_SEQ_LEN)
+    cache.compile(mode="reduce-overhead", prompts=True)
+    for length in (3, 5, 4):
+        prompts = torch.randint(0, VOCAB, (2, length), device=device)
+        expected, _ = generate(lm, prompts, max_new_tokens=5)
+        tokens, _ = generate(lm, prompts, max_new_tokens=5, cache=cache)
+        assert torch.equal(tokens, expected)
+    graphs = counters["stats"]["unique_graphs"]
+    skips = counters["inductor"]["cudagraph_skips"]
+    torch._dynamo.reset()
+
+    # One graph for the steps, which run as a CUDA graph, and one for prompts of every length
+    assert graphs == 2
+    assert skips == 0
+
+
 def test_networks_that_share_nodes_run_as_before_after_cached_calls() -> None:
     state = FactoryState()
     lm = build_default_lm(SPEC, state).eval()

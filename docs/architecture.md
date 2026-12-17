@@ -459,7 +459,12 @@ constants, so callers that generate for batches of many sizes keep to a few cach
 
 The checks that read tensors on the host, whether a call fits into the cache and whether its
 padding is on the right, run in eager mode only, like NEUBAU's other content checks; `generate`
-runs the prompts eagerly and sizes its cache so that every step fits. Cached calls must run
+checks its prompts' padding itself and sizes its cache so that every step fits. It runs the
+prompts eagerly, unless the cache compiles them too (`cache.compile(prompts=True)`): apart from
+the steps and with dynamic shapes, so that prompts of every length share one graph, while the
+steps keep their fixed shapes and CUDA graphs. The check that every cached layer takes its turn
+in a call runs in calls that run eagerly throughout, as a compiled call whose graph breaks, at a
+mixture's dispatch, may run some layers eagerly and others compiled. Cached calls must run
 without gradients, since the buffers are written in place.
 
 The layers write their new keys and values with `index_put_`, at each sequence's own positions.

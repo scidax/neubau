@@ -121,8 +121,8 @@ version is below 1.0, minor versions may change the public API and the save form
   a cache: greedily by default, or by sampling with `temperature`, optionally from the `top_k`
   most likely tokens, with a `generator`. It stops a sequence after an optional `stop_token`, and
   returns the new tokens and a pad mask marking the positions after each sequence's stop. A cache
-  passed to it is reset and reused, compiled step included, and the prompts run eagerly, so
-  prompts of any length reuse one compiled step.
+  passed to it is reset and reused, compiled step included, and the prompts run eagerly unless
+  the cache compiles them (see below), so prompts of any length reuse one compiled step.
 - The cache is a run setting, `kv_cache`, which `CausalEncoderLayer`,
   `SparseTopKCausalEncoderPopulationLayerNode`, `PositionalEncodingNode` and
   `SparseTopKMoELayerNode` take. Unlike the other run settings it holds an object of one session,
@@ -130,6 +130,18 @@ version is below 1.0, minor versions may change the public API and the save form
   stay as they are. `cache.network` runs its nodes with it and leaves the values they hold as
   they are, so networks that share the nodes run as before. Without a cache every node computes
   as before.
+- `KVCache.compile(prompts=True)` compiles the calls of more than one token per sequence as well,
+  apart from the steps and with dynamic shapes, so that prompts of every length share one graph;
+  `generate` then runs its prompts compiled instead of eagerly. A mapping gives their
+  `torch.compile` options instead, and of the steps' options they take only `backend`.
+  `cache.compiles_prompts` tells whether a cache compiles them. It is off by default, as the first
+  prompt waits seconds for the compilation; every later one saves the time the host takes to
+  launch its kernels one at a time. On an RTX 4070 the 64-token prompts of GPT-2 (124M
+  parameters, bfloat16) took 1.9 instead of 6.9 ms for one sequence and 6.6 instead of 10.1 ms for
+  16, compiled this way. In a model with mixtures the dispatch breaks the prompts' graph into
+  pieces, which compile one by one. A call of a compiled cache's network checks that every cached
+  layer takes its turn only where the call runs eagerly throughout, since a piece that breaks off
+  may run eagerly in the middle of a layer.
 - `KVCache.compile()` takes `decode_attention`, `"flex"` (the default) or `"sdpa"`; other values
   raise a `ValueError`. With `"flex"` the compiled one-token steps on a CUDA device attend with
   flex attention's decoding kernel (`neubau.decode_attention`). Scaled dot-product attention with

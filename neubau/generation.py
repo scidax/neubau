@@ -8,10 +8,11 @@ prompts with a cache, greedily or by sampling.
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator, Mapping
+import contextlib
 import math
 from numbers import Integral, Real
-from typing import Any
+from typing import Any, cast
 
 import torch
 from torch import Tensor
@@ -157,12 +158,15 @@ class KVCache:
         device = _projection_weight(layers[0]).device
         self.lengths = torch.zeros(self.batch_size, dtype=torch.long, device=device)
         self._key_positions = torch.arange(self.max_len, device=device)
-        # The slot the next layer appends to, checked in eager mode
+        # The slot the next layer appends to, checked in calls that run eagerly throughout
         self._next_slot = 0
+        self._checks_turns = True
         # Whether one-token calls take the fixed dispatch without compiling too (see compile)
         self._eager_fixed_dispatch = device.type == "cuda" and self.batch_size <= _EAGER_FIXED_DISPATCH_MAX_BATCH
         # The attention kernel of compiled one-token steps on CUDA devices (see compile)
         self.decode_attention = "flex"
+        # Whether calls of more than one token per sequence, such as prompts, run compiled too (see compile)
+        self.compiles_prompts = False
 
     def _cached_layers(self) -> list[CausalEncoderLayer]:
         """Return the causal layers of the network in the order it runs them, after checking its nodes."""
@@ -208,7 +212,9 @@ class KVCache:
         self.lengths.zero_()
         self._next_slot = 0
 
-    def compile(self, *, decode_attention: str = "flex", **options: Any) -> None:
+    def compile(
+        self, *, decode_attention: str = "flex", prompts: bool | Mapping[str, Any] = False, **options: Any
+    ) -> None:
         """Compile ``cache.network`` in place with ``torch.compile``, with ``dynamic=False`` unless given.
 
         A network compiled in place still sets its run settings before every call. Every
@@ -255,10 +261,38 @@ class KVCache:
         ``max_len`` positions, as uncompiled calls, prompts and calls on the CPU always do. The
         two give the same outputs up to rounding. Heads whose size is not a power of two of at
         least 16, and layers that apply dropout, always take ``"sdpa"``.
+
+        ``prompts=True`` compiles the calls of more than one token per sequence as well, such
+        as the prompts, which :func:`generate` otherwise runs eagerly; ``cache.compiles_prompts``
+        then reads True. They compile apart from the steps, with ``dynamic=True``, so that
+        prompts of every length share one graph rather than compiling one each: the first
+        prompt waits for the compilation, which takes seconds, and every later one saves the
+        time the host takes to launch the prompt's kernels one at a time, a few milliseconds
+        for a model of GPT-2's size on a GPU. A mapping gives the ``torch.compile`` options of
+        the prompts instead, with ``dynamic=True`` unless it says otherwise. Of the options for
+        the steps, the prompts take ``backend`` only: a ``mode`` such as ``"reduce-overhead"``
+        would record a CUDA graph for each prompt length, and ``fullgraph`` would fail on the
+        mixtures. Prompts keep each mixture's own dispatch, whose copy to the host breaks their
+        graph at every mixture, and attend with ``scaled_dot_product_attention``. A call of one
+        token per sequence is a step, whatever it follows. Compiled prompts count towards the
+        limit above as well: one more graph for each shape of cache, whatever the prompts'
+        lengths, and in a model with mixtures one for each piece between the breaks.
         """
 
         if decode_attention not in ("flex", "sdpa"):
             raise ValueError(f'KVCache.compile: decode_attention must be "flex" or "sdpa", got {decode_attention!r}')
+        if isinstance(prompts, bool):
+            prompt_options: dict[str, Any] | None = {} if prompts else None
+        elif isinstance(prompts, Mapping):
+            prompt_options = dict(prompts)
+        else:
+            raise TypeError(
+                f"KVCache.compile: prompts must be a bool or a mapping of torch.compile options, got {prompts!r}"
+            )
+        if prompt_options is not None:
+            if "backend" in options:
+                prompt_options.setdefault("backend", options["backend"])
+            prompt_options.setdefault("dynamic", True)
         self.decode_attention = decode_attention
         options.setdefault("dynamic", False)
         # The cache's tensors keep their addresses for its life. Marked so, the step that writes
@@ -268,6 +302,8 @@ class KVCache:
         for tensor in (*self._keys, *self._values, self.lengths, self._key_positions):
             torch._dynamo.mark_static_address(tensor, guard=False)
         self.network.compile(**options)
+        cast(_CachedNetwork, self.network).compile_prompts(prompt_options)
+        self.compiles_prompts = prompt_options is not None
 
     def positions(self, x: Tensor) -> Tensor:
         """Return the positions, ``(batch, seq_len)``, of the new tokens of a call with input ``x``.
@@ -310,7 +346,7 @@ class KVCache:
                 f"KVCache: layer {layer.name!r} computes gradients; run cached calls under torch.no_grad()"
             )
         batch_size, _, seq_len, _ = key.shape
-        if not torch.compiler.is_compiling():
+        if not torch.compiler.is_compiling() and self._checks_turns:
             if slot != self._next_slot:
                 raise ValueError(
                     f"KVCache: layer {layer.name!r} ran out of turn; each call must run every cached layer once, "
@@ -384,6 +420,9 @@ class _CachedNetwork(Network):
     _fixed_dispatch_key = ""
     # Calls leave the values the nodes hold as they were, so the nodes run as before outside them
     _leaves_run_settings = False
+    # The compiled module call that runs calls of more than one token per sequence, if the
+    # cache compiles prompts (see KVCache.compile)
+    _prompt_call: Callable[..., Any] | None = None
 
     def __init__(self, source: Network, cache: KVCache) -> None:
         seq_len = _sequence_length(source)
@@ -431,19 +470,34 @@ class _CachedNetwork(Network):
         if _RUN_STATE.settings is not None:
             return super().__call__(*args, **kwargs)
         self.kv_cache._next_slot = 0
+        length = self._call_length(kwargs)
         # Known before the call, so the compiled step sees the same dispatch every time
         fixed_steps = self._compiled or self.kv_cache._eager_fixed_dispatch
-        self._fixed_dispatch = fixed_steps and self._call_length(kwargs) == 1
+        self._fixed_dispatch = fixed_steps and length == 1
+        prompt_call = self._prompt_call if length is not None and length > 1 else None
+        # A compiled call that breaks its graph, as at a mixture's dispatch, may run some layers
+        # eagerly and others compiled, which leaves no count of turns to check
+        self.kv_cache._checks_turns = not (self._compiled or prompt_call is not None)
         try:
+            if prompt_call is not None:
+                # As Network.__call__ runs the module call, with the prompts' compiled one
+                with self._outermost_pass():
+                    return prompt_call(*args, **kwargs)
             return super().__call__(*args, **kwargs)
         finally:
             self._fixed_dispatch = False
+            self.kv_cache._checks_turns = True
 
     def compile(self, *args: Any, **kwargs: Any) -> None:
         """Compile in place, after which calls of one token per sequence use the fixed dispatch."""
 
         super().compile(*args, **kwargs)
         self._compiled = True
+
+    def compile_prompts(self, options: dict[str, Any] | None) -> None:
+        """Compile the calls of more than one token per sequence apart, with ``options``; None runs them as before."""
+
+        self._prompt_call = None if options is None else torch.compile(self._call_impl, **options)
 
     def _pass_run_settings(self) -> _PassRunSettings:
         """Return the run settings of the forward pass, with ``dispatch="fixed"`` in a one-token call."""
@@ -601,8 +655,9 @@ def generate(
     :func:`~neubau.builders.build_lm_network`: ``input_ids``, ``pad_mask`` and ``causal_mask``
     in, logits ``(batch, seq_len, vocab)`` out under ``output_name``. ``input_ids`` holds the
     prompts, ``(batch, prompt_len)``, right-padded where their lengths differ, and ``pad_mask``
-    marks the padding with True; every prompt needs a token. The prompts run in one eager call,
-    then each new token in a call of one token per sequence.
+    marks the padding with True; every prompt needs a token. The prompts run in one call, eagerly
+    unless the cache compiles prompts (see :meth:`KVCache.compile`), then each new token in a
+    call of one token per sequence.
 
     ``temperature=0`` (the default) picks the most likely token. A positive temperature samples
     from the softmax of the logits divided by it, from the ``top_k`` most likely tokens if
@@ -660,8 +715,12 @@ def generate(
     tokens: list[Tensor] = []
     padding: list[Tensor] = []
     with torch.no_grad():
-        # The prompts run eagerly, so a compiled cache network compiles only the one-token step
-        with torch.compiler.set_stance("force_eager"):
+        # The prompts run eagerly, so a compiled cache network compiles only the one-token step,
+        # unless the cache compiles prompts apart, with dynamic shapes
+        stance: contextlib.AbstractContextManager[Any] = (
+            contextlib.nullcontext() if cache.compiles_prompts else torch.compiler.set_stance("force_eager")
+        )
+        with stance:
             outputs = cache.network(
                 input_ids=input_ids,
                 pad_mask=pad_mask,
