@@ -153,6 +153,8 @@ class KVCache:
         self._next_slot = 0
         # Whether one-token calls take the fixed dispatch without compiling too (see compile)
         self._eager_fixed_dispatch = device.type == "cuda" and self.batch_size <= _EAGER_FIXED_DISPATCH_MAX_BATCH
+        # The attention kernel of compiled one-token steps on CUDA devices (see compile)
+        self.decode_attention = "flex"
 
     def _cached_layers(self) -> list[CausalEncoderLayer]:
         """Return the causal layers of the network in the order it runs them, after checking its nodes."""
@@ -198,7 +200,7 @@ class KVCache:
         self.lengths.zero_()
         self._next_slot = 0
 
-    def compile(self, **options: Any) -> None:
+    def compile(self, *, decode_attention: str = "flex", **options: Any) -> None:
         """Compile ``cache.network`` in place with ``torch.compile``, with ``dynamic=False`` unless given.
 
         A network compiled in place still sets its run settings before every call. Every
@@ -235,8 +237,21 @@ class KVCache:
         reached, the steps of caches of further shapes run uncompiled, after a warning from
         PyTorch. Code that generates for batches of many sizes should therefore make its
         caches in a few sizes and leave the extra rows padded.
+
+        ``decode_attention`` chooses the attention kernel of the compiled one-token steps on a
+        CUDA device. With ``"flex"``, the default, the causal layers attend with flex attention's
+        decoding kernel (see :mod:`neubau.decode_attention`), which reads only the blocks of 128
+        positions up to each sequence's own and splits them among the GPU's units, so a step's
+        attention takes time in proportion to the positions held rather than to ``max_len``.
+        With ``"sdpa"`` they call ``scaled_dot_product_attention`` with a mask over all
+        ``max_len`` positions, as uncompiled calls, prompts and calls on the CPU always do. The
+        two give the same outputs up to rounding. Heads whose size is not a power of two of at
+        least 16, and layers that apply dropout, always take ``"sdpa"``.
         """
 
+        if decode_attention not in ("flex", "sdpa"):
+            raise ValueError(f'KVCache.compile: decode_attention must be "flex" or "sdpa", got {decode_attention!r}')
+        self.decode_attention = decode_attention
         options.setdefault("dynamic", False)
         # The cache's tensors keep their addresses for its life. Marked so, the step that writes
         # into them can run as a CUDA graph (mode="reduce-overhead"), which an input that

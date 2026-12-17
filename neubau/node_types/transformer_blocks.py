@@ -9,6 +9,7 @@ import torch
 import torch.utils.checkpoint
 from torch import Tensor
 
+from neubau.decode_attention import flex_decode_attention, use_flex_decoding
 from neubau.node_types.base_node import (
     Node,
     Schema,
@@ -611,14 +612,24 @@ class CausalEncoderLayer(EncoderLayer):
             )
         cache: KVCache = self.kv_cache
         query, key, value = self._project_qkv(x)
-        keys, values, visible = cache.append(self, key, value, pad_mask)
-        attended = torch.nn.functional.scaled_dot_product_attention(
-            query,
-            keys.to(dtype=query.dtype),
-            values.to(dtype=query.dtype),
-            attn_mask=visible,
-            dropout_p=self.self_attn.dropout if self.self_attn.training else 0.0,
+        dropout_p = self.self_attn.dropout if self.self_attn.training else 0.0
+        # Read before the append, since the last layer's append advances the lengths
+        positions = (
+            cache.positions(x)
+            if cache.decode_attention == "flex" and use_flex_decoding(query, dropout_p=dropout_p)
+            else None
         )
+        keys, values, visible = cache.append(self, key, value, pad_mask)
+        if positions is not None:
+            attended = flex_decode_attention(query, keys.to(dtype=query.dtype), values.to(dtype=query.dtype), positions)
+        else:
+            attended = torch.nn.functional.scaled_dot_product_attention(
+                query,
+                keys.to(dtype=query.dtype),
+                values.to(dtype=query.dtype),
+                attn_mask=visible,
+                dropout_p=dropout_p,
+            )
         return self._project_output(attended)
 
     def _project_qkv(self, x: Tensor) -> tuple[Tensor, Tensor, Tensor]:
