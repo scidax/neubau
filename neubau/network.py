@@ -173,8 +173,12 @@ class Network(torch.nn.Module):
     def device(self) -> torch.device | None:
         """Return the single device used by model-bearing nodes, if any.
 
-        Every read walks the parameters and buffers of all nodes. The forward pass checks its
-        inputs against the result it last worked out (see :meth:`forward`).
+        This is the network's main device, which its inputs must be on. Child nodes that a node
+        placed on devices of their own, such as the experts of a mixture (see
+        :meth:`~neubau.node_types.SparseTopKMoELayerNode.place_experts`), must each be on their
+        own device instead; every other tensor must be on the main device. Raises ``ValueError``
+        otherwise. Every read walks the parameters and buffers of all nodes. The forward pass
+        checks its inputs against the result it last worked out (see :meth:`forward`).
         """
 
         devices: dict[str, torch.device] = {}
@@ -184,7 +188,10 @@ class Network(torch.nn.Module):
         root_keys = [key for key, _ in sorted_items]
         sorted_nodes = [node for _, node in sorted_items]
         seen_tensors: set[int] = set()
+        placed_nodes = self._check_placed_nodes(sorted_nodes, seen_tensors)
         for visit in walk_child_nodes(sorted_nodes):
+            if id(visit.node) in placed_nodes:
+                continue
             path = "".join(f".child[{index}]" for index in visit.child_path)
             label = f"{root_keys[visit.root_index]}{path}"
             reported_device = visit.node.device
@@ -205,6 +212,29 @@ class Network(torch.nn.Module):
             detail = "\n".join(f"  {key}: {device}" for key, device in sorted(devices.items()))
             raise ValueError(f"Network '{self.name}' has nodes on multiple devices:\n{detail}")
         return next(iter(unique_devices))
+
+    def _check_placed_nodes(self, nodes: list[BaseNode], seen_tensors: set[int]) -> set[int]:
+        """Raise ``ValueError`` if a child node placed on a device of its own has a tensor elsewhere.
+
+        Adds the ids of the placed nodes' tensors to ``seen_tensors`` and returns the ids of the
+        placed nodes and their descendants (see :meth:`BaseNode.placed_child_nodes`).
+        """
+
+        placed_nodes: set[int] = set()
+        for visit in walk_child_nodes(nodes):
+            for child, placement in visit.node.placed_child_nodes():
+                for inner in walk_child_nodes([child]):
+                    placed_nodes.add(id(inner.node))
+                    model = getattr(inner.node, "model", None)
+                    for tensor in () if model is None else (*model.parameters(), *model.buffers()):
+                        seen_tensors.add(id(tensor))
+                        if tensor.device != placement:
+                            raise ValueError(
+                                f"Network '{self.name}': node {inner.node.name!r}, placed on {placement} by "
+                                f"{visit.node.name!r}, has a tensor on {tensor.device}; moving a network or "
+                                "node moves placed nodes too, so place them again afterwards"
+                            )
+        return placed_nodes
 
     def _input_device(self, *, refresh: bool = False) -> torch.device | None:
         """Return the device that tensor inputs must be on: :attr:`device`, as last worked out.

@@ -561,6 +561,16 @@ class Node:
 
         return []
 
+    def placed_child_nodes(self) -> list[tuple[Node, torch.device]]:
+        """Return the child nodes that this node placed on devices of their own, with those devices.
+
+        A network holds the tensors of each such child to its device and all other tensors to
+        the network's device (see ``Network.device``). None by default; a sparse mixture
+        returns the experts it placed (see ``SparseTopKMoELayerNode.place_experts``).
+        """
+
+        return []
+
     def _run_settings_warning(self) -> str | None:
         """Return a warning about run settings of this node that have no effect together, if any."""
 

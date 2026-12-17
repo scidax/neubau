@@ -1,12 +1,21 @@
 from __future__ import annotations
 
+from collections.abc import Callable, Sequence
 from typing import Any, ClassVar, Literal, cast
+import contextlib
 import functools
 import weakref
 import torch
 from torch import Tensor
 
-from neubau.node_types.base_node import _FORWARD_PASS, Node, Schema, run_setting, validate_kv_cache
+from neubau.node_types.base_node import (
+    _FORWARD_PASS,
+    Node,
+    Schema,
+    _note_device_change,
+    run_setting,
+    validate_kv_cache,
+)
 from neubau.utils import (
     ActivationName,
     ensure_int_list,
@@ -268,6 +277,9 @@ class MoELayerNode(Node):
 
 
 RouterDType = Literal["fp32", "fp64"]
+# Experts that the grouped dispatch computes together: their indices, the dtype of their grouped
+# matrix multiplications (None: each runs its own module) and their device (None: the input's)
+_ExpertRun = tuple[list[int], torch.dtype | None, torch.device | None]
 DispatchName = Literal["grouped", "loop", "fixed"]
 DISPATCH_NAMES: tuple[DispatchName, ...] = ("grouped", "loop", "fixed")
 # The statistics of token-routed mixtures (see SparseTopKMoELayerNode)
@@ -346,9 +358,23 @@ class SparseTopKMoELayerNode(MoELayerNode):
     it that it dropped over the capacity limit. Each token counts once per expert it was routed to,
     so the counts of the experts add up to ``top_k`` times ``tokens``; padding counts nowhere. The
     three dispatches count the same.
+
+    :meth:`place_experts` places experts on devices of their own, such as other GPUs. The layer
+    then sends each expert's rows to the device that holds it and the outputs back to the
+    input's device, where routing, the capacity limit and the combination of the outputs stay;
+    autograd sends the gradients the same way. The experts of a class of the grouped and fixed
+    dispatches share a device, so each device's experts run together. An expert on a device of
+    another type computes under the autocast settings of the input's device. The transfers run
+    eagerly, also in a compiled network: with ``"grouped"`` they are part of the eager block
+    dispatch, and ``"loop"`` and ``"fixed"`` break the graph around each expert or class on
+    another device, so ``torch.compile(..., fullgraph=True)`` rejects a fixed mixture with
+    placed experts.
     """
 
     RUN_SETTINGS: ClassVar[dict[str, Any]] = {"dispatch": "grouped", "kv_cache": None}
+    # The device of each expert that ``place_experts`` placed, None for one that stays with the
+    # router; None when no expert is placed
+    expert_devices: tuple[torch.device | None, ...] | None = None
     STATISTICS: ClassVar[tuple[str, ...]] = ROUTING_STATISTICS
     dispatch = run_setting(
         "dispatch",
@@ -429,6 +455,66 @@ class SparseTopKMoELayerNode(MoELayerNode):
             input_jitter_eps=payload.get("input_jitter_eps"),
             dispatch=payload.get("dispatch", "grouped"),
         )
+
+    def place_experts(self, devices: Sequence[torch.device | str | None] | None) -> None:
+        """Move each expert to its device in ``devices``, one entry per expert, and run it there.
+
+        An entry of None, and ``devices=None`` for every expert, keeps the expert with the router,
+        on the device of the network; such an expert moves to the router's device now and with
+        the network later. A network that holds the layer checks its inputs against the device
+        of its other nodes and raises if a placed expert is not on its device: moving the network
+        or the layer moves the placed experts too, so place them again afterwards. The placement
+        is no part of the layer's state ID and is not saved; a loaded layer has no placed experts.
+        """
+
+        # Validate inputs
+        if devices is None:
+            targets: list[torch.device | None] = [None] * len(self.expert_nodes)
+        else:
+            if isinstance(devices, (str, torch.device)) or len(devices) != len(self.expert_nodes):
+                raise ValueError(
+                    f"SparseTopKMoELayerNode {self.name!r} needs one device per expert "
+                    f"({len(self.expert_nodes)}), got {devices!r}"
+                )
+            targets = []
+            for device in devices:
+                try:
+                    targets.append(None if device is None else torch.device(device))
+                except RuntimeError as error:
+                    raise ValueError(f"SparseTopKMoELayerNode {self.name!r}: {device!r} is not a device") from error
+
+        # Move the experts, and record where their tensors went, such as cuda:0 for "cuda"
+        router_device = self.gating_node.device
+        placed: list[torch.device | None] = []
+        for expert, target in zip(self.expert_nodes, targets, strict=True):
+            destination = router_device if target is None else target
+            if destination is not None:
+                expert.to(destination)
+            placed.append(None if target is None else (expert.device or target))
+        self.expert_devices = None if all(device is None for device in placed) else tuple(placed)
+        # Every network works out its device again, also when no expert moved
+        _note_device_change()
+
+    def placed_child_nodes(self) -> list[tuple[Node, torch.device]]:
+        """Return the experts that :meth:`place_experts` placed on devices of their own, with their devices."""
+
+        devices = self._expert_placement()
+        if devices is None:
+            return []
+        return [
+            (expert, device) for expert, device in zip(self.expert_nodes, devices, strict=True) if device is not None
+        ]
+
+    def _expert_placement(self) -> tuple[torch.device | None, ...] | None:
+        """Return the device of each placed expert, None for one with the router; None without placed experts."""
+
+        devices = self.expert_devices
+        if devices is not None and len(devices) != len(self.expert_nodes):
+            raise ValueError(
+                f"SparseTopKMoELayerNode {self.name!r} has {len(self.expert_nodes)} experts but placed "
+                f"{len(devices)}; place the experts again (place_experts) after changing them"
+            )
+        return devices
 
     def __call__(  # type: ignore[override]
         self,
@@ -564,6 +650,7 @@ class SparseTopKMoELayerNode(MoELayerNode):
         if self._counts_statistics():
             routed = _pairs_per_expert(flat_indices, len(self.expert_nodes))
             _count_routing(self, routed, None if capacity is None else routed.clamp(max=capacity))
+        devices = self._expert_placement()
         routed_output = torch.zeros_like(routed_x)
         for expert_index, expert in enumerate(self.expert_nodes):
             selected = flat_indices == expert_index
@@ -588,7 +675,11 @@ class SparseTopKMoELayerNode(MoELayerNode):
                 token_rows = token_rows.index_select(0, keep)
                 row_weights = row_weights.index_select(0, keep)
             expert_input = routed_x.index_select(0, token_rows)
-            expert_output = expert(expert_input)[0]
+            device = _remote_device(devices, expert_index, routed_x.device)
+            if device is None:
+                expert_output = expert(expert_input)[0]
+            else:
+                expert_output = _run_on_device(device, functools.partial(_first_output, expert), expert_input)
             weighted = expert_output * row_weights.to(expert_output.dtype).unsqueeze(-1)
             # Under autocast the expert output can be bfloat16 while the tokens are float32
             routed_output.index_add_(0, token_rows, weighted.to(routed_output.dtype))
@@ -611,7 +702,7 @@ class SparseTopKMoELayerNode(MoELayerNode):
         # Order the experts by class, so the pairs of each class's experts form one run of blocks;
         # from here on an expert is named by its position in that order
         runs = self._expert_runs(routed_x)
-        expert_order = [index for members, _ in runs for index in members]
+        expert_order = [index for members, _, _ in runs for index in members]
         num_tokens, k = flat_indices.shape
         expert_ids = flat_indices.reshape(-1)
         position_of: Tensor | None = None
@@ -644,7 +735,7 @@ class SparseTopKMoELayerNode(MoELayerNode):
     @torch.compiler.disable
     def _run_sorted_pairs(
         self,
-        runs: list[tuple[list[int], torch.dtype | None]],
+        runs: list[_ExpertRun],
         routed_x: Tensor,
         token_ids: Tensor,
         pair_weights: Tensor,
@@ -686,53 +777,60 @@ class SparseTopKMoELayerNode(MoELayerNode):
         routed_output.index_add_(0, token_ids, (expert_output * weights).to(routed_output.dtype))
         return routed_output
 
-    def _expert_runs(self, x: Tensor) -> list[tuple[list[int], torch.dtype | None]]:
+    def _expert_runs(self, x: Tensor) -> list[_ExpertRun]:
         """Split the experts into runs that are computed together, in the order of their first expert.
 
         A class is two or more plain :class:`FFNExpertNode` experts with the same settings (see
-        ``_grouped_ffn_settings``) whose computation runs in bfloat16 on a supported device and
-        with supported sizes; each class is one run, computed with grouped matrix
-        multiplications over its stacked weights in the run's dtype. Every other expert is a run
-        of its own (dtype ``None``) and runs its own module.
+        ``_grouped_ffn_settings``) on the same device whose computation runs in bfloat16 on a
+        supported device and with supported sizes; each class is one run, computed with grouped
+        matrix multiplications over its stacked weights in the run's dtype. Every other expert
+        is a run of its own (dtype ``None``) and runs its own module. A run's device is that of
+        its placed experts (see :meth:`place_experts`), or None on the device of ``x``.
         """
 
-        dtype = self._grouped_mm_dtype(x)
+        placement = self._expert_placement()
+        dtypes: dict[torch.device | None, torch.dtype | None] = {}
         classes: dict[tuple[Any, ...], list[int]] = {}
-        runs: list[tuple[list[int], torch.dtype | None]] = []
+        runs: list[_ExpertRun] = []
         for index, expert in enumerate(self.expert_nodes):
-            settings = _grouped_class(expert, x, dtype)
+            device = _remote_device(placement, index, x.device)
+            if device not in dtypes:
+                dtypes[device] = self._grouped_mm_dtype(x, device)
+            settings = _grouped_class(expert, x, dtypes[device])
             if settings is None:
-                runs.append(([index], None))
-            elif settings in classes:
-                classes[settings].append(index)
+                runs.append(([index], None, device))
+            elif (*settings, device) in classes:
+                classes[(*settings, device)].append(index)
             else:
-                classes[settings] = [index]
-                runs.append((classes[settings], dtype))
+                classes[(*settings, device)] = [index]
+                runs.append((classes[(*settings, device)], dtypes[device], device))
         # An expert alone in its class runs its own module
-        return [(members, run_dtype if len(members) > 1 else None) for members, run_dtype in runs]
+        return [(members, run_dtype if len(members) > 1 else None, device) for members, run_dtype, device in runs]
 
-    def _grouped_mm_dtype(self, x: Tensor) -> torch.dtype | None:
+    def _grouped_mm_dtype(self, x: Tensor, device: torch.device | None = None) -> torch.dtype | None:
         """Return the dtype in which grouped matrix multiplications would run on ``x``, or None.
 
-        None when ``torch.nn.functional.grouped_mm`` is missing, global module hooks are
-        registered (the grouped path would skip them), forward-mode automatic differentiation
-        or a ``torch.func`` transform is active (the grouped path supports neither), or the
-        device does not support it.
-        Under autocast the dtype is autocast's, which leaves float64 alone; otherwise it is the
-        input's. Only bfloat16 qualifies: in float32 on CPU the grouped kernels are slower than
-        the blocks.
+        The kernels run on ``device``, by default that of ``x``. None when
+        ``torch.nn.functional.grouped_mm`` is missing, global module hooks are registered (the
+        grouped path would skip them), forward-mode automatic differentiation or a
+        ``torch.func`` transform is active (the grouped path supports neither), or the device
+        does not support it.
+        Under autocast on the device of ``x`` the dtype is autocast's, which leaves float64
+        alone; otherwise it is the input's. Only bfloat16 qualifies: in float32 on CPU the
+        grouped kernels are slower than the blocks.
         """
 
         if not hasattr(torch.nn.functional, "grouped_mm") or _global_module_hooks():
             return None
         if not torch.compiler.is_compiling() and _function_transforms_active():
             return None
-        device_type = x.device.type
-        if device_type == "cuda":
-            if torch.version.hip is not None or torch.cuda.get_device_capability(x.device) < (8, 0):
+        kernel_device = x.device if device is None else device
+        if kernel_device.type == "cuda":
+            if torch.version.hip is not None or torch.cuda.get_device_capability(kernel_device) < (8, 0):
                 return None
-        elif device_type != "cpu":
+        elif kernel_device.type != "cpu":
             return None
+        device_type = x.device.type
         if torch.is_autocast_enabled(device_type):
             if x.dtype == torch.float64:
                 return None
@@ -743,26 +841,35 @@ class SparseTopKMoELayerNode(MoELayerNode):
 
     def _run_expert_runs(
         self,
-        runs: list[tuple[list[int], torch.dtype | None]],
+        runs: list[_ExpertRun],
         expert_input: Tensor,
         counts: Tensor,
         counts_list: list[int],
     ) -> Tensor:
-        """Run the experts on their contiguous blocks of rows, run by run, in the runs' order."""
+        """Run the experts on their contiguous blocks of rows, run by run, in the runs' order.
+
+        A run on another device gets its rows there and returns its outputs to the device of
+        ``expert_input`` (see ``_run_on_device``).
+        """
 
         outputs: list[Tensor] = []
         start = row = 0
-        for members, dtype in runs:
+        for members, dtype, device in runs:
             stop = start + len(members)
             run_counts = counts_list[start:stop]
             rows = sum(run_counts)
             if rows:
                 experts = [self.expert_nodes[index] for index in members]
                 run_input = expert_input.narrow(0, row, rows)
+                run: Callable[..., Tensor]
+                tensors: tuple[Tensor, ...]
                 if dtype is None:
-                    outputs.append(_run_expert_blocks(experts, run_input, run_counts))
+                    run = functools.partial(_run_expert_blocks, experts, counts=run_counts)
+                    tensors = (run_input,)
                 else:
-                    outputs.append(self._run_expert_class(experts, run_input, counts[start:stop], run_counts, dtype))
+                    run = functools.partial(self._run_expert_class, experts, counts_list=run_counts, dtype=dtype)
+                    tensors = (run_input, counts[start:stop])
+                outputs.append(run(*tensors) if device is None else _run_on_device(device, run, *tensors))
             start, row = stop, row + rows
         if not outputs:
             return torch.zeros_like(expert_input)
@@ -783,10 +890,10 @@ class SparseTopKMoELayerNode(MoELayerNode):
 
         ``expert_input`` holds each expert's rows as one contiguous block, in the order of
         ``experts``, and ``counts`` (``counts_list`` on the host) the size of each block. This is
-        the one place where a class of experts meets its tokens. An implementation that places
-        experts on several devices replaces it: it sends each block to the device that holds
-        its expert, runs the experts there in the same way and sends the outputs back; the
-        router, the capacity and the combination of outputs stay as they are.
+        the one place where a class of experts meets its tokens. The experts of a class share a
+        device: for a class placed on another device (see :meth:`place_experts`),
+        ``_run_expert_runs`` sends the rows and counts there, runs this there and sends the
+        output back; the router, the capacity and the combination of outputs stay as they are.
 
         The stacked weights come from ``_stacked_expert_weights``, once per forward pass of the
         outermost network. Each expert keeps its own parameters, which receive their own
@@ -889,20 +996,33 @@ class SparseTopKMoELayerNode(MoELayerNode):
 
         The experts of each class (see ``_stack_class``) run together in batched matrix
         multiplications over their stacked weights; every other expert runs its own module on
-        its block, filler included. Returns the outputs in the same layout.
+        its block, filler included. A class or expert on another device gets its block there and
+        returns its output (see ``_run_on_device``). Returns the outputs in the same layout.
         """
 
         num_experts = len(self.expert_nodes)
+        placement = self._expert_placement()
         output_of: dict[int, Tensor] = {}
         for members in self._stack_classes(expert_input):
+            # The experts of a class share their parameters' device, so the first one tells it
+            device = _remote_device(placement, members[0], expert_input.device)
             if len(members) == 1:
-                output_of[members[0]] = self.expert_nodes[members[0]](expert_input[members[0]])[0]
+                expert = self.expert_nodes[members[0]]
+                if device is None:
+                    output_of[members[0]] = expert(expert_input[members[0]])[0]
+                else:
+                    run = functools.partial(_first_output, expert)
+                    output_of[members[0]] = _run_on_device(device, run, expert_input[members[0]])
                 continue
             if members == list(range(members[0], members[-1] + 1)):
                 class_input = expert_input[members[0] : members[-1] + 1]
             else:
                 class_input = torch.stack([expert_input[index] for index in members])
-            class_output = _run_expert_stack([self.expert_nodes[index] for index in members], class_input)
+            experts = [self.expert_nodes[index] for index in members]
+            if device is None:
+                class_output = _run_expert_stack(experts, class_input)
+            else:
+                class_output = _run_on_device(device, functools.partial(_run_expert_stack, experts), class_input)
             if len(members) == num_experts:
                 return class_output
             output_of.update(zip(members, class_output.unbind(0), strict=True))
@@ -1067,6 +1187,46 @@ def _run_expert_blocks(experts: list[Node], expert_input: Tensor, counts: list[i
     if not outputs:
         return torch.zeros_like(expert_input)
     return torch.cat(outputs, dim=0)
+
+
+def _first_output(expert: Node, expert_input: Tensor) -> Tensor:
+    """Return the first output of ``expert`` on ``expert_input``."""
+
+    return cast(Tensor, expert(expert_input)[0])
+
+
+def _remote_device(
+    devices: tuple[torch.device | None, ...] | None, index: int, home: torch.device
+) -> torch.device | None:
+    """Return the device of expert ``index`` in a mixture's placement ``devices`` if it is not ``home``, else None."""
+
+    device = None if devices is None else devices[index]
+    return None if device is None or device == home else device
+
+
+@torch.compiler.disable(reason="NEUBAU runs experts on another device eagerly")
+def _run_on_device(device: torch.device, run: Callable[..., Tensor], *tensors: Tensor) -> Tensor:
+    """Return ``run`` of ``tensors`` sent to ``device``, sent back to the device of the first tensor.
+
+    The copies are part of the autograd graph, so the gradients take the same way back. On a
+    device of another type, ``run`` computes under the autocast settings of the tensors' device.
+    This runs eagerly, also in a compiled network, which breaks the graph around it.
+    """
+
+    home = tensors[0].device
+    with _autocast_like(device, home):
+        output = run(*(tensor.to(device) for tensor in tensors))
+    return output.to(home)
+
+
+def _autocast_like(device: torch.device, like: torch.device) -> contextlib.AbstractContextManager[Any]:
+    """Return a context that gives ``device`` the autocast settings of ``like``, a no-op for the same device type."""
+
+    if device.type == like.type:
+        return contextlib.nullcontext()
+    return torch.autocast(
+        device.type, dtype=torch.get_autocast_dtype(like.type), enabled=torch.is_autocast_enabled(like.type)
+    )
 
 
 class _StackExpertWeights(torch.autograd.Function):

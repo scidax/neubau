@@ -272,8 +272,8 @@ def test_stacks_are_shared_only_for_the_same_weights_dtype_and_gradient_mode() -
 
 
 def test_a_class_split_across_devices_trains_like_one_class() -> None:
-    # An implementation that places experts on several devices replaces _run_expert_class and
-    # runs each device's experts in the same way; two halves of each class stand in for two devices.
+    # Experts placed on several devices split each class by device, and each device's experts run
+    # through _run_expert_class in the same way; two halves of each class stand in for two devices.
     original = SparseTopKMoELayerNode._run_expert_class
 
     def run_in_halves(

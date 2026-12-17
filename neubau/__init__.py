@@ -1,4 +1,5 @@
 from neubau.callables import callable_id_for, register_callable, resolve_callable
+from neubau.distributed import spread_experts
 from neubau.generation import KVCache, generate
 from neubau.history import NodeHistory, StateRef, TrainingRecord
 from neubau.network import Connection, Network
@@ -145,6 +146,7 @@ __all__ = [
     "save_network",
     "save_node",
     "split_expert",
+    "spread_experts",
     "widen_feed_forward",
     "zero_output_layer",
 ]
