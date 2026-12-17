@@ -388,7 +388,9 @@ without gradients, since the buffers are written in place.
 
 The layers write their new keys and values with `index_put_`, at each sequence's own positions.
 A compiled step writes an `index_put_` into the buffer itself, while it would compute a
-`scatter_` into a new copy of the whole buffer, in every layer and step. `cache.compile()`
+`scatter_` into a new copy of the whole buffer, in every layer and step. On an RTX 4070, GPT-2
+(124M parameters, float32) generated 5,540 instead of 3,723 tokens per second this way for 16
+sequences, and 550 instead of 504 for one, with the step compiled. `cache.compile()`
 also marks the buffers and the lengths as static inputs, whose addresses stay the same between
 calls. CUDA graphs (`mode="reduce-overhead"`) need that to capture a step that writes into its
 inputs, and skip it otherwise. The marks are unguarded, so a new cache of the same shape reuses
