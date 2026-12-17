@@ -40,9 +40,12 @@ LLAMA_SPEC = replace(
     attention_bias=False,
     tie_embeddings=False,
 )
-# Mixtures without a capacity limit compute the same for a sequence at once and token by token
+# GPT-2's layout attends on the path for right-padded batches. Mixtures without a capacity limit
+# compute the same for a sequence at once and token by token.
 LAYOUTS: dict[str, Callable[[], Network]] = {
-    "gpt2": lambda: build_default_lm(replace(SPEC, norm_first=True, positional_encoding="learned")),
+    "gpt2": lambda: build_default_lm(
+        replace(SPEC, norm_first=True, positional_encoding="learned", padding_side="right")
+    ),
     "llama": lambda: build_default_lm(LLAMA_SPEC),
     "moe": lambda: build_moe_lm(MoeFactorySpec(base=SPEC, num_experts=4, capacity_factor=0.0)),
     "population": lambda: build_population_lm(
