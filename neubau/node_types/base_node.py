@@ -82,6 +82,21 @@ _FORWARD_PASS: contextvars.ContextVar[dict[Any, Any] | None] = contextvars.Conte
     "neubau_forward_pass", default=None
 )
 
+# Replaced by a new object, in the whole process, whenever tensors of NEUBAU nodes may have moved to
+# another device: when a network moves (``to``, ``cuda``, ``half`` and every other call that runs
+# ``Network._apply``), when a node moves with ``Node.to`` and when a network's nodes change. A network
+# keeps the device it checks its inputs against with the marker it worked it out under, and works it
+# out again once the marker has been replaced (see ``Network._input_device``). A copied or unpickled
+# network holds a copy of the marker, which is never the current one, so it works it out again too.
+_DEVICE_MARKER: list[object] = [object()]
+
+
+def _note_device_change() -> None:
+    """Replace the device marker, so that every network works out its device again before its next check."""
+
+    _DEVICE_MARKER[0] = object()
+
+
 # Masks that passed a content check, keyed by mask tensor and version, with the check's result
 _CAUSAL_MASK_VALIDATED: dict[tuple[Any, ...], tuple[weakref.ref[torch.Tensor], bool]] = {}
 _RIGHT_PADDED_VALIDATED: dict[tuple[Any, ...], tuple[weakref.ref[torch.Tensor], bool]] = {}
@@ -434,12 +449,17 @@ class Node:
         """Move this node and all child-node modules to `device`."""
 
         seen_model_ids: set[int] = set()
-        for visit in walk_child_nodes([self]):
-            model = getattr(visit.node, "model", None)
-            if model is None or id(model) in seen_model_ids:
-                continue
-            seen_model_ids.add(id(model))
-            model.to(device)
+        try:
+            for visit in walk_child_nodes([self]):
+                model = getattr(visit.node, "model", None)
+                if model is None or id(model) in seen_model_ids:
+                    continue
+                seen_model_ids.add(id(model))
+                model.to(device)
+        finally:
+            # Also after a move that failed part of the way: the networks that hold this node
+            # work out their device again
+            _note_device_change()
         return self
 
     def child_nodes(self) -> list[Node]:

@@ -15,7 +15,13 @@ import torch
 from neubau.constants import WILDCARD_DIM
 from neubau.history import record_training
 from neubau.node_types import BaseNode, InputNode, OutputNode, format_device_mismatch
-from neubau.node_types.base_node import _FORWARD_PASS, _RUNNING_NETWORK, _RunKey
+from neubau.node_types.base_node import (
+    _DEVICE_MARKER,
+    _FORWARD_PASS,
+    _RUNNING_NETWORK,
+    _note_device_change,
+    _RunKey,
+)
 from neubau.utils import (
     reset_node_graph_state,
     set_modules_training_mode,
@@ -68,6 +74,9 @@ class Connection:
 
 class Network(torch.nn.Module):
     """Explicit graph of named nodes, exposed as a PyTorch module."""
+
+    # The device marker and the device that ``_input_device`` last worked out under it
+    _input_device_record: tuple[object, torch.device | None] | None = None
 
     def __init__(
         self,
@@ -154,7 +163,11 @@ class Network(torch.nn.Module):
 
     @property
     def device(self) -> torch.device | None:
-        """Return the single device used by model-bearing nodes, if any."""
+        """Return the single device used by model-bearing nodes, if any.
+
+        Every read walks the parameters and buffers of all nodes. The forward pass checks its
+        inputs against the result it last worked out (see :meth:`forward`).
+        """
 
         devices: dict[str, torch.device] = {}
         # Sort roots so device labels match _refresh_modules key ordering and
@@ -184,6 +197,56 @@ class Network(torch.nn.Module):
             detail = "\n".join(f"  {key}: {device}" for key, device in sorted(devices.items()))
             raise ValueError(f"Network '{self.name}' has nodes on multiple devices:\n{detail}")
         return next(iter(unique_devices))
+
+    def _input_device(self, *, refresh: bool = False) -> torch.device | None:
+        """Return the device that tensor inputs must be on: :attr:`device`, as last worked out.
+
+        Reading :attr:`device` walks every parameter and buffer, so the network keeps its result
+        and works it out again only after a change that may have moved its nodes' tensors, or
+        with ``refresh``. Such a change is a move of any network (``to``, ``cuda``, ``half`` and
+        the like) or of any node with ``Node.to``, or a change to the nodes of any network, since
+        nodes can be shared and networks nested in composite nodes.
+        """
+
+        marker = _DEVICE_MARKER[0]
+        record = self._input_device_record
+        if record is not None and record[0] is marker and not refresh:
+            return record[1]
+        device = self.device
+        self._input_device_record = (marker, device)
+        return device
+
+    def _check_input_devices(self, inputs: dict[str, Any]) -> None:
+        """Raise ``ValueError`` if a tensor input is not on the network's device.
+
+        The device comes from :meth:`_input_device`. Tensors moved directly through PyTorch,
+        such as with ``node.model.to(...)`` or by assigning a parameter, do not make the network
+        work it out again, so it does so before it raises: it raises only where reading
+        :attr:`device` would have made it raise.
+        """
+
+        device = self._input_device()
+        if device is None:
+            return
+        for value in inputs.values():
+            if isinstance(value, torch.Tensor) and value.device != device:
+                break
+        else:
+            return
+        device = self._input_device(refresh=True)
+        if device is None:
+            return
+        for input_name, input_value in inputs.items():
+            if isinstance(input_value, torch.Tensor) and input_value.device != device:
+                raise ValueError(
+                    format_device_mismatch(
+                        context="Network.forward",
+                        entity=f"input {input_name!r}",
+                        actual=input_value.device,
+                        expected=device,
+                        network_name=self.name,
+                    )
+                )
 
     @property
     def state_id(self) -> str:
@@ -281,12 +344,27 @@ class Network(torch.nn.Module):
         self._node_modules = modules
         # The nodes may have changed, so the network works out anew which run settings it sets.
         self._run_settings_plan = None
+        # Every network works out its device again: this one, and any that holds this one in a
+        # composite node
+        _note_device_change()
 
     def to(self, *args: Any, **kwargs: Any) -> "Network":
         """Move all node modules through PyTorch's module machinery."""
 
         super().to(*args, **kwargs)
         return self
+
+    def _apply(self, fn: Any, recurse: bool = True) -> "Network":
+        """Apply ``fn`` to every registered tensor, as ``to``, ``cuda``, ``half`` and the like do.
+
+        Afterwards every network works out its device again before it checks its inputs, since
+        other networks may share the moved nodes (see :meth:`_input_device`).
+        """
+
+        try:
+            return super()._apply(fn, recurse)
+        finally:
+            _note_device_change()
 
     def train(self, mode: bool = True) -> "Network":
         """Set all root and child node modules to train/eval mode."""
@@ -711,10 +789,14 @@ class Network(torch.nn.Module):
     def forward(self, **kwargs: Any) -> dict[str, Any]:
         """Execute the graph with keyword tensors keyed by input node name.
 
-        In eager mode tensor inputs must be on the network's device. The check walks every
-        node's parameters, so it is skipped while ``torch.compile`` traces the network,
-        which keeps the whole forward pass in one graph. Called directly rather than through
-        the network's call, it prepares the forward pass as the call does.
+        In eager mode tensor inputs must be on the network's device. The network works out the
+        device on its first call, and again after the nodes of a network change, after a network
+        or node moves and before it reports an input on another device. A node whose tensors were
+        moved directly through PyTorch, such as with ``node.model.to(...)``, is therefore caught
+        by PyTorch's own device checks while the inputs are on the device the network last worked
+        out. The check is skipped while ``torch.compile`` traces the network, which keeps the
+        whole forward pass in one graph. Called directly rather than through the network's call,
+        it prepares the forward pass as the call does.
         """
 
         if torch.compiler.is_compiling() or _RUNNING_NETWORK.get() is not None:
@@ -737,19 +819,8 @@ class Network(torch.nn.Module):
         if missing:
             raise ValueError(f"Network '{self.name}': missing required inputs {missing}; provided={sorted(kwargs)}")
 
-        network_device = None if torch.compiler.is_compiling() else self.device
-        if network_device is not None:
-            for input_name, input_value in kwargs.items():
-                if isinstance(input_value, torch.Tensor) and input_value.device != network_device:
-                    raise ValueError(
-                        format_device_mismatch(
-                            context="Network.forward",
-                            entity=f"input {input_name!r}",
-                            actual=input_value.device,
-                            expected=network_device,
-                            network_name=self.name,
-                        )
-                    )
+        if not torch.compiler.is_compiling():
+            self._check_input_devices(kwargs)
 
         # Count remaining consumers per source so activations can be freed
         # once all downstream nodes have read them, bounding peak memory.
