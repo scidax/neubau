@@ -225,6 +225,14 @@ class KVCache:
         tokens alone, which costs little for so few rows: the time goes into reading the
         expert's weights, which the other dispatches do as well. With more sequences, or on the
         CPU, an uncompiled cache keeps each node's own dispatch.
+
+        All caches' networks run one function, which PyTorch compiles for at most
+        ``torch._dynamo.config.recompile_limit`` shapes (8 by default). A new cache of a shape
+        compiled before, the same ``batch_size`` and ``max_len`` for the same network, reuses
+        that graph without compiling. Each new shape compiles another, and once the limit is
+        reached, the steps of caches of further shapes run uncompiled, after a warning from
+        PyTorch. Code that generates for batches of many sizes should therefore make its
+        caches in a few sizes and leave the extra rows padded.
         """
 
         options.setdefault("dynamic", False)

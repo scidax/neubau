@@ -249,3 +249,25 @@ def test_cached_generation_compiles_one_step_for_every_token(family: str, dispat
     if backend == "counting":
         assert len(graphs) == 1
     assert all(mixture.dispatch == dispatch for mixture in mixtures)
+
+
+def test_a_new_cache_of_a_compiled_shape_reuses_its_graph() -> None:
+    spec = ModelFactorySpec(num_encoder_layers=2, max_seq_len=16)
+    lm = _generation_lm("moe", spec, "grouped")
+    graphs: list[torch.fx.GraphModule] = []
+
+    def counting(graph_module: torch.fx.GraphModule, example_inputs: list[torch.Tensor]) -> Callable[..., Any]:
+        graphs.append(graph_module)
+        return graph_module.forward
+
+    prompts = torch.randint(0, spec.vocab_size, (2, 5))
+    torch._dynamo.reset()
+    counts = []
+    for max_len in (16, 16, 12):
+        cache = KVCache(lm, batch_size=2, max_len=max_len)
+        cache.compile(backend=counting, fullgraph=True)
+        tokens, _ = generate(lm, prompts, max_new_tokens=4, cache=cache)
+        assert torch.equal(tokens, generate(lm, prompts, max_new_tokens=4)[0])
+        counts.append(len(graphs))
+    # The second cache has the first one's shape and compiles nothing; the third has another
+    assert counts == [1, 1, 2]

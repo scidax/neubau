@@ -369,6 +369,14 @@ every dispatch does, so the extra rows cost little. With more sequences, where t
 more, and on the CPU, where the host runs the kernels itself and waits for nothing, uncompiled
 caches keep each node's own dispatch in every call.
 
+The sizes of a cache enter its compiled step as constants: the checks read `batch_size` and
+`max_len` on the host, and the buffers have them as their shapes. Every cache network runs the
+same `forward`, which PyTorch compiles for at most `torch._dynamo.config.recompile_limit` shapes
+(8 by default), shared by all caches. A new cache of a shape it has compiled, for the same
+network, reuses that graph; caches of new shapes beyond the limit run their steps uncompiled,
+after a warning. Marking the sizes dynamic would not help, since the checks turn them back into
+constants, so callers that generate for batches of many sizes keep to a few cache sizes instead.
+
 The checks that read tensors on the host, whether a call fits into the cache and whether its
 padding is on the right, run in eager mode only, like NEUBAU's other content checks; `generate`
 runs the prompts eagerly and sizes its cache so that every step fits. Cached calls must run
