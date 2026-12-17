@@ -15,6 +15,7 @@ from neubau.constants import (
     NODE_STATE_PAYLOAD_FORMAT,
     NODE_WEIGHTS_BACKEND_FORMAT,
 )
+from neubau.history import NodeHistory
 from neubau.persistence.backend import (
     content_state_id,
     validate_object_id,
@@ -178,6 +179,8 @@ def validate_node_manifest(
         raise ValueError(f"{context} field 'callable_id' must be a string or null")
     metadata = _require_dict(manifest.get("metadata"), field="metadata", context=context)
     _, weights_digest = node_weights_identity(manifest, context=context)
+    # The history is no part of the state ID, but must be well formed
+    NodeHistory.from_manifest(manifest.get("history"), context=context)
     state_payload = {
         "format": NODE_STATE_PAYLOAD_FORMAT,
         "node_class": node_class,

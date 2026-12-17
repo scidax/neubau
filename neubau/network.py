@@ -13,6 +13,7 @@ import warnings
 import torch
 
 from neubau.constants import WILDCARD_DIM
+from neubau.history import record_training
 from neubau.node_types import BaseNode, InputNode, OutputNode, format_device_mismatch
 from neubau.node_types.base_node import _FORWARD_PASS, _RUNNING_NETWORK, _RunKey
 from neubau.utils import (
@@ -959,6 +960,30 @@ class Network(torch.nn.Module):
                 )
         self._run_settings_plan = None
         self.apply_run_settings()
+
+    # ------------------------------------------------------------------
+    # Training history
+    # ------------------------------------------------------------------
+
+    def record_training(
+        self,
+        tokens: int,
+        *,
+        sources: str | Iterable[str] = (),
+        tasks: str | Iterable[str] = (),
+        steps: int = 1,
+    ) -> None:
+        """Record that this network trained on ``tokens`` tokens of the data ``sources`` for ``tasks``.
+
+        The record goes into the history of every node of the network that trains, once each, child
+        nodes and the nodes of composite nodes included: a node trains if it or one of its child
+        nodes has a parameter that requires gradients. Frozen nodes and nodes without parameters
+        record nothing. A node that several networks share collects the records of each network
+        that records training, so record each batch once, on the network that trained on it (see
+        :meth:`neubau.node_types.base_node.Node.record_training`).
+        """
+
+        record_training(self.nodes.values(), tokens=tokens, sources=sources, tasks=tasks, steps=steps)
 
     def export_graph_repr(self) -> dict[str, Any]:
         """Return a JSON-friendly graph representation."""

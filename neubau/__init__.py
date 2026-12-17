@@ -1,5 +1,6 @@
 from neubau.callables import callable_id_for, register_callable, resolve_callable
 from neubau.generation import KVCache, generate
+from neubau.history import NodeHistory, StateRef, TrainingRecord
 from neubau.network import Connection, Network
 from neubau.node_types import (
     BaseNode,
@@ -45,6 +46,8 @@ from neubau.persistence import (
     load_checkpoint,
     load_network,
     load_node,
+    load_node_history,
+    node_lineage,
     save_checkpoint,
     save_network,
     save_node,
@@ -76,6 +79,7 @@ __all__ = [
     "MultiHeadAttentionNode",
     "MultiTokenPredictionHeadNode",
     "Node",
+    "NodeHistory",
     "OutputNode",
     "PatchEmbeddingNode",
     "PositionalEncodingNode",
@@ -88,7 +92,9 @@ __all__ = [
     "SparseTopKMoELayerNode",
     "SparseTopKCausalEncoderPopulationLayerNode",
     "SparseTopKEncoderPopulationLayerNode",
+    "StateRef",
     "TiedTokenProjectionNode",
+    "TrainingRecord",
     "KVCache",
     "LoadedCheckpoint",
     "callable_id_for",
@@ -97,6 +103,8 @@ __all__ = [
     "load_checkpoint",
     "load_network",
     "load_node",
+    "load_node_history",
+    "node_lineage",
     "register_callable",
     "resolve_callable",
     "save_checkpoint",

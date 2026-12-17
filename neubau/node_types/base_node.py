@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from pathlib import Path
 from typing import Any, ClassVar, Literal
 import contextlib
@@ -14,6 +14,7 @@ import weakref
 
 import torch
 
+from neubau.history import NodeHistory, StateRef, _HistoryState, record_training
 from neubau.utils import clone_node_mapping, ensure_int_list, walk_child_nodes
 
 Schema = list[int]
@@ -622,6 +623,68 @@ class Node:
             "model": {"class": model_class, "param_count": param_count},
             "metadata": copy.deepcopy(self.metadata),
         }
+
+    def record_training(
+        self,
+        tokens: int,
+        *,
+        sources: str | Iterable[str] = (),
+        tasks: str | Iterable[str] = (),
+        steps: int = 1,
+    ) -> None:
+        """Record that this node trained on ``tokens`` tokens of the data ``sources`` for ``tasks``.
+
+        The record goes into the history (see :attr:`history`) of this node and of each of its child
+        nodes that trains, once each: a node trains if it or one of its child nodes has a parameter
+        that requires gradients. ``tokens`` counts the tokens of the training data, not those that
+        reached the node. ``steps`` is the number of optimiser steps the record covers. Records of the same sources and tasks add up until the node is saved
+        as a new state, whose history then holds them. Record each batch once, on the node or
+        network that trained on it (see :meth:`neubau.network.Network.record_training`).
+        """
+
+        record_training([self], tokens=tokens, sources=sources, tasks=tasks, steps=steps)
+
+    @property
+    def history(self) -> NodeHistory:
+        """Return the history that saving this node as a new state would record with it.
+
+        Its parent is the state this node was last saved as or loaded from, or that its original was,
+        for a copy; None for a node that has never been either. Its training is what was recorded
+        since (see :meth:`record_training`), and its total adds that to the parent's total. Saving
+        the node as a new state writes this history with the state, and the state becomes the parent of the training to come. Saving it
+        unchanged, as its parent state, keeps that state's history and the records since. A state's
+        history is written once, when the state is: it is no part of the state ID, which depends on
+        the node's configuration and weights alone.
+        """
+
+        return self._history_state.history({})
+
+    @property
+    def _history_state(self) -> _HistoryState:
+        """Return what this node keeps of its history in memory, created on first use."""
+
+        state = self.__dict__.get("_history")
+        if state is None:
+            state = self.__dict__["_history"] = _HistoryState()
+        return state
+
+    def _history_to_save(self, state: StateRef) -> NodeHistory:
+        """Return the history to write with this node's state ``state``, which saving computed."""
+
+        if state == self._history_state.parent:
+            return self._history_state.parent_history
+        return self.history
+
+    def _history_saved(self, state: StateRef, history: NodeHistory) -> None:
+        """Note that this node was saved as, or loaded from, ``state`` with ``history``.
+
+        Unless ``state`` is the parent state already, it becomes the parent of the training to come,
+        whose records start from zero.
+        """
+
+        if state == self._history_state.parent:
+            return
+        self._history_state.saved(state, history)
 
     def __call__(self, *args: Any) -> tuple[Any, ...]:
         """Execute the callable or return the first argument unchanged."""

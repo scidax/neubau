@@ -16,6 +16,7 @@ from neubau.constants import (
     NODE_STATE_PAYLOAD_FORMAT,
     NODE_WEIGHTS_BACKEND_FORMAT,
 )
+from neubau.history import NodeHistory, StateRef
 from neubau.node_types.base_node import Node
 from neubau.persistence.backend import (
     DEFAULT_BACKEND,
@@ -321,7 +322,7 @@ def _build_node_spec(
 
 
 def build_node_spec(node: Any, *, metadata: dict[str, Any] | None = None) -> dict[str, Any]:
-    """Build the persisted node manifest."""
+    """Build the persisted node manifest, without the history that saving adds to it."""
 
     spec, _ = _build_node_spec(node, metadata=metadata)
     return spec
@@ -333,14 +334,14 @@ def compute_node_state_id(node: Any) -> str:
     return str(build_node_spec(node)["state_id"])
 
 
-def _saved_state_complete(
+def _saved_state_manifest(
     parts_dir: Path,
     *,
     object_id: str,
     state_id: str,
     expects_weights: bool,
-) -> bool:
-    """Return whether a node state is already fully written to disk.
+) -> dict[str, Any] | None:
+    """Return the manifest of a node state that is already fully written to disk, else None.
 
     The on-disk weight file is re-read and re-hashed so out-of-band corruption
     (truncated or wrong-content ``weights.pt``) is detected and repaired by the
@@ -357,14 +358,14 @@ def _saved_state_complete(
             expected_state_id=state_id,
         )
     except (json.JSONDecodeError, OSError, ValueError):
-        return False
+        return None
     path, expected_digest = node_weights_identity(spec, context=f"Node state {object_id}:{state_id}")
     if expects_weights:
         if path is None or expected_digest is None:
-            return False
+            return None
         weights_path = resolve_contained_path(state_path, path)
         if not weights_path.is_file():
-            return False
+            return None
         try:
             weight_state = DEFAULT_BACKEND.read_state_dict(path=weights_path)
             validate_state_dict_digest(
@@ -373,11 +374,11 @@ def _saved_state_complete(
                 context=f"Node state {object_id}:{state_id}",
             )
         except Exception:
-            return False
+            return None
     else:
         if path is not None or expected_digest is not None:
-            return False
-    return True
+            return None
+    return spec
 
 
 def save_node(
@@ -456,14 +457,20 @@ def _save_node(
     object_id = str(spec["object_id"])
     state_id = str(spec["state_id"])
     expects_weights = bool(weight_state)
+    state = StateRef(object_id, state_id)
 
-    state_is_complete = _saved_state_complete(
+    # A state's history is written with the state, once: a state saved before keeps its own
+    saved_spec = _saved_state_manifest(
         parts_dir,
         object_id=object_id,
         state_id=state_id,
         expects_weights=expects_weights,
     )
-    if not state_is_complete:
+    if saved_spec is not None:
+        history = NodeHistory.from_manifest(saved_spec.get("history"), context=f"Node state {object_id}:{state_id}")
+    else:
+        history = node._history_to_save(state)
+        spec["history"] = history.to_manifest()
         final_state_path = node_state_part_dir(parts_dir, object_id, state_id)
         state_path_existed = final_state_path.exists()
         try:
@@ -487,6 +494,7 @@ def _save_node(
         keep_n_previous_states=retention,
     )
     node.last_saved_state_id = state_id
+    node._history_saved(state, history)
     save_context.touched_stores.add("nodes")
     if is_top_level_save:
         from neubau.persistence.gc import prune_saved_state_history
@@ -605,6 +613,10 @@ def _load_node(
         node = node_cls.from_persisted_config(name=str(spec["name"]), payload=dict(config))
     node.object_id = object_id
     node.last_saved_state_id = resolved_state_id
+    node._history_saved(
+        StateRef(object_id, resolved_state_id),
+        NodeHistory.from_manifest(spec.get("history"), context=f"Node state {object_id}:{resolved_state_id}"),
+    )
     node.metadata = dict(spec.get("metadata") or {})
     node.schema_reuse = str(spec.get("schema_reuse") or "strict")
     raw_interfaces = spec.get("interfaces")
@@ -630,3 +642,62 @@ def _load_node(
         _restore_tensor_alias_groups(node.model, buffer_aliases)
     node_cache[cache_key] = node
     return node
+
+
+def load_node_history(
+    object_id: str,
+    *,
+    parts_dir: str | os.PathLike[str] = Path(".parts"),
+    state_id: str | None = None,
+) -> NodeHistory:
+    """Return the history saved with a node state, by default the node's current state.
+
+    A state saved without a history, as by NEUBAU 0.2.0 and earlier, has an empty one.
+    """
+
+    parts_dir = Path(parts_dir)
+    with persistence_transaction(parts_dir, read_only=True):
+        resolved_state_id = state_id or read_current_state_id(node_part_dir(parts_dir, object_id), object_id=object_id)
+        return _read_node_history(parts_dir, StateRef(object_id, resolved_state_id))
+
+
+def node_lineage(
+    object_id: str,
+    *,
+    parts_dir: str | os.PathLike[str] = Path(".parts"),
+    state_id: str | None = None,
+) -> list[tuple[StateRef, NodeHistory]]:
+    """Return a saved node state and its history, then the state it was trained from and its history, and so on.
+
+    The states start with ``state_id``, by default the node's current state, and follow each
+    history's parent while that state is saved in ``parts_dir``. The list ends with a state without
+    a parent, or with one whose parent is not there, because saving pruned it (see
+    ``keep_n_previous_states``) or it was saved elsewhere; that state's history still names it. The
+    first history's ``total`` covers the training of the whole recorded lineage either way.
+    """
+
+    parts_dir = Path(parts_dir)
+    lineage: list[tuple[StateRef, NodeHistory]] = []
+    with persistence_transaction(parts_dir, read_only=True):
+        resolved_state_id = state_id or read_current_state_id(node_part_dir(parts_dir, object_id), object_id=object_id)
+        state: StateRef | None = StateRef(object_id, resolved_state_id)
+        seen: set[StateRef] = set()
+        while state is not None and state not in seen:
+            if lineage and not node_state_part_dir(parts_dir, state.object_id, state.state_id).is_dir():
+                break
+            seen.add(state)
+            history = _read_node_history(parts_dir, state)
+            lineage.append((state, history))
+            state = history.parent
+    return lineage
+
+
+def _read_node_history(parts_dir: Path, state: StateRef) -> NodeHistory:
+    """Read and validate the manifest of ``state`` and return the history it holds."""
+
+    manifest_path = resolve_contained_path(node_state_part_dir(parts_dir, state.object_id, state.state_id), "node.json")
+    if not manifest_path.is_file():
+        raise ValueError(f"No saved node state {state.object_id}:{state.state_id} in {parts_dir}")
+    spec = DEFAULT_BACKEND.read_manifest(path=manifest_path)
+    validate_node_manifest(spec, expected_object_id=state.object_id, expected_state_id=state.state_id)
+    return NodeHistory.from_manifest(spec.get("history"), context=f"Node state {state.object_id}:{state.state_id}")
