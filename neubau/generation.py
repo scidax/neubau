@@ -38,6 +38,12 @@ _POSITION_MIXING_TYPES = (
     MaskedTokenMeanPoolNode,
 )
 
+# The most sequences for which an uncompiled cache on a CUDA device steps its mixtures with the
+# fixed dispatch (see KVCache.compile). Each expert's block then holds at most this many rows,
+# and a matrix multiplication of so few rows takes about as long as reading the expert's weights,
+# which the other dispatches do as well.
+_EAGER_FIXED_DISPATCH_MAX_BATCH = 128
+
 
 class KVCache:
     """Keys and values of a causal network's attention layers, so that it runs on new tokens only.
@@ -145,6 +151,8 @@ class KVCache:
         self._key_positions = torch.arange(self.max_len, device=device)
         # The slot the next layer appends to, checked in eager mode
         self._next_slot = 0
+        # Whether one-token calls take the fixed dispatch without compiling too (see compile)
+        self._eager_fixed_dispatch = device.type == "cuda" and self.batch_size <= _EAGER_FIXED_DISPATCH_MAX_BATCH
 
     def _cached_layers(self) -> list[CausalEncoderLayer]:
         """Return the causal layers of the network in the order it runs them, after checking its nodes."""
@@ -209,6 +217,14 @@ class KVCache:
         tokens, such as prompts, keep each node's own dispatch, as the fixed dispatch runs every
         expert on all tokens of the call. The value depends only on the call's length, so it
         adds no recompilation. After each call every node has its own dispatch back.
+
+        An uncompiled cache on a CUDA device steps with the fixed dispatch too, if it holds at
+        most 128 sequences. There the grouped dispatch's copy to the host stops the host from
+        queueing the next layer's work until the device has caught up, in every mixture of every
+        step. The fixed dispatch runs each expert on one row per sequence instead of on its own
+        tokens alone, which costs little for so few rows: the time goes into reading the
+        expert's weights, which the other dispatches do as well. With more sequences, or on the
+        CPU, an uncompiled cache keeps each node's own dispatch.
         """
 
         options.setdefault("dynamic", False)
@@ -289,8 +305,8 @@ class _CachedNetwork(Network):
     Its inputs have wildcards in their sequence dimensions: both dimensions of a causal mask,
     and the first dimension of every other input whose first dimension has the source's
     sequence length (see ``_sequence_length``), or of every input where that is unknown.
-    Once compiled, it runs calls of one token per sequence with the fixed dispatch (see
-    :meth:`KVCache.compile`).
+    Once compiled, or on a CUDA device for at most 128 sequences, it runs calls of one token
+    per sequence with the fixed dispatch (see :meth:`KVCache.compile`).
     """
 
     # Class defaults, as Network.__init__ already applies the run settings
@@ -339,7 +355,8 @@ class _CachedNetwork(Network):
         previous = [(node, name, node._run_setting_values[name]) for node, name, _ in self._run_settings_plan]
         self.kv_cache._next_slot = 0
         # Known before the call, so the compiled step sees the same dispatch every time
-        self._fixed_dispatch = self._compiled and self._call_length(kwargs) == 1
+        fixed_steps = self._compiled or self.kv_cache._eager_fixed_dispatch
+        self._fixed_dispatch = fixed_steps and self._call_length(kwargs) == 1
         try:
             return super().__call__(*args, **kwargs)
         finally:
@@ -354,7 +371,7 @@ class _CachedNetwork(Network):
         self._compiled = True
 
     def apply_run_settings(self) -> None:
-        """Set the values the nodes run with, and ``dispatch="fixed"`` for a compiled one-token call."""
+        """Set the values the nodes run with, and ``dispatch="fixed"`` for a one-token call that takes it."""
 
         super().apply_run_settings()
         if self._fixed_dispatch:

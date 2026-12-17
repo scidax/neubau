@@ -71,8 +71,10 @@ version is below 1.0, minor versions may change the public API and the save form
   token, and the step is one graph with `fullgraph=True`. A compiled cache runs the one-token
   calls of mixture and population language models with `dispatch="fixed"`, whatever the
   mixtures' own dispatch: it selects the same experts and, without a capacity limit, computes the
-  same outputs, and unlike the grouped and loop dispatches it keeps the step in one graph. Prompts
-  keep each mixture's own dispatch, and afterwards every mixture has it back. The outputs equal
+  same outputs, and unlike the grouped and loop dispatches it keeps the step in one graph. An
+  uncompiled cache on a CUDA device does the same for up to 128 sequences, where the grouped
+  dispatch's copy to the host holds up every step and the fixed dispatch's extra rows cost little.
+  Prompts keep each mixture's own dispatch, and afterwards every mixture has it back. The outputs equal
   those of the whole sequence up to rounding, for the language models of the default, MoE and
   population factories: pre-norm and post-norm, sinusoidal and learned positions, with or without
   `embedding_scale`. On a CPU with three threads, a 4-layer `build_default_lm` with `d_model=128`

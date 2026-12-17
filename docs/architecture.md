@@ -355,9 +355,19 @@ Without a capacity limit the fixed dispatch selects the same experts and compute
 outputs as the others. The choice depends only on whether the network is compiled and on the
 call's length, both known before the call, so the compiled step sees the same value every time
 and never recompiles for it. Calls of more tokens, such as prompts, keep each node's own
-dispatch, since the fixed dispatch runs every expert on all tokens of the call, and uncompiled
-caches keep it in every call. Like `kv_cache`, the value is set before each call, and every node
-has its own one back after it.
+dispatch, since the fixed dispatch runs every expert on all tokens of the call. Like `kv_cache`,
+the value is set before each call, and every node has its own one back after it.
+
+An uncompiled cache on a CUDA device takes the fixed dispatch for its one-token calls as well,
+if it holds at most 128 sequences. Without a graph to keep whole, the reason is the host: the
+grouped dispatch's copy to the host makes it wait until the device has run every kernel queued
+so far before it can queue the mixture's next ones, so in each mixture of each step the device
+idles while the host catches up, which the short kernels of a one-token step cannot hide. The
+fixed dispatch runs each expert on one row per sequence rather than on its own tokens alone. For
+128 rows or fewer, a matrix multiplication takes about as long as reading its weights, which
+every dispatch does, so the extra rows cost little. With more sequences, where they would cost
+more, and on the CPU, where the host runs the kernels itself and waits for nothing, uncompiled
+caches keep each node's own dispatch in every call.
 
 The checks that read tensors on the host, whether a call fits into the cache and whether its
 padding is on the right, run in eager mode only, like NEUBAU's other content checks; `generate`
