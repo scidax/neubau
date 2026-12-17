@@ -140,7 +140,7 @@ class KVCache:
         self._keys: list[Tensor] = []
         self._values: list[Tensor] = []
         for slot, layer in enumerate(layers):
-            weight = layer.self_attn.in_proj_weight
+            weight = _projection_weight(layer)
             # Grouped-query attention caches its key and value heads only, not their copies per query head
             shape = (self.batch_size, layer.num_kv_heads, self.max_len, layer.head_dim)
             # Zeros, not empty memory: masked positions must hold finite values, since a masked
@@ -149,7 +149,7 @@ class KVCache:
             self._keys.append(torch.zeros(shape, dtype=buffer_dtype, device=weight.device))
             self._values.append(torch.zeros(shape, dtype=buffer_dtype, device=weight.device))
             self._slots[str(layer.object_id)] = slot
-        device = layers[0].self_attn.in_proj_weight.device
+        device = _projection_weight(layers[0]).device
         self.lengths = torch.zeros(self.batch_size, dtype=torch.long, device=device)
         self._key_positions = torch.arange(self.max_len, device=device)
         # The slot the next layer appends to, checked in eager mode
@@ -473,6 +473,17 @@ class _CachedNetwork(Network):
                 "cache.compile()"
             )
         return super().forward(**kwargs)
+
+
+def _projection_weight(layer: CausalEncoderLayer) -> Tensor:
+    """Return a tensor with the dtype and device of the keys and values that ``layer`` computes.
+
+    That is the weight of its query, key and value projection, or for a quantised projection (see
+    :mod:`neubau.quantization`), whose weight holds integers, its scales.
+    """
+
+    in_proj = getattr(layer.self_attn, "in_proj", None)
+    return layer.self_attn.in_proj_weight if in_proj is None else in_proj.scales
 
 
 def _sequence_length(network: Network) -> int | None:

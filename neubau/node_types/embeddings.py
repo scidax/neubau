@@ -283,9 +283,13 @@ class TiedTokenProjectionNode(Node):
         return [self.embedding_node] if self.embedding_node is not None else []
 
     def include_own_parameters_with_children(self) -> bool:
-        """The projection reuses the embedding weight and owns no parameters."""
+        """The projection reuses the embedding weight and owns no parameters, unless it is quantised.
 
-        return False
+        :func:`~neubau.quantization.quantize` with ``tied_heads=True`` gives it a quantised copy of
+        the embedding weight as its ``model``.
+        """
+
+        return self.model is not None
 
     def shared_node_attribute_names(self) -> list[str]:
         """Keep the tied embedding node shared (by reference) when cloning."""
@@ -341,8 +345,10 @@ class TiedTokenProjectionNode(Node):
         return list(output_schema)
 
     def __call__(self, x: Tensor) -> tuple[Tensor, ...]:
-        """Apply tied vocabulary projection."""
+        """Apply tied vocabulary projection, or the quantised copy of the embedding weight that quantisation gave it."""
 
+        if self.model is not None:
+            return (self.model(x),)
         if self.embedding_node is None or self.embedding_node.model is None:
             raise ValueError(f"TiedTokenProjectionNode {self.name!r} has no embedding model")
         embedding = cast(torch.nn.Embedding, self.embedding_node.model)

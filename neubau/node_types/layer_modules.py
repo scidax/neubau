@@ -134,6 +134,10 @@ class GroupedQueryAttention(torch.nn.Module):
     ``num_heads`` of either module in the same way. Calling the module attends with boolean
     masks, True blocking a key; a query whose keys are all masked gets zeros, as on NEUBAU's
     other attention paths.
+
+    ``in_proj`` is None unless quantisation (:func:`~neubau.quantization.quantize`) has replaced
+    ``in_proj_weight`` and ``in_proj_bias`` with a quantised module, which then computes the fused
+    projection.
     """
 
     def __init__(
@@ -172,6 +176,8 @@ class GroupedQueryAttention(torch.nn.Module):
         self.out_proj = torch.nn.Linear(query_size, self.embed_dim, bias=bias)
         self.q_norm = torch.nn.RMSNorm(self.head_dim, eps=norm_eps) if qk_norm else None
         self.k_norm = torch.nn.RMSNorm(self.head_dim, eps=norm_eps) if qk_norm else None
+        # The fused projection as a module, which quantisation sets in place of the parameters
+        self.in_proj: torch.nn.Module | None = None
         # The initialisation of MultiheadAttention: Xavier for the fused projection, zero biases
         torch.nn.init.xavier_uniform_(self.in_proj_weight)
         if self.out_proj.bias is not None:
@@ -192,7 +198,10 @@ class GroupedQueryAttention(torch.nn.Module):
 
         batch_size, seq_len, _ = x.shape
         query_size, key_size = self.num_heads * self.head_dim, self.num_kv_heads * self.head_dim
-        packed = torch.nn.functional.linear(x, self.in_proj_weight, self.in_proj_bias)
+        if self.in_proj is None:
+            packed = torch.nn.functional.linear(x, self.in_proj_weight, self.in_proj_bias)
+        else:
+            packed = self.in_proj(x)
         query, key, value = packed.split((query_size, key_size, key_size), dim=-1)
         query = query.view(batch_size, seq_len, self.num_heads, self.head_dim)
         key = key.view(batch_size, seq_len, self.num_kv_heads, self.head_dim)

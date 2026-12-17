@@ -56,6 +56,7 @@ from neubau.persistence import (
     save_network,
     save_node,
 )
+from neubau.quantization import QuantizedLinear, quantize
 from neubau.transformations import (
     Transformation,
     dense_to_moe,
@@ -105,6 +106,7 @@ __all__ = [
     "PatchEmbeddingNode",
     "PositionalEncodingNode",
     "PreprocessingNode",
+    "QuantizedLinear",
     "RMSNormNode",
     "ReLUNode",
     "Schema",
@@ -135,6 +137,7 @@ __all__ = [
     "output_drift",
     "post_norm_to_pre_norm",
     "prune_feed_forward",
+    "quantize",
     "register_callable",
     "replace_node",
     "resolve_callable",

@@ -1,0 +1,274 @@
+"""Weight-only quantisation: quantised layers, and which modules of a network quantize replaces."""
+
+from __future__ import annotations
+
+import pytest
+import torch
+
+from neubau import Network, QuantizedLinear, quantize
+from neubau.factories import ModelFactorySpec, MoeFactorySpec, build_default_lm, build_moe_lm
+from neubau.node_types import EncoderLayer, FFNExpertNode, SoftmaxGatingNode
+from neubau.node_types.layer_modules import GroupedQueryAttention
+from neubau.persistence.nodes import compute_node_state_id
+from neubau.quantization import _grouped_query_attention
+from neubau.utils import make_causal_mask, walk_child_nodes
+
+DTYPES = [torch.float32, torch.bfloat16]
+SPEC = ModelFactorySpec(vocab_size=40, d_model=16, num_heads=4, d_ff=32, max_seq_len=12, num_encoder_layers=2)
+
+
+def _lm() -> Network:
+    torch.manual_seed(0)
+    return build_default_lm(SPEC).eval()
+
+
+def _weight(out_features: int, in_features: int, dtype: torch.dtype) -> torch.Tensor:
+    torch.manual_seed(0)
+    return (torch.randn(out_features, in_features) / in_features**0.5).to(dtype)
+
+
+def _modules(network: Network, cls: type[torch.nn.Module]) -> list[torch.nn.Module]:
+    return [module for module in network.modules() if type(module) is cls]
+
+
+@pytest.mark.parametrize("dtype", DTYPES)
+def test_8_bit_weights_lie_within_half_a_scale_of_the_weights(dtype: torch.dtype) -> None:
+    weight = _weight(48, 96, dtype)
+    layer = QuantizedLinear.from_weight(weight)
+
+    assert layer.weight.dtype == torch.int8 and tuple(layer.weight.shape) == (48, 96)
+    assert layer.scales.dtype == dtype and tuple(layer.scales.shape) == (48,)
+    assert layer.zeros is None and layer.bias is None
+    # Symmetric: the largest magnitude of every row is 127
+    assert torch.all(layer.weight.abs().amax(dim=1) == 127)
+    error = (layer.dequantized_weight(torch.float32) - weight.float()).abs()
+    assert torch.all(error <= layer.scales.float()[:, None] / 2 * (1 + 1e-5))
+
+
+@pytest.mark.parametrize("dtype", DTYPES)
+@pytest.mark.parametrize("group_size", [16, 32])
+def test_4_bit_weights_lie_within_half_a_scale_of_the_weights(dtype: torch.dtype, group_size: int) -> None:
+    weight = _weight(48, 96, dtype)
+    layer = QuantizedLinear.from_weight(weight, bits=4, group_size=group_size)
+
+    groups = 96 // group_size
+    assert layer.weight.dtype == torch.uint8 and tuple(layer.weight.shape) == (48, 48)
+    assert layer.scales.dtype == dtype and tuple(layer.scales.shape) == (48, groups)
+    assert layer.zeros is not None and layer.zeros.dtype == dtype and tuple(layer.zeros.shape) == (48, groups)
+    scales = layer.scales.float().repeat_interleave(group_size, dim=1)
+    error = (layer.dequantized_weight(torch.float32) - weight.float()).abs()
+    # Scales and zero points rounded to bfloat16 can leave the ends of a group a little outside
+    # the 16 values, by a fraction of the rounding error of the zero point
+    slack = 1 + 1e-5 if dtype == torch.float32 else 1.02
+    assert torch.all(error <= scales / 2 * slack)
+
+
+def test_4_bit_weights_hold_two_values_a_byte_the_even_feature_in_the_high_bits() -> None:
+    # Each group of 16 holds 0 to 15, so its scale is 1, its zero point 8 and its values the weights
+    weight = torch.arange(16.0).repeat(3, 2)
+    layer = QuantizedLinear.from_weight(weight, bits=4, group_size=16)
+
+    assert layer.zeros is not None
+    assert torch.equal(layer.scales, torch.ones(3, 2)) and torch.equal(layer.zeros, torch.full((3, 2), 8.0))
+    assert layer.weight[0, :8].tolist() == [0x01, 0x23, 0x45, 0x67, 0x89, 0xAB, 0xCD, 0xEF]
+    assert torch.equal(layer.dequantized_weight(), weight)
+
+
+@pytest.mark.parametrize("dtype", DTYPES)
+@pytest.mark.parametrize(("bits", "group_size", "bound"), [(8, None, 0.01), (4, 32, 0.1), (4, 128, 0.12)])
+def test_quantised_layers_compute_close_to_their_float_layers(
+    dtype: torch.dtype, bits: int, group_size: int | None, bound: float
+) -> None:
+    torch.manual_seed(0)
+    linear = torch.nn.Linear(256, 64).to(dtype)
+    x = torch.randn(4, 7, 256, dtype=dtype)
+    expected = linear(x)
+    layer = QuantizedLinear.from_weight(linear.weight, linear.bias, bits=bits, group_size=group_size)  # type: ignore[arg-type]
+
+    output = layer(x)
+    assert output.dtype == dtype and output.shape == expected.shape
+    assert layer.bias is linear.bias
+    torch.testing.assert_close(
+        output, torch.nn.functional.linear(x, layer.dequantized_weight(dtype), linear.bias), rtol=0.02, atol=0.02
+    )
+    assert ((output - expected).float().norm() / expected.float().norm()).item() < bound
+
+
+def test_4_bit_layers_lay_out_their_weights_for_pytorchs_int4_kernel() -> None:
+    if not hasattr(torch.ops.aten, "_weight_int4pack_mm_for_cpu"):
+        pytest.skip("this PyTorch has no int4 kernel for CPUs")
+    # 50 output features: the packed weight gains 14 rows of zero weights
+    layer = QuantizedLinear.from_weight(_weight(50, 256, torch.bfloat16), bits=4, group_size=64)
+    x = torch.randn(5, 256, dtype=torch.bfloat16)
+
+    packed, scales_and_zeros = layer._int4_kernel_operands()
+    assert tuple(packed.shape) == (64, 128) and tuple(scales_and_zeros.shape) == (4, 64, 2)
+    values = torch.stack((packed >> 4, packed & 15), dim=-1).reshape(64, 256).to(torch.int32)
+    cpu_packed = torch.ops.aten._convert_weight_to_int4pack_for_cpu(values, 8)
+    output = torch.ops.aten._weight_int4pack_mm_for_cpu(x, cpu_packed, 64, scales_and_zeros)
+    expected = torch.nn.functional.linear(x.float(), layer.dequantized_weight(torch.float32))
+    torch.testing.assert_close(output[:, :50].float(), expected, rtol=0.02, atol=0.05)
+    assert torch.equal(output[:, 50:], torch.zeros(5, 14, dtype=torch.bfloat16))
+    # On a CPU the layer dequantises instead
+    assert layer.int4_packed is None
+
+
+def test_quantised_layers_change_the_dtype_of_their_scales_only() -> None:
+    torch.manual_seed(0)
+    linear = torch.nn.Linear(64, 32)
+    x = torch.randn(3, 64)
+    for bits, group_size in [(8, None), (4, 32)]:
+        layer = QuantizedLinear.from_weight(linear.weight, linear.bias, bits=bits, group_size=group_size)  # type: ignore[arg-type]
+        weight = layer.weight
+        for dtype in (torch.bfloat16, torch.float16):
+            layer.to(dtype)
+            assert layer.weight.dtype == weight.dtype and torch.equal(layer.weight, weight)
+            assert layer.scales.dtype == dtype and layer.bias is not None and layer.bias.dtype == dtype
+            # 8-bit layers multiply the scales into the weight in float16, whose sums of products
+            # with integer weights could overflow
+            expected = torch.nn.functional.linear(x, layer.dequantized_weight(torch.float32), layer.bias.float())
+            torch.testing.assert_close(layer(x.to(dtype)).float(), expected, rtol=0.02, atol=0.02)
+
+
+def test_quantised_layers_refuse_bits_and_group_sizes_they_cannot_hold() -> None:
+    with pytest.raises(ValueError, match=r"bits must be one of \[8, 4\], got 3"):
+        QuantizedLinear(16, 8, bits=3)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="bits must be one of"):
+        QuantizedLinear(16, 8, bits=True)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="group_size applies to bits=4 only"):
+        QuantizedLinear(16, 8, group_size=8)
+    with pytest.raises(ValueError, match="group_size must be None or an integer >= 1, got 0"):
+        QuantizedLinear(16, 8, bits=4, group_size=0)
+    with pytest.raises(ValueError, match="in_features=16 is not a multiple of group_size=32"):
+        QuantizedLinear(16, 8, bits=4, group_size=32)
+    with pytest.raises(ValueError, match="in_features=15 is odd"):
+        QuantizedLinear(15, 8, bits=4, group_size=1)
+    with pytest.raises(ValueError, match=r"expected a weight of shape \(8, 16\), got \(8, 12\)"):
+        QuantizedLinear(16, 8)._quantize_from(torch.zeros(8, 12))
+
+
+@pytest.mark.parametrize("bias", [True, False])
+def test_grouped_query_attention_computes_what_the_multihead_attention_it_replaces_computes(bias: bool) -> None:
+    torch.manual_seed(0)
+    attention = torch.nn.MultiheadAttention(16, 4, bias=bias, batch_first=True).eval()
+    x = torch.randn(2, 5, 16)
+    key_padding_mask = torch.tensor([[False] * 5, [False, False, False, True, True]])
+    expected, _ = attention(x, x, x, key_padding_mask=key_padding_mask, attn_mask=make_causal_mask(5))
+
+    grouped = _grouped_query_attention(attention)
+    output = grouped(x, key_padding_mask=key_padding_mask, attn_mask=make_causal_mask(5))
+    torch.testing.assert_close(output, expected)
+    assert grouped.in_proj_weight is attention.in_proj_weight and grouped.out_proj is attention.out_proj
+    assert grouped.in_proj_bias is attention.in_proj_bias and not grouped.training
+    assert grouped.num_kv_heads == grouped.num_heads == 4 and not grouped.rotary
+
+
+def test_quantize_replaces_the_linear_modules_of_a_network_in_place() -> None:
+    lm = _lm()
+    layer = lm.nodes["text_encoder_0"]
+    assert isinstance(layer, EncoderLayer)
+    model = layer.model
+    assert isinstance(model, torch.nn.ModuleDict)
+    first, second, out_proj = model["ffn"][0], model["ffn"][3], layer.self_attn.out_proj
+    in_proj_weight, in_proj_bias = layer.self_attn.in_proj_weight, layer.self_attn.in_proj_bias
+    float_keys = set(model.state_dict())
+
+    assert quantize(lm) is lm
+    assert type(first) is QuantizedLinear and type(second) is QuantizedLinear and type(out_proj) is QuantizedLinear
+    assert model["ffn"][0] is first and layer.model is model
+    attention = layer.self_attn
+    assert isinstance(attention, GroupedQueryAttention) and model["self_attn"] is attention
+    assert attention.out_proj is out_proj and attention.in_proj_weight is None and attention.in_proj_bias is None
+    assert isinstance(attention.in_proj, QuantizedLinear) and attention.in_proj.bias is in_proj_bias
+    assert tuple(attention.in_proj.weight.shape) == tuple(in_proj_weight.shape)
+    # Each weight becomes a weight of integers and its scales; the fused projection a module
+    keys = set(model.state_dict())
+    projections = ("self_attn.in_proj", "self_attn.out_proj", "ffn.0", "ffn.3")
+    assert keys - float_keys == {f"{path}.{name}" for path in projections for name in ("scales",)} | {
+        "self_attn.in_proj.weight",
+        "self_attn.in_proj.bias",
+    }
+    assert float_keys - keys == {"self_attn.in_proj_weight", "self_attn.in_proj_bias"}
+    assert model.state_dict()["ffn.0.weight"].dtype == torch.int8
+    # The network holds the quantised modules; embeddings, norms and the tied head stay as they are
+    assert len(_modules(lm, QuantizedLinear)) == 8 and not _modules(lm, torch.nn.Linear)
+    assert len(_modules(lm, torch.nn.Embedding)) == 1 and len(_modules(lm, torch.nn.LayerNorm)) == 5
+    assert lm.nodes["lm_head"].model is None
+
+
+def test_quantize_leaves_routers_and_unselected_nodes_as_they_are() -> None:
+    torch.manual_seed(0)
+    lm = build_moe_lm(MoeFactorySpec(base=SPEC, num_experts=4)).eval()
+    routers = [visit.node for visit in walk_child_nodes(lm.nodes.values()) if isinstance(visit.node, SoftmaxGatingNode)]
+
+    quantize(lm, nodes=["text_output_processing_encoder_encoder_0"])
+    assert routers and all(type(router.model) is torch.nn.Linear for router in routers)
+    first = lm.nodes["text_input_processing_encoder_encoder_0"]
+    second = lm.nodes["text_output_processing_encoder_encoder_0"]
+    assert isinstance(first.self_attn, torch.nn.MultiheadAttention)
+    assert isinstance(second.self_attn, GroupedQueryAttention)
+    expert_layers = [
+        module
+        for visit in walk_child_nodes(second.child_nodes())
+        if isinstance(visit.node, FFNExpertNode)
+        for module in visit.node.model.modules()
+        if isinstance(module, (torch.nn.Linear, QuantizedLinear))
+    ]
+    assert len(expert_layers) == 8 and all(type(module) is QuantizedLinear for module in expert_layers)
+
+    # Quantised modules stay as they are, so a second call quantises the rest in 4 bits
+    quantize(lm, bits=4, group_size=8)
+    assert all(getattr(module, "bits", None) == 8 for module in expert_layers)
+    assert isinstance(first.self_attn, GroupedQueryAttention) and first.self_attn.out_proj.bits == 4
+    assert all(type(router.model) is torch.nn.Linear for router in routers)
+
+
+def test_quantize_with_tied_heads_gives_the_head_a_quantised_copy_of_the_embedding() -> None:
+    lm = _lm()
+    embedding = lm.nodes["text_embed"].model
+    assert isinstance(embedding, torch.nn.Embedding)
+    table = embedding.weight.detach().clone()
+
+    # The head in 8 bits, then the layers in 4
+    quantize(lm, tied_heads=True, nodes="lm_head")
+    quantize(lm, bits=4, group_size=8, tied_heads=True)
+    head = lm.nodes["lm_head"].model
+    assert isinstance(head, QuantizedLinear) and head.bias is None and head.bits == 8
+    assert any(module is head for module in lm.modules())
+    assert lm.nodes["lm_head"].include_own_parameters_with_children()
+    assert lm.nodes["text_embed"].model is embedding and torch.equal(embedding.weight, table)
+    torch.testing.assert_close(head.dequantized_weight(), table, rtol=0, atol=float(head.scales.max()) / 2 + 1e-6)
+    assert {module.bits for module in _modules(lm, QuantizedLinear) if module is not head} == {4}
+    # The head's scales change dtype with the network
+    lm.to(dtype=torch.bfloat16)
+    assert head.scales.dtype == torch.bfloat16 and head.weight.dtype == torch.int8
+
+
+def test_quantize_with_copy_leaves_the_network_and_its_state_ids_as_they_are() -> None:
+    lm = _lm()
+    state_ids = {key: compute_node_state_id(node) for key, node in lm.nodes.items()}
+
+    quantized = quantize(lm, bits=4, group_size=8, copy=True, tied_heads=True)
+    assert quantized is not lm and quantized.object_id != lm.object_id
+    assert len(_modules(quantized, QuantizedLinear)) == 9 and len(_modules(lm, torch.nn.Linear)) == 4
+    assert {key: compute_node_state_id(node) for key, node in lm.nodes.items()} == state_ids
+
+
+def test_quantize_checks_every_module_before_it_changes_any() -> None:
+    lm = _lm()
+    with pytest.raises(ValueError, match="bits must be one of"):
+        quantize(lm, bits=2)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="group_size applies to bits=4 only"):
+        quantize(lm, group_size=32)
+    with pytest.raises(ValueError, match="tied_heads must be True or False"):
+        quantize(lm, tied_heads="yes")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match=r"has no nodes \['missing'\]"):
+        quantize(lm, nodes=["text_encoder_0", "missing"])
+    with pytest.raises(TypeError, match="quantize needs a Network"):
+        quantize(torch.nn.Linear(4, 4))  # type: ignore[arg-type]
+    # Width 16 divides into groups of 16, the feed-forward width 32 too, but not into groups of 32
+    with pytest.raises(
+        ValueError, match=r"'text_encoder_0' module 'self_attn.in_proj': in_features=16 is not a multiple"
+    ):
+        quantize(lm, bits=4, group_size=32)
+    assert not _modules(lm, QuantizedLinear) and len(_modules(lm, torch.nn.MultiheadAttention)) == 2
