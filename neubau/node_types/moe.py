@@ -647,7 +647,7 @@ class SparseTopKMoELayerNode(MoELayerNode):
         top_values = top_probs / top_probs.sum(dim=-1, keepdim=True).clamp_min(1e-12)
 
         # Flatten leading dims to a token axis for scatter/gather dispatch
-        num_tokens = int(routed_x.shape[0])
+        num_tokens = routed_x.shape[0]
         flat_indices = top_indices.reshape(num_tokens, k)
         flat_values = top_values.reshape(num_tokens, k)
         flat_probs = top_probs.reshape(num_tokens, k)
@@ -686,6 +686,11 @@ class SparseTopKMoELayerNode(MoELayerNode):
 
         if self.capacity_factor <= 0 or self.kv_cache is not None:
             return None
+        if torch.compiler.is_exporting():
+            # int() would fix a symbolic token count, and a floor division of floats leaves math.floor in the
+            # graph, which torch.export cannot save; truncating the quotient gives the same for these positive
+            # values, but where rounding puts the exact quotient just below a whole number
+            return torch.sym_int(self.capacity_factor * num_tokens * k / max(num_experts, 1)) + 1
         return int((self.capacity_factor * num_tokens * k) // max(num_experts, 1) + 1)
 
     def _dispatch_loop(
@@ -1062,7 +1067,13 @@ class SparseTopKMoELayerNode(MoELayerNode):
 
         # Combine the weighted expert outputs per token; filler adds zeros
         slot_weights = torch.where(slot_used, pair_weights.index_select(0, slot_pairs), 0).to(expert_output.dtype)
-        weighted = expert_output.reshape(num_experts * block_size, -1) * slot_weights.unsqueeze(-1)
+        # Merging the blocks' dimensions branches on whether a block holds one row, which would fix
+        # that under torch.export; there the blocks are concatenated instead, at the cost of a copy
+        if torch.compiler.is_exporting():
+            flat_output = torch.cat(expert_output.unbind(0))
+        else:
+            flat_output = expert_output.reshape(num_experts * block_size, -1)
+        weighted = flat_output * slot_weights.unsqueeze(-1)
         routed_output = torch.zeros_like(routed_x)
         routed_output.index_add_(0, slot_tokens, weighted.to(routed_output.dtype))
         return routed_output

@@ -33,8 +33,9 @@ def validate_batch_sequence_hidden(x: torch.Tensor, *, name: str, d_model: int |
     if x.ndim != 3:
         raise ValueError(f"{name} must have shape (batch, seq_len, d_model), got shape {tuple(x.shape)}")
 
-    batch_size, seq_len, hidden_size = map(int, x.shape)
-    if d_model is not None and int(hidden_size) != int(d_model):
+    # The sizes as they are, not as Python integers, which would fix them in a torch.export program
+    batch_size, seq_len, hidden_size = x.shape
+    if d_model is not None and hidden_size != d_model:
         raise ValueError(f"{name} last dim must be d_model={int(d_model)}, got {int(hidden_size)}")
 
     return batch_size, seq_len, hidden_size
@@ -55,7 +56,8 @@ def validate_batch_sequence_mask(
         raise ValueError(f"{name} must have shape (batch, seq_len), got {tuple(mask.shape)}")
     if mask.dtype != torch.bool:
         raise ValueError(f"{name} must be dtype=bool, got {mask.dtype}")
-    if int(mask.shape[0]) != int(batch_size) or int(mask.shape[1]) != int(seq_len):
+    # Sizes compared as they are, not as Python integers, which would fix them in a torch.export program
+    if mask.shape[0] != batch_size or mask.shape[1] != seq_len:
         raise ValueError(f"{name} must have shape ({batch_size}, {seq_len}), got {tuple(mask.shape)}")
 
 
@@ -233,7 +235,7 @@ def validate_causal_mask(causal_mask: torch.Tensor, *, tgt_len: int, exact: bool
         raise ValueError(f"causal_mask must have shape (tgt_len, tgt_len), got {tuple(causal_mask.shape)}")
     if causal_mask.dtype != torch.bool:
         raise ValueError(f"causal_mask must be dtype=bool, got {causal_mask.dtype}")
-    if int(causal_mask.shape[0]) != int(tgt_len) or int(causal_mask.shape[1]) != int(tgt_len):
+    if causal_mask.shape[0] != tgt_len or causal_mask.shape[1] != tgt_len:
         raise ValueError(f"causal_mask must have shape ({tgt_len}, {tgt_len}), got {tuple(causal_mask.shape)}")
     if torch.compiler.is_compiling() or causal_mask.is_meta:
         return

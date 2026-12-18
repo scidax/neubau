@@ -768,14 +768,24 @@ the steps compile once. The flag is global, so code compiling in another thread 
 too. With the tuning, one sequence of Qwen3 4B in 8 bits generated 72.7 tokens per second,
 against 54.4 in bfloat16.
 
-`export_network` runs quantised networks elsewhere through `torch.export` rather than a format
-of NEUBAU's own: tracing a network calls its nodes' own code, so a program holds the quantised
-layers' integer weights and the operators that dequantise them, and a runtime needs nothing
-beyond PyTorch's operators to run it. It traces in non-strict mode, which runs the Python of the
-nodes, so input checks and settings read as Python values are fixed at the example's values;
-the program therefore takes inputs of the example's shapes only, and shorter sequences are
-padded. The grouped and loop dispatches of a mixture read how many tokens each expert gets on
-the host, which a graph cannot hold, so only the fixed dispatch exports.
+`export_network` runs quantised networks elsewhere through `torch.export` rather than a format of
+NEUBAU's own: tracing a network calls its nodes' own code, so a program holds the quantised layers'
+integer weights and the operators that dequantise them, and a runtime needs nothing beyond PyTorch's
+operators to run it. It traces in non-strict mode, which runs the Python of the nodes, so a setting
+or size read as a Python value is fixed at the example's. For programs of several shapes the layers'
+input checks compare sizes as they are, which records that two inputs' sizes are equal rather than
+what they are, and the program checks the shapes of each call against the ranges `torch.export`
+derives. Sequences of any length run through the network that a key-value cache runs: the same nodes
+behind inputs whose sequence dimensions take any size. Three things in PyTorch 2.13 needed working
+around. `torch.export` cannot match dynamic shapes to a `forward` that takes only keyword arguments,
+as a network's does, so it traces a module whose `forward` names the inputs. Merging two dimensions
+of which one is symbolic branches on whether that one is 1, which would fix the block size of the
+fixed dispatch, so while exporting the dispatch concatenates its blocks instead. And a program
+cannot store the floor of a division of floats, so while exporting a mixture computes its capacity
+by truncating the quotient, which gives the same for these positive values unless rounding puts the
+exact quotient just below a whole number. An example size of 1 would be fixed too, so the examples
+need two sequences and positions. The grouped and loop dispatches of a mixture read how many tokens
+each expert gets on the host, which a graph cannot hold, so only the fixed dispatch exports.
 
 ### Adding a node type
 

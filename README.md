@@ -442,7 +442,8 @@ tokens, _ = generate(lm, prompts, pad_mask=torch.zeros_like(prompts, dtype=torch
 ```
 
 `export_network(lm, inputs, "lm.pt2")` exports a network, quantised or not, with `torch.export` for inputs of the shapes
-of `inputs`, so that it runs where PyTorch runs, without NEUBAU: `torch.export.load("lm.pt2").module()(**inputs)`.
+of `inputs`, or with `any_batch=True` and `any_length=True` for any number of sequences of any length up to the
+network's, so that it runs where PyTorch runs, without NEUBAU: `torch.export.load("lm.pt2").module()(**inputs)`.
 
 ## Persistence
 

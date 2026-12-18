@@ -515,13 +515,20 @@ version is below 1.0, minor versions may change the public API and the save form
   with random weights it lowered the error of the feed-forward layers' outputs, and that of the
   logits fell by 5 % with 4-bit layers but rose by 2 % with 8-bit ones. GPT-2 and Qwen3 have not
   been measured with it yet.
-- `export_network(network, inputs, path=None)` exports a network, quantised or not, with
-  `torch.export` for inputs shaped like the example `inputs`, in evaluation mode, and saves the
-  program to `path` with `torch.export.save`. The program holds the weights, those of quantised
-  layers as their integers, scales and outlier weights, and runs where PyTorch runs without NEUBAU:
-  `torch.export.load(path).module()(**inputs)` gives the network's outputs by name, and AOTInductor
-  and ExecuTorch take it. It takes inputs of the example's shapes only, as NEUBAU's input checks fix
-  them, and no key-value cache. Mixtures need `dispatch="fixed"`; a `ValueError` names those that
+- `export_network(network, inputs, path=None, any_batch=False, any_length=False)` exports a network,
+  quantised or not, with `torch.export` for inputs shaped like the example `inputs`, in evaluation
+  mode, and saves the program to `path` with `torch.export.save`. The program holds the weights,
+  those of quantised layers as their integers, scales and outlier weights, and runs where PyTorch
+  runs without NEUBAU: `torch.export.load(path).module()(**inputs)` gives the network's outputs by
+  name, and AOTInductor and ExecuTorch take it. It takes inputs of the example's shapes, or with
+  `any_batch=True` any number of sequences and with `any_length=True` sequences of any length up to
+  the network's own, as a network with a key-value cache does; it holds no cache. For these the
+  layers' input checks compare sizes instead of reading them as Python integers, which fixed them in
+  the program, and the fixed dispatch concatenates its blocks while exporting. The examples need at
+  least two sequences and positions, since `torch.export` fixes sizes of 1. Tests export dense,
+  windowed, post-norm, mixture, population and 4-bit networks for any batch and length and compare
+  each program, saved and loaded, with the network at five shapes, from one sequence of one position
+  to five of the full length. Mixtures need `dispatch="fixed"`; a `ValueError` names those that
   dispatch otherwise. A test loads an exported 4-bit network with outlier features in a Python
   process that never imports NEUBAU and gets the network's logits. Exports on a CUDA device have not
   been run.

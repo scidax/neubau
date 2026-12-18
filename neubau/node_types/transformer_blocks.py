@@ -686,8 +686,8 @@ class EncoderLayer(Node):
             validate_batch_sequence_mask(
                 pad_mask,
                 name="pad_mask",
-                batch_size=int(x.shape[0]),
-                seq_len=int(x.shape[1]),
+                batch_size=x.shape[0],
+                seq_len=x.shape[1],
             )
         empty = _empty_attention_output(x, x)
         if empty is not None:
@@ -1006,7 +1006,7 @@ class CausalEncoderLayer(EncoderLayer):
             if self._uses_flex_attention(x, attn_mask):
                 return self._flex_self_attention(x, pad_mask, attn_mask)
             if self.sliding_window is not None:
-                positions = torch.arange(int(x.shape[1]), device=x.device)
+                positions = torch.arange(x.shape[1], device=x.device)
                 outside = ~_within_window(positions, positions, self.sliding_window)
                 attn_mask = outside if attn_mask is None else attn_mask.to(torch.bool) | outside
             return super()._self_attention(x, pad_mask, attn_mask)
@@ -1014,8 +1014,8 @@ class CausalEncoderLayer(EncoderLayer):
             validate_batch_sequence_mask(
                 pad_mask,
                 name="pad_mask",
-                batch_size=int(x.shape[0]),
-                seq_len=int(x.shape[1]),
+                batch_size=x.shape[0],
+                seq_len=x.shape[1],
             )
             self._check_right_padding(pad_mask)
         empty = _empty_attention_output(x, x)
@@ -1048,8 +1048,8 @@ class CausalEncoderLayer(EncoderLayer):
             validate_batch_sequence_mask(
                 pad_mask,
                 name="pad_mask",
-                batch_size=int(x.shape[0]),
-                seq_len=int(x.shape[1]),
+                batch_size=x.shape[0],
+                seq_len=x.shape[1],
             )
         empty = _empty_attention_output(x, x)
         if empty is not None:
@@ -1156,8 +1156,8 @@ class CausalEncoderLayer(EncoderLayer):
             validate_batch_sequence_mask(
                 pad_mask,
                 name="pad_mask",
-                batch_size=int(x.shape[0]),
-                seq_len=int(x.shape[1]),
+                batch_size=x.shape[0],
+                seq_len=x.shape[1],
             )
         cache: KVCache = self.kv_cache
         rotary_positions = cache.new_positions(int(x.shape[1])) if self.rotary else None
@@ -1256,7 +1256,7 @@ class CausalEncoderLayer(EncoderLayer):
         """Apply causal self-attention and FFN."""
 
         exact = self.padding_side == "right" or self.kv_cache is not None
-        validate_causal_mask(causal_mask, tgt_len=int(x.shape[1]), exact=exact)
+        validate_causal_mask(causal_mask, tgt_len=x.shape[1], exact=exact)
         return (self._run_sublayers(self._encode, x, pad_mask, causal_mask),)
 
 

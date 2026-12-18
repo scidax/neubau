@@ -714,16 +714,8 @@ class _CachedNetwork(Network):
     _tunes_steps = False
 
     def __init__(self, source: Network, cache: KVCache) -> None:
-        seq_len = _sequence_length(source)
         masks = _causal_mask_inputs(source)
-        nodes: dict[str, Any] = {
-            key: (
-                InputNode(name=node.name, schema=_any_length_schema(node.schema, seq_len, causal_mask=key in masks))
-                if isinstance(node, InputNode)
-                else node
-            )
-            for key, node in source.nodes.items()
-        }
+        nodes = _any_length_nodes(source)
         super().__init__(name=f"{source.name}_kv_cache", nodes=nodes)
         self.kv_cache = cache
         # The inputs whose second dimension, after the batch, counts the new tokens of a call
@@ -732,18 +724,8 @@ class _CachedNetwork(Network):
             for key, node in nodes.items()
             if isinstance(node, InputNode) and key not in masks and node.schema[:1] == [WILDCARD_DIM]
         ]
-        # The shared nodes keep the schemas their own networks configured
-        shared = [visit.node for visit in walk_child_nodes(source.nodes.values())]
-        states = [(node, node._capture_schema_state()) for node in shared]
-        try:
-            self._replace_connections({key: list(connections) for key, connections in source.connections.items()})
-            self._update_graph_state(strict=True)
-        finally:
-            for node, state in states:
-                node._restore_schema_state(state)
-        self._run_settings = {**source._run_settings, "kv_cache": cache}
-        self._node_runners = source._node_runners
-        self._node_run_settings = {key: dict(values) for key, values in source._node_run_settings.items()}
+        _link_like(self, source)
+        self._run_settings["kv_cache"] = cache
         self._plan_run_settings()
 
     def __call__(self, *args: Any, **kwargs: Any) -> Any:
@@ -900,6 +882,58 @@ def _causal_mask_inputs(network: Network) -> set[str]:
                 if node.input_node_names[connection.input_index] in _causal_mask_inputs(node.network):
                     keys.add(connection.source)
     return keys
+
+
+def _any_length_nodes(source: Network) -> dict[str, Any]:
+    """Return the nodes of ``source``, with its input nodes replaced by ones for sequences of any length.
+
+    Their schemas have wildcards in their sequence dimensions (see ``_any_length_schema``).
+    """
+
+    seq_len = _sequence_length(source)
+    masks = _causal_mask_inputs(source)
+    return {
+        key: (
+            InputNode(name=node.name, schema=_any_length_schema(node.schema, seq_len, causal_mask=key in masks))
+            if isinstance(node, InputNode)
+            else node
+        )
+        for key, node in source.nodes.items()
+    }
+
+
+def _link_like(network: Network, source: Network) -> None:
+    """Give ``network``, made over the nodes of ``source``, the connections and run settings of ``source``.
+
+    The shared nodes keep the schemas ``source`` configured. The caller plans the run settings
+    once it has set its own (``_plan_run_settings``).
+    """
+
+    shared = [visit.node for visit in walk_child_nodes(source.nodes.values())]
+    states = [(node, node._capture_schema_state()) for node in shared]
+    try:
+        network._replace_connections({key: list(connections) for key, connections in source.connections.items()})
+        network._update_graph_state(strict=True)
+    finally:
+        for node, state in states:
+            node._restore_schema_state(state)
+    network._run_settings = dict(source._run_settings)
+    network._node_runners = source._node_runners
+    network._node_run_settings = {key: dict(values) for key, values in source._node_run_settings.items()}
+
+
+def _any_length_network(source: Network) -> Network:
+    """Return a network over the nodes of ``source`` that takes sequences of any length, with its run settings.
+
+    Its inputs are those of a key-value cache's network (see ``_CachedNetwork``), without the
+    cache: both dimensions of a causal mask, and the sequence dimension of the other inputs of
+    the source's sequence length, take any size.
+    """
+
+    network = Network(name=source.name, nodes=_any_length_nodes(source))
+    _link_like(network, source)
+    network._plan_run_settings()
+    return network
 
 
 def _any_length_schema(schema: list[int], seq_len: int | None, *, causal_mask: bool) -> list[int]:
