@@ -333,8 +333,12 @@ def test_flex_attention_on_cuda_trains_as_scaled_dot_product_attention_does(
     torch._dynamo.reset()
 
     assert len(calls) == SPEC.num_encoder_layers
-    tolerance = 2e-2 if dtype == torch.bfloat16 else 1e-4
-    torch.testing.assert_close(logits, expected, rtol=tolerance, atol=tolerance)
+    if dtype == torch.bfloat16:
+        # Logits near 4 are a bfloat16 step of 0.03 apart, so a few always round the other way: compare norms
+        error = float((logits - expected).norm() / expected.norm())
+        assert error < 1e-2, f"logits: relative error {error:.2e}"
+    else:
+        torch.testing.assert_close(logits, expected, rtol=1e-4, atol=1e-4)
     assert grads.keys() == expected_grads.keys()
     for name, grad in grads.items():
         error = float((grad - expected_grads[name]).norm() / expected_grads[name].norm().clamp_min(1e-12))

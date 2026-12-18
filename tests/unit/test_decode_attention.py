@@ -190,9 +190,9 @@ def test_a_compiled_cache_steps_with_flex_decoding_on_cuda(layout: str, mode: st
     calls: list[int] = []
     original = transformer_blocks.flex_decode_attention
 
-    def counted(*args: torch.Tensor) -> torch.Tensor:
+    def counted(*args: torch.Tensor, **kwargs: Any) -> torch.Tensor:
         calls.append(1)
-        return original(*args)
+        return original(*args, **kwargs)
 
     with mock.patch.object(transformer_blocks, "flex_decode_attention", counted):
         cache = KVCache(lm, batch_size=3, max_len=150)
