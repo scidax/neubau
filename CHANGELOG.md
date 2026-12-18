@@ -482,6 +482,19 @@ version is below 1.0, minor versions may change the public API and the save form
   In a test with two input features of a small model's output head 50 times larger than the others,
   keeping them cut the largest error of the logits with a 4-bit head from 4.3 to 0.19. GPT-2 and
   Qwen3 have not been measured with it yet.
+- `quantize(..., fit_scales=True, calibration=inputs)` fits the scales to calibration inputs rather
+  than to the weights alone: each scale, of a row for 8 bits and of a group for 4, keeps the
+  fraction of its weights' range, from 1 down to 0.5 in steps of 0.05 (`FIT_CLIP_RATIOS`), under
+  which its share of the error of the layer's outputs on the inputs it gets in the calibration run
+  is least, and the weights beyond the clipped range take the largest integer, as AWQ (Lin et al.,
+  2023) clips them. `fit_clip` runs the search for one weight, and `QuantizedLinear.from_weight`
+  takes the fractions as `clip`. Each layer keeps at most 512 rows of its calibration inputs, spread
+  over the batches and their rows. Fitted scales save and load as any others. In tests on the CPU
+  the search gives every scale the least error among the fractions, and with a few loud weight
+  columns whose inputs are quiet it cuts a layer's error by more than a quarter; on a small model
+  with random weights it lowered the error of the feed-forward layers' outputs, and that of the
+  logits fell by 5 % with 4-bit layers but rose by 2 % with 8-bit ones. GPT-2 and Qwen3 have not
+  been measured with it yet.
 - `export_network(network, inputs, path=None)` exports a network, quantised or not, with
   `torch.export` for inputs shaped like the example `inputs`, in evaluation mode, and saves the
   program to `path` with `torch.export.save`. The program holds the weights, those of quantised

@@ -40,6 +40,12 @@ DEFAULT_GROUP_SIZE = 128
 # The group sizes that PyTorch's int4 matrix multiplication on CUDA devices takes
 _INT4_KERNEL_GROUP_SIZES = (32, 64, 128, 256)
 # The module paths of an encoder layer's attention projections in the layer's model
+# The fractions of each scale's range that fit_scales tries, from the whole range down
+FIT_CLIP_RATIOS = tuple(round(1.0 - 0.05 * step, 2) for step in range(11))
+# The input rows of each layer that fit_scales keeps from the calibration inputs
+_FIT_ROWS = 512
+# The products fit_clip computes at a time, about 256 MB of float32
+_FIT_CHUNK = 2**26
 _ATTENTION_PATHS = ("self_attn.in_proj", "self_attn.out_proj")
 # The projections of a SplitProjectionAttention, which quantisation gives a decoder layer's
 # attention and an attention node's model
@@ -131,6 +137,10 @@ class QuantizedLinear(torch.nn.Module):
     scales alone. A few input features of models such as GPT-2 reach values a hundred times the
     others', which magnify the rounding of their columns; :func:`quantize` finds them with
     ``outlier_features`` from calibration inputs.
+
+    A clipped range, ``clip`` in :meth:`from_weight`, gives a scale a fraction of the range of its
+    weights: the weights beyond it take the largest integer, and the others round more finely.
+    :func:`quantize` fits the fractions to calibration inputs with ``fit_scales``.
     """
 
     # Whether 4-bit layers on CUDA devices multiply in bfloat16 with PyTorch's int4 kernel
@@ -179,10 +189,17 @@ class QuantizedLinear(torch.nn.Module):
         bits: QuantizationBits = 8,
         group_size: int | None = None,
         outlier_indices: Tensor | None = None,
+        clip: Tensor | None = None,
     ) -> QuantizedLinear:
         """Return a layer with ``weight``, ``(out_features, in_features)``, quantised, and ``bias`` itself.
 
-        The columns of the input features ``outlier_indices`` names stay as they are.
+        The columns of the input features ``outlier_indices`` names stay as they are. ``clip``
+        gives each scale a fraction, above 0 and at most 1, of its weights' range: of the largest
+        magnitude of a row for 8 bits, ``(out_features,)``, and for 4 bits of the largest
+        magnitude of a group, ``(out_features, in_features // group_size)``, whose weights are
+        clamped to plus and minus that before their smallest and largest set the scale and zero
+        point, as AWQ (Lin et al., 2023) clips them. Weights beyond the clipped range take the
+        largest integer. None, the default, keeps every range whole.
         """
 
         out_features, in_features = (int(size) for size in weight.shape)
@@ -196,7 +213,7 @@ class QuantizedLinear(torch.nn.Module):
             dtype=weight.dtype,
         )
         layer.register_parameter("bias", bias)
-        layer._quantize_from(weight, outlier_indices)
+        layer._quantize_from(weight, outlier_indices, clip=clip)
         return layer
 
     @property
@@ -251,13 +268,16 @@ class QuantizedLinear(torch.nn.Module):
             self.register_buffer("outlier_weight", None)
 
     @torch.no_grad()
-    def _quantize_from(self, weight: Tensor, outlier_indices: Tensor | None = None) -> None:
+    def _quantize_from(
+        self, weight: Tensor, outlier_indices: Tensor | None = None, *, clip: Tensor | None = None
+    ) -> None:
         """Set the buffers to ``weight``, ``(out_features, in_features)``, quantised, with scales in its dtype.
 
         Each scale and zero point is rounded to its dtype before the values are rounded to
         integers, so dequantising gives the nearest value the stored scale allows. The columns of
         the input features ``outlier_indices`` names, if given, stay as they are (see the class
-        docstring); ``weight`` itself is never changed.
+        docstring), and ``clip`` clips the ranges (see :meth:`from_weight`); ``weight`` itself is
+        never changed.
         """
 
         # Validate inputs
@@ -280,30 +300,26 @@ class QuantizedLinear(torch.nn.Module):
                     f"outlier_indices must name between 1 and {self.in_features - 1} distinct input features "
                     f"of {self.in_features}, got {outlier_indices.tolist()}"
                 )
-        scale_dtype = weight.dtype if weight.is_floating_point() else torch.get_default_dtype()
-        compute_dtype = torch.promote_types(scale_dtype, torch.float32)
-        # A copy, since the outlier columns become zeros and the dtype may be the weight's
-        values = weight.detach().to(compute_dtype, copy=True)
-        if outlier_indices is not None:
-            values[:, outlier_indices] = 0
-        smallest = torch.finfo(scale_dtype).tiny
+        if clip is not None:
+            clip_shape = self.scales.shape
+            if tuple(clip.shape) != tuple(clip_shape) or not bool(((clip > 0) & (clip <= 1)).all()):
+                raise ValueError(
+                    f"clip must hold one fraction above 0 and at most 1 per scale, of shape {tuple(clip_shape)}, "
+                    f"got shape {tuple(clip.shape)}"
+                )
+        values, scale_dtype = _weight_values(weight, outlier_indices)
+        compute_dtype = values.dtype
         self.outlier_indices = None
         self.outlier_weight = None
 
         # Core computation
+        integers, scales, zeros = _round_weight(values, self.group_size, scale_dtype, clip)
         if self.group_size is None:
-            scales = (values.abs().amax(dim=1) / 127).to(scale_dtype).clamp(min=smallest)
-            integers = torch.round(values / scales.to(compute_dtype)[:, None]).clamp(-127, 127)
             self.weight = integers.to(torch.int8)
             self.scales = scales
         else:
-            groups = values.reshape(self.out_features, -1, self.group_size)
-            low, high = groups.amin(dim=-1), groups.amax(dim=-1)
-            scales = ((high - low) / 15).to(scale_dtype).clamp(min=smallest)
-            zeros = (low + 8 * scales.to(compute_dtype)).to(scale_dtype)
-            shifted = (groups - zeros.to(compute_dtype)[..., None]) / scales.to(compute_dtype)[..., None]
-            integers = torch.round(shifted + 8).clamp(0, 15).to(torch.uint8).reshape(self.out_features, -1)
-            self.weight = (integers[:, 0::2] << 4) | integers[:, 1::2]
+            packed = integers.to(torch.uint8)
+            self.weight = (packed[:, 0::2] << 4) | packed[:, 1::2]
             self.scales = scales
             self.zeros = zeros
         if outlier_indices is not None:
@@ -449,6 +465,115 @@ class QuantizedLinear(torch.nn.Module):
             f"in_features={self.in_features}, out_features={self.out_features}, bias={self.bias is not None}, "
             f"bits={self.bits}{group}{outliers}"
         )
+
+
+def _weight_values(weight: Tensor, outlier_indices: Tensor | None) -> tuple[Tensor, torch.dtype]:
+    """Return a copy of ``weight`` to quantise, in float32 at least, with the outlier columns zero, and the scales' dtype."""
+
+    scale_dtype = weight.dtype if weight.is_floating_point() else torch.get_default_dtype()
+    compute_dtype = torch.promote_types(scale_dtype, torch.float32)
+    # A copy, since the outlier columns become zeros and the dtype may be the weight's
+    values = weight.detach().to(compute_dtype, copy=True)
+    if outlier_indices is not None:
+        values[:, outlier_indices] = 0
+    return values, scale_dtype
+
+
+def _round_weight(
+    values: Tensor, group_size: int | None, scale_dtype: torch.dtype, clip: Tensor | None
+) -> tuple[Tensor, Tensor, Tensor | None]:
+    """Return the integers, scales and zero points (None for 8 bits) of ``values``, ``(out, in)``, rounded to nearest.
+
+    8 bits without ``group_size``, 4 bits with it; ``clip`` clips the ranges (see
+    :meth:`QuantizedLinear.from_weight`). The integers are in the dtype of ``values``.
+    """
+
+    compute_dtype = values.dtype
+    smallest = torch.finfo(scale_dtype).tiny
+    if group_size is None:
+        largest = values.abs().amax(dim=1)
+        if clip is not None:
+            largest = largest * clip.to(compute_dtype)
+        scales = (largest / 127).to(scale_dtype).clamp(min=smallest)
+        integers = torch.round(values / scales.to(compute_dtype)[:, None]).clamp(-127, 127)
+        return integers, scales, None
+    groups = values.reshape(int(values.shape[0]), -1, group_size)
+    if clip is not None:
+        bound = groups.abs().amax(dim=-1, keepdim=True) * clip.to(compute_dtype)[..., None]
+        groups = torch.maximum(torch.minimum(groups, bound), -bound)
+    low, high = groups.amin(dim=-1), groups.amax(dim=-1)
+    scales = ((high - low) / 15).to(scale_dtype).clamp(min=smallest)
+    zeros = (low + 8 * scales.to(compute_dtype)).to(scale_dtype)
+    shifted = (groups - zeros.to(compute_dtype)[..., None]) / scales.to(compute_dtype)[..., None]
+    integers = torch.round(shifted + 8).clamp(0, 15).reshape(int(values.shape[0]), -1)
+    return integers, scales, zeros
+
+
+def _rounding_error(values: Tensor, group_size: int | None, scale_dtype: torch.dtype, clip: Tensor | None) -> Tensor:
+    """Return what ``values`` rounded with :func:`_round_weight` and dequantised differ from ``values`` by."""
+
+    integers, scales, zeros = _round_weight(values, group_size, scale_dtype, clip)
+    compute_dtype = values.dtype
+    if zeros is None:
+        return integers * scales.to(compute_dtype)[:, None] - values
+    groups = integers.reshape(int(values.shape[0]), -1, cast(int, group_size))
+    dequantized = (groups - 8) * scales.to(compute_dtype)[..., None] + zeros.to(compute_dtype)[..., None]
+    return dequantized.reshape(values.shape) - values
+
+
+@torch.no_grad()
+def fit_clip(
+    weight: Tensor,
+    inputs: Tensor,
+    *,
+    bits: QuantizationBits = 8,
+    group_size: int | None = None,
+    outlier_indices: Tensor | None = None,
+) -> Tensor:
+    """Return the fraction of its range, from ``FIT_CLIP_RATIOS``, that each scale of ``weight`` keeps best for ``inputs``.
+
+    ``weight`` is ``(out_features, in_features)`` and ``inputs`` ``(rows, in_features)``, inputs
+    of the layer. Each fraction of :data:`FIT_CLIP_RATIOS` clips the ranges (see
+    :meth:`QuantizedLinear.from_weight`); a scale, of a row for 8 bits and of a group of a row for
+    4, keeps the fraction under which its weights' rounding errors, multiplied with their input
+    features of ``inputs`` and summed per row of them, have the least sum of squares: its share of
+    the error of the layer's outputs. The shares add up to the outputs' error for 8 bits; for 4
+    bits the groups of a row add their errors up and may cancel, which the search leaves out, as
+    AWQ's does. Ties keep the larger fraction, so 1, the whole range, stays unless a smaller one
+    does better. The input features ``outlier_indices`` names keep their weights unquantised and
+    take no part. Returns ``(out_features,)`` for 8 bits and ``(out_features, in_features //
+    group_size)`` for 4, in float32, for ``clip``.
+    """
+
+    bits = _validate_bits(bits)
+    group_size = _validate_group_size(bits, group_size)
+    out_features, in_features = (int(size) for size in weight.shape)
+    if inputs.ndim != 2 or int(inputs.shape[1]) != in_features:
+        raise ValueError(f"fit_clip needs inputs of shape (rows, {in_features}), got {tuple(inputs.shape)}")
+    values, scale_dtype = _weight_values(weight, outlier_indices)
+    features = inputs.detach().to(device=values.device, dtype=values.dtype, copy=True)
+    if outlier_indices is not None:
+        features[:, outlier_indices.to(device=values.device, dtype=torch.long)] = 0
+    width = in_features if group_size is None else group_size
+    shape = (out_features, in_features // width)
+    feature_groups = features.reshape(int(features.shape[0]), -1, width)
+    best = torch.ones(shape, dtype=torch.float32, device=values.device)
+    least = torch.full(shape, float("inf"), dtype=values.dtype, device=values.device)
+    # Rows of the weight at a time, so that the products of a large layer fit into memory
+    chunk = max(1, _FIT_CHUNK // max(1, shape[1] * int(features.shape[0])))
+    for ratio in FIT_CLIP_RATIOS:
+        clip = torch.full(shape if group_size is not None else shape[:1], ratio, device=values.device)
+        error = _rounding_error(values, group_size, scale_dtype, clip).reshape(out_features, -1, width)
+        shares = torch.cat(
+            [
+                torch.einsum("ogk,ngk->ogn", error[start : start + chunk], feature_groups).square().sum(dim=-1)
+                for start in range(0, out_features, chunk)
+            ]
+        )
+        better = shares < least
+        best = torch.where(better, torch.tensor(ratio, device=values.device), best)
+        least = torch.where(better, shares, least)
+    return best if group_size is not None else best[:, 0]
 
 
 def _quantize_in_place(
@@ -765,6 +890,7 @@ def quantize(
     tied_heads: bool = False,
     copy: bool = False,
     outlier_features: int = 0,
+    fit_scales: bool = False,
     calibration: Mapping[str, Any] | Sequence[Mapping[str, Any]] | None = None,
 ) -> Network:
     """Store the linear weights of a trained network in ``bits`` bits, for inference, and return the network.
@@ -811,6 +937,16 @@ def quantize(
     as an expert that gets no token, keeps all its features quantised. The modes of the network's
     modules are restored afterwards.
 
+    ``fit_scales=True`` fits the scales to ``calibration`` too, rather than to the weights alone:
+    each scale keeps the fraction of its weights' range, from 1 down to 0.5 in steps of 0.05,
+    under which its share of the error of the layer's outputs on the calibration inputs is least
+    (see :func:`fit_clip`), and the weights beyond the clipped range take the largest integer.
+    Rounding a few large weights coarsely then rounds the many others more finely. The inputs are
+    those the layer gets in the same calibration run as the outlier features, through the layers
+    quantised to nearest, at most 512 rows of each layer, spread over the batches and the rows of
+    each. Fitted scales save and load as any others, and a layer that no batch reaches keeps its
+    whole ranges.
+
     ``nodes``, one or more keys of ``network.nodes``, limits quantisation to those nodes and
     their child nodes. The modules change in place unless ``copy=True``, which quantises and
     returns a copy of the network (with new object IDs) and leaves ``network`` as it is. Already
@@ -832,7 +968,8 @@ def quantize(
     tied_heads = validate_flag("tied_heads", tied_heads)
     copy = validate_flag("copy", copy)
     outlier_features = _validate_outliers(outlier_features)
-    batches = _calibration_batches(calibration, outlier_features)
+    fit_scales = validate_flag("fit_scales", fit_scales)
+    batches = _calibration_batches(calibration, outlier_features, fit_scales)
     node_keys = list(network.nodes) if nodes is None else [nodes] if isinstance(nodes, str) else list(nodes)
     missing = sorted(str(key) for key in node_keys if key not in network.nodes)
     if missing:
@@ -864,7 +1001,7 @@ def quantize(
         )
 
     # Core computation
-    originals: dict[QuantizedLinear, Tensor] | None = {} if outlier_features else None
+    originals: dict[QuantizedLinear, Tensor] | None = {} if outlier_features or fit_scales else None
     for node, paths in plan:
         for path in paths:
             _quantize_module(node, path, bits, group_size, quantize_weight=True, originals=originals)
@@ -876,23 +1013,39 @@ def quantize(
             visit.node.network._refresh_modules()
 
     # Quantise again, with the outlier features of each layer the calibration reaches unquantised
+    # and the scales fitted to its inputs
     if originals:
-        magnitudes = _input_magnitudes(network, list(originals), batches)
+        magnitudes, samples = _calibration_inputs(
+            network, list(originals), batches, rows=_FIT_ROWS if fit_scales else 0
+        )
         for module, magnitude in magnitudes.items():
-            outliers = torch.topk(magnitude, outlier_features).indices.sort().values
-            module._quantize_from(originals[module], outliers)
+            outliers = torch.topk(magnitude, outlier_features).indices.sort().values if outlier_features else None
+            clip = None
+            if fit_scales:
+                clip = fit_clip(
+                    originals[module],
+                    samples[module],
+                    bits=module.bits,
+                    group_size=module.group_size,
+                    outlier_indices=outliers,
+                )
+            module._quantize_from(originals[module], outliers, clip=clip)
     return network
 
 
-def _calibration_batches(calibration: Any, outlier_features: int) -> list[Mapping[str, Any]]:
-    """Return the batches of ``calibration`` (see :func:`quantize`), none without outlier features."""
+def _calibration_batches(calibration: Any, outlier_features: int, fit_scales: bool) -> list[Mapping[str, Any]]:
+    """Return the batches of ``calibration`` (see :func:`quantize`), none without outlier features or fitted scales."""
 
-    if not outlier_features:
+    if not outlier_features and not fit_scales:
         if calibration is not None:
-            raise ValueError("calibration applies to outlier_features > 0 only")
+            raise ValueError("calibration applies to outlier_features > 0 and fit_scales=True only")
         return []
     if calibration is None:
-        raise ValueError("outlier_features needs calibration: inputs of the network to find the outlier features in")
+        if outlier_features:
+            raise ValueError(
+                "outlier_features needs calibration: inputs of the network to find the outlier features in"
+            )
+        raise ValueError("fit_scales needs calibration: inputs of the network to fit the scales to")
     batches = [calibration] if isinstance(calibration, Mapping) else calibration
     if (
         not isinstance(batches, Sequence)
@@ -907,24 +1060,31 @@ def _calibration_batches(calibration: Any, outlier_features: int) -> list[Mappin
     return list(batches)
 
 
-def _input_magnitudes(
-    network: Network, modules: list[QuantizedLinear], batches: list[Mapping[str, Any]]
-) -> dict[QuantizedLinear, Tensor]:
-    """Return the largest magnitude of each input feature of ``modules`` while ``network`` runs on ``batches``.
+def _calibration_inputs(
+    network: Network, modules: list[QuantizedLinear], batches: list[Mapping[str, Any]], *, rows: int
+) -> tuple[dict[QuantizedLinear, Tensor], dict[QuantizedLinear, Tensor]]:
+    """Return the largest magnitude of each input feature of ``modules`` while ``network`` runs on ``batches``, and their inputs.
 
-    The network runs in evaluation mode without gradients; the modules' modes are restored after.
-    Modules that no batch reaches are left out.
+    The inputs are at most ``rows`` rows of each module's, ``(rows, in_features)``: from each of
+    its calls up to ``rows / len(batches)``, rounded up, spread evenly over the call's rows, then
+    ``rows`` of those, spread evenly too. The network runs in evaluation mode without gradients;
+    the modules' modes are restored after. Modules that no batch reaches are left out.
     """
 
     magnitudes: dict[QuantizedLinear, Tensor] = {}
+    samples: dict[QuantizedLinear, list[Tensor]] = {}
+    per_call = -(-rows // max(1, len(batches)))
 
     def record(module: torch.nn.Module, args: tuple[Any, ...]) -> None:
         inputs = args[0]
         if inputs.numel() == 0:
             return
-        largest = inputs.detach().abs().reshape(-1, inputs.shape[-1]).amax(dim=0).float()
+        flat = inputs.detach().reshape(-1, inputs.shape[-1])
+        largest = flat.abs().amax(dim=0).float()
         layer = cast(QuantizedLinear, module)
         magnitudes[layer] = largest if layer not in magnitudes else torch.maximum(magnitudes[layer], largest)
+        if rows:
+            samples.setdefault(layer, []).append(flat[_spread(int(flat.shape[0]), per_call, flat.device)].clone())
 
     handles = [module.register_forward_pre_hook(record) for module in modules]
     modes = {module: module.training for module in network.modules()}
@@ -938,7 +1098,19 @@ def _input_magnitudes(
             handle.remove()
         for module, training in modes.items():
             module.training = training
-    return magnitudes
+    kept = {}
+    for layer, parts in samples.items():
+        joined = torch.cat(parts)
+        kept[layer] = joined[_spread(int(joined.shape[0]), rows, joined.device)]
+    return magnitudes, kept
+
+
+def _spread(available: int, wanted: int, device: torch.device) -> Tensor:
+    """Return the indices of at most ``wanted`` of ``available`` rows, spread evenly over them."""
+
+    if available <= wanted:
+        return torch.arange(available, device=device)
+    return torch.linspace(0, available - 1, wanted, device=device).round().long()
 
 
 def saved_quantization(node: Node) -> dict[str, dict[str, int]] | None:
@@ -997,4 +1169,12 @@ def restore_quantization(node: Node, saved: Any) -> None:
         _quantize_module(node, path, bits, group_size, quantize_weight=False, outliers=outliers)
 
 
-__all__ = ["DEFAULT_GROUP_SIZE", "QUANTIZATION_BITS", "QuantizationBits", "QuantizedLinear", "quantize"]
+__all__ = [
+    "DEFAULT_GROUP_SIZE",
+    "FIT_CLIP_RATIOS",
+    "QUANTIZATION_BITS",
+    "QuantizationBits",
+    "QuantizedLinear",
+    "fit_clip",
+    "quantize",
+]

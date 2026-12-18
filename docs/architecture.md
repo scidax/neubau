@@ -725,6 +725,21 @@ columns themselves, so that every form of its product, the dequantised weight, t
 of one 8-bit row and PyTorch's int4 kernel, adds them back exactly: `index_add` into the
 dequantised weight, or a product with the outlier inputs added to the output.
 
+Fitted scales (`fit_scales`) take inputs as well, from the same calibration run: the pre-hooks
+also keep a few hundred rows of each layer's inputs, from each call up to an even share of 512,
+spread evenly over the call's rows, so that the samples of a large layer fit into a GPU's memory.
+`fit_clip` then rounds the weight once for each fraction of `FIT_CLIP_RATIOS` and keeps, for each
+scale, the fraction with the least sum of squares of its weights' rounding errors multiplied with
+their input features: the error that scale adds to the layer's outputs. The products go in chunks
+of the weight's rows. A scale of 8 bits covers a row, so the shares add up to the outputs' error
+and the search minimises it among the fractions; groups of 4 bits share their row's outputs, and
+their errors can cancel, which the search leaves out, as AWQ's does. The fractions are the only
+thing fitted: the clipped weights still round to nearest, and the stored scales and zero points
+are those of the clipped ranges, so a fitted layer saves, loads and multiplies as any other. The
+inputs come through the layers quantised to nearest, as in the run that finds outlier features,
+not through layers already fitted, so one run serves every layer. Each layer's fit is a local
+one: it need not lower the error of the network's outputs, which only a measurement shows.
+
 The head costs the most accuracy. GPT-2's final hidden states have a few outlier features, at
 most about 300 where the others stay below 2, which magnify every rounding of the head's
 weights. On an RTX 4070, over 256 LAMBADA passages, GPT-2 with 8-bit layers kept the most likely

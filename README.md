@@ -419,7 +419,8 @@ one sequence of Qwen3 4B with 8-bit layers generated 72.7 tokens per second with
 bfloat16, and with 4-bit layers, which PyTorch's int4 kernel multiplies without a dequantised copy, 139. Rounding to the
 nearest 4-bit step costs small models much of their accuracy; the roadmap has the numbers. `outlier_features`, with
 calibration inputs, keeps the few input features with the largest values unquantised, such as those of GPT-2's final
-hidden states that magnify the rounding of its head. Quantising a network:
+hidden states that magnify the rounding of its head, and `fit_scales` clips each scale's range where that lowers the
+error of the layer's outputs on the calibration inputs. Quantising a network:
 
 ```python
 import torch

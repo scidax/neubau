@@ -624,7 +624,7 @@ def test_quantize_needs_calibration_for_outlier_features_and_no_more() -> None:
     lm, inputs = _lm_with_outliers()
     with pytest.raises(ValueError, match="outlier_features needs calibration"):
         quantize(lm, outlier_features=2)
-    with pytest.raises(ValueError, match="calibration applies to outlier_features > 0 only"):
+    with pytest.raises(ValueError, match="calibration applies to outlier_features > 0 and fit_scales=True only"):
         quantize(lm, calibration=inputs)
     with pytest.raises(ValueError, match="outlier_features must be an integer >= 0"):
         quantize(lm, outlier_features=-1, calibration=inputs)
