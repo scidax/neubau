@@ -319,6 +319,19 @@ version is below 1.0, minor versions may change the public API and the save form
   tokens after the buffers have wrapped, single tokens, padding in each and a cache used again after
   `reset` compute what the whole sequence computes, and compiled steps generate the tokens of a
   cache without rolling buffers. Rolling buffers have not run on a GPU yet.
+- `KVCache` takes `block_size` and `num_blocks` for a paged cache, whose sequences share the memory
+  of the keys and values. Every layer without a rolling buffer keeps a pool of `num_blocks` blocks
+  of `block_size` positions, and `cache.block_table` says which block holds each sequence's
+  positions from `j * block_size` on. A call hands each sequence the free blocks that its new
+  positions need, worked out on the device so that compiled steps keep their shapes, and `reset`
+  takes them all back, so the pools need room for the positions the sequences hold together rather
+  than for `batch_size * max_len`. `cache.free_blocks` counts the blocks left, and in eager mode a
+  call for which too few are free raises `ValueError`. Each layer attends to its sequences' blocks
+  gathered into the layout of an unpaged buffer, so the outputs are those of an unpaged cache: on
+  the CPU, prompts with padding, single tokens, sliding windows, grouped heads and rolling buffers
+  in other layers give an unpaged cache's logits, and mixtures and compiled steps its tokens. The
+  gather copies all `max_len` positions of every sequence in every layer and step, which a decoding
+  kernel that reads the blocks through the table would save; paged caches have not run on a GPU yet.
 - `neubau.factories.build_phi3_lm` builds Phi-3's and Phi-4-mini's models from the values of
   Transformers' `Phi3Config`, by default Phi-3-mini's, and loads `Phi3ForCausalLM`'s weights into
   it: Llama's layout without biases, whose fused `qkv_proj` and `gate_up_proj` are NEUBAU's fused

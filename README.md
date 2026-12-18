@@ -404,6 +404,8 @@ that prompts of every length share one graph. The first prompt then waits second
 one runs faster: GPT-2's 64-token prompts took 1.9 instead of 6.9 ms on an RTX 4070. Layers that attend within a sliding
 window, as Mistral 7B v0.1's do, keep every position unless you pass `KVCache(..., rolling_windows=True)`, which gives
 each of them a rolling buffer of `sliding_window + 1` positions, attended to with scaled dot-product attention.
+`KVCache(..., block_size=16, num_blocks=...)` pages the cache: sequences of different lengths share pools of blocks,
+handed out as they grow, so the cache needs room for the positions they hold together rather than for `max_len` each.
 
 `quantize` stores the linear weights of a trained network in fewer bits, for inference: in 8 bits with a scale per
 output feature, or in 4 bits with a scale and zero point per group of input features (128 by default). The network then

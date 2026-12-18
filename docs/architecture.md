@@ -468,7 +468,8 @@ differently while it is set:
   with rotary positions turns the queries and keys by their positions in the cache
   (`KVCache.new_positions`). It writes the keys and values into its own pair of cache buffers,
   `(batch, num_kv_heads, max_len, head_dim)`, or with `rolling_windows=True` and a sliding window
-  shorter than `max_len` a rolling buffer of the window (see "Layer options of open models"),
+  shorter than `max_len` a rolling buffer of the window (see "Layer options of open models"), or in
+  a paged cache into blocks of shared pools (see below),
   which hold the key and value heads only, at the tokens' positions, and attends with `scaled_dot_product_attention` from each new token to the
   cached positions up to its own, through a boolean mask built from the positions, or in a
   compiled step on a CUDA device with flex attention's decoding kernel (see below). The causal
@@ -508,6 +509,28 @@ of a 6-layer model with `d_model=384`, two of 8 or 32 experts per token and rand
 1.2 to 1.9 times as long with the grouped dispatch as with the fixed one for 16 to 128
 sequences, and about as long for one. With 32 experts, the fixed dispatch was the slower one
 at 512 sequences, so the limit leaves room for larger models.
+
+A paged cache (`block_size`) keeps the positions of the layers without a rolling buffer in pools
+of blocks, `(num_blocks + 1, num_kv_heads, block_size, head_dim)`, which all sequences share, and
+one block table for all layers, `(batch, ceil(max_len / block_size) + 1)`. The first such layer of
+a call hands out the blocks: each sequence needs those up to the one that holds the last position
+the call writes, padding included. Blocks come back only all at once, on `reset`, so the free
+blocks are always blocks 0 to `free_count - 1`, and the sequences take the highest of them in turn,
+each below those of the sequences before it, by a cumulative sum on the device. Nothing is read on
+the host, so a compiled step keeps its shapes and its graph and can run as a CUDA graph; only the
+eager check that enough blocks are free reads the count. The extra block, which no sequence holds,
+fills the table's empty entries, and the table's extra column takes the writes of the entries
+that a call hands no block, since `index_put_` writes every entry of its index. A layer writes the
+new keys and values into the blocks that the table names, then gathers each sequence's blocks into
+the layout of an unpaged buffer, `(batch, num_kv_heads, max_len, head_dim)`, and attends to it as
+before, with the same masks and kernels. The gathered buffer is needed for one layer's attention
+only, so a paged cache holds its pools and about one layer's unpaged buffer at a time rather than
+one buffer per layer. The gather reads every position of every sequence in every step, where flex
+attention's decoding kernel reads only the blocks that each sequence holds. A kernel that reads
+the pools through the table, as vLLM's paged attention does, would save the copy: flex attention
+can do that with a block mask translated into the pools' blocks (PyTorch's experimental
+`PagedAttention`), which needs blocks of the mask's block size, 128 positions, and a GPU to
+measure it.
 
 The sizes of a cache enter its compiled step as constants: the checks read `batch_size` and
 `max_len` on the host, and the buffers have them as their shapes. Every cache network runs the

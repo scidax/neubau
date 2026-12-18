@@ -1,0 +1,158 @@
+"""Paged key-value caches: blocks handed out as sequences grow, shared by sequences of different lengths."""
+
+from __future__ import annotations
+
+import dataclasses
+from typing import Any
+
+import pytest
+import torch
+from torch import Tensor
+
+from neubau import KVCache, Network, generate
+from neubau.factories import ModelFactorySpec, MoeFactorySpec, build_default_lm, build_moe_lm
+from neubau.utils import make_causal_mask
+
+SPEC = ModelFactorySpec(
+    vocab_size=40,
+    d_model=16,
+    num_heads=4,
+    d_ff=32,
+    max_seq_len=24,
+    num_encoder_layers=2,
+    attention_dropout_p=0.0,
+    ffn_dropout_p=0.0,
+)
+LAYOUTS: dict[str, dict[str, Any]] = {
+    "sinusoidal": {},
+    "grouped_rotary_window": {"num_kv_heads": 2, "positional_encoding": "rotary", "sliding_window": 5},
+    # The second layer keeps a rolling buffer of its window, the first a pool of blocks
+    "rolling": {"sliding_window": 3, "sliding_window_layers": (1,)},
+}
+
+
+def _lm(layout: str) -> Network:
+    torch.manual_seed(0)
+    if layout == "mixture":
+        return build_moe_lm(MoeFactorySpec(base=SPEC, num_experts=3)).eval()
+    return build_default_lm(dataclasses.replace(SPEC, **LAYOUTS[layout])).eval()
+
+
+def _prompts() -> tuple[Tensor, Tensor]:
+    generator = torch.Generator().manual_seed(1)
+    prompts = torch.randint(0, SPEC.vocab_size, (3, 7), generator=generator)
+    pad_mask = torch.zeros(3, 7, dtype=torch.bool)
+    pad_mask[1, -4:] = True
+    pad_mask[2, -6:] = True
+    return prompts, pad_mask
+
+
+def _held(cache: KVCache) -> list[int]:
+    return (cache.block_table != cache.num_blocks).sum(dim=1).tolist()
+
+
+@pytest.mark.parametrize("layout", [*sorted(LAYOUTS), "mixture"])
+@pytest.mark.parametrize("compiled", [False, True])
+def test_a_paged_cache_generates_the_tokens_of_an_unpaged_one_in_the_blocks_its_sequences_need(
+    layout: str, compiled: bool
+) -> None:
+    lm = _lm(layout)
+    prompts, pad_mask = _prompts()
+    expected, expected_pad_mask = generate(
+        lm, prompts, pad_mask=pad_mask, max_new_tokens=9, cache=KVCache(lm, batch_size=3, max_len=24)
+    )
+    # Unpaged, the three sequences would take 3 * 24 positions, 18 blocks of 4
+    cache = KVCache(lm, batch_size=3, max_len=24, block_size=4, num_blocks=12, rolling_windows=layout == "rolling")
+    if compiled:
+        torch._dynamo.reset()
+        cache.compile(backend="aot_eager", prompts=True)
+
+    tokens, new_pad_mask = generate(lm, prompts, pad_mask=pad_mask, max_new_tokens=9, cache=cache)
+    torch._dynamo.reset()
+
+    assert torch.equal(tokens, expected) and torch.equal(new_pad_mask, expected_pad_mask)
+    # The 7, 3 and 1 prompt tokens and 8 fed back: each sequence holds the blocks of what it wrote
+    assert cache.lengths.tolist() == [15, 11, 9]
+    assert _held(cache) == [4, 3, 3] and cache.free_blocks == 2
+    held = cache.block_table[cache.block_table != cache.num_blocks]
+    assert sorted(held.tolist()) == list(range(2, 12))  # each block in one place only
+    # The blocks of a sequence come first in its row, those it has not reached yet stay empty
+    assert all(row[:count].lt(cache.num_blocks).all() for row, count in zip(cache.block_table, _held(cache)))
+
+
+def _cached_logits(cache: KVCache, steps: int) -> list[Tensor]:
+    """Return the logits of a prompt and of ``steps`` one-token calls of ``cache.network``."""
+
+    prompts, pad_mask = _prompts()
+    generator = torch.Generator().manual_seed(3)
+    calls = [(prompts, pad_mask)] + [
+        (torch.randint(0, SPEC.vocab_size, (3, 1), generator=generator), torch.zeros(3, 1, dtype=torch.bool))
+        for _ in range(steps)
+    ]
+    with torch.no_grad():
+        return [
+            cache.network(input_ids=ids, pad_mask=mask, causal_mask=make_causal_mask(int(ids.shape[1])))["logits"]
+            for ids, mask in calls
+        ]
+
+
+@pytest.mark.parametrize("layout", sorted(LAYOUTS))
+def test_every_call_of_a_paged_cache_gives_the_outputs_of_an_unpaged_one(layout: str) -> None:
+    lm = _lm(layout)
+    rolling = layout == "rolling"
+    expected = _cached_logits(KVCache(lm, batch_size=3, max_len=24, rolling_windows=rolling), steps=12)
+
+    logits = _cached_logits(
+        KVCache(lm, batch_size=3, max_len=24, block_size=4, num_blocks=13, rolling_windows=rolling), steps=12
+    )
+
+    for index, (actual, wanted) in enumerate(zip(logits, expected, strict=True)):
+        torch.testing.assert_close(actual, wanted, msg=f"call {index}")
+
+
+def test_layers_with_rolling_buffers_keep_them_in_a_paged_cache() -> None:
+    lm = _lm("rolling")
+    cache = KVCache(lm, batch_size=3, max_len=24, block_size=4, num_blocks=12, rolling_windows=True)
+    layers = cache._layers
+
+    assert [cache.rolls(layer) for layer in layers] == [False, True]
+    assert tuple(cache._keys[0].shape) == (13, 4, 4, 4)  # a pool, with the block that no sequence holds
+    assert tuple(cache._keys[1].shape) == (3, 4, 4, 4)  # the window of 3 positions and one more
+
+
+def test_a_paged_cache_refuses_a_call_with_too_few_free_blocks_and_gets_them_back_on_reset() -> None:
+    lm = _lm("sinusoidal")
+    prompts, pad_mask = _prompts()
+    cache = KVCache(lm, batch_size=3, max_len=24, block_size=4, num_blocks=8)
+    assert cache.free_blocks == 8 and _held(cache) == [0, 0, 0]
+
+    # The prompts take 2 blocks each; at position 8 the first sequence takes a third, and at 12,
+    # when the second needs its third too, 1 block is left for the 2 the call needs
+    with pytest.raises(ValueError, match="KVCache has 1 of 8 blocks free, too few for the 2 that the call needs"):
+        generate(lm, prompts, pad_mask=pad_mask, max_new_tokens=9, cache=cache)
+
+    assert cache.lengths.tolist() == [12, 8, 6] and _held(cache) == [3, 2, 2] and cache.free_blocks == 1
+    cache.reset()
+    assert cache.free_blocks == 8 and _held(cache) == [0, 0, 0] and cache.lengths.tolist() == [0, 0, 0]
+    # The blocks serve new sequences: 3, 2 and 2 of them for 4 new tokens each
+    tokens, _ = generate(lm, prompts, pad_mask=pad_mask, max_new_tokens=4, cache=cache)
+    assert torch.equal(tokens, generate(lm, prompts, pad_mask=pad_mask, max_new_tokens=4)[0])
+    assert _held(cache) == [3, 2, 2] and cache.free_blocks == 1
+    # Without a num_blocks, there are blocks for every position of every sequence
+    full = KVCache(lm, batch_size=3, max_len=22, block_size=4)
+    assert full.num_blocks == 18 and tuple(full.block_table.shape) == (3, 6)
+    assert "block_size=4, num_blocks=18" in repr(full)
+    tokens, _ = generate(lm, prompts, pad_mask=pad_mask, max_new_tokens=9, cache=full)
+    assert torch.equal(tokens, generate(lm, prompts, pad_mask=pad_mask, max_new_tokens=9)[0])
+
+
+def test_paging_options_are_checked() -> None:
+    lm = _lm("sinusoidal")
+    with pytest.raises(ValueError, match="KVCache num_blocks needs a block_size"):
+        KVCache(lm, batch_size=1, max_len=8, num_blocks=4)
+    with pytest.raises(ValueError, match="block_size must be an integer >= 1, got 0"):
+        KVCache(lm, batch_size=1, max_len=8, block_size=0)
+    with pytest.raises(ValueError, match="num_blocks must be an integer >= 1, got 0"):
+        KVCache(lm, batch_size=1, max_len=8, block_size=4, num_blocks=0)
+    unpaged = KVCache(lm, batch_size=1, max_len=8)
+    assert unpaged.block_size is None and tuple(unpaged.block_table.shape) == (1, 0)

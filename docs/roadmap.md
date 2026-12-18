@@ -48,9 +48,11 @@ it. While the version is below 1.0, planned work may change the API and the save
   outputs match scaled dot-product attention's on the CPU; its speed on a GPU, and its
   gradients, which flex attention computes only on GPUs, have not been measured, so it stays
   opt-in.
-- **A paged cache.** A `KVCache` reserves `max_len` positions for every sequence, however long it
-  grows. Blocks handed out as sequences grow would let sequences of different lengths share the
-  memory.
+- **A paged decoding kernel.** A paged cache (`KVCache(..., block_size=...)`) gathers each
+  layer's blocks into the layout of an unpaged buffer in every step, a copy of all `max_len`
+  positions of every sequence. Flex attention could read the pools through the block table
+  instead, with a block mask translated into the pools' blocks, which needs blocks of 128
+  positions; whether that pays, and what paging costs on a GPU, has not been measured.
 
 ### Sliding windows
 
@@ -122,7 +124,8 @@ the next release.
   Qwen2's weights; sliding-window attention, with Mistral's weights and Qwen's windowed layers;
   rotary positions on part of each head, with Phi-3's and Phi-4-mini's weights.
 - **Text generation:** `KVCache` and `generate`, with compiled steps and flex attention's decoding
-  kernel on CUDA devices, and rolling buffers that keep only a sliding window's positions.
+  kernel on CUDA devices, rolling buffers that keep only a sliding window's positions, and paged
+  caches whose sequences share blocks of memory.
 - **Speed:** the device check worked out once rather than on every call, and a speed test per
   release (`benchmarks/speed.py`).
 - **Node transformations:** `neubau.transformations`, with expert pools that several layers

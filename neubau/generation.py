@@ -124,6 +124,23 @@ class KVCache:
     ``scaled_dot_product_attention`` in every call, compiled one-token steps on CUDA devices
     included (see :meth:`compile`).
 
+    With ``block_size``, the cache is paged: sequences of different lengths share the memory of
+    the keys and values. Each layer without a rolling buffer keeps a pool of ``num_blocks``
+    blocks of ``block_size`` positions, ``(num_blocks, num_kv_heads, block_size, head_dim)``,
+    instead of ``max_len`` positions per sequence, and ``block_table``, ``(batch_size,
+    ceil(max_len / block_size))``, says which block of the pools holds each sequence's
+    positions from ``j * block_size`` on; all layers use the same table. A call hands each
+    sequence the free blocks that the positions it writes need, and :meth:`reset` takes them
+    all back, so the pools need room for the positions the sequences hold together rather than
+    for ``batch_size * max_len``: ``num_blocks`` defaults to the latter, in blocks, and a
+    smaller one saves the difference. ``free_blocks`` counts the blocks left. The blocks are
+    handed out on the device, without reading anything on the host, so compiled steps keep
+    their shapes and can run as CUDA graphs. In eager mode a call for which too few blocks are
+    free raises ``ValueError``; a compiled call is not checked, and one that runs out of blocks
+    overwrites blocks of other sequences. Each layer attends to its sequences' blocks gathered
+    into the layout of an unpaged buffer, ``(batch_size, num_kv_heads, max_len, head_dim)``,
+    which exists for one layer at a time, so the outputs are those of an unpaged cache.
+
     A cache of a sharded network (:func:`~neubau.distributed.shard_network`) runs the nodes
     through the network's FSDP units, which gather each node's weights around its call, as
     the network's own calls do, and gathers the weights the network shards itself, such as a
@@ -150,8 +167,10 @@ class KVCache:
         max_len: int,
         dtype: torch.dtype | None = None,
         rolling_windows: bool = False,
+        block_size: int | None = None,
+        num_blocks: int | None = None,
     ) -> None:
-        """Allocate a cache for ``batch_size`` sequences of up to ``max_len`` positions each."""
+        """Allocate a cache for ``batch_size`` sequences of up to ``max_len`` positions each, paged with ``block_size``."""
 
         if not isinstance(network, Network):
             raise TypeError(f"KVCache needs a Network, got {type(network).__name__}")
@@ -162,6 +181,16 @@ class KVCache:
         self.rolling_windows = rolling_windows
         self.batch_size = _validate_count("batch_size", batch_size, minimum=1)
         self.max_len = _validate_count("max_len", max_len, minimum=1)
+        # Paging: None for buffers of max_len positions per sequence
+        self.block_size = None if block_size is None else _validate_count("block_size", block_size, minimum=1)
+        self._blocks_per_sequence = 0 if self.block_size is None else -(-self.max_len // self.block_size)
+        if self.block_size is None and num_blocks is not None:
+            raise ValueError("KVCache num_blocks needs a block_size")
+        self.num_blocks = (
+            self.batch_size * self._blocks_per_sequence
+            if num_blocks is None
+            else _validate_count("num_blocks", num_blocks, minimum=1)
+        )
         self.source = network
         if network._structure_dirty:
             network._update_graph_state(strict=True)
@@ -182,7 +211,10 @@ class KVCache:
             self._windows.append(window if rolls else None)
             # Grouped-query attention caches its key and value heads only, not their copies per query head
             positions = window + 1 if rolls and window is not None else self.max_len
-            shape = (self.batch_size, layer.num_kv_heads, positions, layer.head_dim)
+            shape: tuple[int, ...] = (self.batch_size, layer.num_kv_heads, positions, layer.head_dim)
+            if self.block_size is not None and not rolls:
+                # A pool of blocks, and one more that no sequence holds, for the table's empty entries
+                shape = (self.num_blocks + 1, layer.num_kv_heads, self.block_size, layer.head_dim)
             # Zeros, not empty memory: masked positions must hold finite values, since a masked
             # NaN value would still spread through the attention weights' zeros
             buffer_dtype = weight.dtype if dtype is None else dtype
@@ -192,6 +224,19 @@ class KVCache:
         device = _projection_weight(layers[0]).device
         self.lengths = torch.zeros(self.batch_size, dtype=torch.long, device=device)
         self._key_positions = torch.arange(self.max_len, device=device)
+        # Paging: the block of each sequence's positions from j * block_size on, num_blocks for
+        # none, with a last column that takes the writes of entries without a new block; how
+        # many blocks each sequence holds; and how many are free, blocks 0 to free_count - 1, as
+        # blocks come back all at once on reset
+        self._block_table = torch.full(
+            (self.batch_size, self._blocks_per_sequence + 1), self.num_blocks, dtype=torch.long, device=device
+        )
+        self._held_blocks = torch.zeros(self.batch_size, dtype=torch.long, device=device)
+        self._free_count = torch.tensor(self.num_blocks, device=device)
+        # The first layer that writes to a pool hands out the blocks of a call
+        self._first_paged_slot: int | None = None
+        if self.block_size is not None:
+            self._first_paged_slot = next((slot for slot, window in enumerate(self._windows) if window is None), None)
         # The slot the next layer appends to, checked in calls that run eagerly throughout
         self._next_slot = 0
         self._checks_turns = True
@@ -233,10 +278,23 @@ class KVCache:
 
     def __repr__(self) -> str:
         rolling = ", rolling_windows=True" if self.rolling_windows else ""
+        paged = "" if self.block_size is None else f", block_size={self.block_size}, num_blocks={self.num_blocks}"
         return (
             f"KVCache(network={self.source.name!r}, batch_size={self.batch_size}, max_len={self.max_len}, "
-            f"layers={len(self._keys)}{rolling})"
+            f"layers={len(self._keys)}{rolling}{paged})"
         )
+
+    @property
+    def block_table(self) -> Tensor:
+        """Return the block of the pools that holds each sequence's positions from ``j * block_size`` on, ``num_blocks`` for none."""
+
+        return self._block_table[:, : self._blocks_per_sequence]
+
+    @property
+    def free_blocks(self) -> int:
+        """Return how many blocks of a paged cache are free, which reads a tensor on the host."""
+
+        return int(self._free_count)
 
     def __deepcopy__(self, memo: dict[int, Any]) -> KVCache:
         """Return the cache itself, so that copying a node or network that holds it copies no buffers."""
@@ -244,10 +302,13 @@ class KVCache:
         return self
 
     def reset(self) -> None:
-        """Empty the cache for new sequences; the buffers keep their size."""
+        """Empty the cache for new sequences; the buffers keep their size, and a paged cache gets all its blocks back."""
 
         self.lengths.zero_()
         self._next_slot = 0
+        self._block_table.fill_(self.num_blocks)
+        self._held_blocks.zero_()
+        self._free_count.fill_(self.num_blocks)
 
     def compile(
         self, *, decode_attention: str = "flex", prompts: bool | Mapping[str, Any] = False, **options: Any
@@ -353,7 +414,8 @@ class KVCache:
         # into them can run as a CUDA graph (mode="reduce-overhead"), which an input that
         # changes otherwise prevents. Unguarded: a new cache of the same shape still reuses the
         # compiled step, which CUDA graphs record again for its addresses
-        for tensor in (*self._keys, *self._values, self.lengths, self._key_positions):
+        paging = (self._block_table, self._held_blocks, self._free_count)
+        for tensor in (*self._keys, *self._values, self.lengths, self._key_positions, *paging):
             torch._dynamo.mark_static_address(tensor, guard=False)
         self.network.compile(**options)
         cast(_CachedNetwork, self.network).compile_prompts(prompt_options)
@@ -420,8 +482,10 @@ class KVCache:
         layer with a rolling buffer (see ``rolling_windows``) gets keys and values of
         ``sliding_window + 1`` positions instead, and of ``sliding_window + seq_len`` in a call of
         several tokens, which holds the buffer as it was followed by the new tokens, and the mask
-        over them. The layers call this in the order of the network; the last one advances
-        ``lengths`` (see :meth:`advance`).
+        over them. In a paged cache (``block_size``) the keys and values are each sequence's
+        blocks gathered into the layout of an unpaged buffer, a copy that writes do not reach.
+        The layers call this in the order of the network; the last one advances ``lengths`` (see
+        :meth:`advance`).
         """
 
         slot = self._slots.get(str(layer.object_id))
@@ -453,6 +517,13 @@ class KVCache:
             if advance:
                 self.advance(layer, seq_len, pad_mask)
             return attended
+        if self.block_size is not None:
+            if slot == self._first_paged_slot:
+                self._hand_out_blocks(seq_len)
+            attended = self._write_paged(slot, key, value, positions, window)
+            if advance:
+                self.advance(layer, seq_len, pad_mask)
+            return attended
         # Row b, head h and new token s go to position positions[b, s]. index_put_, unlike
         # scatter_, is written in place by torch.compile; a compiled scatter_ into the buffer
         # would copy all of it in every call
@@ -469,6 +540,62 @@ class KVCache:
             visible = visible & (self._key_positions > positions[:, None, :, None] - window)
         if advance:
             self.advance(layer, seq_len, pad_mask)
+        return keys, values, visible
+
+    def _hand_out_blocks(self, seq_len: int) -> None:
+        """Give each sequence the free blocks that the positions of a call of ``seq_len`` tokens need.
+
+        A call writes positions ``lengths[b]`` to ``lengths[b] + seq_len - 1``, padding included,
+        so each sequence needs blocks up to the one that holds the last of them. The sequences
+        take the highest free blocks in turn, worked out on the device.
+        """
+
+        block_size, blocks = cast(int, self.block_size), self._blocks_per_sequence
+        needed = torch.div(self.lengths + seq_len + block_size - 1, block_size, rounding_mode="floor")
+        new = (needed.clamp(max=blocks) - self._held_blocks).clamp(min=0)  # (batch,)
+        total = new.sum()
+        if not torch.compiler.is_compiling() and int(total) > int(self._free_count):
+            raise ValueError(
+                f"KVCache has {int(self._free_count)} of {self.num_blocks} blocks free, too few for the "
+                f"{int(total)} that the call needs; make a cache with more num_blocks, or reset it"
+            )
+        # New block j of sequence b is the free block below those of the earlier sequences
+        order = torch.arange(-(-seq_len // block_size) + 1, device=new.device)  # (most new blocks,)
+        taken = new[:, None] > order  # (batch, most new blocks)
+        before = torch.cumsum(new, dim=0) - new
+        block = (self._free_count - 1 - (before[:, None] + order)).clamp(min=0)
+        logical = torch.where(taken, self._held_blocks[:, None] + order, blocks)
+        rows = torch.arange(self.batch_size, device=new.device)[:, None].expand_as(logical)
+        self._block_table.index_put_((rows, logical), torch.where(taken, block, self.num_blocks))
+        self._held_blocks.add_(new)
+        self._free_count.sub_(total)
+
+    def _write_paged(
+        self, slot: int, key: Tensor, value: Tensor, positions: Tensor, window: int | None
+    ) -> tuple[Tensor, Tensor, Tensor]:
+        """Write new keys and values into the blocks of a paged cache; return what :meth:`append` returns."""
+
+        block_size = cast(int, self.block_size)
+        pool_keys, pool_values = self._keys[slot], self._values[slot]
+        blocks = self._block_table.gather(1, torch.div(positions, block_size, rounding_mode="floor"))
+        index = (
+            blocks[:, None, :],
+            torch.arange(key.shape[1], device=key.device)[None, :, None],
+            torch.remainder(positions, block_size)[:, None, :],
+        )
+        pool_keys.index_put_(index, key.to(dtype=pool_keys.dtype))
+        pool_values.index_put_(index, value.to(dtype=pool_values.dtype))
+        # Each sequence's blocks in order, as an unpaged buffer holds its positions
+        table = self.block_table
+        batch, heads, head_dim = self.batch_size, int(pool_keys.shape[1]), int(pool_keys.shape[3])
+        span = self._blocks_per_sequence * block_size
+        keys, values = (
+            pool[table].permute(0, 2, 1, 3, 4).reshape(batch, heads, span, head_dim)[:, :, : self.max_len]
+            for pool in (pool_keys, pool_values)
+        )
+        visible = self._key_positions <= positions[:, None, :, None]
+        if window is not None:
+            visible = visible & (self._key_positions > positions[:, None, :, None] - window)
         return keys, values, visible
 
     def _roll(
