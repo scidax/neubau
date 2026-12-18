@@ -8,7 +8,7 @@ from typing import Any
 
 import torch
 
-from neubau.constants import NETWORK_PART_FORMAT, NETWORK_STATE_PAYLOAD_FORMAT
+from neubau.constants import NETWORK_PART_FORMAT, NETWORK_PART_FORMAT_WITH_PLACEMENT, NETWORK_STATE_PAYLOAD_FORMAT
 from neubau.network import Connection, Network
 from neubau.persistence.backend import (
     DEFAULT_BACKEND,
@@ -29,6 +29,8 @@ from neubau.persistence.nodes import (
     save_node,
 )
 from neubau.persistence.validation import validate_network_manifest
+from neubau.node_types.moe import SparseTopKMoELayerNode
+from neubau.utils import validate_flag, walk_child_nodes
 
 
 def networks_dir(parts_dir: str | os.PathLike[str]) -> Path:
@@ -142,15 +144,82 @@ def build_network_spec(
         state_payload["run_settings"] = run_settings
     if node_run_settings:
         state_payload["node_run_settings"] = node_run_settings
+    # So does the placement of experts on devices of their own, with a format NEUBAU 0.2.0 refuses
+    placement = _expert_placement(network)
+    if placement:
+        state_payload["expert_placement"] = placement
     state_id = content_state_id(state_payload)
     spec = {
-        "format": NETWORK_PART_FORMAT,
+        "format": NETWORK_PART_FORMAT_WITH_PLACEMENT if placement else NETWORK_PART_FORMAT,
         "object_id": str(network.object_id),
         "state_id": state_id,
         **{key: value for key, value in state_payload.items() if key != "format"},
         "written_at": datetime.now(UTC).isoformat(),
     }
     return spec
+
+
+def _expert_placement(network: Network) -> dict[str, list[str | None]]:
+    """Return the device of each expert of the mixtures of ``network`` that placed experts, by mixture object ID.
+
+    None stands for an expert that stays with its router (see ``SparseTopKMoELayerNode.place_experts``).
+    The mixtures may be child nodes and nodes of composite nodes.
+    """
+
+    placement: dict[str, list[str | None]] = {}
+    for visit in walk_child_nodes(network.nodes.values()):
+        node = visit.node
+        if isinstance(node, SparseTopKMoELayerNode):
+            devices = node._expert_placement()
+            if devices is not None:
+                placement[str(node.object_id)] = [None if device is None else str(device) for device in devices]
+    return dict(sorted(placement.items()))
+
+
+def _place_saved_experts(network: Network, placement: dict[str, list[str | None]]) -> None:
+    """Place the experts of the mixtures of ``network`` as ``placement`` (see ``_expert_placement``) says.
+
+    Every mixture and device is checked before any expert moves.
+    """
+
+    mixtures = {
+        str(visit.node.object_id): visit.node
+        for visit in walk_child_nodes(network.nodes.values())
+        if isinstance(visit.node, SparseTopKMoELayerNode)
+    }
+    targets: list[tuple[SparseTopKMoELayerNode, list[str | None]]] = []
+    for object_id, devices in placement.items():
+        mixture = mixtures.get(object_id)
+        if mixture is None or len(devices) != len(mixture.expert_nodes):
+            raise ValueError(
+                f"Network '{network.name}' saved a placement of {len(devices)} experts for the mixture "
+                f"{object_id!r}, which it does not hold with as many experts"
+            )
+        missing = sorted({device for device in devices if device is not None and not _device_exists(device)})
+        if missing:
+            raise ValueError(
+                f"Network '{network.name}' was saved with experts of {mixture.name!r} on {', '.join(missing)}, "
+                "which this machine lacks; load it with place_experts=False and place the experts with "
+                "place_experts or spread_experts"
+            )
+        targets.append((mixture, devices))
+    for mixture, devices in targets:
+        mixture.place_experts(devices)
+
+
+def _device_exists(name: str) -> bool:
+    """Return whether this machine has the device ``name``, such as ``"cuda:1"``."""
+
+    device = torch.device(name)
+    if device.type in ("cpu", "meta"):
+        return True
+    if device.type == "cuda":
+        return torch.cuda.is_available() and (device.index or 0) < torch.cuda.device_count()
+    try:
+        torch.empty(0, device=device)
+    except (RuntimeError, AssertionError):
+        return False
+    return True
 
 
 def compute_network_state_id(network: Network) -> str:
@@ -267,11 +336,19 @@ def load_network(
     state_id: str | None = None,
     map_location: torch.device | str | None = "cpu",
     node_cache: dict[str, Any] | None = None,
+    place_experts: bool = True,
     _within_transaction: bool = False,
 ) -> Network:
-    """Load one network while preventing concurrent pruning of referenced state."""
+    """Load one network while preventing concurrent pruning of referenced state.
+
+    The weights load to ``map_location``. A network saved with experts placed on devices of their
+    own places them there again (see ``SparseTopKMoELayerNode.place_experts``), unless
+    ``place_experts`` is False: then they stay with the rest. A saved placement on a device this
+    machine lacks raises a ``ValueError`` before any expert moves.
+    """
 
     parts_dir = Path(parts_dir)
+    place_experts = validate_flag("place_experts", place_experts)
     if _within_transaction:
         return _load_network(
             object_id,
@@ -279,6 +356,7 @@ def load_network(
             state_id=state_id,
             map_location=map_location,
             node_cache={} if node_cache is None else node_cache,
+            place_experts=place_experts,
         )
     with persistence_transaction(parts_dir, read_only=True):
         return _load_network(
@@ -287,6 +365,7 @@ def load_network(
             state_id=state_id,
             map_location=map_location,
             node_cache={} if node_cache is None else node_cache,
+            place_experts=place_experts,
         )
 
 
@@ -297,6 +376,7 @@ def _load_network(
     state_id: str | None = None,
     map_location: torch.device | str | None = "cpu",
     node_cache: dict[str, Any] | None = None,
+    place_experts: bool = True,
 ) -> Network:
     """Load a network by object id."""
 
@@ -349,5 +429,7 @@ def _load_network(
         dict(spec.get("run_settings") or {}),
         {str(key): dict(value) for key, value in (spec.get("node_run_settings") or {}).items()},
     )
+    if place_experts:
+        _place_saved_experts(network, dict(spec.get("expert_placement") or {}))
     network.last_saved_state_id = resolved_state_id
     return network

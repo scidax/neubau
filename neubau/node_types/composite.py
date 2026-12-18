@@ -91,6 +91,8 @@ class CompositeNode(Node):
             state_id=internal_state_id,
             map_location=map_location,
             node_cache=node_cache,
+            # The outermost network places the experts of the nodes of composite nodes too
+            place_experts=False,
             # Parent node load already owns the persistence transaction.
             _within_transaction=True,
         )

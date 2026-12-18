@@ -279,8 +279,9 @@ input's device. The transfers run eagerly, also in a compiled network: with the 
 dispatch they are part of its eager block dispatch, while the loop and fixed dispatches break
 the graph around each expert or class on another device, so `torch.compile(..., fullgraph=True)`
 refuses a fixed mixture with placed experts. Without placed experts every dispatch runs as
-before. The placement is no run setting: the mixture records it in `expert_devices`, and it is
-neither saved nor part of a state ID.
+before. The placement is no run setting, which a network may set for one call and another
+network for the next: it moves weights. The mixture records it in `expert_devices`, and networks
+save it (see "Devices and sharded weights").
 
 By default (`padding_side="any"`) causal layers merge the pad mask into the causal mask,
 which allows padding anywhere but keeps PyTorch's fused flash attention kernel out of
@@ -832,12 +833,17 @@ step 5.70 ms instead of 6.01 ms.
 `SparseTopKMoELayerNode.place_experts` places a mixture's experts (see "Attention, expert and
 memory options"), and `spread_experts(network, devices)` gives expert `i` of `n` the device
 `devices[i * len(devices) // n]`, in every mixture of a network. The mixture records the
-devices, and the network checks that each placed expert is still on its device: moving the
-network or the mixture moves placed experts too, so they must be placed again afterwards.
-Keeping the placement through `Network._apply` would move the experts to the main device and
-back, with the memory that costs. An expert on another device that was not placed is still a
-node on another device, an error, so experts moved by mistake are still caught. The placement
-is not saved, and a loaded network has its tensors on one device.
+devices, and the network checks that each placed expert is still on its device. `Network.to`, `cuda`
+and `cpu` and `Node.to` leave placed experts where they are: for the length of the move,
+`keeping_placed_nodes` gives the modules of each placed expert an `_apply` of their own, which
+applies only the move's change of dtype and memory format, or nothing, so the experts never pass
+through the main device and its memory. Conversions without a move, such as `half()`, convert placed
+experts where they are. An expert moved by itself, and an expert on another device that was not
+placed, is still an error, so experts moved by mistake are still caught. A network saves the
+placement of its mixtures in its manifest, the device of each expert or null by mixture object ID,
+which makes the manifest `neubau.network.v3` and enters the network's state ID; loading places the
+experts again once it has found every device on the machine, unless `place_experts=False`. Composite
+nodes load their inner networks without placing experts, which the outermost network places.
 
 `neubau.shard_network` shards a network's weights across processes with FSDP2
 (`torch.distributed.fsdp.fully_shard`), node by node. Nodes read weights directly rather than
@@ -1202,7 +1208,7 @@ Changes to core code should preserve these invariants:
 - Shared node identity implies shared parameters and shared persistence identity.
 - Parent weight files never duplicate child-owned tensors.
 - Network manifests reference node states rather than owning node weights.
-- Histories, statistics and expert placements never enter state IDs; run settings enter only
+- Histories and statistics never enter state IDs; run settings and expert placements enter only
   the network's.
 - Checkpoint reload restores cross-network sharing.
 - Builders remain structural; training behaviour remains outside the graph core.

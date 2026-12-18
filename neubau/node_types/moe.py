@@ -505,10 +505,14 @@ class SparseTopKMoELayerNode(MoELayerNode):
 
         An entry of None, and ``devices=None`` for every expert, keeps the expert with the router,
         on the device of the network; such an expert moves to the router's device now and with
-        the network later. A network that holds the layer checks its inputs against the device
-        of its other nodes and raises if a placed expert is not on its device: moving the network
-        or the layer moves the placed experts too, so place them again afterwards. The placement
-        is no part of the layer's state ID and is not saved; a loaded layer has no placed experts.
+        the network later. Moving the network (``to``, ``cuda``, ``cpu``) or the layer (``to``)
+        leaves the placed experts on their devices; they take the new dtype of a network. A
+        network that holds the layer checks its inputs against the device of its other nodes and
+        raises if a placed expert is not on its device, as after moving the expert by itself:
+        place it again then. The placement is no part of the layer's state ID. A network saves
+        the placement of its mixtures with its own state, and loading it places the experts again
+        (see :func:`~neubau.persistence.networks.load_network`); a layer saved or loaded by itself
+        has no placed experts.
         """
 
         # Validate inputs

@@ -250,8 +250,9 @@ torch.save(network.state_dict(), "image_classifier.pt")
   `register_callable("stable.id", func)` before saving and before loading; saving a node with an unregistered
   function raises `ValueError`.
 - **Devices.** Inputs must be on the network's device, otherwise `ValueError` (checked in eager mode, not while
-  `torch.compile` traces). Experts placed on devices of their own with `place_experts` do not count. Loading puts
-  tensors on the CPU unless you pass `map_location`.
+  `torch.compile` traces). Experts placed on devices of their own with `place_experts` do not count, and stay there when
+  the network moves. Loading puts tensors on the CPU unless you pass `map_location`, except placed experts, which a
+  network saves and loading places again (`place_experts=False` keeps them with the rest).
 - **Load only trusted parts.** Weights are read with `torch.load(..., weights_only=True)` and loading accepts only
   `Node` subclasses, but a saved node names the module its class lives in, and loading imports that module.
 

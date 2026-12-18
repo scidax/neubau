@@ -62,11 +62,8 @@ The node transformations change one node at a time. Built on them:
   layers share: `split_expert` and `widen_feed_forward` applied to one layer of the MoE language
   model give that layer a mixture of its own, which ends the sharing.
 
-### Sharded networks and placed experts
+### Sharded networks
 
-- **Saving the expert placement**, or offering it as a run setting. A loaded network has its
-  experts on one device, and moving a network moves placed experts too, so the placement must be
-  made again by hand.
 - **Checkpoints of a sharded network's optimiser state.** NEUBAU saves the weights of a sharded
   network inside `gathered_weights`, but each process holds only its shard of the optimiser's
   state, so `torch.save` of it is no checkpoint (`torch.distributed.checkpoint` is one way).
@@ -116,7 +113,8 @@ These items are done and described under "Unreleased" in the changelog. They lea
 the next release.
 
 - **Models on several devices:** experts of a mixture on devices of their own (`place_experts`,
-  `spread_experts`), and weights sharded node by node with FSDP (`shard_network`).
+  `spread_experts`), which stay there when the network moves and which networks save, and
+  weights sharded node by node with FSDP (`shard_network`).
 - **Run settings in threads and in compiled wrappers:** networks that share nodes run in several
   threads at once with their own settings, and `torch.compile(network)` runs with its own.
 - **Layer types of open models, and their weights:** grouped-query attention, head sizes of their

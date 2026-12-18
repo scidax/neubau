@@ -22,6 +22,7 @@ from neubau.node_types.base_node import (
     _RUN_STATE,
     _note_device_change,
     _PassRunSettings,
+    keeping_placed_nodes,
     _record_run_settings,
     _RunKey,
 )
@@ -235,8 +236,8 @@ class Network(torch.nn.Module):
                         if tensor.device != placement:
                             raise ValueError(
                                 f"Network '{self.name}': node {inner.node.name!r}, placed on {placement} by "
-                                f"{visit.node.name!r}, has a tensor on {tensor.device}; moving a network or "
-                                "node moves placed nodes too, so place them again afterwards"
+                                f"{visit.node.name!r}, has a tensor on {tensor.device}; a placed node moved "
+                                "by itself must be placed again"
                             )
         return placed_nodes
 
@@ -392,15 +393,43 @@ class Network(torch.nn.Module):
         _note_device_change()
 
     def to(self, *args: Any, **kwargs: Any) -> "Network":
-        """Move all node modules through PyTorch's module machinery."""
+        """Move all node modules through PyTorch's module machinery.
 
-        super().to(*args, **kwargs)
+        Experts placed on devices of their own stay there and take only the dtype and memory
+        format (see :meth:`~neubau.node_types.SparseTopKMoELayerNode.place_experts`).
+        """
+
+        _, dtype, non_blocking, memory_format = torch._C._nn._parse_to(*args, **kwargs)
+
+        def convert(tensor: torch.Tensor) -> torch.Tensor:
+            # What Module.to does to a tensor, without the move
+            if dtype is not None and (tensor.is_floating_point() or tensor.is_complex()):
+                tensor = tensor.to(dtype=dtype, non_blocking=non_blocking)
+            if memory_format is not None and tensor.dim() in (4, 5):
+                tensor = tensor.to(memory_format=memory_format)
+            return tensor
+
+        with keeping_placed_nodes(self.nodes.values(), convert):
+            super().to(*args, **kwargs)
         return self
+
+    def cuda(self, device: Any = None) -> "Network":
+        """Move all node modules to a CUDA device, except experts placed on devices of their own."""
+
+        with keeping_placed_nodes(self.nodes.values()):
+            return super().cuda(device)
+
+    def cpu(self) -> "Network":
+        """Move all node modules to the CPU, except experts placed on devices of their own."""
+
+        with keeping_placed_nodes(self.nodes.values()):
+            return super().cpu()
 
     def _apply(self, fn: Any, recurse: bool = True) -> "Network":
         """Apply ``fn`` to every registered tensor, as ``to``, ``cuda``, ``half`` and the like do.
 
-        Afterwards every network works out its device again before it checks its inputs, since
+        ``to``, ``cuda`` and ``cpu`` leave experts placed on devices of their own there (see
+        :meth:`~neubau.node_types.SparseTopKMoELayerNode.place_experts`). Afterwards every network works out its device again before it checks its inputs, since
         other networks may share the moved nodes (see :meth:`_input_device`).
         """
 
@@ -1210,8 +1239,9 @@ class Network(torch.nn.Module):
         *,
         parts_dir: str | os.PathLike[str] | None = None,
         map_location: torch.device | str | None = "cpu",
+        place_experts: bool = True,
     ) -> "Network":
-        """Load a saved network."""
+        """Load a saved network (see :func:`neubau.persistence.networks.load_network`)."""
 
         from neubau.persistence.networks import load_network
 
@@ -1219,6 +1249,7 @@ class Network(torch.nn.Module):
             object_id,
             parts_dir=Path(".parts") if parts_dir is None else parts_dir,
             map_location=map_location,
+            place_experts=place_experts,
         )
 
 

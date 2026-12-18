@@ -34,10 +34,12 @@ version is below 1.0, minor versions may change the public API and the save form
   refuses these files with a format mismatch. It used to load a layer whose only such options were
   `rotary=True` or a `norm_eps` of its own as a layer without them, which computes something
   else there. Every other node keeps the marker `neubau.node.v2`, and networks keep
-  `neubau.network.v2`, so 0.2.0 loads them as before; it ignores the history that node states
-  now carry. Checked with 0.2.0 itself: a language model in GPT-2's layout saved with this
-  version loads there and gives the same logits, while a rotary layer, a layer with its own
-  `norm_eps`, a language model in Llama's layout and a quantised one are refused.
+  `neubau.network.v2` unless they save experts placed on devices of their own (`neubau.network.v3`,
+  see "New"), so 0.2.0 loads them as before; it ignores the history that node states now carry.
+  Checked with 0.2.0 itself: a language model in GPT-2's layout saved with this version loads there
+  and gives the same logits, as does a mixture-of-experts language model, while a rotary layer, a
+  layer with its own `norm_eps`, a language model in Llama's layout, a quantised one and a
+  mixture-of-experts language model with placed experts are refused.
 
 ### New
 
@@ -435,11 +437,17 @@ version is below 1.0, minor versions may change the public API and the save form
   `torch.compile(..., fullgraph=True)` refuses a fixed mixture with placed experts.
   `neubau.spread_experts(network, devices)` spreads the experts of every mixture of a network over
   `devices` in contiguous shares. `Network.device` is now the device of everything but placed
-  experts, which the network's inputs must be on; a placed expert that is no longer on its device
-  raises a `ValueError`, since moving the network or the mixture moves placed experts too, so
-  place them again afterwards. The placement is not saved and no part of the state ID, and a
-  loaded mixture has no placed experts. `Node.placed_child_nodes()` lists a node's placed
-  children. Placed experts are tested on one GPU with experts on the CPU, not across GPUs.
+  experts, which the network's inputs must be on. Moving the network (`to`, `cuda`, `cpu`) or the
+  mixture (`to`) leaves placed experts on their devices, where a network's `to` changes only their
+  dtype and memory format, so they never pass through the network's device; an expert moved by
+  itself raises a `ValueError` until it is placed again. A network saves the placement of its
+  mixtures with its state, under the format marker `neubau.network.v3`, which NEUBAU 0.2.0 refuses,
+  and `load_network`, `Network.load` and `load_checkpoint` place the experts again unless
+  `place_experts=False`; a placement on a device the machine lacks is refused before any expert
+  moves. The placement is part of no node's state ID, but of the network's, as its run settings are;
+  a network without placed experts keeps its state ID and the marker `neubau.network.v2`.
+  `Node.placed_child_nodes()` lists a node's placed children. Placed experts are tested on one GPU
+  with experts on the CPU, not across GPUs.
 - `neubau.shard_network(network, mesh=None, *, reshard_after_forward=True, mp_policy=None)` shards
   a network's weights across processes with PyTorch's FSDP (`fully_shard`), node by node: each
   node, with its child nodes, holds a shard of its weights and gathers them for its calls, and

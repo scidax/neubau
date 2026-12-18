@@ -427,6 +427,49 @@ def run_setting(name: str, validate: Callable[[Any], Any], doc: str) -> Any:
     return property(get, set_value, doc=doc)
 
 
+@contextlib.contextmanager
+def keeping_placed_nodes(
+    roots: Iterable[Any], convert: Callable[[torch.Tensor], torch.Tensor] | None = None
+) -> Iterator[None]:
+    """Leave the placed child nodes of ``roots`` on their devices while modules move.
+
+    Inside the block, a move of a module of a node that some node of the hierarchy of ``roots``
+    placed on a device of its own (see ``Node.placed_child_nodes``) applies ``convert`` to its
+    tensors instead, such as the change of dtype of the move, which must leave them on their
+    device; without ``convert`` it leaves them alone.
+    """
+
+    patched: list[torch.nn.Module] = []
+    try:
+        for visit in walk_child_nodes(roots):
+            placed = getattr(visit.node, "placed_child_nodes", None)
+            for child, _ in placed() if placed is not None else ():
+                for child_visit in walk_child_nodes([child]):
+                    module = getattr(child_visit.node, "model", None)
+                    if not isinstance(module, torch.nn.Module) or "_apply" in module.__dict__:
+                        continue
+                    module.__dict__["_apply"] = _apply_instead(module, convert)
+                    patched.append(module)
+        yield
+    finally:
+        for module in patched:
+            module.__dict__.pop("_apply", None)
+
+
+def _apply_instead(
+    module: torch.nn.Module, convert: Callable[[torch.Tensor], torch.Tensor] | None
+) -> Callable[..., torch.nn.Module]:
+    """Return an ``_apply`` for ``module`` that applies ``convert``, or nothing, in place of what it is given."""
+
+    apply = type(module)._apply
+
+    def apply_instead(fn: Callable[[torch.Tensor], torch.Tensor], recurse: bool = True) -> torch.nn.Module:
+        _ = fn
+        return module if convert is None else apply(module, convert, recurse)
+
+    return apply_instead
+
+
 def validate_kv_cache(value: Any) -> Any:
     """Return ``value`` if it is a valid ``kv_cache`` run setting: None or a :class:`~neubau.generation.KVCache`."""
 
@@ -542,16 +585,21 @@ class Node:
             return None
 
     def to(self, device: torch.device | str) -> Node:
-        """Move this node and all child-node modules to `device`."""
+        """Move this node and all child-node modules to `device`.
+
+        Child nodes that a node placed on devices of their own (see :meth:`placed_child_nodes`),
+        such as the placed experts of a mixture, stay there; moving such a child by itself moves it.
+        """
 
         seen_model_ids: set[int] = set()
         try:
-            for visit in walk_child_nodes([self]):
-                model = getattr(visit.node, "model", None)
-                if model is None or id(model) in seen_model_ids:
-                    continue
-                seen_model_ids.add(id(model))
-                model.to(device)
+            with keeping_placed_nodes([self]):
+                for visit in walk_child_nodes([self]):
+                    model = getattr(visit.node, "model", None)
+                    if model is None or id(model) in seen_model_ids:
+                        continue
+                    seen_model_ids.add(id(model))
+                    model.to(device)
         finally:
             # Also after a move that failed part of the way: the networks that hold this node
             # work out their device again

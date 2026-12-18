@@ -11,11 +11,15 @@ from unittest import mock
 import pytest
 import torch
 
-from neubau import Network, spread_experts
+from neubau import Network, load_checkpoint, save_checkpoint, spread_experts
+from neubau.constants import NETWORK_PART_FORMAT, NETWORK_PART_FORMAT_WITH_PLACEMENT
 from neubau.factories import ModelFactorySpec, MoeFactorySpec, build_moe_lm
 from neubau.node_types import FFNExpertNode, SoftmaxGatingNode, SparseTopKMoELayerNode
 from neubau.node_types import moe as moe_module
 from neubau.node_types.moe import DISPATCH_NAMES, DispatchName
+from neubau.persistence.backend import DEFAULT_BACKEND
+from neubau.persistence.networks import network_state_part_dir
+from neubau.persistence.validation import validate_network_manifest
 from neubau.utils import make_causal_mask, walk_child_nodes
 
 # A stand-in for another device on a machine without one. PyTorch keeps a tensor sent to cpu:0 on
@@ -291,27 +295,54 @@ def test_an_expert_moved_without_placing_it_is_still_an_error() -> None:
         lm(**_lm_inputs())
 
 
-@pytest.mark.parametrize(
-    "move",
-    [
-        lambda lm, mixture: mixture.expert_nodes[1].to(META),
-        lambda lm, mixture: mixture.to(META),
-        lambda lm, mixture: lm.to(META),
-    ],
-    ids=["expert", "mixture", "network"],
-)
-def test_a_placed_expert_off_its_device_is_an_error(
-    move: Callable[[Network, SparseTopKMoELayerNode], object],
-) -> None:
+def test_a_placed_expert_moved_by_itself_is_an_error() -> None:
     lm = _moe_lm()
     mixture = _mixtures(lm)[0]
     mixture.place_experts(["cpu", "cpu", None, None])
     lm(**_lm_inputs())
 
-    move(lm, mixture)
+    mixture.expert_nodes[1].to(META)
 
-    with pytest.raises(ValueError, match="placed on cpu by .* has a tensor on meta; .* place them again"):
+    with pytest.raises(ValueError, match="placed on cpu by .* has a tensor on meta; .* must be placed again"):
         _ = lm.device
+
+
+def test_moving_or_converting_a_network_keeps_placed_experts_on_their_devices() -> None:
+    lm = _moe_lm()
+    mixture = _mixtures(lm)[0]
+    mixture.place_experts(["cpu", "cpu", None, None])
+    cpu = torch.device("cpu")
+
+    lm.double()
+    with torch.no_grad():
+        assert lm(**_lm_inputs())["logits"].dtype == torch.float64
+    lm.to(META, torch.float32)
+
+    assert mixture.expert_devices == (cpu, cpu, None, None)
+    assert [expert.device for expert in mixture.expert_nodes] == [cpu, cpu, META, META]
+    assert mixture.gating_node.device == META and lm.device == META
+    assert {parameter.dtype for parameter in lm.parameters()} == {torch.float32}
+    # The moves leave no trace on the experts' modules
+    assert not any("_apply" in vars(module) for module in lm.modules())
+
+    other = _moe_lm()
+    other_mixture = _mixtures(other)[0]
+    other_mixture.place_experts([META, None, None, None])
+    other.cpu()
+    assert [expert.device for expert in other_mixture.expert_nodes] == [META, cpu, cpu, cpu]
+
+
+def test_moving_a_mixture_keeps_its_placed_experts_and_moving_an_expert_moves_it() -> None:
+    layer = _layer("grouped")
+    layer.place_experts(["cpu", None, "cpu", None])
+    cpu = torch.device("cpu")
+
+    layer.to(META)
+
+    assert [expert.device for expert in layer.expert_nodes] == [cpu, META, cpu, META]
+    assert layer.gating_node.device == META
+    layer.expert_nodes[0].to(META)
+    assert layer.expert_nodes[0].device == META
 
 
 def test_placing_experts_is_seen_once_by_the_cached_device_check() -> None:
@@ -333,23 +364,108 @@ def test_placing_experts_is_seen_once_by_the_cached_device_check() -> None:
     assert reads == [lm.name, lm.name]
 
 
-def test_placed_experts_run_in_a_network_and_their_placement_is_not_saved(tmp_path: Path) -> None:
+def _manifest(network: Network, parts_dir: Path) -> dict[str, Any]:
+    state_id = network.last_saved_state_id
+    assert state_id is not None
+    return DEFAULT_BACKEND.read_manifest(
+        path=network_state_part_dir(parts_dir, network.object_id, state_id) / "network.json"
+    )
+
+
+def test_a_network_saves_the_placement_of_its_experts_and_places_them_again_when_loaded(tmp_path: Path) -> None:
     lm = _moe_lm()
     inputs = _lm_inputs()
     with torch.no_grad():
         expected = lm(**inputs)["logits"]
     state_id = lm.state_id
+    node_states = {key: node.state_id for key, node in lm.nodes.items()}
+    cpu = torch.device("cpu")
 
     for mixture in _mixtures(lm):
         mixture.place_experts(["cpu", None, "cpu", None])
     with torch.no_grad():
-        placed = lm(**inputs)["logits"]
+        torch.testing.assert_close(lm(**inputs)["logits"], expected, rtol=0, atol=0)
+    # The placement is part of the network's state, as its run settings are, and of no node's
+    assert lm.state_id != state_id
+    assert {key: node.state_id for key, node in lm.nodes.items()} == node_states
     lm.save(parts_dir=tmp_path)
-    loaded = Network.load(lm.object_id, parts_dir=tmp_path)
 
-    torch.testing.assert_close(placed, expected, rtol=0, atol=0)
+    manifest = _manifest(lm, tmp_path)
+    assert manifest["format"] == NETWORK_PART_FORMAT_WITH_PLACEMENT
+    assert manifest["expert_placement"] == {
+        str(mixture.object_id): ["cpu", None, "cpu", None] for mixture in _mixtures(lm)
+    }
+    loaded = Network.load(lm.object_id, parts_dir=tmp_path).eval()
+    assert [mixture.expert_devices for mixture in _mixtures(loaded)] == [(cpu, None, cpu, None)] * 3
+    with torch.no_grad():
+        torch.testing.assert_close(loaded(**inputs)["logits"], expected, rtol=0, atol=0)
+    assert loaded.state_id == lm.state_id
+    unplaced = Network.load(lm.object_id, parts_dir=tmp_path, place_experts=False)
+    assert all(mixture.expert_devices is None for mixture in _mixtures(unplaced))
+
+    # A checkpoint places them too, unless told not to
+    checkpoint_id = save_checkpoint(name="placed", networks={"lm": lm}, parts_dir=tmp_path)
+    for place, devices in ((True, (cpu, None, cpu, None)), (False, None)):
+        networks = load_checkpoint(checkpoint_id, parts_dir=tmp_path, place_experts=place).networks
+        assert [mixture.expert_devices for mixture in _mixtures(networks["lm"])] == [devices] * 3
+
+    # Without placed experts the network is saved as before
+    for mixture in _mixtures(lm):
+        mixture.place_experts(None)
     assert lm.state_id == state_id
+    lm.save(parts_dir=tmp_path)
+    assert _manifest(lm, tmp_path)["format"] == NETWORK_PART_FORMAT
+    assert "expert_placement" not in _manifest(lm, tmp_path)
+
+
+def test_a_saved_placement_on_a_device_the_machine_lacks_is_refused_before_any_expert_moves(tmp_path: Path) -> None:
+    lm = _moe_lm()
+    for mixture in _mixtures(lm):
+        mixture.place_experts(["cpu", None, None, None])
+    lm.save(parts_dir=tmp_path)
+    moved: list[Any] = []
+
+    with (
+        mock.patch("neubau.persistence.networks._device_exists", side_effect=lambda name: False),
+        mock.patch.object(SparseTopKMoELayerNode, "place_experts", side_effect=moved.append, autospec=True),
+        pytest.raises(
+            ValueError,
+            match="saved with experts of .* on cpu, which this machine lacks; load it with place_experts=False",
+        ),
+    ):
+        Network.load(lm.object_id, parts_dir=tmp_path)
+
+    assert moved == []
+    with mock.patch("neubau.persistence.networks._device_exists", side_effect=lambda name: False):
+        loaded = Network.load(lm.object_id, parts_dir=tmp_path, place_experts=False)
     assert all(mixture.expert_devices is None for mixture in _mixtures(loaded))
+
+
+@pytest.mark.parametrize(
+    ("changes", "message"),
+    [
+        ({"format": NETWORK_PART_FORMAT}, "has an 'expert_placement', which format 'neubau.network.v2' does not take"),
+        ({"expert_placement": None}, "'expert_placement' must map mixtures to the devices of their experts"),
+        ({"expert_placement": {}}, "'expert_placement' must map mixtures to the devices of their experts"),
+        ("all_null", "must list a device name or null per expert, with at least one device"),
+        ("not_a_device", "'nowhere' is not a device"),
+    ],
+)
+def test_a_saved_placement_is_validated(tmp_path: Path, changes: Any, message: str) -> None:
+    lm = _moe_lm()
+    _mixtures(lm)[0].place_experts(["cpu", None, None, None])
+    lm.save(parts_dir=tmp_path)
+    manifest = _manifest(lm, tmp_path)
+    (object_id,) = manifest["expert_placement"]
+    if changes == "all_null":
+        changes = {"expert_placement": {object_id: [None] * 4}}
+    elif changes == "not_a_device":
+        changes = {"expert_placement": {object_id: ["nowhere", None, None, None]}}
+
+    with pytest.raises(ValueError, match=message):
+        validate_network_manifest(
+            {**manifest, **changes}, expected_object_id=lm.object_id, expected_state_id=manifest["state_id"]
+        )
 
 
 def test_placing_no_expert_returns_the_experts_to_the_routers_device() -> None:
