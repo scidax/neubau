@@ -104,7 +104,10 @@ than plain PyTorch on the RTX 4070 without a capacity limit; a grouped kernel of
 in Triton, would serve them. The speed test should also time compiled models, which take minutes
 each on a CPU. A second CUDA run of the speed test, before these two changes, put the grouped
 mixture's training step at 47.0 ms (54.9 at 0.2.0), 4 % slower than plain PyTorch, and the
-population's at 46.4 ms (50.7).
+population's at 46.4 ms (50.7). A third, after them, put it at 44.4 ms, 2 % faster than plain
+PyTorch, with a forward pass of 16.6 ms (18.6 in the second run), 13 % faster, and the
+population's training step at 43.9 ms, in 2 % less memory than the second run; the dense and
+fixed models were unchanged.
 
 ### Persistence
 
