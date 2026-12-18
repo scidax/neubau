@@ -1038,16 +1038,22 @@ steps on the task:
 | Learned to rotary positions, post-norm | no | 14.8 | 4.196; 2.291 after 300 steps |
 
 `neubau.growing` applies these transformations to a whole stack. Its recipes change a network in
-place, since growing is a sequence of changes to one model: `grow` copies the network before a
-step only to measure the drift, and calls a repair the caller supplies, which owns the training,
-the data and the optimiser; a step replaces parameters, so an optimiser from before it would hold
-parameters the network no longer has. `widen_network` plans its edits before making them: once
-`replace_ffn_node` has replaced the layers that share a pool, they hold the new pool, which a
-second visit would widen again. `merge_networks` follows the Branch-Train-MiX method, which found
-that branches trained from one base on different data stay close enough in their attention and
-embeddings for the mean of those to serve all of them, while their feed-forward layers become
-experts that a new router chooses between, so that a repair mostly trains the router. NEUBAU has
-not measured this itself yet.
+place, since growing is a sequence of changes to one model: `grow` copies the network before a step
+only to measure the drift, and calls a repair the caller supplies, which owns the training, the data
+and the optimiser; a step replaces parameters, so an optimiser from before it would hold parameters
+the network no longer has. `widen_network` plans its edits before making them: once
+`replace_ffn_node` has replaced the layers that share a pool, they hold the new pool, which a second
+visit would widen again, and it checks that every layer can take the new heads before it changes
+any. `add_attention_heads` keeps the head size and widens the attention: the heads no longer fill
+`d_model`, so the layer moves from `torch.nn.MultiheadAttention`, which ties the two, to
+`GroupedQueryAttention`. In a layer with grouped key and value heads, query head `h` reads key and
+value head `h // group`, so the old query heads must keep their places within the groups: the new
+heads of each group follow its old ones, and new key and value heads start new groups. A group may
+grow but not shrink, since its old heads stay with their key and value head. `merge_networks`
+follows the Branch-Train-MiX method, which found that branches trained from one base on different
+data stay close enough in their attention and embeddings for the mean of those to serve all of them,
+while their feed-forward layers become experts that a new router chooses between, so that a repair
+mostly trains the router. NEUBAU has not measured this itself yet.
 
 ## Persistence
 

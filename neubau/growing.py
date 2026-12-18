@@ -4,8 +4,8 @@ The node transformations (:mod:`neubau.transformations`) change one node at a ti
 recipes apply them to the layers of a network's stack, the encoder and causal encoder layers
 among its top-level nodes, in place:
 
-- :func:`widen_network` gives every layer's feed-forward layers more hidden units, keeping the
-  network's function exactly;
+- :func:`widen_network` gives every layer's feed-forward layers more hidden units, its attention
+  more heads, or both, keeping the network's function exactly;
 - :func:`deepen_network` inserts new layers after given ones, which start at zero output and
   keep the function of a pre-norm network exactly, or start as copies of the layers before them;
 - :func:`grow` runs a list of such steps and calls a repair, the caller's own training, after
@@ -30,9 +30,11 @@ from neubau.network import Network
 from neubau.node_types.base_node import Node
 from neubau.node_types.transformer_blocks import EncoderLayer
 from neubau.transformations import (
+    _check_head_growth,
     _expert_copies,
     _mixture_of_copies,
     _own_feed_forward_layer,
+    add_attention_heads,
     insert_node,
     output_drift,
     replace_ffn_node,
@@ -70,21 +72,67 @@ def stack_layers(network: Network) -> list[str]:
 
 
 def widen_network(
-    network: Network, *, d_ff: int, init_std: float | None = None, generator: torch.Generator | None = None
+    network: Network,
+    *,
+    d_ff: int | None = None,
+    num_heads: int | None = None,
+    num_kv_heads: int | None = None,
+    init_std: float | None = None,
+    generator: torch.Generator | None = None,
 ) -> GrowthRecord:
-    """Give the feed-forward layers of every layer of ``network``'s stack ``d_ff`` hidden units, in place.
+    """Widen every layer of ``network``'s stack in place: to ``d_ff`` hidden units, ``num_heads`` attention heads, or both.
 
-    Each layer widens with :func:`~neubau.transformations.widen_feed_forward`, whose new hidden
-    units start with zero output weights, so the network keeps its function exactly; ``init_std``
-    and ``generator`` are that function's. A feed-forward node that several layers share, such
-    as the expert pool of a population model, widens once and stays shared
-    (:func:`~neubau.transformations.replace_ffn_node`).
+    The feed-forward layers widen with :func:`~neubau.transformations.widen_feed_forward`, whose
+    new hidden units start with zero output weights, and the attention with
+    :func:`~neubau.transformations.add_attention_heads`, with ``num_kv_heads`` key and value heads,
+    whose new heads start with zero columns of the output projection; so the network keeps its
+    function exactly. ``init_std`` and ``generator`` are those functions'. A feed-forward node that
+    several layers share, such as the expert pool of a population model, widens once and stays
+    shared (:func:`~neubau.transformations.replace_ffn_node`). Heads go into encoder and causal
+    encoder layers only, so a stack of other layers, such as a population model's, is refused
+    before anything changes.
     """
 
+    if d_ff is None and num_heads is None:
+        raise ValueError("widen_network needs d_ff, num_heads or both")
     before = _parameter_count(network)
     layers = stack_layers(network)
     if not layers:
         raise ValueError(f"Network '{network.name}' has no encoder layers to widen")
+    if num_heads is not None:
+        for key in layers:
+            _check_head_growth(network.nodes[key], num_heads, num_kv_heads)
+    changed = set(_widen_feed_forward_layers(network, layers, d_ff, init_std, generator)) if d_ff is not None else set()
+    if num_heads is not None:
+        for key in layers:
+            layer = cast(EncoderLayer, network.nodes[key])
+            grown = add_attention_heads(
+                layer, num_heads=num_heads, num_kv_heads=num_kv_heads, init_std=init_std, generator=generator
+            )
+            replace_node(network, key, grown.node)
+            changed.add(key)
+    sizes = ", ".join(
+        f"{name}={value}"
+        for name, value in (("d_ff", d_ff), ("num_heads", num_heads), ("num_kv_heads", num_kv_heads))
+        if value is not None
+    )
+    return GrowthRecord(
+        f"widen_network({sizes})",
+        tuple(key for key in layers if key in changed),
+        (before, _parameter_count(network)),
+        True,
+    )
+
+
+def _widen_feed_forward_layers(
+    network: Network,
+    layers: list[str],
+    d_ff: int,
+    init_std: float | None,
+    generator: torch.Generator | None,
+) -> list[str]:
+    """Give the feed-forward layers of ``layers`` ``d_ff`` hidden units; return the keys of the layers that changed."""
+
     # Plan before changing anything: once a shared node is replaced, its layers hold the new one
     plan: list[tuple[str, Node]] = []
     for key in layers:
@@ -103,7 +151,7 @@ def widen_network(
             changed.append(key)
         else:
             changed.extend(replace_ffn_node(network, node, widened))
-    return GrowthRecord(f"widen_network(d_ff={d_ff})", tuple(changed), (before, _parameter_count(network)), True)
+    return changed
 
 
 def deepen_network(

@@ -132,6 +132,122 @@ def widen_feed_forward(
     )
 
 
+def add_attention_heads(
+    layer: LayerT,
+    *,
+    num_heads: int,
+    num_kv_heads: int | None = None,
+    init_std: float | None = None,
+    generator: torch.Generator | None = None,
+) -> Transformation[LayerT]:
+    """Return a copy of ``layer`` with ``num_heads`` query heads, whose new heads add zero to its output.
+
+    ``layer`` is an :class:`EncoderLayer` or a :class:`CausalEncoderLayer`. The heads keep their
+    size, ``head_dim``, so the new ones widen the attention rather than split it. ``num_kv_heads``,
+    the key and value heads, defaults to ``num_heads`` in a layer whose every query head has its
+    own, and to the layer's own number otherwise. Each key and value head serves ``num_heads //
+    num_kv_heads`` consecutive query heads, at least as many as before, and the old query heads
+    keep theirs: in each old group the new query heads follow the old ones, and new key and value
+    heads serve new query heads alone.
+
+    The new heads' query, key and value weights are drawn from a normal distribution with standard
+    deviation ``init_std``, by default that of the layer's trained projection weights, using
+    ``generator``, and their biases, where the projections have biases, are zero. Their columns of
+    the output projection are zero, so the layer keeps its function. Those columns get gradients
+    at once, the other new weights after the first update; with ``init_std=0`` the new heads
+    output zero and get no gradients, so they never learn. The copy has the layer's name, options,
+    run settings and ``ffn_node``, the same node, and copies of its other weights. A layer that
+    attended with ``torch.nn.MultiheadAttention`` attends with
+    :class:`~neubau.node_types.layer_modules.GroupedQueryAttention` afterwards, since its heads no
+    longer fill ``d_model``, which computes the same up to rounding.
+    """
+
+    # Validate inputs
+    num_heads, num_kv_heads = _check_head_growth(layer, num_heads, num_kv_heads)
+    if init_std is not None:
+        init_std = _validate_non_negative("init_std", init_std)
+    old_heads, old_kv_heads, head_dim = layer.num_heads, layer.num_kv_heads, layer.head_dim
+    old_group = old_heads // old_kv_heads
+
+    # Build the layer
+    options = type(layer)._options_from_payload(layer.to_persisted_config())
+    options.update(num_heads=num_heads, num_kv_heads=num_kv_heads, head_dim=head_dim)
+    grown = cast(LayerT, type(layer)(name=layer.name, ffn_node=layer.ffn_node, **options))
+    _adopt_settings(layer, grown)
+    attention = layer.self_attn
+    _place_like(grown, attention.in_proj_weight)
+    _set_training_mode(grown, attention.training)
+
+    # Copy the weights, the old heads' among the new ones
+    group = num_heads // num_kv_heads
+    query_sources = [
+        index * old_group + member if index < old_kv_heads and member < old_group else -1
+        for index in range(num_kv_heads)
+        for member in range(group)
+    ]
+    kv_sources = [index if index < old_kv_heads else -1 for index in range(num_kv_heads)]
+    d_model = layer.d_model
+    with torch.no_grad():
+        weight = attention.in_proj_weight
+        std = float(weight.float().std()) if init_std is None else init_std
+
+        def heads(old: Tensor, sources: list[int], *, fill: Callable[[int], Tensor]) -> Tensor:
+            return torch.cat([old[source] if source >= 0 else fill(index) for index, source in enumerate(sources)])
+
+        def drawn(_: int) -> Tensor:
+            values = torch.randn((head_dim, d_model), generator=generator, device=_generator_device(generator))
+            return values.mul_(std).to(weight)
+
+        sizes = [old_heads * head_dim, old_kv_heads * head_dim, old_kv_heads * head_dim]
+        query, key, value = (part.reshape(-1, head_dim, d_model) for part in weight.split(sizes))
+        grown_attention = grown.self_attn
+        grown_attention.in_proj_weight.copy_(
+            torch.cat(
+                [
+                    heads(query, query_sources, fill=drawn),
+                    heads(key, kv_sources, fill=drawn),
+                    heads(value, kv_sources, fill=drawn),
+                ]
+            )
+        )
+        if attention.in_proj_bias is not None and grown_attention.in_proj_bias is not None:
+            zeros = attention.in_proj_bias.new_zeros(head_dim)
+            query_bias, key_bias, value_bias = (
+                part.reshape(-1, head_dim) for part in attention.in_proj_bias.split(sizes)
+            )
+            grown_attention.in_proj_bias.copy_(
+                torch.cat(
+                    [
+                        heads(query_bias, query_sources, fill=lambda _: zeros),
+                        heads(key_bias, kv_sources, fill=lambda _: zeros),
+                        heads(value_bias, kv_sources, fill=lambda _: zeros),
+                    ]
+                )
+            )
+        # The output projection's columns of each head; zero for the new ones
+        columns = attention.out_proj.weight.reshape(d_model, old_heads, head_dim).transpose(0, 1)
+        zero_columns = columns.new_zeros(d_model, head_dim)
+        grown_attention.out_proj.weight.copy_(
+            torch.stack([columns[source] if source >= 0 else zero_columns for source in query_sources], dim=1).reshape(
+                d_model, num_heads * head_dim
+            )
+        )
+        if attention.out_proj.bias is not None and grown_attention.out_proj.bias is not None:
+            grown_attention.out_proj.bias.copy_(attention.out_proj.bias)
+        for name in ("q_norm", "k_norm"):
+            if getattr(attention, name, None) is not None:
+                getattr(grown_attention, name).load_state_dict(getattr(attention, name).state_dict())
+        grown.norm1.load_state_dict(layer.norm1.state_dict())
+        grown.norm2.load_state_dict(layer.norm2.state_dict())
+        if layer.ffn_node is None:
+            grown.ffn.load_state_dict(layer.ffn.state_dict())
+    return Transformation(
+        grown,
+        True,
+        "The new heads have zero columns of the output projection, so they add nothing to the outputs until they train.",
+    )
+
+
 def prune_feed_forward(
     node: NodeT,
     *,
@@ -1234,6 +1350,32 @@ def _mixture_of_copies(
     return mixture
 
 
+def _check_head_growth(layer: Node, num_heads: Any, num_kv_heads: Any) -> tuple[int, int]:
+    """Return the query and the key and value heads :func:`add_attention_heads` gives ``layer``, after checking them."""
+
+    if type(layer) not in (EncoderLayer, CausalEncoderLayer):
+        raise ValueError(
+            f"add_attention_heads takes an EncoderLayer or a CausalEncoderLayer, got {type(layer).__name__} "
+            f"{layer.name!r}"
+        )
+    layer = cast(EncoderLayer, layer)
+    heads = _validate_count("num_heads", num_heads)
+    _refuse_quantized(layer, "add_attention_heads")
+    old_heads, old_kv_heads = layer.num_heads, layer.num_kv_heads
+    if heads <= old_heads:
+        raise ValueError(f"num_heads must be larger than the {old_heads} heads of {layer.name!r}, got {heads}")
+    if num_kv_heads is None:
+        num_kv_heads = heads if old_kv_heads == old_heads else old_kv_heads
+    kv_heads = _validate_count("num_kv_heads", num_kv_heads)
+    old_group = old_heads // old_kv_heads
+    if kv_heads < old_kv_heads or heads % kv_heads or heads // kv_heads < old_group:
+        raise ValueError(
+            f"num_kv_heads={kv_heads} must be at least the {old_kv_heads} key and value heads of {layer.name!r} "
+            f"and divide num_heads={heads} into groups of at least its {old_group} query heads each"
+        )
+    return heads, kv_heads
+
+
 def _refuse_quantized(node: Any, operation: str) -> None:
     """Raise if ``node`` or one of its child nodes has quantised layers, whose weights no transformation changes."""
 
@@ -1393,6 +1535,7 @@ def _validate_non_negative(name: str, value: Any) -> float:
 
 __all__ = [
     "Transformation",
+    "add_attention_heads",
     "dense_to_moe",
     "dense_to_shared_moe",
     "dropped_pairs",

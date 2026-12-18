@@ -419,10 +419,12 @@ version is below 1.0, minor versions may change the public API and the save form
   layer a pool of its own.
 - `neubau.growing` grows trained networks in place, applying the node transformations to the encoder
   and causal encoder layers among a network's top-level nodes (`stack_layers`).
-  `widen_network(network, d_ff=...)` widens every layer's feed-forward layers, a shared expert pool
-  once, and keeps the function exactly. `deepen_network(network, after=None, init="zero")` inserts a
-  layer after each layer that `after` names, every layer by default: one that starts at zero output,
-  exact in a pre-norm network, or with `init="copy"` a copy of the layer before it, which is not.
+  `widen_network(network, d_ff=..., num_heads=..., num_kv_heads=...)` widens every layer's
+  feed-forward layers, a shared expert pool once, its attention to more heads
+  (`add_attention_heads`, below), or both, and keeps the function exactly.
+  `deepen_network(network, after=None, init="zero")` inserts a layer after each layer that `after`
+  names, every layer by default: one that starts at zero output, exact in a pre-norm network, or
+  with `init="copy"` a copy of the layer before it, which is not.
   `grow(network, steps, repair=..., inputs=...)` runs such steps in turn, each followed by
   `repair(network, record)`, the caller's own training, and returns a `GrowthRecord` per step: what
   it changed, the parameter counts before and after it, whether it was exact, and, given `inputs`,
@@ -431,6 +433,14 @@ version is below 1.0, minor versions may change the public API and the save form
   have mixtures as their `ffn_node`, with expert `i` holding the feed-forward weights of
   `networks[i]` and a new router, and the mean of their other weights; merging equal networks keeps
   their function, merging branches needs repair by training.
+- `add_attention_heads(layer, num_heads=..., num_kv_heads=None)` returns a copy of an encoder or
+  causal encoder layer with more attention heads of the same size, whose output projection's columns
+  are zero, so the layer keeps its function. The new heads' query, key and value weights are drawn
+  with the standard deviation of the trained ones. With grouped key and value heads, the new query
+  heads of each old group follow its old ones and new key and value heads serve new query heads
+  alone, so the old heads keep theirs. A layer that attended with `torch.nn.MultiheadAttention`
+  attends with `GroupedQueryAttention` afterwards, which computes the same up to rounding.
+  Population layers, whose attention has no head size of its own, are refused.
 - `quantize(network, bits=8, group_size=None, nodes=None, tied_heads=False, copy=False)` stores
   the linear weights of a trained network for inference in `QuantizedLinear` modules, in 8 bits
   (symmetric, one scale per output feature) or 4 bits (two to a byte, with a scale and zero point

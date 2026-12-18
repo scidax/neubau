@@ -69,6 +69,7 @@ from neubau.quantization import QuantizedLinear, quantize
 from neubau.growing import GrowthRecord, deepen_network, grow, merge_networks, stack_layers, widen_network
 from neubau.transformations import (
     Transformation,
+    add_attention_heads,
     dense_to_moe,
     dense_to_shared_moe,
     dropped_pairs,
@@ -135,6 +136,7 @@ __all__ = [
     "KVCache",
     "LoadedCheckpoint",
     "Transformation",
+    "add_attention_heads",
     "callable_id_for",
     "dense_to_moe",
     "dense_to_shared_moe",
