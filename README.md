@@ -393,11 +393,13 @@ tokens, stopped = generate(lm, prompts, pad_mask=pad_mask, max_new_tokens=8, cac
 ```
 
 On a CUDA device the compiled steps attend with flex attention's decoding kernel, which reads only the blocks of
-positions that each sequence holds. On an RTX 4070 it generated faster than PyTorch's scaled dot-product attention
-over the whole cache in every case measured, more so in longer caches; `cache.compile(decode_attention="sdpa")`
-keeps the latter. `generate` runs the prompts eagerly; `cache.compile(prompts=True)` compiles them as well, with
-dynamic shapes so that prompts of every length share one graph. The first prompt then waits seconds for the
-compilation, and each later one runs faster: GPT-2's 64-token prompts took 1.9 instead of 6.9 ms on an RTX 4070.
+positions that each sequence holds. On an RTX 4070 it generated faster than PyTorch's scaled dot-product attention over
+the whole cache in every case measured, more so in longer caches; `cache.compile(decode_attention="sdpa")` keeps the
+latter. `generate` runs the prompts eagerly; `cache.compile(prompts=True)` compiles them as well, with dynamic shapes so
+that prompts of every length share one graph. The first prompt then waits seconds for the compilation, and each later
+one runs faster: GPT-2's 64-token prompts took 1.9 instead of 6.9 ms on an RTX 4070. Layers that attend within a sliding
+window, as Mistral 7B v0.1's do, keep every position unless you pass `KVCache(..., rolling_windows=True)`, which gives
+each of them a rolling buffer of `sliding_window + 1` positions, attended to with scaled dot-product attention.
 
 `quantize` stores the linear weights of a trained network in fewer bits, for inference: in 8 bits with a scale per
 output feature, or in 4 bits with a scale and zero point per group of input features (128 by default). The network then

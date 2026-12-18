@@ -850,6 +850,78 @@ def test_cached_calls_of_open_models_compute_what_the_whole_sequence_computes(sp
     torch.testing.assert_close(cached, full, rtol=1e-4, atol=1e-5)
 
 
+def _cached_logits(
+    cache: KVCache, sequences: torch.Tensor, prompt_lengths: list[int], calls: list[int]
+) -> torch.Tensor:
+    """Logits of ``sequences`` from ``cache``: right-padded prompts, then calls of ``calls`` tokens per sequence.
+
+    The last of ``calls`` repeats until every sequence is whole; a sequence that is whole
+    already, or that a call would take past its end, gets padding there.
+    """
+
+    batch_size, seq_len = sequences.shape
+    cached = torch.full((batch_size, seq_len, VOCAB), float("nan"))
+    held = [0] * batch_size
+    sizes = iter([max(prompt_lengths), *calls])
+    with torch.no_grad():
+        while min(held) < seq_len:
+            size = next(sizes, calls[-1])
+            ends = [
+                min(seq_len, count + (prompt_lengths[row] if count == 0 else size)) for row, count in enumerate(held)
+            ]
+            tokens = torch.zeros(batch_size, size, dtype=torch.long)
+            for row, (count, end) in enumerate(zip(held, ends, strict=True)):
+                tokens[row, : end - count] = sequences[row, count:end]
+            pad_mask = _right_padded([end - count for count, end in zip(held, ends, strict=True)], size)
+            output = cache.network(input_ids=tokens, pad_mask=pad_mask, causal_mask=make_causal_mask(size))["logits"]
+            for row, (count, end) in enumerate(zip(held, ends, strict=True)):
+                cached[row, count:end] = output[row, : end - count]
+            held = ends
+    return cached
+
+
+@pytest.mark.parametrize("spec_name", ["mistral", "qwen2_windowed"])
+def test_rolling_buffers_keep_only_the_window_and_compute_what_the_whole_sequence_computes(spec_name: str) -> None:
+    spec = SPECS[spec_name]
+    lm = _lm(spec)
+    inputs = _lm_inputs(spec, [12, 12, 12])
+    # Sequences of 8 positions, so that padded calls of up to 4 tokens fit into the cache
+    sequences = inputs["input_ids"][:, :8]
+    with torch.no_grad():
+        full = lm(**inputs)["logits"][:, :8]
+    cache = KVCache(lm, batch_size=3, max_len=12, rolling_windows=True)
+    # The windowed layers hold their window of 3 positions and one more, the others every position
+    windowed = [layer.sliding_window is not None for layer in cache._layers]
+    assert [keys.shape[2] for keys in cache._keys] == [4 if rolls else 12 for rolls in windowed]
+    assert [cache.rolls(layer) for layer in cache._layers] == windowed
+    assert "rolling_windows=True" in repr(cache)
+
+    # Prompts longer and shorter than the window, calls of several tokens once the buffers have
+    # wrapped, single tokens, and padding in every kind of call
+    torch.testing.assert_close(_cached_logits(cache, sequences, [7, 2, 5], [3, 1]), full, rtol=1e-4, atol=1e-5)
+    # The stale slots of the earlier sequences are hidden after a reset
+    cache.reset()
+    torch.testing.assert_close(_cached_logits(cache, sequences, [1, 4, 3], [2, 4, 1]), full, rtol=1e-4, atol=1e-5)
+    # A window that reaches every position of the cache keeps the buffer of max_len
+    short = KVCache(lm, batch_size=3, max_len=3, rolling_windows=True)
+    assert [keys.shape[2] for keys in short._keys] == [3, 3] and not any(short.rolls(layer) for layer in short._layers)
+    with pytest.raises(TypeError, match="rolling_windows must be True or False, got 1"):
+        KVCache(lm, batch_size=3, max_len=12, rolling_windows=1)  # type: ignore[arg-type]
+
+
+@pytest.mark.usefixtures("_fresh_compiler_caches")
+def test_compiled_steps_with_rolling_buffers_generate_the_tokens_of_a_full_cache() -> None:
+    lm = _lm(MISTRAL_SPEC)
+    inputs = _lm_inputs(MISTRAL_SPEC, [5, 2, 4])
+    input_ids, pad_mask = inputs["input_ids"][:, :5], inputs["pad_mask"][:, :5]
+    expected, _ = generate(lm, input_ids, pad_mask=pad_mask, max_new_tokens=7)
+
+    cache = KVCache(lm, batch_size=3, max_len=11, rolling_windows=True)
+    cache.compile(backend="aot_eager", fullgraph=True)
+    tokens, _ = generate(lm, input_ids, pad_mask=pad_mask, max_new_tokens=7, cache=cache)
+    assert torch.equal(tokens, expected)
+
+
 @pytest.mark.parametrize("spec_name", list(SPECS))
 def test_generate_greedily_extends_prompts_of_open_models(spec_name: str) -> None:
     spec = SPECS[spec_name]

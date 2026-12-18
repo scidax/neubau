@@ -261,20 +261,33 @@ version is below 1.0, minor versions may change the public API and the save form
   in both padding sides, cached steps and compiled one-token steps on CUDA devices, where flex
   attention's decoding kernel reads only the window's blocks
   (`neubau.decode_attention.decode_block_mask` and `flex_decode_attention` take `window`). The cache
-  still holds every position. `EncoderLayer` refuses the option, and saved layers record it as a
-  requirement. `ModelFactorySpec` takes `sliding_window` for its text layers and
-  `sliding_window_layers`, the indices of the layers that take it in the default family (default
-  all), which `build_causal_encoder_nodes` and `build_causal_body` take as `windowed_layers`; the
-  MoE family gives the window to every text layer and the population family refuses it.
-  `neubau.factories.build_mistral_lm` builds Mistral's models from the values of `MistralConfig`, by
-  default Mistral 7B v0.1's, whose layers attend within 4,096 positions, and `build_qwen2_lm` and
-  `build_qwen3_lm` take `use_sliding_window`, `sliding_window`, `max_window_layers` and
-  `layer_types` as their configurations do, where they refused windows before. With random weights
-  in small configurations and windows shorter than the sequences, the logits agree with a plain
-  PyTorch model and with Transformers' `MistralForCausalLM`, `Qwen2ForCausalLM` and
-  `Qwen3ForCausalLM` to 1e-5, with padding on either side and with a cache, and greedy `generate`
-  gives Transformers' tokens, compiled or not. The decoding kernel's windowed block mask is tested
-  on the CPU; it has not run on a GPU yet.
+  holds every position unless made with `rolling_windows=True` (see below). `EncoderLayer` refuses
+  the option, and saved layers record it as a requirement. `ModelFactorySpec` takes `sliding_window`
+  for its text layers and `sliding_window_layers`, the indices of the layers that take it in the
+  default family (default all), which `build_causal_encoder_nodes` and `build_causal_body` take as
+  `windowed_layers`; the MoE family gives the window to every text layer and the population family
+  refuses it. `neubau.factories.build_mistral_lm` builds Mistral's models from the values of
+  `MistralConfig`, by default Mistral 7B v0.1's, whose layers attend within 4,096 positions, and
+  `build_qwen2_lm` and `build_qwen3_lm` take `use_sliding_window`, `sliding_window`,
+  `max_window_layers` and `layer_types` as their configurations do, where they refused windows
+  before. With random weights in small configurations and windows shorter than the sequences, the
+  logits agree with a plain PyTorch model and with Transformers' `MistralForCausalLM`,
+  `Qwen2ForCausalLM` and `Qwen3ForCausalLM` to 1e-5, with padding on either side and with a cache,
+  and greedy `generate` gives Transformers' tokens, compiled or not. The decoding kernel's windowed
+  block mask is tested on the CPU; it has not run on a GPU yet.
+- `KVCache` takes `rolling_windows`: with `True`, a layer whose `sliding_window` is shorter than
+  `max_len` keeps only the positions its window reaches, in a rolling buffer of `sliding_window + 1`
+  positions instead of `max_len`, so that Mistral's layers, for example, hold 4,097 positions
+  however long the sequences grow. Position `p` takes the place of position `p - sliding_window`,
+  which no later token sees, and the extra position takes what a call need not keep, such as its
+  padding. A call of several tokens, such as a prompt longer than the window, attends to the buffer
+  as it was and to its own keys and values before it keeps the last `sliding_window` of them. Layers
+  with a rolling buffer attend with `scaled_dot_product_attention` in every call, compiled one-token
+  steps on CUDA devices included; the other layers keep buffers of `max_len`. `KVCache.rolls(layer)`
+  tells which layers roll. On the CPU, prompts longer and shorter than the window, calls of several
+  tokens after the buffers have wrapped, single tokens, padding in each and a cache used again after
+  `reset` compute what the whole sequence computes, and compiled steps generate the tokens of a
+  cache without rolling buffers. Rolling buffers have not run on a GPU yet.
 - `neubau.factories.build_phi3_lm` builds Phi-3's and Phi-4-mini's models from the values of
   Transformers' `Phi3Config`, by default Phi-3-mini's, and loads `Phi3ForCausalLM`'s weights into
   it: Llama's layout without biases, whose fused `qkv_proj` and `gate_up_proj` are NEUBAU's fused

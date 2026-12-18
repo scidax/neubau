@@ -47,12 +47,10 @@ it. While the version is below 1.0, planned work may change the API and the save
 
 ### Sliding windows
 
-- **A cache that keeps only a sliding window's positions.** Layers with `sliding_window` attend
-  within it, but a `KVCache` still holds every position, so the window saves no memory. A
-  rolling buffer per windowed layer would hold `sliding_window` positions instead.
 - **A GPU test of windowed decoding.** The block mask that lets flex attention's decoding
-  kernel read only a window's blocks is tested on the CPU against a dense mask; compiled steps
-  on a CUDA device have not run it.
+  kernel read only a window's blocks is tested on the CPU against a dense mask, and a cache's
+  rolling buffers (`rolling_windows=True`) only on the CPU; compiled steps on a CUDA device
+  have run neither.
 
 ### Growing models from trained ones
 
@@ -130,7 +128,7 @@ the next release.
   Qwen2's weights; sliding-window attention, with Mistral's weights and Qwen's windowed layers;
   rotary positions on part of each head, with Phi-3's and Phi-4-mini's weights.
 - **Text generation:** `KVCache` and `generate`, with compiled steps and flex attention's decoding
-  kernel on CUDA devices.
+  kernel on CUDA devices, and rolling buffers that keep only a sliding window's positions.
 - **Speed:** the device check worked out once rather than on every call, and a speed test per
   release (`benchmarks/speed.py`).
 - **Node transformations:** `neubau.transformations`.

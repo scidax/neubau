@@ -352,17 +352,27 @@ are, left padding changes no output at a token. `GatedFeedForward` computes
 `down(act(gate(x)) * up(x))` with one fused `gate_up_proj`, whose rows hold the gate first, and
 drops out the product.
 
-A causal layer with `sliding_window` lets each position see itself and the
-`sliding_window - 1` positions before it, as Transformers' `sliding_window` does, with the
-positions counted as for rotary positions. The window is a mask on every path: with
-`padding_side="any"` it joins the causal mask, with `"right"` a `(T, T)` mask of the window takes
-the place of `is_causal=True`, which costs the flash kernel, and with a key-value cache
-`KVCache.append` leaves out the cached positions before the window. Compiled one-token steps on
-CUDA devices read only the window's blocks with flex attention's decoding kernel: those wholly
-inside it in full, the one or two it cuts with the mask. The cache still holds every position,
-so the window saves no memory. Bidirectional layers refuse the option. The factories give it to
-the text layers only: all of them, or in the default family those whose indices
-`sliding_window_layers` lists, as Qwen2's `max_window_layers` and `layer_types` do.
+A causal layer with `sliding_window` lets each position see itself and the `sliding_window - 1`
+positions before it, as Transformers' `sliding_window` does, with the positions counted as for
+rotary positions. The window is a mask on every path: with `padding_side="any"` it joins the causal
+mask, with `"right"` a `(T, T)` mask of the window takes the place of `is_causal=True`, which costs
+the flash kernel, and with a key-value cache `KVCache.append` leaves out the cached positions before
+the window. Compiled one-token steps on CUDA devices read only the window's blocks with flex
+attention's decoding kernel: those wholly inside it in full, the one or two it cuts with the mask.
+The cache holds every position unless made with `rolling_windows=True`, with which a layer whose
+window is shorter than `max_len` keeps only the positions the window reaches, in a rolling buffer of
+`sliding_window + 1` positions. Position `p` goes to `p % sliding_window`, in place of position
+`p - sliding_window`, which no later token sees, so which positions the slots hold follows from each
+sequence's length alone, and slots left from before a `reset` are masked rather than cleared. The
+extra position takes what a call need not keep: its padding, and in a call of more than
+`sliding_window` tokens the earlier ones. A one-token step writes first and attends to the buffer; a
+call of several tokens could overwrite positions that its earlier tokens still see, so it attends to
+the buffer as it was followed by its own keys and values, which it writes after. Layers with a
+rolling buffer attend with `scaled_dot_product_attention` in every call: flex attention's decoding
+kernel would need a block mask over the buffer's slots, and the buffer is as short as the window.
+Bidirectional layers refuse the option. The factories give it to the text layers only: all of them,
+or in the default family those whose indices `sliding_window_layers` lists, as Qwen2's
+`max_window_layers` and `layer_types` do.
 
 The factories apply the options to every encoder layer of the default and MoE families, text and
 vision, and `norm` and `norm_eps` to the trailing norms of their bodies (`build_norm_node`). With
@@ -455,8 +465,9 @@ differently while it is set:
   new tokens only, with the `self_attn` weights as the `padding_side="right"` path does; a layer
   with rotary positions turns the queries and keys by their positions in the cache
   (`KVCache.new_positions`). It writes the keys and values into its own pair of cache buffers,
-  `(batch, num_kv_heads, max_len, head_dim)`, which hold the key and value heads only, at the
-  tokens' positions, and attends with `scaled_dot_product_attention` from each new token to the
+  `(batch, num_kv_heads, max_len, head_dim)`, or with `rolling_windows=True` and a sliding window
+  shorter than `max_len` a rolling buffer of the window (see "Layer options of open models"),
+  which hold the key and value heads only, at the tokens' positions, and attends with `scaled_dot_product_attention` from each new token to the
   cached positions up to its own, through a boolean mask built from the positions, or in a
   compiled step on a CUDA device with flex attention's decoding kernel (see below). The causal
   mask input must block exactly the future positions.

@@ -111,6 +111,19 @@ class KVCache:
     with the mixtures' own dispatch: with ``fullgraph=True`` PyTorch reports the error, and
     otherwise PyTorch runs the frames that raised it without compiling them.
 
+    With ``rolling_windows=True`` a layer with a ``sliding_window`` shorter than ``max_len``
+    keeps only the positions its window can reach, in a rolling buffer of
+    ``sliding_window + 1`` positions instead of ``max_len``: position ``p`` goes to
+    ``p % sliding_window``, where it takes the place of position ``p - sliding_window``, which
+    no later token sees, and the last position takes what a call need not keep, such as its
+    padding. A one-token call writes its keys and values and attends to the buffer; a call of
+    more tokens, such as a prompt longer than the window, attends to the buffer as it was and
+    to its own keys and values, and then keeps the last ``sliding_window`` positions of each
+    sequence. The outputs are those of a buffer of ``max_len`` positions, up to rounding, and
+    the other layers keep buffers of ``max_len``. Layers with a rolling buffer attend with
+    ``scaled_dot_product_attention`` in every call, compiled one-token steps on CUDA devices
+    included (see :meth:`compile`).
+
     Copying a node or network does not copy its cache: the copy holds the same cache, which
     has buffers for the original layers only, so a copy of ``cache.network`` or of a layer
     raises ``ValueError`` when it runs with it. Make a new cache from a copied network.
@@ -127,6 +140,7 @@ class KVCache:
         batch_size: int,
         max_len: int,
         dtype: torch.dtype | None = None,
+        rolling_windows: bool = False,
     ) -> None:
         """Allocate a cache for ``batch_size`` sequences of up to ``max_len`` positions each."""
 
@@ -134,6 +148,9 @@ class KVCache:
             raise TypeError(f"KVCache needs a Network, got {type(network).__name__}")
         if dtype is not None and not isinstance(dtype, torch.dtype):
             raise TypeError(f"KVCache dtype must be a torch.dtype or None, got {dtype!r}")
+        if not isinstance(rolling_windows, bool):
+            raise TypeError(f"KVCache rolling_windows must be True or False, got {rolling_windows!r}")
+        self.rolling_windows = rolling_windows
         self.batch_size = _validate_count("batch_size", batch_size, minimum=1)
         self.max_len = _validate_count("max_len", max_len, minimum=1)
         self.source = network
@@ -147,10 +164,16 @@ class KVCache:
         self._slots: dict[str, int] = {}
         self._keys: list[Tensor] = []
         self._values: list[Tensor] = []
+        # The window of each layer with a rolling buffer, None for a buffer of max_len positions
+        self._windows: list[int | None] = []
         for slot, layer in enumerate(layers):
             weight = _projection_weight(layer)
+            window = layer.sliding_window
+            rolls = rolling_windows and window is not None and window < self.max_len
+            self._windows.append(window if rolls else None)
             # Grouped-query attention caches its key and value heads only, not their copies per query head
-            shape = (self.batch_size, layer.num_kv_heads, self.max_len, layer.head_dim)
+            positions = window + 1 if rolls and window is not None else self.max_len
+            shape = (self.batch_size, layer.num_kv_heads, positions, layer.head_dim)
             # Zeros, not empty memory: masked positions must hold finite values, since a masked
             # NaN value would still spread through the attention weights' zeros
             buffer_dtype = weight.dtype if dtype is None else dtype
@@ -200,9 +223,10 @@ class KVCache:
         return layers
 
     def __repr__(self) -> str:
+        rolling = ", rolling_windows=True" if self.rolling_windows else ""
         return (
             f"KVCache(network={self.source.name!r}, batch_size={self.batch_size}, max_len={self.max_len}, "
-            f"layers={len(self._keys)})"
+            f"layers={len(self._keys)}{rolling})"
         )
 
     def __deepcopy__(self, memo: dict[int, Any]) -> KVCache:
@@ -264,7 +288,9 @@ class KVCache:
         With ``"sdpa"`` they call ``scaled_dot_product_attention`` with a mask over all
         ``max_len`` positions, as uncompiled calls, prompts and calls on the CPU always do. The
         two give the same outputs up to rounding. Heads whose size is not a power of two of at
-        least 16, and layers that apply dropout, always take ``"sdpa"``.
+        least 16, layers that apply dropout and layers with a rolling buffer (see
+        ``rolling_windows``) always take ``"sdpa"``, the last over their buffer's
+        ``sliding_window + 1`` positions.
 
         ``prompts=True`` compiles the calls of more than one token per sequence as well, such
         as the prompts, which :func:`generate` otherwise runs eagerly; ``cache.compiles_prompts``
@@ -339,6 +365,12 @@ class KVCache:
             for module in cast(torch.nn.Module, self.network).modules()
         )
 
+    def rolls(self, layer: Node) -> bool:
+        """Return whether ``layer`` keeps its keys and values in a rolling buffer of its window (see ``rolling_windows``)."""
+
+        slot = self._slots.get(str(layer.object_id))
+        return slot is not None and self._windows[slot] is not None
+
     def positions(self, x: Tensor) -> Tensor:
         """Return the positions, ``(batch, seq_len)``, of the new tokens of a call with input ``x``.
 
@@ -375,9 +407,12 @@ class KVCache:
         ``(batch, seq_len)``, True for padding, or None. Returns the layer's key and value
         buffers, ``(batch, kv_heads, max_len, head_dim)``, and a boolean ``(batch, 1, seq_len,
         max_len)`` mask of the positions each new token attends to: its own and the earlier
-        ones, and with ``window`` only those fewer than ``window`` positions before its own. The
-        layers call this in the order of the network; the last one advances ``lengths`` (see
-        :meth:`advance`).
+        ones, and with ``window`` only those fewer than ``window`` positions before its own. A
+        layer with a rolling buffer (see ``rolling_windows``) gets keys and values of
+        ``sliding_window + 1`` positions instead, and of ``sliding_window + seq_len`` in a call of
+        several tokens, which holds the buffer as it was followed by the new tokens, and the mask
+        over them. The layers call this in the order of the network; the last one advances
+        ``lengths`` (see :meth:`advance`).
         """
 
         slot = self._slots.get(str(layer.object_id))
@@ -403,6 +438,12 @@ class KVCache:
 
         device = self.lengths.device
         positions = self.new_positions(seq_len)
+        rolling_window = self._windows[slot]
+        if rolling_window is not None:
+            attended = self._roll(slot, key, value, pad_mask, positions, rolling_window)
+            if advance:
+                self.advance(layer, seq_len, pad_mask)
+            return attended
         # Row b, head h and new token s go to position positions[b, s]. index_put_, unlike
         # scatter_, is written in place by torch.compile; a compiled scatter_ into the buffer
         # would copy all of it in every call
@@ -420,6 +461,50 @@ class KVCache:
         if advance:
             self.advance(layer, seq_len, pad_mask)
         return keys, values, visible
+
+    def _roll(
+        self, slot: int, key: Tensor, value: Tensor, pad_mask: Tensor | None, positions: Tensor, window: int
+    ) -> tuple[Tensor, Tensor, Tensor]:
+        """Write new keys and values into a rolling buffer of ``window + 1`` positions; return what the layer attends to.
+
+        Each slot ``j < window`` holds the latest position ``p`` of its sequence with
+        ``p % window == j``, so which positions the slots hold follows from the sequence's
+        length alone, and stale slots after :meth:`reset` are masked. The new tokens that a
+        sequence need not keep, its padding and all but its last ``window`` real tokens, go to
+        the last slot, which no later call reads.
+        """
+
+        keys, values = self._keys[slot], self._values[slot]
+        batch_size, kv_heads, seq_len, _ = key.shape
+        device = key.device
+        steps = torch.arange(seq_len, device=device)
+        # Real tokens come first in each row, so each sequence keeps the last window of them
+        real = seq_len if pad_mask is None else (~pad_mask).sum(dim=1, keepdim=True)
+        kept = (steps < real) & (steps >= real - window)
+        index = (
+            torch.arange(batch_size, device=device)[:, None, None],
+            torch.arange(kv_heads, device=device)[None, :, None],
+            torch.where(kept, positions % window, window)[:, None, :],
+        )
+        if seq_len == 1:
+            # A step's own position takes the place of one that its window no longer reaches
+            keys.index_put_(index, key.to(dtype=keys.dtype))
+            values.index_put_(index, value.to(dtype=values.dtype))
+            held = _held_positions(positions - (~kept).long(), window)
+            visible = (held >= 0) & (held > positions - window)
+            # A padded step, which keeps nothing, sees itself in the last slot
+            return keys, values, torch.cat((visible, ~kept), dim=1)[:, None, None, :]
+        # Several tokens may take the places of positions that earlier ones among them still
+        # see, so they attend to the buffer as it was and to themselves, and are written after
+        held = _held_positions(self.lengths[:, None] - 1, window)[:, None, :]
+        earlier = (held >= 0) & (held > positions[:, :, None] - window)
+        among_new = (steps[None, :] <= steps[:, None]) & (steps[None, :] > steps[:, None] - window)
+        visible = torch.cat((earlier, among_new.expand(batch_size, -1, -1)), dim=2)[:, None]
+        attended_keys = torch.cat((keys[:, :, :window], key.to(dtype=keys.dtype)), dim=2)
+        attended_values = torch.cat((values[:, :, :window], value.to(dtype=values.dtype)), dim=2)
+        keys.index_put_(index, key.to(dtype=keys.dtype))
+        values.index_put_(index, value.to(dtype=values.dtype))
+        return attended_keys, attended_values, visible
 
     def advance(self, layer: Node, seq_len: int, pad_mask: Tensor | None) -> None:
         """Count a call's new tokens in ``lengths`` if ``layer`` is the network's last causal layer.
@@ -445,6 +530,16 @@ class KVCache:
                 f"KVCache is full: a sequence holds {held} of max_len={self.max_len} positions, so {seq_len} new "
                 "positions do not fit; make a cache with a larger max_len, or reset it"
             )
+
+
+def _held_positions(last: Tensor, window: int) -> Tensor:
+    """Return the positions, ``(batch, window)``, that the slots of a rolling buffer hold once position ``last`` is written.
+
+    ``last`` is ``(batch, 1)``. Slot ``j`` holds the latest position up to ``last`` with
+    ``p % window == j``, or a negative number while the sequence has no such position.
+    """
+
+    return last - torch.remainder(last - torch.arange(window, device=last.device), window)
 
 
 @contextlib.contextmanager

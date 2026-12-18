@@ -212,7 +212,8 @@ class EncoderLayer(Node):
       Mistral 7B v0.1 and the windowed layers of Qwen2 and Qwen3: each position sees itself and
       the ``sliding_window - 1`` positions before it, which is Transformers' ``sliding_window``.
       Positions count as for rotary positions, so the window spans left padding too. A
-      key-value cache still holds every position.
+      key-value cache holds every position unless made with ``rolling_windows=True``, which
+      keeps only those the window reaches.
 
     With ``num_kv_heads``, ``head_dim``, ``qk_norm`` or ``rotary`` set, or an output bias other
     than the other projections', ``self_attn`` is a
@@ -851,7 +852,8 @@ class CausalEncoderLayer(EncoderLayer):
         Writes the keys and values of ``x`` into the layer's buffers of the key-value cache
         first (see :class:`~neubau.generation.KVCache`). Rotary positions are the tokens'
         positions in the cache, which continue from each sequence's length. With
-        ``sliding_window`` set, each new token sees the cached positions within the window.
+        ``sliding_window`` set, each new token sees the cached positions within the window,
+        which a cache with ``rolling_windows=True`` keeps alone.
         """
 
         if pad_mask is not None:
@@ -865,7 +867,9 @@ class CausalEncoderLayer(EncoderLayer):
         rotary_positions = cache.new_positions(int(x.shape[1])) if self.rotary else None
         query, key, value = self._project_qkv(x, rotary_positions)
         dropout_p = self.self_attn.dropout if self.self_attn.training else 0.0
-        flex = cache.decode_attention == "flex" and use_flex_decoding(query, dropout_p=dropout_p)
+        flex = (
+            cache.decode_attention == "flex" and not cache.rolls(self) and use_flex_decoding(query, dropout_p=dropout_p)
+        )
         # Flex attention reads the lengths, so the last layer counts the new tokens after it
         keys, values, visible = cache.append(self, key, value, pad_mask, advance=not flex, window=self.sliding_window)
         if flex:

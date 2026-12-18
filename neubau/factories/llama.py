@@ -199,7 +199,8 @@ def build_mistral_lm(
     ``max_seq_len`` as in :func:`build_llama_lm`, and ``state_dict`` holds the weights of
     ``MistralForCausalLM``, whose names are Llama's.
     :func:`llama_state_dict` returns the weights of the network under these names. A key-value
-    cache still holds every position, not only the window's.
+    cache holds every position unless made with ``rolling_windows=True``, which keeps only the
+    window's (see :class:`~neubau.generation.KVCache`).
 
     Raises ``ValueError`` as :func:`build_llama_lm` does.
     """
