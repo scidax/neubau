@@ -35,7 +35,10 @@ it. While the version is below 1.0, planned work may change the API and the save
   sixteen sequences still ran at 388 tokens per second: Inductor uses its matrix multiplication
   templates only on GPUs with at least 68 streaming multiprocessors, and the RTX 4070 has 46. The
   fused kernel needs a larger GPU or its own kernel.
-- **Export of quantised networks**, so that a network quantised in NEUBAU runs elsewhere.
+- **Export to more than one input shape, and to other runtimes' formats.** `export_network`
+  gives a `torch.export` program, which runs where PyTorch runs, for inputs of one shape, without
+  a key-value cache. Programs for several shapes, formats such as GGUF for llama.cpp and the
+  quantised checkpoints vLLM loads, and exports on a CUDA device are not there.
 
 ### Long-context attention
 
@@ -135,4 +138,5 @@ the next release.
 - **Weight-only quantisation** to 8 or 4 bits (`quantize`), which was not on this list, with
   Inductor's coordinate-descent tuning in compiled caches of 8-bit networks, of the attention of
   every layer and attention node and, with `tied_heads=True`, of tied output and multi-token
-  heads, and with outlier features kept unquantised (`outlier_features`).
+  heads, with outlier features kept unquantised (`outlier_features`), and export with
+  `torch.export` (`export_network`).

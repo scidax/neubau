@@ -435,6 +435,9 @@ tokens, _ = generate(lm, prompts, pad_mask=torch.zeros_like(prompts, dtype=torch
 4 linear layers in 8 bits
 ```
 
+`export_network(lm, inputs, "lm.pt2")` exports a network, quantised or not, with `torch.export` for inputs of the shapes
+of `inputs`, so that it runs where PyTorch runs, without NEUBAU: `torch.export.load("lm.pt2").module()(**inputs)`.
+
 ## Persistence
 
 Persistence follows ownership. A node saves its configuration and weights, a network saves its graph and

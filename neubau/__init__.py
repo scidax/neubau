@@ -64,6 +64,7 @@ from neubau.persistence import (
     save_network,
     save_node,
 )
+from neubau.export import export_network
 from neubau.quantization import QuantizedLinear, quantize
 from neubau.transformations import (
     Transformation,
@@ -152,6 +153,7 @@ __all__ = [
     "post_norm_to_pre_norm",
     "prune_feed_forward",
     "quantize",
+    "export_network",
     "register_callable",
     "replace_ffn_node",
     "replace_node",

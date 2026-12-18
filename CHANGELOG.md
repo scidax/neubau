@@ -437,6 +437,16 @@ version is below 1.0, minor versions may change the public API and the save form
   In a test with two input features of a small model's output head 50 times larger than the others,
   keeping them cut the largest error of the logits with a 4-bit head from 4.3 to 0.19. GPT-2 and
   Qwen3 have not been measured with it yet.
+- `export_network(network, inputs, path=None)` exports a network, quantised or not, with
+  `torch.export` for inputs shaped like the example `inputs`, in evaluation mode, and saves the
+  program to `path` with `torch.export.save`. The program holds the weights, those of quantised
+  layers as their integers, scales and outlier weights, and runs where PyTorch runs without NEUBAU:
+  `torch.export.load(path).module()(**inputs)` gives the network's outputs by name, and AOTInductor
+  and ExecuTorch take it. It takes inputs of the example's shapes only, as NEUBAU's input checks fix
+  them, and no key-value cache. Mixtures need `dispatch="fixed"`; a `ValueError` names those that
+  dispatch otherwise. A test loads an exported 4-bit network with outlier features in a Python
+  process that never imports NEUBAU and gets the network's logits. Exports on a CUDA device have not
+  been run.
 - `KVCache.compile` compiles networks with 8-bit layers with Inductor's coordinate-descent tuning,
   which it turns on for the duration of the cache's calls and leaves as it was outside them;
   `cache.tunes_steps` tells whether it does. Other backends than Inductor, and Inductor options

@@ -709,6 +709,15 @@ the steps compile once. The flag is global, so code compiling in another thread 
 too. With the tuning, one sequence of Qwen3 4B in 8 bits generated 72.7 tokens per second,
 against 54.4 in bfloat16.
 
+`export_network` runs quantised networks elsewhere through `torch.export` rather than a format
+of NEUBAU's own: tracing a network calls its nodes' own code, so a program holds the quantised
+layers' integer weights and the operators that dequantise them, and a runtime needs nothing
+beyond PyTorch's operators to run it. It traces in non-strict mode, which runs the Python of the
+nodes, so input checks and settings read as Python values are fixed at the example's values;
+the program therefore takes inputs of the example's shapes only, and shorter sequences are
+padded. The grouped and loop dispatches of a mixture read how many tokens each expert gets on
+the host, which a graph cannot hold, so only the fixed dispatch exports.
+
 ### Adding a node type
 
 A new persisted library node should normally provide:
