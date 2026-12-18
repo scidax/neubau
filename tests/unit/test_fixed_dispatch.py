@@ -99,6 +99,13 @@ def _count_baddbmm() -> Iterator[Any]:
         yield baddbmm
 
 
+@contextlib.contextmanager
+def _count_grouped_mm() -> Iterator[Any]:
+    grouped_mm = torch.nn.functional.grouped_mm
+    with mock.patch.object(torch.nn.functional, "grouped_mm", side_effect=grouped_mm) as counted:
+        yield counted
+
+
 def _bf16_autocast() -> Any:
     return torch.autocast("cpu", dtype=torch.bfloat16)
 
@@ -143,14 +150,29 @@ def test_input_jitter_without_padding_draws_the_same_noise() -> None:
 
 
 @pytest.mark.parametrize("capacity_factor", [0.0, 1.25])
-def test_fixed_dispatch_runs_a_class_in_batched_matrix_multiplications_under_autocast(capacity_factor: float) -> None:
+def test_fixed_dispatch_runs_a_class_in_batched_matrix_multiplications(capacity_factor: float) -> None:
     torch.manual_seed(3)
     layers = _layers(_experts(), capacity_factor=capacity_factor)
     x, pad_mask = _inputs(3, 20, 16)
 
-    with _bf16_autocast(), _count_baddbmm() as baddbmm:
+    with _count_baddbmm() as baddbmm, _count_grouped_mm() as grouped_mm:
         fixed_output = layers["fixed"](x, pad_mask)[0]
-    assert baddbmm.call_count == 2
+    assert (baddbmm.call_count, grouped_mm.call_count) == (2, 0)
+    torch.testing.assert_close(fixed_output, layers["loop"](x, pad_mask)[0])
+
+
+@pytest.mark.parametrize("capacity_factor", [0.0, 1.25])
+def test_a_class_of_all_experts_computes_only_the_pairs_it_keeps_under_autocast(capacity_factor: float) -> None:
+    # In bfloat16 the class runs in grouped matrix multiplications over one row per pair: the
+    # kept pairs, and the dropped and padded ones on zero weights, rather than four blocks.
+    torch.manual_seed(3)
+    layers = _layers(_experts(), capacity_factor=capacity_factor)
+    x, pad_mask = _inputs(3, 20, 16)
+
+    with _bf16_autocast(), _count_baddbmm() as baddbmm, _count_grouped_mm() as grouped_mm:
+        fixed_output = layers["fixed"](x, pad_mask)[0]
+    assert (baddbmm.call_count, grouped_mm.call_count) == (0, 2)
+    assert grouped_mm.call_args.args[0].shape[0] == 3 * 20 * 2
     assert fixed_output.dtype == torch.float32
     upstream = torch.randn(3, 20, 16)
     fixed_grads = _gradients(layers["fixed"], x, pad_mask, upstream, _bf16_autocast)
@@ -231,19 +253,107 @@ def test_experts_without_tokens_get_a_zero_gradient() -> None:
     _assert_same_gradients(fixed_grads, grouped_grads)
 
 
-def test_padded_rows_reach_neither_the_output_nor_a_gradient() -> None:
+@pytest.mark.parametrize("context", [contextlib.nullcontext, _bf16_autocast], ids=["float32", "bf16-autocast"])
+@pytest.mark.parametrize("dispatch", ["fixed", "grouped"])
+def test_padded_rows_reach_neither_the_output_nor_a_gradient(dispatch: str, context: Callable[[], Any]) -> None:
     torch.manual_seed(7)
     layers = _layers(_experts(), capacity_factor=1.0)
     x, pad_mask = _inputs(2, 10, 16)
     x[pad_mask] = float("nan")
+    tolerance = {} if context is contextlib.nullcontext else {"rtol": 5e-2, "atol": 5e-2}
 
-    results = {dispatch: layers[dispatch](x, pad_mask, return_router_stats=True) for dispatch in ("fixed", "loop")}
-    for actual, expected in zip(results["fixed"], results["loop"], strict=True):
-        torch.testing.assert_close(actual, expected)
+    with context():
+        results = {name: layers[name](x, pad_mask, return_router_stats=True) for name in (dispatch, "loop")}
+    for actual, expected in zip(results[dispatch], results["loop"], strict=True):
+        torch.testing.assert_close(actual, expected, **tolerance)
     upstream = torch.randn(2, 10, 16)
-    fixed_grads = _gradients(layers["fixed"], x, pad_mask, upstream)
+    grads = _gradients(layers[dispatch], x, pad_mask, upstream, context)
+    assert all(grad is None or torch.isfinite(grad).all() for grad in grads.values())
+    reference = _gradients(layers["loop"], x, pad_mask, upstream, context)
+    if dispatch == "fixed":
+        _assert_same_gradients(grads, reference, **tolerance)
+    else:
+        assert grads.keys() == reference.keys()
+        for name, expected in reference.items():
+            torch.testing.assert_close(grads[name], expected, msg=name, **tolerance)
+
+
+@pytest.mark.parametrize("top_k", [1, 2])
+@pytest.mark.parametrize("capacity_factor", [1.25, 0.5])
+def test_the_kept_pairs_are_those_of_the_other_dispatches_at_capacity_under_autocast(
+    capacity_factor: float, top_k: int
+) -> None:
+    torch.manual_seed(9)
+    layers = _layers(_experts(), capacity_factor=capacity_factor, top_k=top_k)
+    x, pad_mask = _inputs(3, 14, 16)
+
+    with _bf16_autocast(), _count_grouped_mm() as grouped_mm:
+        results = {dispatch: layer(x, pad_mask, return_router_stats=True) for dispatch, layer in layers.items()}
+    assert grouped_mm.call_count == 4  # fixed and grouped, two each
+    upstream = torch.randn(3, 14, 16)
+    fixed_grads = _gradients(layers["fixed"], x, pad_mask, upstream, _bf16_autocast)
+    for reference in ("loop", "grouped"):
+        for actual, expected in zip(results["fixed"], results[reference], strict=True):
+            torch.testing.assert_close(actual, expected, rtol=2e-2, atol=2e-2)
+        _assert_same_gradients(
+            fixed_grads, _gradients(layers[reference], x, pad_mask, upstream, _bf16_autocast), rtol=5e-2, atol=5e-2
+        )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+@pytest.mark.parametrize("capacity_factor", [0.0, 0.5])
+def test_the_fixed_dispatch_on_cuda_in_bfloat16_matches_the_loop_and_compiles_to_one_graph(
+    capacity_factor: float,
+) -> None:
+    # Where PyTorch's grouped matrix multiplications read nothing on the host, the class runs
+    # in them over the kept pairs; elsewhere, such as on compute capability 8.x, in blocks.
+    torch.manual_seed(15)
+    device = torch.device("cuda")
+    layers = _layers(_experts(num_experts=8, d_model=64, d_ff=256), capacity_factor=capacity_factor)
+    for layer in (layers["fixed"], layers["loop"]):
+        assert layer.model is not None
+        layer.model.to(device)
+    x = torch.randn(4, 100, 64, device=device)
+    pad_mask = torch.zeros(4, 100, dtype=torch.bool, device=device)
+    pad_mask[1, 60:] = True
+
+    def cuda_autocast() -> Any:
+        return torch.autocast("cuda", dtype=torch.bfloat16)
+
+    with cuda_autocast(), _count_baddbmm() as baddbmm, _count_grouped_mm() as grouped_mm:
+        fixed_output = layers["fixed"](x, pad_mask)[0]
+    kept_pairs = torch.cuda.get_device_capability(device)[0] in (9, 10)
+    assert (baddbmm.call_count, grouped_mm.call_count) == ((0, 2) if kept_pairs else (2, 0))
+    with cuda_autocast():
+        torch.testing.assert_close(fixed_output, layers["loop"](x, pad_mask)[0], rtol=3e-2, atol=3e-2)
+    upstream = torch.randn(4, 100, 64, device=device)
+    fixed_grads = _gradients(layers["fixed"], x, pad_mask, upstream, cuda_autocast)
     assert all(grad is not None and torch.isfinite(grad).all() for grad in fixed_grads.values())
-    _assert_same_gradients(fixed_grads, _gradients(layers["loop"], x, pad_mask, upstream))
+    _assert_same_gradients(
+        fixed_grads, _gradients(layers["loop"], x, pad_mask, upstream, cuda_autocast), rtol=5e-2, atol=5e-2
+    )
+    compiled = torch.compile(layers["fixed"], fullgraph=True)
+    with cuda_autocast():
+        torch.testing.assert_close(compiled(x, pad_mask)[0], fixed_output, rtol=3e-2, atol=3e-2)
+
+
+def test_grouped_and_fixed_draw_the_same_input_jitter_with_padding() -> None:
+    # Both route every row, padding marked; the loop routes the tokens alone, so with padding
+    # before tokens its draws land on other tokens.
+    torch.manual_seed(1)
+    layers = _layers(_experts(), input_jitter_eps=0.5)
+    x = torch.randn(2, 9, 16)
+    pad_mask = torch.zeros(2, 9, dtype=torch.bool)
+    pad_mask[0, :3] = True
+    outputs = {}
+    for dispatch in DISPATCH_NAMES:
+        layer_model = layers[dispatch].model
+        assert layer_model is not None
+        layer_model.train()
+        torch.manual_seed(2)
+        outputs[dispatch] = layers[dispatch](x, pad_mask)[0]
+    torch.testing.assert_close(outputs["fixed"], outputs["grouped"])
+    assert not torch.allclose(outputs["fixed"], outputs["loop"])
 
 
 def test_a_fully_padded_input_gives_zero_output_and_statistics() -> None:

@@ -281,6 +281,11 @@ RouterDType = Literal["fp32", "fp64"]
 # matrix multiplications (None: each runs its own module) and their device (None: the input's)
 _ExpertRun = tuple[list[int], torch.dtype | None, torch.device | None]
 DispatchName = Literal["grouped", "loop", "fixed"]
+# The major compute capabilities of the CUDA GPUs on which PyTorch runs bfloat16 grouped matrix
+# multiplications with a kernel of their own (2.15: 9 and 10). On the others, such as 8.x, it
+# copies the offsets to the host and loops over the blocks, which the fixed dispatch, compiled
+# into one graph and captured in CUDA graphs, must not do.
+_SYNC_FREE_GROUPED_MM_MAJORS = (9, 10)
 DISPATCH_NAMES: tuple[DispatchName, ...] = ("grouped", "loop", "fixed")
 # The statistics of token-routed mixtures (see SparseTopKMoELayerNode)
 ROUTING_STATISTICS: tuple[str, ...] = ("tokens", "expert_tokens", "dropped_tokens")
@@ -330,15 +335,21 @@ class SparseTopKMoELayerNode(MoELayerNode):
       experts with the same settings, parameter dtype and device form a class, as in
       ``"grouped"`` but in any dtype and size, and run in two batched matrix multiplications
       over their weights, stacked in each call; every other expert, such as one whose modules
-      have hooks, runs its own module on its whole block, filler included. Every expert gets a
-      gradient, zero for an expert without tokens.
+      have hooks, runs its own module on its whole block, filler included. When all the experts
+      form one class of ``"grouped"`` on the input's device, on a CPU or a CUDA GPU of compute
+      capability 9.x or 10.x, they compute only the pairs they keep instead, without filler: in
+      two grouped matrix multiplications over one row per token-expert pair, in which the
+      dropped and padded pairs run on zero weights. (On other GPUs PyTorch's grouped matrix
+      multiplications read their offsets on the host.) Every expert gets a gradient, zero for an
+      expert without tokens.
 
     All three select the same pairs, also at capacity, and give the same outputs and gradients
     up to rounding; experts that receive no tokens get no gradient in ``"grouped"`` and
     ``"loop"`` and a zero gradient in ``"fixed"``. With dropout in training they draw different
     masks, so their outputs and the random state after the layer differ; with a pad mask,
-    ``"fixed"`` also draws other input jitter and gating noise. A pad mask adds one host
-    synchronisation to ``"grouped"`` and ``"loop"``.
+    ``"loop"`` also draws other input jitter and gating noise, as it routes the tokens alone and
+    the other two route every row, padding marked. A pad mask adds one host synchronisation to
+    ``"loop"``.
 
     ``dispatch`` is a run setting: a network that sets it
     (:meth:`~neubau.network.Network.set_run_settings`) saves it with the network, and it is no
@@ -558,15 +569,16 @@ class SparseTopKMoELayerNode(MoELayerNode):
                     f"SparseTopKMoELayerNode {self.name!r} pad_mask is on " f"{pad_mask.device}, expected {x.device}"
                 )
 
-        # Gather first so padding cannot consume random jitter or expert capacity. The fixed
-        # dispatch keeps every row instead, as the number of tokens depends on the data, and marks
-        # the tokens; it zeroes the padded rows, so what they hold reaches no output or gradient.
+        # The loop gathers the tokens first, which reads their number on the host. The grouped and
+        # fixed dispatches keep every row instead, so no shape depends on the data before the
+        # experts, and mark the tokens: padding takes no expert capacity, and the padded rows are
+        # zeroed, so what they hold reaches no output or gradient.
         dispatch = self.dispatch
         lead_shape = x.shape[:-1]
         flat_x = x.reshape(-1, x.shape[-1])
         routed_x = flat_x
         valid: Tensor | None = None
-        if pad_mask is not None and dispatch == "fixed":
+        if pad_mask is not None and dispatch != "loop":
             valid = ~pad_mask.reshape(-1)
             routed_x = torch.where(valid.unsqueeze(-1), flat_x, 0)
         elif pad_mask is not None:
@@ -603,17 +615,14 @@ class SparseTopKMoELayerNode(MoELayerNode):
         flat_values = top_values.reshape(num_tokens, k)
         flat_probs = top_probs.reshape(num_tokens, k)
 
-        # Per-expert capacity: 0 or negative disables dropping, and so does a key-value cache
-        capacity = (
-            int((self.capacity_factor * num_tokens * k) // max(num_experts, 1) + 1)
-            if self.capacity_factor > 0 and self.kv_cache is None
-            else None
-        )
+        # Per-expert capacity, for every row: with padding the grouped and fixed dispatches
+        # count the tokens themselves
+        capacity = self._capacity(num_tokens, k, num_experts)
 
         if dispatch == "fixed":
             routed_output = self._dispatch_fixed(routed_x, flat_indices, flat_values, flat_probs, capacity, valid)
         elif dispatch == "grouped":
-            routed_output = self._dispatch_grouped(routed_x, flat_indices, flat_values, flat_probs, capacity)
+            routed_output = self._dispatch_grouped(routed_x, flat_indices, flat_values, flat_probs, capacity, valid)
         else:
             routed_output = self._dispatch_loop(routed_x, flat_indices, flat_values, flat_probs, capacity)
 
@@ -631,6 +640,16 @@ class SparseTopKMoELayerNode(MoELayerNode):
         if return_router_stats:
             return (output, *stats)
         return (output,)
+
+    def _capacity(self, num_tokens: int, k: int, num_experts: int) -> int | None:
+        """Return each expert's capacity for ``num_tokens`` tokens routed to ``k`` experts each, or None.
+
+        None means no limit: a ``capacity_factor`` of 0 or less, or a key-value cache.
+        """
+
+        if self.capacity_factor <= 0 or self.kv_cache is not None:
+            return None
+        return int((self.capacity_factor * num_tokens * k) // max(num_experts, 1) + 1)
 
     def _dispatch_loop(
         self,
@@ -692,11 +711,14 @@ class SparseTopKMoELayerNode(MoELayerNode):
         flat_values: Tensor,
         flat_probs: Tensor,
         capacity: int | None,
+        valid: Tensor | None,
     ) -> Tensor:
         """Sort the token-expert pairs by expert and run the experts on contiguous blocks.
 
         Same inputs and result as :meth:`_dispatch_loop`, including which pairs each expert
-        keeps at capacity.
+        keeps at capacity; ``valid`` marks the rows that are tokens rather than padding (None:
+        every row), and ``capacity`` is the limit for all rows, which the dispatch counts again
+        for the tokens alone.
         """
 
         # Order the experts by class, so the pairs of each class's experts form one run of blocks;
@@ -704,6 +726,7 @@ class SparseTopKMoELayerNode(MoELayerNode):
         runs = self._expert_runs(routed_x)
         expert_order = [index for members, _, _ in runs for index in members]
         num_tokens, k = flat_indices.shape
+        num_experts = len(self.expert_nodes)
         expert_ids = flat_indices.reshape(-1)
         position_of: Tensor | None = None
         if expert_order != list(range(len(expert_order))):
@@ -712,6 +735,10 @@ class SparseTopKMoELayerNode(MoELayerNode):
                 positions[index] = position
             position_of = torch.tensor(positions, dtype=expert_ids.dtype, device=expert_ids.device)
             expert_ids = position_of.index_select(0, expert_ids)
+        if valid is not None:
+            # Padded rows' pairs go to a bucket after the last expert, which runs no expert, and
+            # sort to the end, where they take no capacity
+            expert_ids = torch.where(valid.unsqueeze(-1).expand(-1, k).reshape(-1), expert_ids, num_experts)
 
         # Flatten the top-k choices into token-expert pairs, token by token
         pair_weights = flat_values.reshape(-1)
@@ -724,13 +751,16 @@ class SparseTopKMoELayerNode(MoELayerNode):
             by_rank = _capacity_order(pair_weights, flat_probs.reshape(-1))
             order = by_rank.index_select(0, torch.argsort(expert_ids.index_select(0, by_rank), stable=True))
         expert_ids = expert_ids.index_select(0, order)
-        counts = torch.zeros(len(self.expert_nodes), dtype=torch.long, device=expert_ids.device)
+        counts = torch.zeros(num_experts + 1, dtype=torch.long, device=expert_ids.device)
         counts.scatter_add_(0, expert_ids, torch.ones_like(expert_ids))
         if self._counts_statistics():
             # The counts are by position in the experts' order; the statistics are by expert
-            routed = counts if position_of is None else counts.index_select(0, position_of)
-            _count_routing(self, routed, None if capacity is None else routed.clamp(max=capacity))
-        return self._run_sorted_pairs(runs, routed_x, token_ids, pair_weights, expert_ids, order, counts, capacity)
+            routed = counts[:num_experts] if position_of is None else counts.index_select(0, position_of)
+            kept: Tensor | None = None
+            if capacity is not None:
+                kept = routed.clamp(max=capacity if valid is None else self._token_capacity(valid, k, num_experts))
+            _count_routing(self, routed, kept)
+        return self._run_sorted_pairs(runs, routed_x, token_ids, pair_weights, expert_ids, order, counts, capacity, k)
 
     @torch.compiler.disable
     def _run_sorted_pairs(
@@ -743,9 +773,12 @@ class SparseTopKMoELayerNode(MoELayerNode):
         order: Tensor,
         counts: Tensor,
         capacity: int | None,
+        k: int,
     ) -> Tensor:
         """Run the experts on the pairs in ``order``, ``counts`` per expert, and combine their outputs.
 
+        The last count is that of the padded rows' pairs, which ``order`` puts last; ``k`` is the
+        number of pairs per token, and ``capacity`` the limit for all rows (None: no limit).
         Everything here depends on the block sizes, which the dispatch's one host synchronisation
         reads, so it runs eagerly, also in a compiled network: compiled code would be
         specialised to the block sizes, such as which experts get no pairs, and compiled again
@@ -753,7 +786,14 @@ class SparseTopKMoELayerNode(MoELayerNode):
         """
 
         # The one host synchronisation: block sizes, and which experts get no pairs
-        counts_list = cast(list[int], counts.tolist())
+        *counts_list, padded = cast(list[int], counts.tolist())
+        counts = counts[:-1]
+        if padded:
+            # Drop the padded rows' pairs and count the capacity for the tokens alone
+            pairs = sum(counts_list)
+            order, expert_ids = order[:pairs], expert_ids[:pairs]
+            if capacity is not None:
+                capacity = self._capacity(pairs // k, k, len(counts_list))
 
         # Drop the pairs beyond each expert's capacity
         if capacity is not None and max(counts_list) > capacity:
@@ -931,9 +971,10 @@ class SparseTopKMoELayerNode(MoELayerNode):
         row), and ``capacity`` is the limit for all rows. Each expert's block has ``capacity``
         rows, or one per row without a limit, but never more rows than ``routed_x``, as an expert
         takes at most one pair per row. The pairs it keeps fill the block in the order in which
-        it keeps them; zero rows with combine weight 0 complete it. Every shape depends only on
-        the input's shape and nothing is read on the host, so ``torch.compile`` traces this into
-        the graph around it.
+        it keeps them; zero rows with combine weight 0 complete it. Experts that form one class
+        of the grouped dispatch run on the pairs they keep instead (see
+        :meth:`_run_kept_pairs`). Every shape depends only on the input's shape and nothing is
+        read on the host, so ``torch.compile`` traces this into the graph around it.
         """
 
         # Name the pairs token by token; padded rows' pairs go to a bucket after the last expert,
@@ -963,6 +1004,13 @@ class SparseTopKMoELayerNode(MoELayerNode):
             # A block holds at most block_size pairs, which is the capacity limit without padding
             _count_routing(self, counts[:num_experts], None if capacity is None else kept.clamp(max=block_size))
 
+        # When the experts form one class of the grouped dispatch, they compute only the pairs they
+        # keep, in grouped matrix multiplications, rather than blocks completed with filler
+        dtype = self._kept_pairs_dtype(routed_x)
+        if dtype is not None:
+            limits = kept.clamp(max=block_size)
+            return self._run_kept_pairs(routed_x, expert_ids, order, counts, limits, pair_weights, k, dtype)
+
         # Fill each expert's block with the first pairs it keeps, then with filler
         block_rows = torch.arange(block_size, device=expert_ids.device)
         slot_used = (block_rows < kept.unsqueeze(-1)).reshape(-1)
@@ -979,6 +1027,77 @@ class SparseTopKMoELayerNode(MoELayerNode):
         weighted = expert_output.reshape(num_experts * block_size, -1) * slot_weights.unsqueeze(-1)
         routed_output = torch.zeros_like(routed_x)
         routed_output.index_add_(0, slot_tokens, weighted.to(routed_output.dtype))
+        return routed_output
+
+    def _kept_pairs_dtype(self, x: Tensor) -> torch.dtype | None:
+        """Return the dtype in which :meth:`_run_kept_pairs` would compute the experts on ``x``, or None.
+
+        None unless all the experts form one class of the grouped dispatch (see
+        :meth:`_expert_runs`) on the device of ``x``, and that device runs grouped matrix
+        multiplications without reading their offsets on the host (see
+        ``_SYNC_FREE_GROUPED_MM_MAJORS``).
+        """
+
+        if (
+            x.device.type == "cuda"
+            and torch.cuda.get_device_capability(x.device)[0] not in _SYNC_FREE_GROUPED_MM_MAJORS
+        ):
+            return None
+        runs = self._expert_runs(x)
+        if len(runs) != 1:
+            return None
+        _, dtype, device = runs[0]
+        return dtype if device is None else None
+
+    def _run_kept_pairs(
+        self,
+        routed_x: Tensor,
+        expert_ids: Tensor,
+        order: Tensor,
+        counts: Tensor,
+        kept: Tensor,
+        pair_weights: Tensor,
+        k: int,
+        dtype: torch.dtype,
+    ) -> Tensor:
+        """Run the experts, one class, on the pairs they keep in grouped matrix multiplications, and combine.
+
+        ``order`` sorts the pairs by expert, the padded rows' pairs last; ``counts`` holds the
+        number of pairs of each expert and then of the padded rows, and ``kept`` how many of its
+        first pairs each expert keeps. The kept pairs form a contiguous block per expert and all
+        other pairs a last block, which runs on zero weights, so the blocks cover every pair, no
+        shape depends on the data, and the experts compute no filler. Rows past the last block
+        would not do: a grouped matrix multiplication leaves their gradient undefined.
+        """
+
+        num_experts = len(self.expert_nodes)
+        num_pairs = order.numel()
+        sorted_ids = expert_ids.index_select(0, order)
+        starts = torch.cumsum(counts, dim=0) - counts
+        rank = torch.arange(num_pairs, device=order.device) - starts.index_select(0, sorted_ids)
+        limits = torch.cat([kept, kept.new_zeros(1)])
+        block = torch.where(rank < limits.index_select(0, sorted_ids), sorted_ids, num_experts)
+        # A stable sort keeps each expert's pairs in the order in which it keeps them
+        regroup = torch.argsort(block, stable=True)
+        pairs = order.index_select(0, regroup)
+        block = block.index_select(0, regroup)
+        sizes = torch.cat([kept, (num_pairs - kept.sum()).reshape(1)])
+        offsets = torch.cumsum(sizes, dim=0, dtype=torch.int32)
+        tokens = torch.div(pairs, k, rounding_mode="floor")
+
+        # Core computation: Linear, the experts' activation and dropout, Linear
+        modules = [cast(torch.nn.Sequential, expert.model) for expert in self.expert_nodes]
+        one_hot = torch.nn.functional.one_hot(block, num_experts + 1).to(dtype)
+        first_layers = [cast(torch.nn.Linear, module[0]) for module in modules]
+        second_layers = [cast(torch.nn.Linear, module[3]) for module in modules]
+        hidden = _grouped_linear(first_layers, routed_x.index_select(0, tokens).to(dtype), offsets, one_hot, dtype)
+        hidden = modules[0][2](modules[0][1](hidden))
+        expert_output = _grouped_linear(second_layers, hidden, offsets, one_hot, dtype)
+
+        # Combine the weighted expert outputs per token; the last block adds zeros
+        weights = torch.where(block < num_experts, pair_weights.index_select(0, pairs), 0).to(expert_output.dtype)
+        routed_output = torch.zeros_like(routed_x)
+        routed_output.index_add_(0, tokens, (expert_output * weights.unsqueeze(-1)).to(routed_output.dtype))
         return routed_output
 
     def _token_capacity(self, valid: Tensor, k: int, num_experts: int) -> Tensor:
@@ -1369,6 +1488,25 @@ def _capacity_order(combine_weights: Tensor, router_probs: Tensor) -> Tensor:
     return by_prob.index_select(
         0, torch.argsort(combine_weights.index_select(0, by_prob), descending=True, stable=True)
     )
+
+
+def _grouped_linear(
+    layers: list[torch.nn.Linear], x: Tensor, offsets: Tensor, one_hot: Tensor, dtype: torch.dtype
+) -> Tensor:
+    """Apply each layer to its block of rows of ``x``, and zero weights to one last block, in ``dtype``.
+
+    ``offsets`` ends the blocks, one per layer and then the last, and ``one_hot`` marks each
+    row's block. The biases are added through ``one_hot``, in a matrix multiplication whose
+    backward sums each bias's gradient over its block with float32 accumulation, as in
+    ``nn.Linear``, not in bfloat16 additions row by row. The weights are stacked in each call.
+    """
+
+    weight = layers[0].weight
+    weights = torch.stack([*(layer.weight.to(dtype) for layer in layers), weight.new_zeros(weight.shape, dtype=dtype)])
+    biases = torch.stack(
+        [*(cast(Tensor, layer.bias).to(dtype) for layer in layers), weight.new_zeros(weight.shape[0], dtype=dtype)]
+    )
+    return torch.nn.functional.grouped_mm(x, weights.transpose(-2, -1), offs=offsets) + one_hot @ biases
 
 
 def _block_bias(layers: list[torch.nn.Linear], counts: list[int], dtype: torch.dtype) -> Tensor:

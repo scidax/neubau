@@ -549,6 +549,22 @@ def test_forward_mode_differentiation_and_function_transforms_run_the_experts_ow
         torch.testing.assert_close(grouped_gradients[name], loop_gradients[name])
 
 
+def test_a_pad_mask_breaks_no_graph_before_the_grouped_dispatchs_eager_block() -> None:
+    # The padded rows are marked rather than gathered, so the only break is the eager block,
+    # which reads the block sizes.
+    torch.manual_seed(14)
+    grouped, _ = _pair()
+    x, pad_mask = _inputs(2, 8, 16)
+    torch._dynamo.reset()
+    try:
+        with _bf16_autocast():
+            explanation = torch._dynamo.explain(grouped)(x, pad_mask)
+    finally:
+        torch._dynamo.reset()
+    reasons = {str(getattr(reason, "reason", reason)).splitlines()[0] for reason in explanation.break_reasons}
+    assert reasons == {"Skip inlining `torch.compiler.disable()`d function"}
+
+
 def test_a_compiled_grouped_dispatch_is_not_compiled_again_for_other_block_sizes() -> None:
     # Code compiled after the dispatch's host synchronisation would be specialised to the block
     # sizes, such as which of 16 experts get no pairs, and compiled again for most batches.

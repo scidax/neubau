@@ -19,6 +19,14 @@ version is below 1.0, minor versions may change the public API and the save form
   tensors left then meet PyTorch's own device check, a `RuntimeError`, where 0.2.0 raised
   NEUBAU's `ValueError`. Inputs on their new device run, since the network works its device out
   again before it reports a mismatch.
+- With a pad mask, `dispatch="grouped"` routes every row and marks the padding, as
+  `dispatch="fixed"` does, instead of gathering the tokens first. The layer no longer reads the
+  number of tokens on the host, and a compiled network no longer breaks its graph there: each
+  call of a grouped mixture layer runs one graph fewer, 26 instead of 30 per forward pass of the
+  speed test's mixture model. Training with input jitter (`input_jitter_eps`) or noisy gating
+  and a pad mask therefore draws that noise for every row: the noise that reaches the tokens and
+  the random state after the layer differ from 0.2.0's when padding comes before a token. The
+  outputs, gradients and statistics are otherwise the same up to rounding.
 - Files keep the format markers `neubau.node.v2` and `neubau.network.v2`. NEUBAU 0.2.0 loads
   node states that carry a history and ignores it: a mixture-of-experts language model saved with
   histories loads there and gives the same logits. It refuses quantised nodes, with PyTorch's
@@ -51,9 +59,15 @@ version is below 1.0, minor versions may change the public API and the save form
   size, run in two batched matrix multiplications over their weights, which each call stacks, so
   a mixture that several layers share keeps one copy per layer for backward. Every other expert,
   such as one whose modules have hooks, runs its own module on its whole block, and its hooks see
-  the filler rows after the expert's own ones. With a pad mask, input jitter and noisy gating draw
-  other noise than in the other dispatches, as dropout does. The default stays `"grouped"`, which
-  computes no filler. `dispatch` is a run setting, so saved nodes and their state IDs are
+  the filler rows after the expert's own ones. When all the experts form one class of the
+  grouped dispatch, in bfloat16, on a CPU or on a CUDA GPU of compute capability 9.x or 10.x,
+  they compute no filler: two grouped matrix multiplications run over one row per token-expert
+  pair, the dropped and padded pairs on zero weights. On other GPUs, such as 8.x, PyTorch 2.15's
+  grouped matrix multiplications copy their offsets to the host, so the experts keep their
+  blocks there. On a CPU in bfloat16 the speed test's fixed mixture then runs about as fast as
+  its grouped one. With a pad mask, input
+  jitter and noisy gating draw other noise than in `"loop"`, as dropout does. The default stays
+  `"grouped"`. `dispatch` is a run setting, so saved nodes and their state IDs are
   unchanged; NEUBAU 0.2.0 refuses to load a network saved with `"fixed"`. The builders, layers
   and factory specs that take `dispatch` take `"fixed"` too. The architecture notes describe the
   dispatch and its costs.

@@ -202,6 +202,10 @@ as which experts get no pairs, and compiled again for most batches. A network co
 with `network.compile()` shares the stacks within a pass, as an eager one does; a network
 wrapped with `torch.compile(network)` stacks in each call, as outside a network, since a traced
 call opens no forward pass: `torch.compile` cannot trace the context variable that holds it.
+Before that synchronisation nothing depends on the data, also with a pad mask: the grouped
+dispatch routes every row and sends the padded rows' pairs to a bucket after the last expert,
+which runs no expert and which the block sizes leave out, so a compiled network breaks its
+graph only at the eager part.
 
 A pass without gradients keeps a stack only while a call uses it, until a second call with the
 same weights shows that later calls need it too, so layers with experts of their own free their
@@ -228,24 +232,39 @@ call and see the filler rows after the expert's own ones; a hook that works on e
 such as one that casts the output to another dtype, works as with the other dispatches, while
 one that counts or summarises rows counts the filler too.
 
+When all the experts form one class of the grouped dispatch, plain `FFNExpertNode` experts with
+the same settings whose computation runs in bfloat16, none placed on another device, on a CPU
+or on a CUDA GPU of compute capability 9.x or 10.x, the fixed dispatch runs no blocks. (On other
+GPUs, such as 8.x, PyTorch 2.15's grouped matrix multiplications copy their offsets to the host
+and loop over the blocks, which a step captured in CUDA graphs cannot do.)
+The pairs are sorted again, so that each expert's kept pairs form one contiguous run and every
+other pair, dropped at capacity or padded, follows in one last run. Two grouped matrix
+multiplications (`torch.nn.functional.grouped_mm`) over the stacked weights then cover one row
+per pair, the last run on weights of zeros. Their shapes depend only on the input's shape, and
+the experts compute no filler. The last run cannot be left out: a grouped matrix multiplication
+leaves the gradient of rows past its last run undefined. The biases are added through a one-hot
+matrix of the runs, so their gradients sum over the rows with float32 accumulation, as in
+`nn.Linear`.
+
 Each expert keeps its own parameters, so persistence, freezing, adding experts and per-expert
 optimiser settings work as with the grouped dispatch. Since every expert computes in every call,
 every expert gets a gradient, zero for an expert without tokens, where the grouped and loop
 dispatches give none. Optimisers that skip parameters without a gradient, such as Adam and AdamW
 for their moments and weight decay, then update such an expert as in a dense model.
 
-The filler costs compute and activation memory. The experts compute `num_experts` times the
-block size in rows, where the other dispatches compute one row per kept pair, at most `top_k`
-per token: with a `capacity_factor` of c and no padding, about c times as many (1.25 by
+In the blocks, the filler costs compute and activation memory. The experts compute `num_experts`
+times the block size in rows, where the other dispatches compute one row per kept pair, at most
+`top_k` per token: with a `capacity_factor` of c and no padding, about c times as many (1.25 by
 default), plus one row per expert, and more with padding, which counts towards the block size
-but not towards the limit. Without a limit, `capacity_factor=0`, a block has one row per input row, so the experts
-compute as much as a dense mixture of all experts, `num_experts / top_k` times the routed work;
-that is the price of a compiled mixture whose causality holds without exception (see
-"Hierarchical composition" above). Each call stacks its classes' weights, so a mixture that
-several layers share keeps one copy per layer for backward, not one per forward pass as the
-grouped dispatch does. Because of the filler, these copies and the different gradients of
-experts without tokens, `"grouped"` stays the default; `"fixed"` is for networks that are
-compiled whole.
+but not towards the limit. Without a limit, `capacity_factor=0`, a block has one row per input
+row, so the experts compute as much as a dense mixture of all experts, `num_experts / top_k`
+times the routed work; that is the price of a compiled mixture whose causality holds without
+exception (see "Hierarchical composition" above). Each call stacks its classes' weights, so a
+mixture that several layers share keeps one copy per layer for backward, not one per forward
+pass as the grouped dispatch does; the grouped matrix multiplications of the fixed dispatch
+stack in each call too. Because of these copies, the filler of experts that cannot run in
+grouped matrix multiplications and the different gradients of experts without tokens,
+`"grouped"` stays the default; `"fixed"` is for networks that are compiled whole.
 
 `SparseTopKMoELayerNode.place_experts` puts experts on devices of their own, such as other
 GPUs (see "Devices and sharded weights" under "Networks"). Routing, the capacity limit and the
