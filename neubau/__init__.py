@@ -66,6 +66,7 @@ from neubau.persistence import (
 )
 from neubau.export import export_network
 from neubau.quantization import QuantizedLinear, quantize
+from neubau.growing import GrowthRecord, deepen_network, grow, merge_networks, stack_layers, widen_network
 from neubau.transformations import (
     Transformation,
     dense_to_moe,
@@ -167,4 +168,10 @@ __all__ = [
     "spread_experts",
     "widen_feed_forward",
     "zero_output_layer",
+    "GrowthRecord",
+    "deepen_network",
+    "grow",
+    "merge_networks",
+    "stack_layers",
+    "widen_network",
 ]

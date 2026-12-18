@@ -999,6 +999,18 @@ steps on the task:
 | Learned to rotary positions, pre-norm | no | 12.6 | 4.126; 2.656 after 100 steps, 2.019 after 300 |
 | Learned to rotary positions, post-norm | no | 14.8 | 4.196; 2.291 after 300 steps |
 
+`neubau.growing` applies these transformations to a whole stack. Its recipes change a network in
+place, since growing is a sequence of changes to one model: `grow` copies the network before a
+step only to measure the drift, and calls a repair the caller supplies, which owns the training,
+the data and the optimiser; a step replaces parameters, so an optimiser from before it would hold
+parameters the network no longer has. `widen_network` plans its edits before making them: once
+`replace_ffn_node` has replaced the layers that share a pool, they hold the new pool, which a
+second visit would widen again. `merge_networks` follows the Branch-Train-MiX method, which found
+that branches trained from one base on different data stay close enough in their attention and
+embeddings for the mean of those to serve all of them, while their feed-forward layers become
+experts that a new router chooses between, so that a repair mostly trains the router. NEUBAU has
+not measured this itself yet.
+
 ## Persistence
 
 ### Identity model

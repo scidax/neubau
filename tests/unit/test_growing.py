@@ -1,0 +1,211 @@
+"""Recipes that grow trained networks: wider, deeper, with repairs in between, and merged from branches."""
+
+from __future__ import annotations
+
+import dataclasses
+import functools
+from typing import Any
+
+import pytest
+import torch
+from torch import Tensor
+
+from neubau import Network
+from neubau.factories import ModelFactorySpec, PopulationFactorySpec, build_default_lm, build_population_lm
+from neubau.growing import GrowthRecord, deepen_network, grow, merge_networks, stack_layers, widen_network
+from neubau.node_types import CausalEncoderLayer, SparseTopKMoELayerNode
+from neubau.utils import deepcopy_network, make_causal_mask
+
+SPEC = ModelFactorySpec(
+    vocab_size=40, d_model=16, num_heads=4, d_ff=32, max_seq_len=12, num_encoder_layers=2, norm_first=True
+)
+
+
+def _inputs() -> dict[str, Tensor]:
+    generator = torch.Generator().manual_seed(1)
+    pad_mask = torch.zeros(2, SPEC.max_seq_len, dtype=torch.bool)
+    pad_mask[1, -3:] = True
+    return {
+        "input_ids": torch.randint(0, SPEC.vocab_size, (2, SPEC.max_seq_len), generator=generator),
+        "pad_mask": pad_mask,
+        "causal_mask": make_causal_mask(SPEC.max_seq_len),
+    }
+
+
+def _logits(network: Network, inputs: dict[str, Tensor]) -> Tensor:
+    network.eval()
+    with torch.no_grad():
+        return network(**inputs)["logits"]
+
+
+def _lm(**options: Any) -> Network:
+    torch.manual_seed(0)
+    return build_default_lm(dataclasses.replace(SPEC, **options))
+
+
+def _parameters(network: Network) -> int:
+    return sum(parameter.numel() for parameter in network.parameters())
+
+
+def test_grow_widens_and_deepens_step_by_step_with_a_repair_after_each() -> None:
+    lm, inputs = _lm(), _inputs()
+    expected = _logits(lm, inputs)
+    repaired: list[tuple[str, list[str]]] = []
+
+    def repair(network: Network, record: GrowthRecord) -> None:
+        # Changes the weights, as training would; the record's drift is measured before it
+        repaired.append((record.step, stack_layers(network)))
+        with torch.no_grad():
+            network.nodes["text_encoder_ln"].model.weight.add_(0.01)
+
+    records = grow(
+        lm,
+        [
+            functools.partial(widen_network, d_ff=48),
+            deepen_network,
+            functools.partial(deepen_network, after=["text_encoder_0"], init="copy"),
+        ],
+        repair=repair,
+        inputs=inputs,
+    )
+
+    widened, deepened, copied = records
+    assert widened.step == "widen_network(d_ff=48)" and widened.layers == ("text_encoder_0", "text_encoder_1")
+    assert widened.exact and widened.drift == 0.0
+    assert deepened.layers == ("text_encoder_0_grown", "text_encoder_1_grown")
+    assert deepened.exact and deepened.drift == 0.0
+    # A copy of a trained layer applies its function twice
+    assert copied.layers == ("text_encoder_0_grown_1",) and not copied.exact
+    assert copied.drift is not None and copied.drift > 0.01
+    assert [record.parameters[0] for record in records[1:]] == [record.parameters[1] for record in records[:-1]]
+    assert records[-1].parameters[1] == _parameters(lm)
+    assert all(before < after for before, after in (record.parameters for record in records))
+    # Each repair sees the network as its step left it
+    assert repaired == [
+        ("widen_network(d_ff=48)", ["text_encoder_0", "text_encoder_1"]),
+        (
+            "deepen_network(init='zero')",
+            ["text_encoder_0", "text_encoder_0_grown", "text_encoder_1", "text_encoder_1_grown"],
+        ),
+        (
+            "deepen_network(init='copy')",
+            [
+                "text_encoder_0",
+                "text_encoder_0_grown_1",
+                "text_encoder_0_grown",
+                "text_encoder_1",
+                "text_encoder_1_grown",
+            ],
+        ),
+    ]
+    layers = [lm.nodes[key] for key in stack_layers(lm)]
+    assert all(isinstance(layer, CausalEncoderLayer) and layer.ffn[3].in_features == 48 for layer in layers)
+    # The copy has the weights of the layer before it, in modules of its own
+    original, copy = lm.nodes["text_encoder_0"], lm.nodes["text_encoder_0_grown_1"]
+    assert copy.name == "text_encoder_0_grown_1"
+    for (name, weight), (_, copied_weight) in zip(original.model.named_parameters(), copy.model.named_parameters()):
+        assert torch.equal(weight, copied_weight) and weight is not copied_weight, name
+    assert _logits(lm, inputs).shape == expected.shape
+    # The grown network trains: every parameter gets a gradient
+    lm.train()
+    lm(**inputs)["logits"].sum().backward()
+    assert all(parameter.grad is not None for parameter in lm.parameters())
+
+
+def test_deepening_a_post_norm_network_is_not_exact() -> None:
+    lm = _lm(norm_first=False)
+    expected = _logits(lm, _inputs())
+
+    record = deepen_network(lm, after=["text_encoder_1"])
+
+    assert not record.exact and record.layers == ("text_encoder_1_grown",)
+    assert not torch.allclose(_logits(lm, _inputs()), expected)
+
+
+def test_widening_keeps_a_shared_expert_pool_shared() -> None:
+    torch.manual_seed(0)
+    population = build_population_lm(PopulationFactorySpec(base=SPEC))
+    inputs = _inputs()
+    expected = _logits(population, inputs)
+    layers = stack_layers(population)
+    pool = population.nodes[layers[0]].ffn_node
+    assert pool is not None and all(population.nodes[key].ffn_node is pool for key in layers)
+    d_ff = 2 * pool.expert_nodes[0].d_ff
+
+    record = widen_network(population, d_ff=d_ff)
+
+    new_pool = population.nodes[layers[0]].ffn_node
+    assert new_pool is not pool and all(population.nodes[key].ffn_node is new_pool for key in layers)
+    assert all(expert.model[3].in_features == d_ff for expert in new_pool.expert_nodes)
+    assert record.exact and record.layers == tuple(layers)
+    torch.testing.assert_close(_logits(population, inputs), expected)
+
+
+def test_merging_networks_gives_mixtures_of_their_feed_forward_layers_and_the_mean_of_the_rest() -> None:
+    base, inputs = _lm(), _inputs()
+    real = ~inputs["pad_mask"]
+    branches = [deepcopy_network(base) for _ in range(3)]
+
+    # Merging equal networks keeps their function on the real positions; a mixture gives padding zeros
+    same = merge_networks(branches[:2], top_k=1)
+    torch.testing.assert_close(_logits(same, inputs)[real], _logits(base, inputs)[real])
+    assert same.name == base.name and same.object_id != base.object_id
+    assert all(same.nodes[key].ffn_node.top_k == 1 for key in stack_layers(same))
+
+    generator = torch.Generator().manual_seed(2)
+    with torch.no_grad():
+        for branch in branches:
+            for parameter in branch.parameters():
+                parameter.add_(0.1 * torch.randn(parameter.shape, generator=generator))
+    merged = merge_networks(branches, top_k=2, name="merged")
+
+    assert merged.name == "merged" and list(merged.nodes) == list(base.nodes)
+    parameters = dict(merged.named_parameters())
+    branch_parameters = [dict(branch.named_parameters()) for branch in branches]
+    # The layers' own feed-forward layers make way for the mixtures, child nodes of the layers
+    assert {name for name in branch_parameters[0] if name not in parameters} == {
+        name for name in branch_parameters[0] if ".ffn." in name
+    }
+    for name, parameter in parameters.items():
+        if name in branch_parameters[0]:
+            expected = torch.stack([found[name] for found in branch_parameters]).mean(dim=0)
+            torch.testing.assert_close(parameter, expected, msg=name)
+        else:
+            assert "__child_" in name, name
+    for key in stack_layers(merged):
+        mixture = merged.nodes[key].ffn_node
+        assert isinstance(mixture, SparseTopKMoELayerNode)
+        assert mixture.name == f"{key}_moe" and mixture.num_experts == 3 and mixture.top_k == 2
+        for index, (expert, branch) in enumerate(zip(mixture.expert_nodes, branches, strict=True)):
+            dense = branch.nodes[key].ffn
+            torch.testing.assert_close(expert.model[0].weight, dense[0].weight, msg=f"{key} expert {index}")
+            torch.testing.assert_close(expert.model[3].weight, dense[3].weight, msg=f"{key} expert {index}")
+    # The branches stay as they were, and the merged network trains
+    assert all(branch.nodes[key].ffn_node is None for branch in branches for key in stack_layers(branch))
+    merged.train()
+    merged(**inputs)["logits"].sum().backward()
+    assert all(parameter.grad is not None for parameter in merged.parameters())
+
+
+def test_the_recipes_refuse_what_they_cannot_grow() -> None:
+    lm = _lm()
+    with pytest.raises(ValueError, match="no stack layers \\['text_encoder_9'\\]"):
+        deepen_network(lm, after=["text_encoder_9"])
+    with pytest.raises(ValueError, match="after names a layer more than once"):
+        deepen_network(lm, after=["text_encoder_0", "text_encoder_0"])
+    with pytest.raises(ValueError, match="init must be 'zero' or 'copy'"):
+        deepen_network(lm, init="noise")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="d_ff must be larger than the 32 hidden units"):
+        widen_network(lm, d_ff=32)
+    with pytest.raises(ValueError, match="A growth step must return a GrowthRecord"):
+        grow(lm, [lambda network: None])  # type: ignore[list-item,return-value]
+    with pytest.raises(ValueError, match="merge_networks needs two or more Networks"):
+        merge_networks([lm])
+    with pytest.raises(ValueError, match="differs from 'lm' in its nodes or parameters"):
+        merge_networks([lm, _lm(d_ff=64)])
+    with pytest.raises(ValueError, match="top_k=3 is larger than the 2 networks"):
+        merge_networks([lm, deepcopy_network(lm)], top_k=3)
+    torch.manual_seed(0)
+    population = build_population_lm(PopulationFactorySpec(base=SPEC))
+    with pytest.raises(ValueError, match="needs a layer with feed-forward layers of its own"):
+        merge_networks([population, deepcopy_network(population)])

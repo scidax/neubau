@@ -404,6 +404,20 @@ version is below 1.0, minor versions may change the public API and the save form
   `old` the node `new` instead, all at once, so that a pool stays shared when `widen_feed_forward`,
   `prune_feed_forward` or `split_expert` transform it; transforming one of its layers gives that
   layer a pool of its own.
+- `neubau.growing` grows trained networks in place, applying the node transformations to the encoder
+  and causal encoder layers among a network's top-level nodes (`stack_layers`).
+  `widen_network(network, d_ff=...)` widens every layer's feed-forward layers, a shared expert pool
+  once, and keeps the function exactly. `deepen_network(network, after=None, init="zero")` inserts a
+  layer after each layer that `after` names, every layer by default: one that starts at zero output,
+  exact in a pre-norm network, or with `init="copy"` a copy of the layer before it, which is not.
+  `grow(network, steps, repair=..., inputs=...)` runs such steps in turn, each followed by
+  `repair(network, record)`, the caller's own training, and returns a `GrowthRecord` per step: what
+  it changed, the parameter counts before and after it, whether it was exact, and, given `inputs`,
+  how far it moved the outputs. `merge_networks(networks, top_k=2)` builds from trained networks of
+  one structure, such as branches trained from one base on different data, one whose stack layers
+  have mixtures as their `ffn_node`, with expert `i` holding the feed-forward weights of
+  `networks[i]` and a new router, and the mean of their other weights; merging equal networks keeps
+  their function, merging branches needs repair by training.
 - `quantize(network, bits=8, group_size=None, nodes=None, tied_heads=False, copy=False)` stores
   the linear weights of a trained network for inference in `QuantizedLinear` modules, in 8 bits
   (symmetric, one scale per output feature) or 4 bits (two to a byte, with a scale and zero point
