@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+from typing import cast
+
 import pytest
 import torch
 
 from neubau import KVCache, Network, QuantizedLinear, generate, quantize
+from neubau.builders.seq2seq_model import build_seq2seq_transformer_network
 from neubau.factories import ModelFactorySpec, MoeFactorySpec, build_default_lm, build_moe_lm
-from neubau.node_types import EncoderLayer, FFNExpertNode, SoftmaxGatingNode
-from neubau.node_types.layer_modules import GroupedQueryAttention
+from neubau.node_types import DecoderLayer, EncoderLayer, FFNExpertNode, SoftmaxGatingNode
+from neubau.node_types.layer_modules import GroupedQueryAttention, SplitProjectionAttention
 from neubau.persistence.nodes import compute_node_state_id
 from neubau.quantization import _grouped_query_attention, restore_quantization, saved_quantization
 from neubau.utils import make_causal_mask, walk_child_nodes
@@ -241,6 +244,111 @@ def test_grouped_query_attention_computes_what_the_multihead_attention_it_replac
     assert grouped.in_proj_weight is attention.in_proj_weight and grouped.out_proj is attention.out_proj
     assert grouped.in_proj_bias is attention.in_proj_bias and not grouped.training
     assert grouped.num_kv_heads == grouped.num_heads == 4 and not grouped.rotary
+
+
+@pytest.mark.parametrize("bias", [True, False])
+def test_split_projection_attention_computes_what_the_multihead_attention_it_replaces_computes(bias: bool) -> None:
+    torch.manual_seed(0)
+    attention = torch.nn.MultiheadAttention(16, 4, bias=bias, batch_first=True).eval()
+    x, memory = torch.randn(2, 5, 16), torch.randn(2, 3, 16)
+    padding = torch.tensor([[False] * 5, [False, False, False, True, True]])
+    memory_padding = torch.tensor([[False] * 3, [False, True, True]])
+    # A mask per sequence and head, as _attend merges a pad mask into an attention mask
+    per_head = (torch.rand(2 * 4, 5, 5) < 0.4) & ~torch.eye(5, dtype=torch.bool)
+    calls = [
+        (x, x, x, {"key_padding_mask": padding, "attn_mask": make_causal_mask(5)}),
+        (x, memory, memory, {"key_padding_mask": memory_padding}),
+        (x, memory, memory, {"attn_mask": torch.randn(5, 3), "key_padding_mask": memory_padding * -1e4}),
+        (x, x, x, {"attn_mask": per_head}),
+        (x, memory, memory.flip(1), {}),
+    ]
+
+    split = SplitProjectionAttention.from_multihead_attention(attention)
+    for query, key, value, masks in calls:
+        expected, _ = attention(query, key, value, need_weights=False, **masks)
+        output, weights = split(query, key, value, **masks)
+        torch.testing.assert_close(output, expected)
+        assert weights is None
+    # The projections hold views of the fused weight and bias, and the output projection itself
+    projections = (split.q_proj, split.k_proj, split.v_proj)
+    assert torch.equal(torch.cat([projection.weight for projection in projections]), attention.in_proj_weight)
+    assert split.q_proj.weight.untyped_storage().data_ptr() == attention.in_proj_weight.untyped_storage().data_ptr()
+    if bias:
+        assert torch.equal(torch.cat([projection.bias for projection in projections]), attention.in_proj_bias)
+    else:
+        assert all(projection.bias is None for projection in projections)
+    assert split.out_proj is attention.out_proj and not split.training and split.dropout == attention.dropout
+    with pytest.raises(ValueError, match="returns no attention weights"):
+        split(x, x, x, need_weights=True)
+
+
+def test_split_projection_attention_takes_batch_first_attention_with_one_fused_projection() -> None:
+    refused = {
+        "batch-first": torch.nn.MultiheadAttention(16, 4),
+        "one fused input projection": torch.nn.MultiheadAttention(16, 4, kdim=8, vdim=8, batch_first=True),
+        "no added key or value": torch.nn.MultiheadAttention(16, 4, add_bias_kv=True, batch_first=True),
+    }
+    for message, attention in refused.items():
+        with pytest.raises(ValueError, match=message):
+            SplitProjectionAttention.from_multihead_attention(attention)
+    with pytest.raises(ValueError, match="must be divisible by num_heads"):
+        SplitProjectionAttention(10, 4)
+    # A new module starts as a new MultiheadAttention does: zero biases, the fused bound of Xavier
+    split = SplitProjectionAttention(16, 4)
+    assert all(torch.count_nonzero(cast(torch.Tensor, module.bias)) == 0 for module in split.children())
+    assert float(split.q_proj.weight.detach().abs().max()) <= (6 / 64) ** 0.5
+
+
+def test_quantize_splits_the_attention_of_decoder_layers() -> None:
+    torch.manual_seed(0)
+    network = build_seq2seq_transformer_network(
+        name="s2s", src_vocab_size=40, tgt_vocab_size=40, d_model=16, num_heads=4, d_ff=32, max_len=6
+    ).eval()
+    inputs = _seq2seq_inputs()
+    with torch.no_grad():
+        expected = network(**inputs)["logits"]
+
+    quantize(network)
+    decoder = network.nodes["dec_0"]
+    assert isinstance(decoder, DecoderLayer)
+    for name in ("self_attn", "cross_attn"):
+        attention = getattr(decoder, name)
+        assert isinstance(attention, SplitProjectionAttention) and decoder.model[name] is attention
+        assert all(type(module) is QuantizedLinear for module in attention.children())
+    assert set(cast(dict, saved_quantization(decoder))) == {
+        f"{prefix}.{name}"
+        for prefix in ("self_attn", "cross_attn")
+        for name in ("q_proj", "k_proj", "v_proj", "out_proj")
+    } | {"ffn.0", "ffn.3"}
+    assert not [module for module in network.modules() if isinstance(module, torch.nn.MultiheadAttention)]
+    with torch.no_grad():
+        logits = network(**inputs)["logits"]
+    assert ((logits - expected).norm() / expected.norm()).item() < 0.02
+
+
+def test_quantize_checks_that_it_can_split_the_attention_before_it_changes_any() -> None:
+    network = build_seq2seq_transformer_network(
+        name="s2s", src_vocab_size=40, tgt_vocab_size=40, d_model=16, num_heads=4, d_ff=32, max_len=6
+    )
+    decoder = cast(DecoderLayer, network.nodes["dec_0"])
+    decoder.cross_attn = decoder.model["cross_attn"] = torch.nn.MultiheadAttention(16, 4)
+
+    with pytest.raises(ValueError, match="'dec_0' module 'cross_attn': only batch-first attention can be split"):
+        quantize(network)
+    assert not [module for module in network.modules() if isinstance(module, QuantizedLinear)]
+    assert isinstance(decoder.self_attn, torch.nn.MultiheadAttention)
+
+
+def _seq2seq_inputs() -> dict[str, torch.Tensor]:
+    generator = torch.Generator().manual_seed(1)
+    padding = torch.tensor([[False] * 6, [False] * 4 + [True] * 2])
+    return {
+        "src_ids": torch.randint(0, 40, (2, 6), generator=generator),
+        "tgt_in_ids": torch.randint(0, 40, (2, 6), generator=generator),
+        "src_pad_mask": padding,
+        "tgt_pad_mask": padding,
+        "causal_mask": make_causal_mask(6),
+    }
 
 
 def test_quantize_replaces_the_linear_modules_of_a_network_in_place() -> None:

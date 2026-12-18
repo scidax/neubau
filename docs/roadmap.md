@@ -8,8 +8,7 @@ it. While the version is below 1.0, planned work may change the API and the save
 
 ### Quantisation beyond rounding to nearest
 
-`quantize` rounds each weight to the nearest step of its scale, and leaves the attention of
-decoder layers and attention nodes as it is.
+`quantize` rounds each weight to the nearest step of its scale.
 
 - **Calibrated scales, or outlier features kept in higher precision.** A few features of GPT-2's
   final hidden states reach about 300, where the others stay below 2, and magnify the rounding of
@@ -34,8 +33,6 @@ decoder layers and attention nodes as it is.
   sixteen sequences still ran at 388 tokens per second: Inductor uses its matrix multiplication
   templates only on GPUs with at least 68 streaming multiprocessors, and the RTX 4070 has 46. The
   fused kernel needs a larger GPU or its own kernel.
-- **Quantised attention of decoder layers and attention nodes**, and of the tied heads of
-  multi-token models, which keep their weights today.
 - **Export of quantised networks**, so that a network quantised in NEUBAU runs elsewhere.
 
 ### Long-context attention
@@ -152,4 +149,6 @@ the next release.
 - **Digests of replaced weights:** the cache of weight digests goes by each weight's storage as
   well as its version, so a weight replaced by another tensor changes the node's state ID.
 - **Weight-only quantisation** to 8 or 4 bits (`quantize`), which was not on this list, with
-  Inductor's coordinate-descent tuning in compiled caches of 8-bit networks.
+  Inductor's coordinate-descent tuning in compiled caches of 8-bit networks, of the attention of
+  every layer and attention node and, with `tied_heads=True`, of tied output and multi-token
+  heads.

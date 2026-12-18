@@ -625,26 +625,34 @@ newer, layers whose sizes it takes multiply with that kernel (`aten._weight_int4
 packed copy of the weights depends on the device, so it lives in buffers that are not saved and
 are built again on every move and load. Other 4-bit layers dequantise and then multiply.
 
-Quantised are the projections of encoder layers' attention, causal and population layers
-included, and every `torch.nn.Linear` of the nodes: dense and gated feed-forward layers,
-experts, fully connected nodes such as an untied head, and adapters. Routers, embeddings, norms,
-convolutions and biases keep their weights, as does the attention of decoder layers and
-attention nodes. A module changes its class in place, as `torch.nn.utils.parametrize` does, so
-the aggregate modules of mixtures, populations and composites, the nodes' attributes and the
-network's module registration keep referring to the same objects. `MultiheadAttention` reads its
-weights itself and cannot use a quantised module, so a layer that has one gets an equivalent
+Quantised are the attention projections of encoder layers, causal and population layers
+included, of decoder layers and of attention nodes, and every `torch.nn.Linear` of the nodes:
+dense and gated feed-forward layers, experts, fully connected nodes such as an untied head, and
+adapters. Routers, embeddings, norms, convolutions and biases keep their weights. A module
+changes its class in place, as `torch.nn.utils.parametrize` does, so the aggregate modules of
+mixtures, populations and composites, the nodes' attributes and the network's module
+registration keep referring to the same objects. `MultiheadAttention` reads its weights itself
+and cannot use a quantised module, so an encoder layer that has one gets an equivalent
 `GroupedQueryAttention` over the same parameters, whose `in_proj` module then holds the
-quantised fused projection. `QuantizedLinear` is deliberately not a subclass of `Linear`: the
+quantised fused projection. Decoder layers and attention nodes get a `SplitProjectionAttention`
+instead, with a module for each of the query, key, value and output projections, since their
+cross-attention projects the queries and the keys of different inputs; it computes what
+`MultiheadAttention` computes, masks and dropout included, through scaled dot-product attention,
+and quantising each part of the fused weight gives the integers of quantising it whole, as both
+schemes quantise each output feature apart. `QuantizedLinear` is deliberately not a subclass of `Linear`: the
 grouped and fixed dispatches would otherwise stack its integer weights as floats, so mixtures run
 quantised experts with their own modules instead. A tied head projects with the token embedding,
 which lookups still need in full; `tied_heads=True` gives it a quantised copy of the embedding
-weight, which does not follow later changes of the embedding. Quantised weights cannot be
+weight, which does not follow later changes of the embedding. An output head holds its copy as
+its model; a multi-token head keeps its adapter as its model, as an `AdapterWithTiedHead` that
+holds the copy as `head` beside the adapter layers, under their old names, and runs those layers
+alone when called, so that the head projects after the residual connection. Quantised weights cannot be
 trained, and the node transformations other than `post_norm_to_pre_norm` refuse quantised
 nodes, so a network is trained and transformed first and quantised last.
 
 A quantised node's configuration records each quantised module and its scheme under
-`"quantization"`, so loading builds the quantised modules, the attention swap and the head's
-copy included, before it loads the weights, and the record enters the state ID together with
+`"quantization"`, so loading builds the quantised modules, the attention swaps and the heads'
+copies included, before it loads the weights, and the record enters the state ID together with
 the integer weights and scales. Quantisation is deterministic, so the same weights quantised the
 same way give the same state ID, and nodes left as they were keep theirs.
 

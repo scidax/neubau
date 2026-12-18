@@ -339,11 +339,13 @@ version is below 1.0, minor versions may change the public API and the save form
   per `group_size` input features, 128 by default), and dequantises them in each matrix
   multiplication. It quantises the attention projections of encoder layers, causal and
   population layers included, whose `MultiheadAttention` then gives way to an equivalent
-  `GroupedQueryAttention`, and every `torch.nn.Linear` of the nodes: dense and gated feed-forward
-  layers, experts, fully connected nodes such as an untied head, and adapters. Routers,
-  embeddings, norms, convolutions, biases and the attention of decoder layers and attention nodes
-  stay as they are, and so does a tied head, unless `tied_heads=True` gives it a quantised copy
-  of the embedding. `nodes` limits a call to some nodes and their child nodes, and modules that
+  `GroupedQueryAttention`, those of decoder layers and attention nodes, whose `MultiheadAttention`
+  gives way to a `SplitProjectionAttention` with a module for each projection, and every
+  `torch.nn.Linear` of the nodes: dense and gated feed-forward layers, experts, fully connected
+  nodes such as an untied head, and adapters. Routers, embeddings, norms, convolutions and biases
+  stay as they are, and so do tied heads, unless `tied_heads=True` gives each a quantised copy of
+  the embedding: an output head as its model, a multi-token head beside its adapter, in an
+  `AdapterWithTiedHead`. `nodes` limits a call to some nodes and their child nodes, and modules that
   are quantised already stay as they are, so the head can take 8 bits and the layers 4. The call
   checks every module before it changes any: unsupported bits or group sizes, layers whose input
   size is not a multiple of the group size, and unknown nodes raise a `ValueError`. The modules

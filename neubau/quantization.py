@@ -9,6 +9,7 @@ embeddings, norms and biases keep their dtype.
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from collections.abc import Iterable
 from numbers import Integral
 from typing import Any, ClassVar, Literal, cast
@@ -18,12 +19,18 @@ import torch._inductor.config as inductor_config
 from torch import Tensor
 
 from neubau.network import Network
+from neubau.node_types.attention import CrossAttentionNode, MultiHeadAttentionNode, SelfAttentionNode
 from neubau.node_types.base_node import Node
 from neubau.node_types.composite import CompositeNode
 from neubau.node_types.embeddings import TiedTokenProjectionNode
-from neubau.node_types.layer_modules import GroupedQueryAttention
+from neubau.node_types.layer_modules import (
+    GroupedQueryAttention,
+    SplitProjectionAttention,
+    _multihead_attention_problem,
+)
 from neubau.node_types.moe import SoftmaxGatingNode
-from neubau.node_types.transformer_blocks import EncoderLayer
+from neubau.node_types.transformer_blocks import DecoderLayer, EncoderLayer
+from neubau.node_types.transformer_heads import AdapterWithTiedHead, MultiTokenPredictionHeadNode
 from neubau.utils import deepcopy_network, validate_flag, walk_child_nodes
 
 QuantizationBits = Literal[8, 4]
@@ -34,6 +41,10 @@ DEFAULT_GROUP_SIZE = 128
 _INT4_KERNEL_GROUP_SIZES = (32, 64, 128, 256)
 # The module paths of an encoder layer's attention projections in the layer's model
 _ATTENTION_PATHS = ("self_attn.in_proj", "self_attn.out_proj")
+# The projections of a SplitProjectionAttention, which quantisation gives a decoder layer's
+# attention and an attention node's model
+_SPLIT_PROJECTIONS = ("q_proj", "k_proj", "v_proj", "out_proj")
+_ATTENTION_NODE_TYPES = (MultiHeadAttentionNode, SelfAttentionNode, CrossAttentionNode)
 
 
 def _validate_bits(value: Any) -> QuantizationBits:
@@ -382,15 +393,9 @@ def _grouped_query_attention(attention: torch.nn.MultiheadAttention) -> GroupedQ
     themselves, with as many key and value heads as query heads.
     """
 
-    if (
-        not attention._qkv_same_embed_dim
-        or attention.bias_k is not None
-        or attention.add_zero_attn
-        or not attention.batch_first
-    ):
-        raise ValueError(
-            "Only batch-first MultiheadAttention with one fused projection and no added key or value can be quantised"
-        )
+    problem = _multihead_attention_problem(attention)
+    if problem is not None:
+        raise ValueError(f"Cannot quantise this MultiheadAttention: {problem}")
     with torch.device("meta"):
         grouped = GroupedQueryAttention(
             attention.embed_dim,
@@ -420,6 +425,64 @@ def _encoder_attention(layer: EncoderLayer) -> GroupedQueryAttention:
     return attention
 
 
+def _split_attention_prefixes(node: Node) -> tuple[str, ...]:
+    """Return the paths in ``node.model`` of the attention that quantisation splits by projection.
+
+    They are the self- and cross-attention of a decoder layer and the model of an attention node,
+    ``""``, which attend with ``torch.nn.MultiheadAttention`` until quantisation replaces it with
+    a :class:`~neubau.node_types.layer_modules.SplitProjectionAttention`.
+    """
+
+    if isinstance(node, DecoderLayer):
+        return ("self_attn", "cross_attn")
+    if isinstance(node, _ATTENTION_NODE_TYPES) and node.model is not None:
+        return ("",)
+    return ()
+
+
+def _attention_at(node: Node, prefix: str) -> torch.nn.Module:
+    """Return the module at ``prefix`` in ``node.model`` (see :func:`_split_attention_prefixes`)."""
+
+    model = cast(torch.nn.Module, node.model)
+    return model if prefix == "" else cast(torch.nn.ModuleDict, model)[prefix]
+
+
+def _split_attention(node: Node, prefix: str) -> SplitProjectionAttention:
+    """Return the attention at ``prefix`` in ``node.model``, after replacing a ``MultiheadAttention`` with its split form.
+
+    ``MultiheadAttention`` reads its projection weights itself, so a quantised decoder layer or
+    attention node attends through a module that calls its projections as modules.
+    """
+
+    attention = _attention_at(node, prefix)
+    if isinstance(attention, torch.nn.MultiheadAttention):
+        attention = SplitProjectionAttention.from_multihead_attention(attention)
+        if prefix == "":
+            node.model = attention
+        else:
+            setattr(node, prefix, attention)
+            cast(torch.nn.ModuleDict, node.model)[prefix] = attention
+    if not isinstance(attention, SplitProjectionAttention):
+        raise ValueError(
+            f"Node {node.name!r} attends with a {type(attention).__name__} at {prefix!r}, which cannot be quantised"
+        )
+    return attention
+
+
+def _attention_problems(node: Node) -> list[str]:
+    """Return why the ``MultiheadAttention`` modules that quantising ``node`` replaces cannot be replaced."""
+
+    modules = {prefix or "model": _attention_at(node, prefix) for prefix in _split_attention_prefixes(node)}
+    if isinstance(node, EncoderLayer) and getattr(node, "self_attn", None) is not None:
+        modules["self_attn"] = node.self_attn
+    return [
+        f"{node.name!r} module {path!r}: {problem}"
+        for path, module in modules.items()
+        if isinstance(module, torch.nn.MultiheadAttention)
+        and (problem := _multihead_attention_problem(module)) is not None
+    ]
+
+
 def _own_linear_paths(node: Node) -> dict[str, int]:
     """Return the paths of the ``torch.nn.Linear`` modules in ``node.model`` that are not its child nodes', with their input sizes.
 
@@ -447,7 +510,9 @@ def _quantizable_paths(node: Node, *, tied_heads: bool) -> dict[str, int]:
     """Return the module paths in ``node.model`` that quantisation replaces, with their input sizes.
 
     Routers keep their weights. An encoder layer's attention projections count as
-    ``"self_attn.in_proj"`` and ``"self_attn.out_proj"``, a tied projection as ``""`` with
+    ``"self_attn.in_proj"`` and ``"self_attn.out_proj"``, those of a decoder layer's attention as
+    ``"self_attn.q_proj"`` to ``"cross_attn.out_proj"`` (see :data:`_SPLIT_PROJECTIONS`), those of
+    an attention node as ``"q_proj"`` to ``"out_proj"``, and a tied projection as ``""`` with
     ``tied_heads``. Modules that are already quantised do not count.
     """
 
@@ -459,6 +524,14 @@ def _quantizable_paths(node: Node, *, tied_heads: bool) -> dict[str, int]:
             return {}
         return {"": int(cast(torch.nn.Embedding, embedding.model).embedding_dim)}
     paths = _own_linear_paths(node)
+    if (
+        isinstance(node, MultiTokenPredictionHeadNode)
+        and tied_heads
+        and not isinstance(node.model, AdapterWithTiedHead)
+    ):
+        embedding = node.embedding_node
+        if node.model is not None and embedding is not None and embedding.model is not None:
+            paths["head"] = int(cast(torch.nn.Embedding, embedding.model).embedding_dim)
     # A population layer is an encoder layer without attention of its own
     attention = getattr(node, "self_attn", None) if isinstance(node, EncoderLayer) else None
     if isinstance(attention, (torch.nn.MultiheadAttention, GroupedQueryAttention)):
@@ -466,6 +539,14 @@ def _quantizable_paths(node: Node, *, tied_heads: bool) -> dict[str, int]:
             paths["self_attn.in_proj"] = int(attention.embed_dim)
         if isinstance(attention.out_proj, torch.nn.Linear):
             paths["self_attn.out_proj"] = int(attention.out_proj.in_features)
+    for prefix in _split_attention_prefixes(node):
+        attention = _attention_at(node, prefix)
+        for name in _SPLIT_PROJECTIONS:
+            path = f"{prefix}.{name}" if prefix else name
+            if isinstance(attention, torch.nn.MultiheadAttention):
+                paths[path] = int(attention.embed_dim)
+            elif isinstance(projection := getattr(attention, name, None), torch.nn.Linear):
+                paths[path] = int(projection.in_features)
     return paths
 
 
@@ -479,11 +560,14 @@ def _quantize_module(
     for a saved state to fill.
     """
 
-    # A tied projection gets a quantised copy of the token embedding as its model
-    if isinstance(node, TiedTokenProjectionNode) and path == "":
-        embedding = node.embedding_node
-        if node.model is not None or embedding is None or embedding.model is None:
-            raise ValueError(f"TiedTokenProjectionNode {node.name!r} has no embedding to quantise a copy of")
+    # A tied projection gets a quantised copy of the token embedding as its model, a multi-token
+    # head as the head beside its adapter
+    tied_projection = isinstance(node, TiedTokenProjectionNode) and path == ""
+    if tied_projection or (isinstance(node, MultiTokenPredictionHeadNode) and path == "head"):
+        embedding = cast(TiedTokenProjectionNode | MultiTokenPredictionHeadNode, node).embedding_node
+        adapter = node.model
+        if embedding is None or embedding.model is None or (adapter is not None) == tied_projection:
+            raise ValueError(f"{type(node).__name__} {node.name!r} has no embedding to quantise a copy of")
         table = cast(torch.nn.Embedding, embedding.model).weight
         head = QuantizedLinear(
             table.shape[1],
@@ -496,7 +580,12 @@ def _quantize_module(
         )
         if quantize_weight:
             head._quantize_from(table)
-        node.model = head
+        if adapter is None:
+            node.model = head
+        else:
+            with_head = AdapterWithTiedHead(OrderedDict(adapter.named_children()))
+            with_head.add_module("head", head)
+            node.model = with_head.train(adapter.training)
         return
 
     # An encoder layer's attention: the fused projection becomes a module of its own
@@ -523,6 +612,17 @@ def _quantize_module(
         setattr(attention, "in_proj_bias", None)
         return
 
+    # The attention of a decoder layer or an attention node: a module per projection
+    prefix, _, name = path.rpartition(".")
+    if name in _SPLIT_PROJECTIONS and prefix in _split_attention_prefixes(node):
+        projection = getattr(_split_attention(node, prefix), name)
+        if not isinstance(projection, torch.nn.Linear):
+            raise ValueError(
+                f"Module {path!r} of node {node.name!r} is a {type(projection).__name__}, not a linear layer"
+            )
+        _quantize_in_place(projection, bits, group_size, quantize_weight=quantize_weight)
+        return
+
     # Any other linear module of the node
     if node.model is None:
         raise ValueError(f"Node {node.name!r} has no model with a module {path!r} to quantise")
@@ -546,12 +646,12 @@ def quantize(
 ) -> Network:
     """Store the linear weights of a trained network in ``bits`` bits, for inference, and return the network.
 
-    Quantised are the query, key, value and output projections of every encoder layer, causal
-    and population layers included, and every ``torch.nn.Linear`` module of the network's nodes,
-    child nodes included: feed-forward layers, dense or gated, experts of mixtures, fully
+    Quantised are the query, key, value and output projections of every attention module, in
+    encoder layers (causal and population layers included), in decoder layers (self- and
+    cross-attention) and in attention nodes, and every ``torch.nn.Linear`` module of the network's
+    nodes, child nodes included: feed-forward layers, dense or gated, experts of mixtures, fully
     connected nodes such as an untied output head, and adapters. Routers, embeddings, norms,
-    convolutions, biases and the projections of other attention modules (decoder layers,
-    attention nodes) keep their weights. Each becomes a :class:`QuantizedLinear`:
+    convolutions and biases keep their weights. Each becomes a :class:`QuantizedLinear`:
 
     - ``bits=8``: symmetric, one scale per output feature;
     - ``bits=4``: asymmetric, one scale and zero point per ``group_size`` input features of an
@@ -561,15 +661,20 @@ def quantize(
     token embedding, which stays as it is for looking up tokens. With ``tied_heads=True`` it gets
     a quantised copy of the embedding weight to project with, so the network holds both: for
     GPT-2 small in bfloat16, 77 MB of embedding and 39 MB (8 bits) or 21 MB (4 bits) of head,
-    in place of the 77 MB that every step would otherwise read for the head. A head multiplies
+    in place of the 77 MB that every step would otherwise read for the head. A multi-token head
+    (:class:`~neubau.node_types.MultiTokenPredictionHeadNode`) gets its copy beside its adapter,
+    in an :class:`~neubau.node_types.transformer_heads.AdapterWithTiedHead`. A head multiplies
     the final hidden states, whose few outlier features in models such as GPT-2 magnify the
     rounding of its weights, so it loses more accuracy than the layers do: GPT-2's head in 4 bits
     changes most of its predictions. Quantising the head in 8 bits and the layers in 4 bits takes
     two calls, the first with ``nodes`` naming the head.
 
-    An encoder layer with ``torch.nn.MultiheadAttention`` then attends with an equivalent
-    :class:`~neubau.node_types.layer_modules.GroupedQueryAttention`, which computes the same up
-    to rounding: ``MultiheadAttention`` reads its weights itself. Mixtures run quantised experts
+    ``torch.nn.MultiheadAttention`` reads its weights itself, so quantised attention runs in an
+    equivalent module that computes the same up to rounding: an encoder layer's in a
+    :class:`~neubau.node_types.layer_modules.GroupedQueryAttention`, with one quantised module for
+    the query, key and value projections, and that of a decoder layer or an attention node in a
+    :class:`~neubau.node_types.layer_modules.SplitProjectionAttention`, with one for each, since
+    cross-attention projects the queries and the keys of different inputs. Mixtures run quantised experts
     with their own modules, block by block, rather than with the grouped or batched matrix
     multiplications over stacked weights.
 
@@ -602,6 +707,9 @@ def quantize(
 
     # Find and check every module before changing any
     selected = [visit.node for visit in walk_child_nodes(network.nodes[key] for key in node_keys)]
+    unsplittable = [problem for node in selected for problem in _attention_problems(node)]
+    if unsplittable:
+        raise ValueError(f"Cannot quantise network '{network.name}': {'; '.join(unsplittable)}")
     plan = [(node, _quantizable_paths(node, tied_heads=tied_heads)) for node in selected]
     problems = [
         f"{node.name!r} module {path!r}: {problem}"

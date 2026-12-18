@@ -5,12 +5,13 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import pytest
 import torch
 
 from neubau import KVCache, Network, QuantizedLinear, generate, load_network, quantize, save_network
+from neubau.builders.seq2seq_model import build_seq2seq_transformer_network
 from neubau.factories import (
     ModelFactorySpec,
     MoeFactorySpec,
@@ -20,7 +21,18 @@ from neubau.factories import (
     build_moe_lm,
     build_population_lm,
 )
+from neubau.node_types import (
+    CrossAttentionNode,
+    InputNode,
+    MultiHeadAttentionNode,
+    MultiTokenPredictionHeadNode,
+    OutputNode,
+    SelfAttentionNode,
+)
+from neubau.node_types.layer_modules import SplitProjectionAttention
+from neubau.node_types.transformer_heads import AdapterWithTiedHead
 from neubau.persistence.nodes import compute_node_state_id
+from neubau.quantization import saved_quantization
 from neubau.utils import make_causal_mask
 
 VOCAB = 40
@@ -211,7 +223,8 @@ def test_quantisation_changes_the_state_ids_of_the_quantised_nodes_only(tmp_path
     assert not [module for module in loaded.modules() if isinstance(module, QuantizedLinear)]
 
 
-def test_quantised_multi_token_language_models_load_as_they_were_saved(tmp_path: Path) -> None:
+@pytest.mark.parametrize("tied_heads", [False, True])
+def test_quantised_multi_token_language_models_load_as_they_were_saved(tied_heads: bool, tmp_path: Path) -> None:
     torch.manual_seed(0)
     lm = build_default_multi_token_lm(SPEC).eval()
     input_ids = torch.randint(0, VOCAB, (2, SPEC.max_seq_len), generator=torch.Generator().manual_seed(1))
@@ -223,16 +236,24 @@ def test_quantised_multi_token_language_models_load_as_they_were_saved(tmp_path:
     with torch.no_grad():
         expected = lm(**inputs)
 
-    quantize(lm, bits=4, group_size=8)
-    # The adapter of the second head is quantised; the first head and the second's projection are tied
-    adapters = [
+    quantize(lm, bits=4, group_size=8, tied_heads=tied_heads)
+    # The adapter of the second head is quantised; the first head and the second's projection are
+    # tied, and with tied_heads each gets a quantised copy of the embedding
+    quantized = [
         module
         for key, node in lm.nodes.items()
         if key.startswith("mtp_head") and node.model is not None
         for module in node.model.modules()
         if isinstance(module, QuantizedLinear)
     ]
-    assert len(adapters) == 2
+    assert len(quantized) == (4 if tied_heads else 2)
+    second = cast(MultiTokenPredictionHeadNode, lm.nodes["mtp_head_1"])
+    assert isinstance(second.model, AdapterWithTiedHead) == tied_heads
+    if tied_heads:
+        # The model still adapts alone, without its head
+        hidden = torch.randn(2, 3, SPEC.d_model)
+        assert second.model(hidden).shape == hidden.shape
+        assert saved_quantization(second) == {path: {"bits": 4, "group_size": 8} for path in ("0", "2", "head")}
     with torch.no_grad():
         outputs = lm(**inputs)
     for name, logits in outputs.items():
@@ -243,3 +264,99 @@ def test_quantised_multi_token_language_models_load_as_they_were_saved(tmp_path:
     with torch.no_grad():
         reloaded = loaded(**inputs)
     assert all(torch.equal(reloaded[name], outputs[name]) for name in outputs)
+
+
+def _attention_network() -> tuple[Network, dict[str, torch.Tensor]]:
+    """Return a network of the three attention nodes, the last attending to memory with a mask, and its inputs."""
+
+    torch.manual_seed(0)
+    nodes = {
+        "x": InputNode(name="x", schema=[5, 16]),
+        "x_mask": InputNode(name="x_mask", schema=[5]),
+        "memory": InputNode(name="memory", schema=[3, 16]),
+        "memory_mask": InputNode(name="memory_mask", schema=[3]),
+        "attn_mask": InputNode(name="attn_mask", schema=[5, 3]),
+        "self": SelfAttentionNode(name="self", d_model=16, num_heads=4),
+        "cross": CrossAttentionNode(name="cross", d_model=16, num_heads=4),
+        "mha": MultiHeadAttentionNode(name="mha", d_model=16, num_heads=4),
+        "out": OutputNode(name="out"),
+    }
+    network = Network(name="attention", nodes=nodes)
+    links = [
+        ("x", "self", 0),
+        ("x_mask", "self", 1),
+        ("self", "cross", 0),
+        ("memory", "cross", 1),
+        ("memory_mask", "cross", 2),
+        ("cross", "mha", 0),
+        ("memory", "mha", 1),
+        ("memory", "mha", 2),
+        ("memory_mask", "mha", 3),
+        ("attn_mask", "mha", 4),
+        ("mha", "out", 0),
+    ]
+    for source, target, index in links:
+        network.link(source, target, input_index=index)
+    generator = torch.Generator().manual_seed(1)
+    inputs = {
+        "x": torch.randn(2, 5, 16, generator=generator),
+        "x_mask": torch.tensor([[False] * 5, [False] * 3 + [True] * 2]),
+        "memory": torch.randn(2, 3, 16, generator=generator),
+        "memory_mask": torch.tensor([[False] * 3, [False, False, True]]),
+        "attn_mask": torch.tensor([[False, True, True]] + [[False] * 3] * 4),
+    }
+    return network.eval(), inputs
+
+
+def _seq2seq_network() -> tuple[Network, dict[str, torch.Tensor]]:
+    """Return an encoder-decoder network and its inputs."""
+
+    torch.manual_seed(0)
+    network = build_seq2seq_transformer_network(
+        name="s2s", src_vocab_size=VOCAB, tgt_vocab_size=VOCAB, d_model=16, num_heads=4, d_ff=32, max_len=6
+    )
+    generator = torch.Generator().manual_seed(1)
+    padding = torch.tensor([[False] * 6, [False] * 4 + [True] * 2])
+    inputs = {
+        "src_ids": torch.randint(0, VOCAB, (2, 6), generator=generator),
+        "tgt_in_ids": torch.randint(0, VOCAB, (2, 6), generator=generator),
+        "src_pad_mask": padding,
+        "tgt_pad_mask": padding,
+        "causal_mask": make_causal_mask(6),
+    }
+    return network.eval(), inputs
+
+
+@pytest.mark.parametrize(("bits", "group_size", "bound"), [(8, None, 0.02), (4, 8, 0.15)])
+# The networks, with as many attention modules as they hold: three nodes, a decoder layer's two
+@pytest.mark.parametrize(
+    ("build", "modules"), [(_attention_network, 3), (_seq2seq_network, 2)], ids=["attention_nodes", "seq2seq"]
+)
+def test_quantised_attention_nodes_and_decoder_layers_load_as_they_were_saved(
+    build: Callable[[], tuple[Network, dict[str, torch.Tensor]]],
+    modules: int,
+    bits: int,
+    group_size: int | None,
+    bound: float,
+    tmp_path: Path,
+) -> None:
+    network, inputs = build()
+    with torch.no_grad():
+        (expected,) = network(**inputs).values()
+
+    quantize(network, bits=bits, group_size=group_size)
+    attention = [module for module in network.modules() if isinstance(module, SplitProjectionAttention)]
+    assert len(attention) == modules
+    assert not [module for module in network.modules() if type(module) is torch.nn.Linear]
+    with torch.no_grad():
+        (output,) = network(**inputs).values()
+    assert ((output - expected).norm() / expected.norm()).item() < bound
+    state_ids = {key: compute_node_state_id(node) for key, node in network.nodes.items()}
+
+    save_network(network, parts_dir=tmp_path)
+    loaded = load_network(network.object_id, parts_dir=tmp_path).eval()
+    with torch.no_grad():
+        (reloaded,) = loaded(**inputs).values()
+    assert torch.equal(reloaded, output)
+    assert {key: compute_node_state_id(node) for key, node in loaded.nodes.items()} == state_ids
+    assert len([module for module in loaded.modules() if isinstance(module, SplitProjectionAttention)]) == modules

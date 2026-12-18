@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Iterator
 from pathlib import Path
-from typing import Any, ClassVar, Literal
+from typing import TYPE_CHECKING, Any, ClassVar, Literal
 import contextlib
 import contextvars
 import copy
@@ -17,6 +17,9 @@ import torch
 
 from neubau.history import NodeHistory, StateRef, _HistoryState, record_training
 from neubau.utils import clone_node_mapping, ensure_int_list, validate_flag, walk_child_nodes
+
+if TYPE_CHECKING:
+    from neubau.node_types.layer_modules import SplitProjectionAttention
 
 Schema = list[int]
 Schemas = list[Schema]
@@ -270,7 +273,7 @@ def _empty_attention_output(query: torch.Tensor, key: torch.Tensor) -> torch.Ten
 
 
 def _attend(
-    attention: torch.nn.MultiheadAttention,
+    attention: torch.nn.MultiheadAttention | SplitProjectionAttention,
     query: torch.Tensor,
     key: torch.Tensor,
     value: torch.Tensor,
@@ -279,6 +282,10 @@ def _attend(
     attn_mask: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Apply batch-first ``attention``; a query row with no visible key gets a zero output.
+
+    ``attention`` is a ``torch.nn.MultiheadAttention``, or the
+    :class:`~neubau.node_types.layer_modules.SplitProjectionAttention` that quantisation puts in
+    its place, which takes the same arguments.
 
     ``key_padding_mask`` is a boolean ``(B, S)`` mask and ``attn_mask`` a boolean ``(T, S)``
     mask, True blocking a key. A query whose keys are all masked, such as a padded position of

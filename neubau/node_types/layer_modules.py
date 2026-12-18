@@ -568,6 +568,129 @@ class GroupedQueryAttention(torch.nn.Module):
         )
 
 
+class SplitProjectionAttention(torch.nn.Module):
+    """Batch-first multi-head attention as ``torch.nn.MultiheadAttention`` computes it, with a module per projection.
+
+    ``MultiheadAttention`` reads its projection weights itself, so no other module can take the
+    place of a projection. This module holds them as modules, ``q_proj``, ``k_proj``, ``v_proj``
+    and ``out_proj``, each a ``torch.nn.Linear`` of ``embed_dim`` features in and out unless
+    quantisation (:func:`~neubau.quantization.quantize`) has replaced it, and computes what a
+    ``MultiheadAttention`` with the same weights computes, up to rounding: the queries of
+    ``query``, ``(B, T, embed_dim)``, attend to the keys and values of ``key`` and ``value``,
+    ``(B, S, embed_dim)``; ``key_padding_mask``, ``(B, S)``, and ``attn_mask``, ``(T, S)`` or
+    ``(B * num_heads, T, S)``, block a key where they are True, or add to its score if they hold
+    floating-point values; and ``dropout`` applies to the attention weights in training mode. It
+    returns the output and None, with no attention weights. New weights start as those of a new
+    ``MultiheadAttention``; :meth:`from_multihead_attention` makes one that holds the weights of
+    another.
+    """
+
+    def __init__(self, embed_dim: int, num_heads: int, *, dropout: float = 0.0, bias: bool = True) -> None:
+        super().__init__()
+        self.embed_dim = int(embed_dim)
+        self.num_heads = int(num_heads)
+        if self.num_heads < 1 or self.embed_dim % self.num_heads:
+            raise ValueError(f"embed_dim={self.embed_dim} must be divisible by num_heads={self.num_heads}")
+        self.head_dim = self.embed_dim // self.num_heads
+        self.dropout = float(dropout)
+        self.q_proj = torch.nn.Linear(self.embed_dim, self.embed_dim, bias=bias)
+        self.k_proj = torch.nn.Linear(self.embed_dim, self.embed_dim, bias=bias)
+        self.v_proj = torch.nn.Linear(self.embed_dim, self.embed_dim, bias=bias)
+        self.out_proj = torch.nn.Linear(self.embed_dim, self.embed_dim, bias=bias)
+        # The initialisation of MultiheadAttention: Xavier for the fused input projection, whose
+        # bound the three parts share, and zero biases
+        bound = math.sqrt(6.0 / (4 * self.embed_dim))
+        for projection in (self.q_proj, self.k_proj, self.v_proj, self.out_proj):
+            if projection is not self.out_proj:
+                torch.nn.init.uniform_(projection.weight, -bound, bound)
+            if projection.bias is not None:
+                torch.nn.init.zeros_(projection.bias)
+
+    @classmethod
+    def from_multihead_attention(cls, attention: torch.nn.MultiheadAttention) -> SplitProjectionAttention:
+        """Return a module that holds the weights of ``attention`` and computes what it computes.
+
+        The query, key and value projections hold views of the fused weight and bias of
+        ``attention``, and ``out_proj`` is its output projection itself. Only batch-first
+        attention with one fused input projection and no added key or value has such a module.
+        """
+
+        problem = _multihead_attention_problem(attention)
+        if problem is not None:
+            raise ValueError(f"SplitProjectionAttention cannot hold this attention: {problem}")
+        weight, bias = attention.in_proj_weight, attention.in_proj_bias
+        with torch.device("meta"):
+            split = cls(attention.embed_dim, attention.num_heads, dropout=attention.dropout, bias=bias is not None)
+        projections = (split.q_proj, split.k_proj, split.v_proj)
+        for projection, part in zip(projections, weight.detach().chunk(3), strict=True):
+            projection.weight = torch.nn.Parameter(part, requires_grad=weight.requires_grad)
+        if bias is not None:
+            for projection, part in zip(projections, bias.detach().chunk(3), strict=True):
+                projection.bias = torch.nn.Parameter(part, requires_grad=bias.requires_grad)
+        split.out_proj = attention.out_proj
+        return split.train(attention.training)
+
+    def forward(
+        self,
+        query: Tensor,
+        key: Tensor,
+        value: Tensor,
+        key_padding_mask: Tensor | None = None,
+        need_weights: bool = False,
+        attn_mask: Tensor | None = None,
+    ) -> tuple[Tensor, None]:
+        """Return the attended values of ``query``, ``(B, T, embed_dim)``, and None, as ``MultiheadAttention`` does.
+
+        ``need_weights`` must be False: the module computes no attention weights.
+        """
+
+        if need_weights:
+            raise ValueError("SplitProjectionAttention returns no attention weights; call it with need_weights=False")
+        batch_size, query_len, _ = query.shape
+        key_len = key.shape[1]
+        queries = self.q_proj(query).view(batch_size, query_len, self.num_heads, self.head_dim).transpose(1, 2)
+        keys = self.k_proj(key).view(batch_size, key_len, self.num_heads, self.head_dim).transpose(1, 2)
+        values = self.v_proj(value).view(batch_size, key_len, self.num_heads, self.head_dim).transpose(1, 2)
+
+        # One additive mask for the scores, (B or 1, num_heads or 1, T or 1, S), as MultiheadAttention merges them
+        scores_mask: Tensor | None = None
+        if attn_mask is not None:
+            shape = (
+                (1, 1, query_len, key_len) if attn_mask.dim() == 2 else (batch_size, self.num_heads, query_len, key_len)
+            )
+            scores_mask = _additive_mask(attn_mask, queries.dtype).view(shape)
+        if key_padding_mask is not None:
+            padding = _additive_mask(key_padding_mask, queries.dtype).view(batch_size, 1, 1, key_len)
+            scores_mask = padding if scores_mask is None else scores_mask + padding
+
+        attended = torch.nn.functional.scaled_dot_product_attention(
+            queries, keys, values, attn_mask=scores_mask, dropout_p=self.dropout if self.training else 0.0
+        )
+        merged = attended.transpose(1, 2).reshape(batch_size, query_len, self.embed_dim)
+        return self.out_proj(merged), None
+
+    def extra_repr(self) -> str:
+        return f"embed_dim={self.embed_dim}, num_heads={self.num_heads}, dropout={self.dropout}"
+
+
+def _multihead_attention_problem(attention: torch.nn.MultiheadAttention) -> str | None:
+    """Return why ``attention`` has no :class:`SplitProjectionAttention`, or None if it has one."""
+
+    if not attention._qkv_same_embed_dim or attention.bias_k is not None or attention.add_zero_attn:
+        return "only attention with one fused input projection and no added key or value can be split"
+    if not attention.batch_first:
+        return "only batch-first attention can be split"
+    return None
+
+
+def _additive_mask(mask: Tensor, dtype: torch.dtype) -> Tensor:
+    """Return ``mask`` as values to add to attention scores: -inf where a boolean mask is True."""
+
+    if mask.dtype == torch.bool:
+        return torch.zeros(mask.shape, dtype=dtype, device=mask.device).masked_fill_(mask, float("-inf"))
+    return mask.to(dtype)
+
+
 class GatedFeedForward(torch.nn.Module):
     """A feed-forward layer whose activation gates a second projection: ``down(act(gate(x)) * up(x))``.
 
@@ -604,6 +727,7 @@ __all__ = [
     "ROTARY_SCALING_KINDS",
     "RotaryScaling",
     "RotaryScalingKind",
+    "SplitProjectionAttention",
     "apply_rotary",
     "make_norm",
     "rotary_angles",

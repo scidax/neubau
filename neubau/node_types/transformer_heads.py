@@ -12,6 +12,22 @@ from neubau.utils import ensure_int_list
 AdapterType = Literal["linear", "residual_linear"]
 
 
+class AdapterWithTiedHead(torch.nn.Sequential):
+    """The adapter layers of a multi-token head, with ``head`` beside them: a quantised copy of the tied projection.
+
+    Quantisation (:func:`~neubau.quantization.quantize` with ``tied_heads=True``) gives a head this
+    model in place of its adapter, with the same layers under the same names. Calling it runs the
+    adapter layers alone, as before; the head projects with ``head`` after the residual
+    connection.
+    """
+
+    def forward(self, x: Tensor) -> Tensor:
+        for name, module in self._modules.items():
+            if name != "head" and module is not None:
+                x = module(x)
+        return x
+
+
 class MultiTokenPredictionHeadNode(Node):
     """Adapt hidden states before tied vocabulary projection.
 
@@ -129,9 +145,12 @@ class MultiTokenPredictionHeadNode(Node):
         adapted = self.model(x)
         if self.adapter_type == "residual_linear":
             adapted = adapted + x
+        # A quantised head projects with its own copy of the embedding (see neubau.quantization)
+        if isinstance(self.model, AdapterWithTiedHead):
+            return (self.model.get_submodule("head")(adapted),)
         embedding = cast(torch.nn.Embedding, self.embedding_node.model)
         logits = torch.nn.functional.linear(adapted, embedding.weight)
         return (logits,)
 
 
-__all__ = ["MultiTokenPredictionHeadNode"]
+__all__ = ["AdapterWithTiedHead", "MultiTokenPredictionHeadNode"]

@@ -399,17 +399,16 @@ dynamic shapes so that prompts of every length share one graph. The first prompt
 compilation, and each later one runs faster: GPT-2's 64-token prompts took 1.9 instead of 6.9 ms on an RTX 4070.
 
 `quantize` stores the linear weights of a trained network in fewer bits, for inference: in 8 bits with a scale per
-output feature, or in 4 bits with a scale and zero point per group of input features (128 by default). The network
-then generates, compiles, saves and loads as before. Embeddings, norms and routers keep their weights, and so does
-an output head tied to the embedding unless you pass `tied_heads=True`. On an RTX 4070, GPT-2 with 8-bit
-weights, its head included, generated one sequence about 1.5 times as fast as in bfloat16, with Inductor's
-coordinate-descent tuning, which `KVCache.compile` turns on for networks with 8-bit layers (`cache.tunes_steps`);
-compiled without it, 8-bit layers multiply with their dequantised weight, a little slower than bfloat16. Sixteen
-sequences generate about as fast quantised as in bfloat16. In larger models, where reading the weights takes most
-of each step, the tuning matters more: one sequence of Qwen3 4B with 8-bit layers generated 72.7 tokens per second
-with it and 26.8 without it, against 54.4 in bfloat16, and with 4-bit layers, which PyTorch's int4 kernel
-multiplies without a dequantised copy, 139. Rounding to the nearest 4-bit step costs small models much of their
-accuracy; the roadmap has the numbers. Quantising a network:
+output feature, or in 4 bits with a scale and zero point per group of input features (128 by default). The network then
+generates, compiles, saves and loads as before. Embeddings, norms and routers keep their weights, and so do output and
+multi-token heads tied to the embedding unless you pass `tied_heads=True`. On an RTX 4070, GPT-2 with 8-bit weights, its
+head included, generated one sequence about 1.5 times as fast as in bfloat16, with Inductor's coordinate-descent tuning,
+which `KVCache.compile` turns on for networks with 8-bit layers (`cache.tunes_steps`); compiled without it, 8-bit layers
+multiply with their dequantised weight, a little slower than bfloat16. Sixteen sequences generate about as fast
+quantised as in bfloat16. In larger models, where reading the weights takes most of each step, the tuning matters more:
+one sequence of Qwen3 4B with 8-bit layers generated 72.7 tokens per second with it and 26.8 without it, against 54.4 in
+bfloat16, and with 4-bit layers, which PyTorch's int4 kernel multiplies without a dequantised copy, 139. Rounding to the
+nearest 4-bit step costs small models much of their accuracy; the roadmap has the numbers. Quantising a network:
 
 ```python
 import torch
