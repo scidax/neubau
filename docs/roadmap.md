@@ -16,9 +16,19 @@ decoder layers and attention nodes as it is.
   the output head: with the head in 4 bits the model keeps bfloat16's most likely token at only
   18 % of positions, and with it in 8 bits at 77.9 %, against 91.7 % with the head left as it
   is. In a test on a CPU, keeping the five outlier input features of the head unquantised brought
-  a 4-bit head back to 78 %.
-- **Fast quantised generation of batches.** On an RTX 4070 quantised GPT-2 generates one
-  sequence faster than in bfloat16, but batches of several sequences currently slower.
+  a 4-bit head back to 78 %. Rounding hurts Qwen3's smaller models even with the head left as it
+  is: with 4-bit layers in groups of 128, Qwen3 0.6B and 1.7B keep float32's most likely token at
+  only 59 and 57 % of LAMBADA positions (8-bit layers: 94 and 95 %), and 4B keeps bfloat16's at
+  77 %.
+- **Fast 8-bit generation.** 8-bit layers multiply with their dequantised weight unless Inductor's
+  coordinate-descent tuning fuses one row's product: for several rows always, and for one row
+  compiled without the tuning. Each step then reads the 8-bit weight and writes and reads a
+  bfloat16 copy, about 5 bytes per weight against bfloat16's 2. In GPT-2 small, where launching
+  kernels takes most of a step, this hardly shows; Qwen3 4B on an RTX 4070 generated at half its
+  bfloat16 speed (26.8 against 53.9 tokens per second for one sequence without the tuning, 389
+  against 763 for sixteen). A kernel that reads the 8-bit weight for several rows, such as
+  Inductor's matrix multiplication template with the cast fused into it, would fix this. One
+  sequence of Qwen3 with the tuning is not measured yet.
 - **Quantised attention of decoder layers and attention nodes**, and of the tied heads of
   multi-token models, which keep their weights today.
 - **Export of quantised networks**, so that a network quantised in NEUBAU runs elsewhere.

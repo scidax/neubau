@@ -399,7 +399,11 @@ an output head tied to the embedding unless you pass `tied_heads=True`. On an RT
 weights, its head included, generated one sequence about 1.5 times as fast as in bfloat16, with Inductor's
 coordinate-descent tuning on (`torch._inductor.config.coordinate_descent_tuning = True`); without it, 8-bit
 layers multiply with their dequantised weight, a little slower than bfloat16. Sixteen sequences generate about as
-fast quantised as in bfloat16:
+fast quantised as in bfloat16. In larger models, where reading the weights takes most of each step, the dequantised
+weight costs more: Qwen3 4B with 8-bit layers, compiled without the tuning, generated at half its bfloat16 speed,
+while 4-bit layers, which PyTorch's int4 kernel multiplies without a dequantised copy, generated one sequence 2.6
+times as fast. Rounding to the nearest 4-bit step costs small models much of their accuracy; the roadmap has
+the numbers. Quantising a network:
 
 ```python
 import torch

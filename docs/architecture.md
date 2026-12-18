@@ -617,7 +617,10 @@ rows, Inductor turns that form into PyTorch's int8 matrix multiplication (`_weig
 which is several times slower than a floating-point one: 407 tokens per second for one sequence
 and 1,543 for 16. There 8-bit layers multiply with their scaled weight instead, which with the
 blocks' layers quantised generated 1,051 tokens per second for one sequence and 10,793 for 16,
-against 11,394 in bfloat16 and 11,982 with 4-bit layers.
+against 11,394 in bfloat16 and 11,982 with 4-bit layers. GPT-2 small hides the cost of the
+dequantised weight behind kernel launches; in Qwen3 4B, where reading the weights takes most of a
+step, 8-bit layers in this form generated at half the bfloat16 speed, and 4-bit layers, which the
+int4 kernel multiplies without a dequantised copy, one sequence at 2.6 times it.
 
 ### Adding a node type
 
