@@ -14,6 +14,7 @@ from numbers import Integral
 from typing import Any, ClassVar, Literal, cast
 
 import torch
+import torch._inductor.config as inductor_config
 from torch import Tensor
 
 from neubau.network import Network
@@ -77,13 +78,13 @@ class QuantizedLinear(torch.nn.Module):
     ``linear(x, weight.to(x.dtype)) * scales``, as gpt-fast's ``WeightOnlyInt8Linear`` does, which
     ``torch.compile`` with Inductor's coordinate-descent tuning
     (``torch._inductor.config.coordinate_descent_tuning = True``, as gpt-fast sets) fuses into one
-    kernel that reads the 8-bit weight. For more rows the scales multiply the weight first, and the
-    product goes to an ordinary floating-point matrix multiplication: compiled, the first form
-    becomes PyTorch's int8 matrix multiplication, which is several times slower for more than one
-    row. The scales also multiply the weight first in float16 and under autocast, since sums of
-    products with integer weights up to 127 can exceed float16's range. The two forms round
-    differently, so in bfloat16 a row's output can differ slightly between a batch of one and a
-    larger batch.
+    kernel that reads the 8-bit weight. Compiled without the tuning, and for more than one row,
+    Inductor turns that form into PyTorch's int8 matrix multiplication, which is several times
+    slower than a floating-point one; there the scales multiply the weight first, and the product
+    goes to an ordinary matrix multiplication. The scales also multiply the weight first in
+    float16 and under autocast, since sums of products with integer weights up to 127 can exceed
+    float16's range. The two forms round differently, so in bfloat16 a row's output can differ
+    slightly between a batch of one and a larger batch, and with and without the tuning.
 
     With ``bits=4`` each run of ``group_size`` input features of an output feature has a scale and
     a zero point, ``scales`` and ``zeros``, ``(out_features, in_features // group_size)``, and its
@@ -254,14 +255,27 @@ class QuantizedLinear(torch.nn.Module):
 
         if self.group_size is None:
             weight = self.weight.to(x.dtype)
-            rows = x.numel() // self.in_features
-            if rows > 1 or x.dtype == torch.float16 or torch.is_autocast_enabled(x.device.type):
+            if not self._scales_output(x):
                 return torch.nn.functional.linear(x, weight * self.scales.to(x.dtype)[:, None], self.bias)
             output = torch.nn.functional.linear(x, weight) * self.scales.to(x.dtype)
             return output if self.bias is None else output + self.bias
         if self.int4_packed is not None and x.dtype == torch.bfloat16 and x.device.type == "cuda":
             return self._int4_kernel_forward(x)
         return torch.nn.functional.linear(x, self.dequantized_weight(x.dtype), self.bias)
+
+    def _scales_output(self, x: Tensor) -> bool:
+        """Return whether an 8-bit layer scales the output of the 8-bit product rather than the weight.
+
+        Only for one row, in float32 or bfloat16 without autocast, and uncompiled or compiled with
+        Inductor's coordinate-descent tuning, which fuses the cast, the product and the scaling
+        into one kernel; compiled without it, that form becomes PyTorch's slow int8 kernel.
+        """
+
+        if x.dtype == torch.float16 or torch.is_autocast_enabled(x.device.type):
+            return False
+        if x.numel() // self.in_features != 1:
+            return False
+        return not torch.compiler.is_compiling() or bool(inductor_config.coordinate_descent_tuning)
 
     def _int4_kernel_forward(self, x: Tensor) -> Tensor:
         """Multiply with PyTorch's int4 kernel, on the weight that :meth:`_prepare_int4_kernel` packed."""

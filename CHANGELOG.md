@@ -314,11 +314,13 @@ version is below 1.0, minor versions may change the public API and the save form
   in groups of 128 and 81.0 % in groups of 32, against 91.6 % with 8-bit layers. On the RTX 4070,
   with the steps as CUDA graphs and Inductor's coordinate-descent tuning, one sequence generated
   1,628 tokens per second with 8-bit layers and head and 2,005 with 4-bit layers and an 8-bit
-  head, against 1,115 in bfloat16; without the tuning, 8-bit layers fell to 407. For more than
-  one row, 8-bit layers multiply with their scaled weight, since compiled the one-row form
-  becomes PyTorch's int8 matrix multiplication, which is several times slower: with the blocks'
-  layers quantised, 16 sequences generated 10,793 tokens per second with 8-bit layers (1,543 in
-  the one-row form) and 11,982 with 4-bit ones, against 11,394 in bfloat16.
+  head, against 1,115 in bfloat16. The 8-bit figure needs the tuning, which fuses one row's
+  cast, product and scaling into one kernel. Compiled without it, or for more than one row,
+  Inductor turns that form into PyTorch's int8 matrix multiplication, which is several times
+  slower (407 tokens per second for one sequence, 1,543 for 16), so there 8-bit layers multiply
+  with their scaled weight instead. With the blocks' layers quantised, that form generated 1,051
+  tokens per second for one sequence and 10,793 for 16, against 11,394 in bfloat16 and 11,982
+  with 4-bit layers.
 - `SparseTopKMoELayerNode.place_experts(devices)` places a mixture's experts on devices of their
   own, such as other GPUs: one device per expert, or None for an expert that stays with the
   router; `place_experts(None)` brings them all back. Each placed expert's rows go to its device

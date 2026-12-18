@@ -104,9 +104,17 @@ def test_8_bit_layers_scale_the_output_of_one_row_and_the_weight_for_more(bias: 
 
     scaled_output = torch.nn.functional.linear(one_row, weight) * scales
     expected_one = scaled_output if linear.bias is None else scaled_output + linear.bias
-    expected_rows = torch.nn.functional.linear(rows, weight * scales[:, None], linear.bias)
     assert torch.equal(layer(one_row), expected_one)
-    assert torch.equal(layer(rows), expected_rows)
+    assert torch.equal(layer(rows), torch.nn.functional.linear(rows, weight * scales[:, None], linear.bias))
+    # Compiled, one row keeps the first form only with Inductor's coordinate-descent tuning
+    for tuning, expected in (
+        (False, torch.nn.functional.linear(one_row, weight * scales[:, None], linear.bias)),
+        (True, expected_one),
+    ):
+        torch._dynamo.reset()
+        with torch._inductor.config.patch(coordinate_descent_tuning=tuning):
+            assert torch.equal(torch.compile(layer, backend="eager")(one_row), expected)
+    torch._dynamo.reset()
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
@@ -120,8 +128,15 @@ def test_compiled_8_bit_layers_multiply_several_rows_without_pytorchs_int8_kerne
 
     with torch.no_grad():
         output, code = run_and_get_code(compiled, x)
-    assert not any("int8pack" in source for source in code)
-    torch.testing.assert_close(output, layer(x), rtol=0.02, atol=0.02)
+        assert not any("int8pack" in source for source in code)
+        torch.testing.assert_close(output, layer(x), rtol=0.02, atol=0.02)
+        # One row, compiled without coordinate-descent tuning
+        torch._dynamo.reset()
+        with torch._inductor.config.patch(coordinate_descent_tuning=False):
+            output, code = run_and_get_code(torch.compile(layer), x[:1])
+        assert not any("int8pack" in source for source in code)
+        torch.testing.assert_close(output, layer(x[:1]), rtol=0.02, atol=0.02)
+    torch._dynamo.reset()
 
 
 def test_4_bit_layers_lay_out_their_weights_for_pytorchs_int4_kernel() -> None:
