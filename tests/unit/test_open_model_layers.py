@@ -34,6 +34,7 @@ from neubau.node_types import (
     LayerNormNode,
     PositionalEncodingNode,
     RMSNormNode,
+    RotaryScaling,
     TiedTokenProjectionNode,
 )
 from neubau.node_types.layer_modules import apply_rotary, rotary_angles
@@ -81,7 +82,35 @@ OPTIONS: dict[str, dict[str, Any]] = {
         "activation": "silu",
         "ffn_bias": False,
     },
+    "scaled_rotary": {
+        "rotary": True,
+        "rotary_base": 5e5,
+        "rotary_scaling": {
+            "kind": "llama3",
+            "factor": 8.0,
+            "low_freq_factor": 1.0,
+            "high_freq_factor": 4.0,
+            "original_max_position_embeddings": 64,
+        },
+    },
+    "no_output_bias": {"attention_out_bias": False},
+    "qwen2": {
+        "num_kv_heads": 2,
+        "rotary": True,
+        "rotary_base": 1e6,
+        "attention_out_bias": False,
+        "norm": "rms",
+        "norm_eps": 1e-6,
+        "gated_ffn": True,
+        "activation": "silu",
+        "ffn_bias": False,
+    },
 }
+# Llama 3.1's scaling, with the context it was trained on shortened so that a small head's
+# frequencies fall into all three of its ranges
+LLAMA3_SCALING = RotaryScaling(
+    "llama3", 8.0, low_freq_factor=1.0, high_freq_factor=4.0, original_max_position_embeddings=64
+)
 VOCAB = 40
 LLAMA_SPEC = ModelFactorySpec(
     vocab_size=VOCAB,
@@ -105,7 +134,9 @@ LLAMA_SPEC = ModelFactorySpec(
     tie_embeddings=False,
 )
 QWEN3_SPEC = replace(LLAMA_SPEC, num_kv_heads=1, head_dim=6, qk_norm=True, rotary_base=1e6, tie_embeddings=True)
-SPECS = {"llama": LLAMA_SPEC, "qwen3": QWEN3_SPEC}
+LLAMA31_SPEC = replace(LLAMA_SPEC, rotary_base=5e5, rotary_scaling=LLAMA3_SCALING)
+QWEN2_SPEC = replace(LLAMA_SPEC, attention_bias=True, attention_out_bias=False, rotary_base=1e6, tie_embeddings=True)
+SPECS = {"llama": LLAMA_SPEC, "qwen3": QWEN3_SPEC, "llama31": LLAMA31_SPEC, "qwen2": QWEN2_SPEC}
 
 
 def _layer(layer_type: type[EncoderLayer], **options: Any) -> EncoderLayer:
@@ -169,12 +200,14 @@ def test_options_build_the_modules_of_open_models_and_are_saved_where_set(name: 
     options = OPTIONS[name]
     layer = _layer(CausalEncoderLayer, **options)
 
-    grouped = any(key in options for key in ("num_kv_heads", "head_dim", "qk_norm", "rotary"))
+    grouped = any(key in options for key in ("num_kv_heads", "head_dim", "qk_norm", "rotary", "attention_out_bias"))
     assert isinstance(layer.self_attn, GroupedQueryAttention if grouped else torch.nn.MultiheadAttention)
     assert isinstance(layer.ffn, GatedFeedForward if options.get("gated_ffn") else torch.nn.Sequential)
     rms = options.get("norm") == "rms"
     assert isinstance(layer.norm1, torch.nn.RMSNorm if rms else torch.nn.LayerNorm)
     assert (layer.self_attn.in_proj_bias is None) == (options.get("attention_bias") is False)
+    out_bias = options.get("attention_out_bias", options.get("attention_bias", True))
+    assert (layer.self_attn.out_proj.bias is None) == (out_bias is False)
     if isinstance(layer.self_attn, GroupedQueryAttention):
         head_dim = options.get("head_dim", D_MODEL // HEADS)
         kv_heads = options.get("num_kv_heads", HEADS)
@@ -264,6 +297,52 @@ def test_grouped_query_attention_computes_attention_with_shared_key_and_value_he
     torch.testing.assert_close(output, expected, rtol=1e-4, atol=1e-5)
 
 
+def _llama3_frequency(frequency: float, scaling: RotaryScaling) -> float:
+    """Llama 3.1's scaled frequency, written out per frequency in double precision."""
+
+    assert scaling.low_freq_factor and scaling.high_freq_factor and scaling.original_max_position_embeddings
+    wavelength = 2 * math.pi / frequency
+    if wavelength < scaling.original_max_position_embeddings / scaling.high_freq_factor:
+        return frequency
+    if wavelength > scaling.original_max_position_embeddings / scaling.low_freq_factor:
+        return frequency / scaling.factor
+    smooth = (scaling.original_max_position_embeddings / wavelength - scaling.low_freq_factor) / (
+        scaling.high_freq_factor - scaling.low_freq_factor
+    )
+    return (1 - smooth) * frequency / scaling.factor + smooth * frequency
+
+
+def test_scaled_rotary_positions_lower_the_frequencies_as_llama_3_1_and_linear_scaling_do() -> None:
+    head_dim, base = 16, 10000.0
+    frequencies = [base ** (-2 * index / head_dim) for index in range(head_dim // 2)]
+    position = torch.tensor([3])
+    linear = RotaryScaling("linear", 4.0)
+    for scaling, scale in ((LLAMA3_SCALING, _llama3_frequency), (linear, lambda f, s: f / s.factor)):
+        cos, sin = rotary_angles(position, head_dim=head_dim, base=base, dtype=torch.float64, scaling=scaling)
+        angles = torch.tensor([3 * scale(frequency, scaling) for frequency in frequencies], dtype=torch.float64)
+        torch.testing.assert_close(cos[0], torch.cat((angles, angles)).cos(), rtol=1e-6, atol=1e-6)
+        torch.testing.assert_close(sin[0], torch.cat((angles, angles)).sin(), rtol=1e-6, atol=1e-6)
+    # The head's frequencies fall into all three ranges of Llama 3.1's scaling: kept, divided by
+    # the factor, and moved between the two
+    ratios = [_llama3_frequency(frequency, LLAMA3_SCALING) / frequency for frequency in frequencies]
+    assert ratios[0] == 1.0 and ratios[-1] == 1 / 8 and any(1 / 8 < ratio < 1 for ratio in ratios)
+
+
+def test_rotary_scaling_is_saved_as_its_fields_and_changes_only_scaled_layers() -> None:
+    assert LLAMA3_SCALING.to_config() == OPTIONS["scaled_rotary"]["rotary_scaling"]
+    assert RotaryScaling.from_value(LLAMA3_SCALING.to_config()) == LLAMA3_SCALING
+    assert RotaryScaling("linear", 2).to_config() == {"kind": "linear", "factor": 2.0}
+    scaled = _layer(CausalEncoderLayer, **OPTIONS["scaled_rotary"])
+    plain = _layer(CausalEncoderLayer, rotary=True, rotary_base=5e5)
+    x = torch.randn(1, 12, D_MODEL)
+    with torch.no_grad():
+        scaled_output = scaled(x, None, make_causal_mask(12))[0]
+        plain_output = plain(x, None, make_causal_mask(12))[0]
+    # The first position turns by no angle, so only later ones differ
+    torch.testing.assert_close(scaled_output[:, 0], plain_output[:, 0])
+    assert not torch.allclose(scaled_output[:, 1:], plain_output[:, 1:])
+
+
 def test_rotary_positions_turn_feature_pairs_half_a_head_apart() -> None:
     # Position 1 turns the first pair, features 0 and 2 of a 4-feature head, by 1 radian and the
     # second, features 1 and 3, by base ** -0.5 radians
@@ -333,6 +412,29 @@ def test_rotary_attention_depends_only_on_distances_so_left_padding_changes_noth
         ({"norm_eps": -1e-6}, "norm_eps must be a finite number > 0"),
         ({"gated_ffn": True, "activation": "swish"}, "activation must be one of"),
         ({"ffn_bias": None}, "ffn_bias must be True or False"),
+        ({"attention_out_bias": "no"}, "attention_out_bias must be True or False"),
+        ({"rotary_scaling": {"kind": "linear", "factor": 2.0}}, "rotary_scaling needs rotary=True"),
+        ({"rotary": True, "rotary_scaling": {"kind": "yarn", "factor": 2.0}}, "rotary_scaling kind must be one of"),
+        ({"rotary": True, "rotary_scaling": {"kind": "linear", "factor": 0}}, "factor must be a finite number > 0"),
+        ({"rotary": True, "rotary_scaling": {"kind": "linear"}}, "rotary_scaling needs a kind and a factor"),
+        ({"rotary": True, "rotary_scaling": {"kind": "linear", "factor": 2.0, "beta": 1}}, "has no field 'beta'"),
+        ({"rotary": True, "rotary_scaling": [2.0]}, "rotary_scaling must be None, a RotaryScaling or a mapping"),
+        (
+            {"rotary": True, "rotary_scaling": {"kind": "linear", "factor": 2.0, "low_freq_factor": 1.0}},
+            "linear rotary_scaling takes no low_freq_factor",
+        ),
+        (
+            {"rotary": True, "rotary_scaling": {"kind": "llama3", "factor": 8.0, "low_freq_factor": 1.0}},
+            "llama3 rotary_scaling needs high_freq_factor, original_max_position_embeddings",
+        ),
+        (
+            {"rotary": True, "rotary_scaling": {**LLAMA3_SCALING.to_config(), "high_freq_factor": 1.0}},
+            "high_freq_factor must be greater than low_freq_factor",
+        ),
+        (
+            {"rotary": True, "rotary_scaling": {**LLAMA3_SCALING.to_config(), "original_max_position_embeddings": 0.5}},
+            "original_max_position_embeddings must be None or an integer >= 1",
+        ),
     ],
 )
 def test_layers_refuse_invalid_options(options: dict[str, Any], message: str) -> None:
@@ -589,11 +691,34 @@ def test_spec_fingerprints_stay_the_same_unless_an_option_is_set() -> None:
         ({"tie_embeddings": "no"}, "tie_embeddings must be bool"),
         ({"norm": "Layer"}, "ModelFactorySpec.norm must be one of"),
         ({"norm_eps": 0.0}, "norm_eps must be finite and > 0"),
+        ({"attention_out_bias": 0}, "attention_out_bias must be bool"),
+        ({"rotary_scaling": LLAMA3_SCALING}, "rotary_scaling needs positional_encoding='rotary'"),
+        (
+            {"positional_encoding": "rotary", "rotary_scaling": {"kind": "linear", "factor": 2.0}},
+            "rotary_scaling must be None or a RotaryScaling",
+        ),
     ],
 )
 def test_specs_refuse_invalid_layer_options(changes: dict[str, Any], message: str) -> None:
     with pytest.raises(ValueError, match=message):
         ModelFactorySpec(**changes)
+
+
+def test_specs_scale_the_rotary_positions_of_text_layers_and_give_output_biases_apart() -> None:
+    # Like the other options, these count in the fingerprint only where they are set
+    fingerprints = {
+        spec_fingerprint(spec)
+        for spec in (LLAMA_SPEC, LLAMA31_SPEC, replace(LLAMA_SPEC, attention_out_bias=True), QWEN2_SPEC)
+    }
+    assert len(fingerprints) == 4
+    networks = build_default_networks(replace(LLAMA31_SPEC, image_size=(8, 8), patch_size=4))
+    text_layer = networks["lm"].nodes["text_encoder_0"]
+    vision_layer = networks["image_cls"].nodes["image_cls_encoder_0"]
+    assert isinstance(text_layer, CausalEncoderLayer) and text_layer.rotary_scaling == LLAMA3_SCALING
+    assert isinstance(vision_layer, EncoderLayer) and vision_layer.rotary_scaling is None
+
+    attention = _lm(QWEN2_SPEC).nodes["text_encoder_0"].self_attn  # type: ignore[attr-defined]
+    assert attention.in_proj_bias is not None and attention.out_proj.bias is None
 
 
 def test_specs_with_a_head_size_of_their_own_need_not_divide_d_model() -> None:
@@ -645,6 +770,7 @@ def test_moe_family_takes_the_attention_and_norm_options() -> None:
         ({"num_kv_heads": 1}, "num_kv_heads"),
         ({"norm": "rms", "norm_eps": 1e-6}, "norm, norm_eps"),
         ({"gated_ffn": True}, "gated_ffn"),
+        ({"attention_out_bias": False}, "attention_out_bias"),
     ],
 )
 def test_population_family_refuses_the_layer_options(changes: dict[str, Any], named: str) -> None:

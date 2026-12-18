@@ -180,62 +180,71 @@ version is below 1.0, minor versions may change the public API and the save form
   from scaled dot-product attention's tokens from their third new token on, as rounding in
   another kernel can make them.
 - `EncoderLayer` and `CausalEncoderLayer` take the layer options of open models such as Llama,
-  Mistral and Qwen3, each off by default: `num_kv_heads`, grouped-query attention, in which each
+  Mistral and Qwen, each off by default: `num_kv_heads`, grouped-query attention, in which each
   key and value head serves `num_heads // num_kv_heads` consecutive query heads; `head_dim`, a
   head size of its own, so that the heads together may be wider than `d_model`, as in Qwen3;
   `qk_norm`, RMS normalisation of each query and key head with learned scales, before the rotary
   positions; `rotary` and `rotary_base` (default 10000), rotary positions of queries and keys in
-  the "rotate half" convention of Transformers' Llama; `attention_bias`; `norm`, `"layer"` or
-  `"rms"`, with `norm_eps` (default 1e-5); `gated_ffn`, a feed-forward layer
+  the "rotate half" convention of Transformers' Llama; `rotary_scaling`, a `RotaryScaling` or a
+  mapping of its fields, which lowers the rotary frequencies as Transformers does for contexts
+  longer than a model first trained on: `"llama3"`, Llama 3.1's scaling, with `factor`,
+  `low_freq_factor`, `high_freq_factor` and `original_max_position_embeddings`, or `"linear"`,
+  with `factor`; `attention_bias`, and `attention_out_bias`, which gives the output projection a
+  bias of its own, as Qwen2's query, key and value projections alone have biases; `norm`, `"layer"`
+  or `"rms"`, with `norm_eps` (default 1e-5); `gated_ffn`, a feed-forward layer
   `down(act(gate(x)) * up(x))` with the dropout on the product, which is SwiGLU with the new
-  activation `"silu"`; and `ffn_bias`. Every option works in bidirectional and causal layers.
-  Rotary positions count from the start of the input, and with a key-value cache from each
-  sequence's own length; since rotary attention depends only on how far apart two positions are,
-  left padding changes no output at a token. The layers compute the angles in float32 in every
-  call and keep no buffer of them. A layer keeps `torch.nn.MultiheadAttention` whenever its
-  options allow it, so existing layers keep their modules, state-dict keys and outputs; otherwise
-  its attention is the new `GroupedQueryAttention`, with `MultiheadAttention`'s parameter names
-  (`in_proj_weight`, `in_proj_bias`, `out_proj`) and `q_norm` and `k_norm`, which attends in one
-  `scaled_dot_product_attention` call with `enable_gqa`. With `gated_ffn=True` the layer's `ffn`
-  is the new `GatedFeedForward`, whose fused `gate_up_proj` holds the gate's rows first. A
-  `KVCache` holds the key and value heads only, `(batch, num_kv_heads, max_len, head_dim)`, and
-  `KVCache.new_positions` gives the positions of new tokens. A layer saves an option only where
-  it differs from its default, so layers saved before load unchanged and keep their state IDs.
-  Language models with these options compile into one graph with `fullgraph=True`, for training
-  with either padding side and as compiled cache steps.
+  activation `"silu"`; and `ffn_bias`. Every option works in bidirectional and causal layers. Rotary
+  positions count from the start of the input, and with a key-value cache from each sequence's own
+  length; since rotary attention depends only on how far apart two positions are, left padding
+  changes no output at a token. The layers compute the angles in float32 in every call and keep no
+  buffer of them. A layer keeps `torch.nn.MultiheadAttention` whenever its options allow it, so
+  existing layers keep their modules, state-dict keys and outputs; otherwise its attention is the
+  new `GroupedQueryAttention`, with `MultiheadAttention`'s parameter names (`in_proj_weight`,
+  `in_proj_bias`, `out_proj`) and `q_norm` and `k_norm`, which attends in one
+  `scaled_dot_product_attention` call with `enable_gqa`. With `gated_ffn=True` the layer's `ffn` is
+  the new `GatedFeedForward`, whose fused `gate_up_proj` holds the gate's rows first. A `KVCache`
+  holds the key and value heads only, `(batch, num_kv_heads, max_len, head_dim)`, and
+  `KVCache.new_positions` gives the positions of new tokens. A layer saves an option only where it
+  differs from its default, so layers saved before load unchanged and keep their state IDs. Language
+  models with these options compile into one graph with `fullgraph=True`, for training with either
+  padding side and as compiled cache steps.
 - `RMSNormNode` normalises with RMS norm and learned scales. `PositionalEncodingNode` takes
   `encoding="none"`, which adds no positions and keeps the dropout and the length check.
   `neubau.builders.build_norm_node` builds a `LayerNormNode` or, for `norm="rms"`, an
   `RMSNormNode`. The builders of encoder bodies take the layer options, pass them to every layer
   and build their trailing norm with `build_norm_node`.
-- `ModelFactorySpec` takes the layer options, `positional_encoding="rotary"` with `rotary_base`,
-  and `tie_embeddings`. Rotary positions apply to the text layers, whose token inputs then add
-  none; vision inputs keep sinusoidal patch positions, and `positional_encoding="none"` gives the
-  token inputs no positions at all. With `tie_embeddings=False` a language model projects with an
-  output head of its own, `lm_head`, a bias-free `FullyConnectedNode` that the models built with
-  one `FactoryState` share; multi-token heads stay tied to the token embedding. The default and
-  MoE families pass the options to every encoder layer, text and vision, and the norm options to
-  the trailing norms. The MoE family's experts are dense feed-forward layers with biases, so it
-  refuses `gated_ffn=True` and `ffn_bias=False`, and the population family refuses all layer
-  options. The new fields count in `spec_fingerprint` only where they differ from their
-  defaults, so existing specs keep their fingerprints.
+- `ModelFactorySpec` takes the layer options, `positional_encoding="rotary"` with `rotary_base` and
+  `rotary_scaling`, and `tie_embeddings`. Rotary positions apply to the text layers, whose token
+  inputs then add none; vision inputs keep sinusoidal patch positions, and
+  `positional_encoding="none"` gives the token inputs no positions at all. With
+  `tie_embeddings=False` a language model projects with an output head of its own, `lm_head`, a
+  bias-free `FullyConnectedNode` that the models built with one `FactoryState` share; multi-token
+  heads stay tied to the token embedding. The default and MoE families pass the options to every
+  encoder layer, text and vision, and the norm options to the trailing norms. The MoE family's
+  experts are dense feed-forward layers with biases, so it refuses `gated_ffn=True` and
+  `ffn_bias=False`, and the population family refuses all layer options. The new fields count in
+  `spec_fingerprint` only where they differ from their defaults, so existing specs keep their
+  fingerprints.
 - `neubau.factories.build_llama_lm` builds a language model in Llama's layout from the values of
   Transformers' `LlamaConfig`, by default those of Llama 2 7B, and loads `LlamaForCausalLM`'s
   weights into it: pre-norm layers with RMS norms, rotary positions of base `rope_theta`,
   grouped-query attention, SwiGLU feed-forward layers, a final RMS norm and an output head of its
   own or, with `tie_word_embeddings=True`, the token embedding, with optional attention and MLP
-  biases. `build_qwen3_lm` does the same for `Qwen3ForCausalLM`, whose layers add QK-norm.
-  `llama_state_dict` returns a network's weights under these names, for `load_state_dict` of the
-  model with the matching configuration; its query, key and value projections, and its gate and
+  biases. `build_qwen2_lm` does the same for `Qwen2ForCausalLM`, whose query, key and value
+  projections alone have biases, and `build_qwen3_lm` for `Qwen3ForCausalLM`, whose layers add
+  QK-norm. Rotary positions scaled as in Llama 3.1 and later (`rope_type` `"llama3"` in
+  `rope_parameters` or `rope_scaling`) or linearly (`"linear"`) are scaled as Transformers scales
+  them. `llama_state_dict` returns a network's weights under these names, for `load_state_dict` of
+  the model with the matching configuration; its query, key and value projections, and its gate and
   up projections, are slices of NEUBAU's fused ones. The state dict is checked before anything is
   copied: missing, unexpected or mis-shaped tensors raise a `ValueError`, and so do a `hidden_act`
-  other than `"silu"`, `"swish"`, `"gelu"`, `"gelu_pytorch_tanh"` and `"relu"`, scaled rotary
-  positions (a `rope_type` other than `"default"` in `rope_parameters` or `rope_scaling`, as in
-  Llama 3.1 and later) and Qwen3's sliding-window attention. The rotary frequencies that older
-  checkpoints save (`rotary_emb.inv_freq`) are ignored. With random weights in small
-  configurations, the logits agree with Transformers' to 1e-5, with and without padding and with
-  a cache, greedy `generate` gives Transformers' tokens, compiled or not, and Transformers loads
-  `llama_state_dict` and computes NEUBAU's logits.
+  other than `"silu"`, `"swish"`, `"gelu"`, `"gelu_pytorch_tanh"` and `"relu"`, other scalings of
+  the rotary positions (such as `"yarn"` and `"dynamic"`), rotary positions on part of each head
+  (`partial_rotary_factor`) and the sliding-window attention of Qwen2 and Qwen3. The rotary
+  frequencies that older checkpoints save (`rotary_emb.inv_freq`) are ignored. With random weights
+  in small configurations, scaled rotary positions included, the logits agree with Transformers' to
+  1e-5, with and without padding and with a cache, greedy `generate` gives Transformers' tokens,
+  compiled or not, and Transformers loads `llama_state_dict` and computes NEUBAU's logits.
 - `gpt2_state_dict` refuses networks whose layers use the options of open models.
 - Networks that share nodes can run in several threads at once, each with its own run settings,
   and a network wrapped with `torch.compile(network)` runs with its own. The outermost network

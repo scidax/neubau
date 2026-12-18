@@ -309,8 +309,9 @@ checks reuse their cached results there, so the repeat costs no host sync.
 ### Layer options of open models
 
 `EncoderLayer` and `CausalEncoderLayer` take the options that open models such as Llama, Mistral
-and Qwen3 add to GPT-2's layer: `num_kv_heads`, `head_dim`, `qk_norm`, `rotary` with
-`rotary_base`, `attention_bias`, `norm` with `norm_eps`, `gated_ffn` and `ffn_bias`. They are
+and Qwen add to GPT-2's layer: `num_kv_heads`, `head_dim`, `qk_norm`, `rotary` with
+`rotary_base` and `rotary_scaling`, `attention_bias` with `attention_out_bias`, `norm` with
+`norm_eps`, `gated_ffn` and `ffn_bias`. They are
 options of the existing layers rather than layer types of their own, so the builders, the
 mixture wiring, the key-value cache and persistence serve them unchanged. Unlike the options
 above, they change what a layer computes and which weights it has, so the layer saves them with
@@ -319,7 +320,7 @@ save what they saved before and keep their state IDs.
 
 A layer keeps `torch.nn.MultiheadAttention` whenever its options allow it: as many key and value
 heads as query heads, heads that together are `d_model` wide, no QK-norm and no rotary positions,
-with or without biases. Existing layers therefore keep their modules, state-dict keys, outputs
+with biases in all four projections or in none. Existing layers therefore keep their modules, state-dict keys, outputs
 and PyTorch's fast path. Otherwise the layer's `self_attn` is a `GroupedQueryAttention`, which
 uses `MultiheadAttention`'s names: one fused `in_proj_weight` of
 `(num_heads + 2 * num_kv_heads) * head_dim` rows computes the queries, then the keys, then the
@@ -329,7 +330,13 @@ one `scaled_dot_product_attention` call with `enable_gqa`, each key and value he
 `num_heads // num_kv_heads` consecutive query heads. QK-norm normalises each query and key head
 before the rotary positions turn it. The rotary angles follow the "rotate half" convention of
 Transformers' Llama and are computed in float32 from the positions in every call: a buffer of
-them would be rounded when the network is cast to bfloat16, and would be state to save. Positions
+them would be rounded when the network is cast to bfloat16, and would be state to save. A
+`RotaryScaling` lowers the frequencies before they meet the positions, in Transformers'
+operations and order: `"linear"` divides them all by its factor, and `"llama3"`, Llama 3.1's,
+divides only those whose wavelength is above the context the model first trained on, divided
+by `low_freq_factor`, and moves those between that and the context divided by
+`high_freq_factor` smoothly towards their divided value. The layer saves it as a mapping of its
+fields. Positions
 count from the start of the input, or with a key-value cache from each sequence's own length
 (`KVCache.new_positions`); since rotary attention depends only on how far apart two positions
 are, left padding changes no output at a token. `GatedFeedForward` computes
@@ -1083,13 +1090,15 @@ mean loss, 3.62579. In bfloat16 NEUBAU's model agreed with float32's most likely
 3.64068; Transformers' model in bfloat16 gave 88.58 %, 0.01830 and 3.64071. NEUBAU's bfloat16
 is thus as close to float32 as Transformers' own.
 
-`factories.llama` does the same for Llama's layout, which Mistral, TinyLlama, SmolLM and Qwen3
-share. `build_llama_lm` and `build_qwen3_lm` turn the values of Transformers' `LlamaConfig` and
-`Qwen3Config` into a `ModelFactorySpec` with the layer options of these models (see "Layer
-options of open models"), build it with `build_default_lm`, and copy a state dict with their
-names into the nodes:
+`factories.llama` does the same for Llama's layout, which Mistral, TinyLlama, SmolLM, Qwen2
+and Qwen3 share. `build_llama_lm`, `build_qwen2_lm` and `build_qwen3_lm` turn the values of
+Transformers' `LlamaConfig`, `Qwen2Config` and `Qwen3Config` into a `ModelFactorySpec` with the
+layer options of these models (see "Layer options of open models"), build it with
+`build_default_lm`, and copy a state dict with their names into the nodes. Qwen2's query, key
+and value projections have biases and its output projection has none (`attention_bias=True`,
+`attention_out_bias=False`):
 
-| Llama and Qwen3 | NEUBAU |
+| Llama, Qwen2 and Qwen3 | NEUBAU |
 | --- | --- |
 | `model.embed_tokens` | `text_embed`, without `embedding_scale` |
 | `model.layers.N.self_attn.q_proj`, `k_proj`, `v_proj` | slices of `self_attn.in_proj_weight` and `in_proj_bias` of the `CausalEncoderLayer` `text_encoder_N`: queries, then keys, then values |
@@ -1104,12 +1113,16 @@ names into the nodes:
 The token inputs' `text_pos` has the encoding `"none"`, as the positions enter as rotary
 positions in the layers. Every name and shape is checked, and every tensor must be floating
 point, before anything is copied; the rotary frequencies that older checkpoints save
-(`rotary_emb.inv_freq`) are ignored. Scaled rotary positions (`rope_type` other than
-`"default"`, as in Llama 3.1 and later) and Qwen3's sliding-window attention are refused, since
-the layers compute neither. `llama_state_dict` returns the parameters under these names, the
-slices as views of the fused tensors. Tests compare the networks with a Llama written in plain
-PyTorch and, where Transformers is installed, with `LlamaForCausalLM` and `Qwen3ForCausalLM` of
-small random configurations, to 1e-5.
+(`rotary_emb.inv_freq`) are ignored. The rotary parameters (`rope_parameters`, or
+`rope_scaling` in configurations written before Transformers 5) give the base and, with
+`rope_type` `"llama3"` (Llama 3.1 and later) or `"linear"`, the `RotaryScaling`. Other scalings
+(`"dynamic"`, `"yarn"`, `"longrope"` and others), rotary positions on only part of each head
+(`partial_rotary_factor`) and the sliding-window attention of Qwen2 and Qwen3 are refused, since
+the layers compute none of them. `llama_state_dict` returns the parameters under these names,
+the slices as views of the fused tensors. Tests compare the networks with a Llama written in
+plain PyTorch and, where Transformers is installed, with `LlamaForCausalLM`,
+`Qwen2ForCausalLM` and `Qwen3ForCausalLM` of small random configurations, scaled rotary
+positions included, to 1e-5.
 
 ## Architectural invariants
 

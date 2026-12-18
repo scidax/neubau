@@ -1,4 +1,4 @@
-"""Llama's and Qwen3's weights in NEUBAU's layers, checked against a plain PyTorch Llama."""
+"""Llama's, Qwen2's and Qwen3's weights in NEUBAU's layers, checked against a plain PyTorch Llama."""
 
 from __future__ import annotations
 
@@ -11,12 +11,22 @@ import pytest
 import torch
 from torch import Tensor
 
-from neubau import CausalEncoderLayer, GroupedQueryAttention, InputNode, Network, generate, load_network, save_network
+from neubau import (
+    CausalEncoderLayer,
+    GroupedQueryAttention,
+    InputNode,
+    Network,
+    RotaryScaling,
+    generate,
+    load_network,
+    save_network,
+)
 from neubau.factories import (
     ModelFactorySpec,
     build_default_lm,
     build_gpt2_lm,
     build_llama_lm,
+    build_qwen2_lm,
     build_qwen3_lm,
     gpt2_state_dict,
     llama_state_dict,
@@ -37,11 +47,28 @@ LLAMA: dict[str, Any] = {
 }
 # A small Qwen3: one key and value head, and heads wider than hidden_size / heads
 QWEN3: dict[str, Any] = {**LLAMA, "num_key_value_heads": 1, "head_dim": 12, "rope_theta": 1e6}
+# Llama 3.1's scaling, with the context it was trained on shortened so that the heads'
+# frequencies fall into all three of its ranges
+LLAMA31: dict[str, Any] = {
+    **LLAMA,
+    "rope_scaling": {
+        "rope_type": "llama3",
+        "factor": 8.0,
+        "low_freq_factor": 1.0,
+        "high_freq_factor": 4.0,
+        "original_max_position_embeddings": 64,
+    },
+}
 SEQ_LEN = 9
 
 
-def _random_weights(config: dict[str, Any], *, qk_norm: bool = False, biases: bool = False) -> dict[str, Tensor]:
-    """Random weights under Llama's names, norms included, for ``config``; the head is untied."""
+def _random_weights(
+    config: dict[str, Any], *, qk_norm: bool = False, biases: bool = False, qkv_biases: bool = False
+) -> dict[str, Tensor]:
+    """Random weights under Llama's names, norms included, for ``config``; the head is untied.
+
+    ``biases`` gives every projection a bias, ``qkv_biases`` the query, key and value projections only.
+    """
 
     generator = torch.Generator().manual_seed(0)
 
@@ -57,7 +84,7 @@ def _random_weights(config: dict[str, Any], *, qk_norm: bool = False, biases: bo
         prefix = f"model.layers.{index}."
         for name, size in sizes.items():
             weights[f"{prefix}self_attn.{name}.weight"] = normal(size, hidden)
-            if biases:
+            if biases or qkv_biases:
                 weights[f"{prefix}self_attn.{name}.bias"] = normal(size)
         weights[f"{prefix}self_attn.o_proj.weight"] = normal(hidden, heads * head_dim)
         if biases:
@@ -90,15 +117,42 @@ def _linear(x: Tensor, weights: dict[str, Tensor], name: str) -> Tensor:
     return output if bias is None else output + bias
 
 
+def _scaled_frequencies(frequencies: Tensor, scaling: dict[str, Any] | None) -> Tensor:
+    """Scale rotary frequencies, one at a time, as Llama 3.1's or linear scaling does."""
+
+    if scaling is None or scaling["rope_type"] == "default":
+        return frequencies
+    factor = scaling["factor"]
+    if scaling["rope_type"] == "linear":
+        return frequencies / factor
+    original, low, high = (
+        scaling[name] for name in ("original_max_position_embeddings", "low_freq_factor", "high_freq_factor")
+    )
+    scaled = []
+    for frequency in frequencies.tolist():
+        wavelength = 2 * math.pi / frequency
+        if wavelength < original / high:
+            scaled.append(frequency)
+        elif wavelength > original / low:
+            scaled.append(frequency / factor)
+        else:
+            smooth = (original / wavelength - low) / (high - low)
+            scaled.append((1 - smooth) * frequency / factor + smooth * frequency)
+    return torch.tensor(scaled)
+
+
 def _reference_logits(weights: dict[str, Tensor], config: dict[str, Any], input_ids: Tensor) -> Tensor:
-    """Llama's forward pass in plain PyTorch: no padding, positions from 0, QK-norm where given."""
+    """Llama's forward pass in plain PyTorch: no padding, positions from 0, QK-norm and scaled rotary positions where given."""
 
     batch_size, seq_len = input_ids.shape
     hidden, heads = config["hidden_size"], config["num_attention_heads"]
     head_dim = config.get("head_dim") or hidden // heads
     kv_heads = config.get("num_key_value_heads") or heads
     eps = config["rms_norm_eps"]
-    inverse_frequencies = 1.0 / (config["rope_theta"] ** (torch.arange(0, head_dim, 2).float() / head_dim))
+    inverse_frequencies = _scaled_frequencies(
+        1.0 / (config["rope_theta"] ** (torch.arange(0, head_dim, 2).float() / head_dim)),
+        config.get("rope_scaling") or config.get("rope_parameters"),
+    )
     angles = torch.arange(seq_len).float()[:, None] * inverse_frequencies
     cos, sin = torch.cat((angles, angles), dim=-1).cos(), torch.cat((angles, angles), dim=-1).sin()
 
@@ -145,6 +199,13 @@ MODELS: dict[str, tuple[Callable[..., Network], dict[str, Any], dict[str, Any]]]
     "llama_tied": (build_llama_lm, {**LLAMA, "tie_word_embeddings": True}, {}),
     "llama_biases": (build_llama_lm, {**LLAMA, "attention_bias": True, "mlp_bias": True}, {"biases": True}),
     "qwen3": (build_qwen3_lm, QWEN3, {"qk_norm": True}),
+    "qwen2": (build_qwen2_lm, {**LLAMA, "rope_theta": 1e6}, {"qkv_biases": True}),
+    "llama31": (build_llama_lm, LLAMA31, {}),
+    "llama_linear": (
+        build_llama_lm,
+        {**LLAMA, "rope_parameters": {"rope_type": "linear", "rope_theta": 500.0, "factor": 4.0}},
+        {},
+    ),
 }
 
 
@@ -320,8 +381,11 @@ def test_llama_lm_names_the_configuration_a_state_dict_does_not_fit() -> None:
     ("build", "options", "message"),
     [
         (build_llama_lm, {"hidden_act": "tanh"}, "hidden_act must be one of"),
-        (build_llama_lm, {"rope_scaling": {"rope_type": "llama3", "factor": 8.0}}, "rope_type must be 'default'"),
+        (build_llama_lm, {"rope_scaling": {"rope_type": "llama3", "factor": 8.0}}, "llama3 rotary_scaling needs"),
+        (build_llama_lm, {"rope_scaling": {"rope_type": "linear"}}, "factor must be a finite number > 0, got None"),
         (build_llama_lm, {"rope_parameters": {"rope_type": "yarn"}}, "got 'yarn'"),
+        (build_llama_lm, {"rope_parameters": {"partial_rotary_factor": 0.5}}, "got partial_rotary_factor=0.5"),
+        (build_qwen2_lm, {"use_sliding_window": True}, "build_qwen2_lm: .*not to a sliding window"),
         (build_qwen3_lm, {"use_sliding_window": True}, "not to a sliding window"),
         (build_qwen3_lm, {"layer_types": ["full_attention", "sliding_attention"]}, "not to a sliding window"),
         (build_llama_lm, {"num_key_value_heads": 3}, "num_kv_heads must divide num_heads"),
@@ -334,10 +398,14 @@ def test_llama_lm_refuses_configurations_it_cannot_build(
         build(**{**LLAMA, **options})
 
 
-def test_rotary_parameters_give_the_rotary_base() -> None:
+def test_rotary_parameters_give_the_rotary_base_and_scaling() -> None:
     lm = build_llama_lm(**{**LLAMA, "rope_parameters": {"rope_type": "default", "rope_theta": 123.0}})
     layer = lm.nodes["text_encoder_0"]
-    assert isinstance(layer, CausalEncoderLayer) and layer.rotary_base == 123.0
+    assert isinstance(layer, CausalEncoderLayer) and layer.rotary_base == 123.0 and layer.rotary_scaling is None
+    lm = build_qwen3_lm(**{**QWEN3, "rope_parameters": {"rope_type": "linear", "rope_theta": 7.0, "factor": 2}})
+    layer = lm.nodes["text_encoder_1"]
+    assert isinstance(layer, CausalEncoderLayer) and layer.rotary_base == 7.0
+    assert layer.rotary_scaling == RotaryScaling("linear", 2.0)
 
 
 def test_llama_state_dict_and_gpt2_state_dict_refuse_each_others_networks() -> None:

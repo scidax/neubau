@@ -12,6 +12,8 @@ otherwise.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
+from dataclasses import dataclass, fields
 import math
 from numbers import Integral, Real
 from typing import Any, Literal, TypedDict, cast, get_args
@@ -28,6 +30,102 @@ NORM_KINDS: tuple[NormKind, ...] = get_args(NormKind)
 DEFAULT_ROTARY_BASE = 10000.0
 # The epsilon of the layers' norms unless a layer sets one (PyTorch's default for LayerNorm)
 DEFAULT_NORM_EPS = 1e-5
+# How rotary positions are scaled, named as Hugging Face Transformers' rope_type values
+RotaryScalingKind = Literal["linear", "llama3"]
+ROTARY_SCALING_KINDS: tuple[RotaryScalingKind, ...] = get_args(RotaryScalingKind)
+# The fields that only "llama3" scaling takes
+_LLAMA3_FIELDS = ("low_freq_factor", "high_freq_factor", "original_max_position_embeddings")
+
+
+@dataclass(frozen=True, slots=True)
+class RotaryScaling:
+    """How a layer stretches its rotary positions over contexts longer than its model first trained on.
+
+    Both kinds lower the rotary frequencies, so that positions further apart turn by angles the
+    model has learned; they compute what Hugging Face Transformers computes for the ``rope_type``
+    of the same name:
+
+    - ``"linear"`` divides every frequency by ``factor`` (position interpolation).
+    - ``"llama3"``, the scaling of Llama 3.1 and later, divides by ``factor`` only the low
+      frequencies, whose wavelength, ``2 pi / frequency``, is above
+      ``original_max_position_embeddings / low_freq_factor``. It keeps the high frequencies,
+      whose wavelength is below ``original_max_position_embeddings / high_freq_factor``, and
+      moves those in between smoothly from one to the other.
+
+    ``low_freq_factor``, ``high_freq_factor`` and ``original_max_position_embeddings`` belong to
+    ``"llama3"``, which needs all three; ``"linear"`` takes none of them. Raises ``ValueError``
+    for other kinds and invalid values.
+    """
+
+    kind: RotaryScalingKind
+    factor: float
+    low_freq_factor: float | None = None
+    high_freq_factor: float | None = None
+    original_max_position_embeddings: int | None = None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.kind, str) or self.kind not in ROTARY_SCALING_KINDS:
+            raise ValueError(f"rotary_scaling kind must be one of {list(ROTARY_SCALING_KINDS)}, got {self.kind!r}")
+        object.__setattr__(self, "factor", validate_positive_number("rotary_scaling factor", self.factor))
+        given = [name for name in _LLAMA3_FIELDS if getattr(self, name) is not None]
+        if self.kind == "linear":
+            if given:
+                raise ValueError(f"linear rotary_scaling takes no {', '.join(given)}")
+            return
+        if len(given) != len(_LLAMA3_FIELDS):
+            missing = [name for name in _LLAMA3_FIELDS if name not in given]
+            raise ValueError(f"llama3 rotary_scaling needs {', '.join(missing)}")
+        low = validate_positive_number("rotary_scaling low_freq_factor", self.low_freq_factor)
+        high = validate_positive_number("rotary_scaling high_freq_factor", self.high_freq_factor)
+        if high <= low:
+            raise ValueError(
+                f"rotary_scaling high_freq_factor must be greater than low_freq_factor, got {high} and {low}"
+            )
+        original = validate_optional_count(
+            "rotary_scaling original_max_position_embeddings", self.original_max_position_embeddings
+        )
+        object.__setattr__(self, "low_freq_factor", low)
+        object.__setattr__(self, "high_freq_factor", high)
+        object.__setattr__(self, "original_max_position_embeddings", original)
+
+    @classmethod
+    def from_value(cls, value: RotaryScaling | Mapping[str, Any] | None) -> RotaryScaling | None:
+        """Return ``value`` as a :class:`RotaryScaling`, or None; a mapping holds its fields, as :meth:`to_config` gives them."""
+
+        if value is None or isinstance(value, RotaryScaling):
+            return value
+        if not isinstance(value, Mapping):
+            raise ValueError(f"rotary_scaling must be None, a RotaryScaling or a mapping of its fields, got {value!r}")
+        unknown = sorted(set(value) - {spec_field.name for spec_field in fields(cls)})
+        if unknown:
+            raise ValueError(f"rotary_scaling has no field {', '.join(map(repr, unknown))}")
+        if "kind" not in value or "factor" not in value:
+            raise ValueError(f"rotary_scaling needs a kind and a factor, got {dict(value)!r}")
+        return cls(**value)
+
+    def to_config(self) -> dict[str, Any]:
+        """Return the fields that are set, as a layer saves them."""
+
+        config = {"kind": self.kind, "factor": self.factor}
+        config.update({name: getattr(self, name) for name in _LLAMA3_FIELDS if getattr(self, name) is not None})
+        return config
+
+    def scale(self, inverse_frequencies: Tensor) -> Tensor:
+        """Return the scaled rotary frequencies, in the operations and order of Transformers."""
+
+        if self.kind == "linear":
+            return inverse_frequencies / self.factor
+        low_freq_factor = cast(float, self.low_freq_factor)
+        high_freq_factor = cast(float, self.high_freq_factor)
+        original = cast(int, self.original_max_position_embeddings)
+        low_freq_wavelength = original / low_freq_factor
+        high_freq_wavelength = original / high_freq_factor
+        wavelengths = 2 * math.pi / inverse_frequencies
+        scaled = torch.where(wavelengths > low_freq_wavelength, inverse_frequencies / self.factor, inverse_frequencies)
+        smooth = (original / wavelengths - low_freq_factor) / (high_freq_factor - low_freq_factor)
+        smoothed = (1 - smooth) * scaled / self.factor + smooth * scaled
+        medium = ~(wavelengths < high_freq_wavelength) & ~(wavelengths > low_freq_wavelength)
+        return torch.where(medium, smoothed, scaled)
 
 
 class LayerOptions(TypedDict, total=False):
@@ -43,7 +141,9 @@ class LayerOptions(TypedDict, total=False):
     qk_norm: bool
     rotary: bool
     rotary_base: float
+    rotary_scaling: RotaryScaling | None
     attention_bias: bool
+    attention_out_bias: bool | None
     norm: NormKind
     norm_eps: float
     gated_ffn: bool
@@ -88,18 +188,23 @@ def make_norm(norm: NormKind, size: int, *, eps: float) -> torch.nn.Module:
     return torch.nn.LayerNorm(size, eps=eps)
 
 
-def rotary_angles(positions: Tensor, *, head_dim: int, base: float, dtype: torch.dtype) -> tuple[Tensor, Tensor]:
+def rotary_angles(
+    positions: Tensor, *, head_dim: int, base: float, dtype: torch.dtype, scaling: RotaryScaling | None = None
+) -> tuple[Tensor, Tensor]:
     """Return the cosine and sine of the rotary angles at ``positions``, each ``(*positions.shape, head_dim)``.
 
     Position ``p`` turns the pair of features ``i`` and ``i + head_dim / 2`` by the angle
     ``p * base ** (-2 i / head_dim)``, the convention ("rotate half") of Llama, Mistral and Qwen
-    in Hugging Face Transformers. The angles are computed in float32 from the positions on every
-    call, as Transformers computes them, and then cast to ``dtype``; they live in no buffer, so
-    casting a network to another dtype cannot round the frequencies.
+    in Hugging Face Transformers, with the frequencies ``base ** (-2 i / head_dim)`` scaled by
+    ``scaling`` if given. The angles are computed in float32 from the positions on every call,
+    as Transformers computes them, and then cast to ``dtype``; they live in no buffer, so casting
+    a network to another dtype cannot round the frequencies.
     """
 
     exponents = torch.arange(0, head_dim, 2, dtype=torch.float32, device=positions.device) / head_dim
     inverse_frequencies = 1.0 / (base**exponents)
+    if scaling is not None:
+        inverse_frequencies = scaling.scale(inverse_frequencies)
     angles = positions[..., None].float() * inverse_frequencies
     angles = torch.cat((angles, angles), dim=-1)
     return angles.cos().to(dtype), angles.sin().to(dtype)
@@ -121,13 +226,15 @@ class GroupedQueryAttention(torch.nn.Module):
     ``num_heads // num_kv_heads`` consecutive query heads. One fused projection,
     ``in_proj_weight`` and ``in_proj_bias``, computes the queries, then the keys, then the
     values; ``out_proj`` maps the merged heads back to ``d_model``. ``bias=False`` leaves out
-    the biases of both, as Llama does.
+    the biases of both, as Llama does; ``out_bias``, if given, decides the output projection's
+    bias apart, as in Qwen2, whose query, key and value projections alone have biases.
 
     With ``qk_norm=True``, ``q_norm`` and ``k_norm`` normalise each query and key head with
     RMSNorm over its ``head_dim`` features (epsilon ``norm_eps``, learned scales), as Qwen3 does.
     With ``rotary=True`` the queries and keys then turn by their positions (see
-    :func:`rotary_angles`, base ``rotary_base``), so attention depends on how far apart two
-    positions are rather than on where they are.
+    :func:`rotary_angles`, base ``rotary_base``, frequencies scaled by ``rotary_scaling`` if
+    given), so attention depends on how far apart two positions are rather than on where they
+    are.
 
     The attribute names follow ``torch.nn.MultiheadAttention``, so an encoder layer reads the
     projection weights, ``dropout`` (on the attention weights in training mode) and
@@ -153,6 +260,8 @@ class GroupedQueryAttention(torch.nn.Module):
         norm_eps: float = DEFAULT_NORM_EPS,
         rotary: bool = False,
         rotary_base: float = DEFAULT_ROTARY_BASE,
+        rotary_scaling: RotaryScaling | None = None,
+        out_bias: bool | None = None,
     ) -> None:
         super().__init__()
         self.embed_dim = int(d_model)
@@ -167,13 +276,16 @@ class GroupedQueryAttention(torch.nn.Module):
             raise ValueError(f"num_kv_heads={self.num_kv_heads} must divide num_heads={self.num_heads}")
         if rotary and self.head_dim % 2:
             raise ValueError(f"rotary positions need an even head_dim, got {self.head_dim}")
+        if rotary_scaling is not None and not rotary:
+            raise ValueError("rotary_scaling needs rotary=True")
         self.dropout = float(dropout)
         self.rotary = bool(rotary)
         self.rotary_base = float(rotary_base)
+        self.rotary_scaling = rotary_scaling
         query_size, key_size = self.num_heads * self.head_dim, self.num_kv_heads * self.head_dim
         self.in_proj_weight = torch.nn.Parameter(torch.empty(query_size + 2 * key_size, self.embed_dim))
         self.in_proj_bias = torch.nn.Parameter(torch.zeros(query_size + 2 * key_size)) if bias else None
-        self.out_proj = torch.nn.Linear(query_size, self.embed_dim, bias=bias)
+        self.out_proj = torch.nn.Linear(query_size, self.embed_dim, bias=bias if out_bias is None else out_bias)
         self.q_norm = torch.nn.RMSNorm(self.head_dim, eps=norm_eps) if qk_norm else None
         self.k_norm = torch.nn.RMSNorm(self.head_dim, eps=norm_eps) if qk_norm else None
         # The fused projection as a module, which quantisation sets in place of the parameters
@@ -212,7 +324,9 @@ class GroupedQueryAttention(torch.nn.Module):
         if self.rotary:
             if positions is None:
                 positions = torch.arange(seq_len, device=x.device)
-            cos, sin = rotary_angles(positions, head_dim=self.head_dim, base=self.rotary_base, dtype=query.dtype)
+            cos, sin = rotary_angles(
+                positions, head_dim=self.head_dim, base=self.rotary_base, dtype=query.dtype, scaling=self.rotary_scaling
+            )
             # (T, head_dim) broadcasts over batch and heads, (B, T, head_dim) over heads
             if cos.dim() == 3:
                 cos, sin = cos.unsqueeze(1), sin.unsqueeze(1)
@@ -273,6 +387,7 @@ class GroupedQueryAttention(torch.nn.Module):
             f"d_model={self.embed_dim}, num_heads={self.num_heads}, num_kv_heads={self.num_kv_heads}, "
             f"head_dim={self.head_dim}, qk_norm={self.q_norm is not None}, rotary={self.rotary}, "
             f"rotary_base={self.rotary_base}"
+            + ("" if self.rotary_scaling is None else f", rotary_scaling={self.rotary_scaling}")
         )
 
 
@@ -309,6 +424,9 @@ __all__ = [
     "LayerOptions",
     "NORM_KINDS",
     "NormKind",
+    "ROTARY_SCALING_KINDS",
+    "RotaryScaling",
+    "RotaryScalingKind",
     "apply_rotary",
     "make_norm",
     "rotary_angles",

@@ -1,12 +1,13 @@
-"""Language models in the layout of Llama and Qwen3, and their published weights.
+"""Language models in the layout of Llama, Qwen2 and Qwen3, and their published weights.
 
-Llama, and the many models that share its layout (Mistral, TinyLlama, SmolLM, Qwen3 with
-QK-norm), are pre-norm Transformers with RMSNorm, rotary positions, grouped-query attention
-and SwiGLU feed-forward layers. :func:`build_llama_lm` and :func:`build_qwen3_lm` build NEUBAU's
-default language model with these layer options (see
-:class:`~neubau.factories.ModelFactorySpec`) and load the weights of Hugging Face Transformers'
-``LlamaForCausalLM`` and ``Qwen3ForCausalLM`` into it; :func:`llama_state_dict` returns a
-network's weights under those names.
+Llama, and the many models that share its layout (Mistral, TinyLlama, SmolLM, Qwen2 with biases
+in its query, key and value projections, Qwen3 with QK-norm), are pre-norm Transformers with
+RMSNorm, rotary positions, grouped-query attention and SwiGLU feed-forward layers.
+:func:`build_llama_lm`, :func:`build_qwen2_lm` and :func:`build_qwen3_lm` build NEUBAU's default
+language model with these layer options (see :class:`~neubau.factories.ModelFactorySpec`) and
+load the weights of Hugging Face Transformers' ``LlamaForCausalLM``, ``Qwen2ForCausalLM`` and
+``Qwen3ForCausalLM`` into it; :func:`llama_state_dict` returns a network's weights under those
+names.
 """
 
 from __future__ import annotations
@@ -30,6 +31,7 @@ from neubau.node_types import (
     GroupedQueryAttention,
     PositionalEncodingNode,
     RMSNormNode,
+    RotaryScaling,
     TiedTokenProjectionNode,
 )
 from neubau.utils import ActivationName
@@ -44,6 +46,8 @@ _ACTIVATIONS: dict[str, ActivationName] = {
 }
 # The rotary frequencies of older checkpoints, which Transformers now computes instead of saving
 _IGNORED_NAMES = re.compile(r"model\.layers\.\d+\.self_attn\.rotary_emb\.inv_freq")
+# The values of rope_type "llama3" besides its factor
+_LLAMA3_SCALING_FIELDS = ("low_freq_factor", "high_freq_factor", "original_max_position_embeddings")
 _HEAD_NAME = "lm_head.weight"
 _EMBEDDING_NAME = "model.embed_tokens.weight"
 
@@ -81,10 +85,12 @@ def build_llama_lm(
     ``intermediate_size``, a final RMSNorm, and an output head of its own or, with
     ``tie_word_embeddings=True``, the token embedding. ``attention_bias`` and ``mlp_bias`` give
     the attention projections and the feed-forward layers biases. ``rope_parameters`` (from
-    Transformers 5) or ``rope_scaling`` (from earlier versions) may give ``rope_theta`` and must
-    have ``rope_type`` ``"default"``: NEUBAU does not scale rotary positions. Llama 2, Llama 3
-    8B, Mistral 7B v0.2 and TinyLlama do not scale them either; Llama 3.1 and later do. There is
-    no dropout except ``attention_dropout`` on the attention weights.
+    Transformers 5) or ``rope_scaling`` (from earlier versions) may give ``rope_theta`` and the
+    scaling of the rotary positions: ``rope_type`` ``"default"`` scales none, as in Llama 2,
+    Llama 3 8B, Mistral 7B v0.2 and TinyLlama; ``"llama3"``, as in Llama 3.1 and later, and
+    ``"linear"`` scale them as Transformers does (see
+    :class:`~neubau.node_types.layer_modules.RotaryScaling`), with the values of the same names.
+    There is no dropout except ``attention_dropout`` on the attention weights.
 
     Its inputs ``input_ids``, ``pad_mask`` and ``causal_mask`` take sequences of any length up to
     ``max_position_embeddings``, and it returns ``logits``. NEUBAU's ``pad_mask`` is True at
@@ -108,9 +114,12 @@ def build_llama_lm(
 
     Raises ``ValueError`` for missing, unexpected or mis-shaped tensors, for a ``hidden_act``
     other than ``"silu"``, ``"swish"``, ``"gelu"``, ``"gelu_pytorch_tanh"`` and ``"relu"``, and
-    for scaled rotary positions.
+    for rotary positions that are scaled in another way (``rope_type`` ``"dynamic"``,
+    ``"yarn"``, ``"longrope"`` and others) or that turn only part of each head
+    (``partial_rotary_factor``).
     """
 
+    rope_theta, rotary_scaling = _rope_settings(rope_theta, rope_parameters, rope_scaling)
     return _build_llama_layout(
         state_dict,
         name="llama",
@@ -123,10 +132,72 @@ def build_llama_lm(
         head_dim=head_dim,
         max_position_embeddings=max_position_embeddings,
         rms_norm_eps=rms_norm_eps,
-        rope_theta=_rope_theta(rope_theta, rope_parameters, rope_scaling),
+        rope_theta=rope_theta,
+        rotary_scaling=rotary_scaling,
         tie_word_embeddings=tie_word_embeddings,
         attention_bias=attention_bias,
         mlp_bias=mlp_bias,
+        hidden_act=hidden_act,
+        attention_dropout=attention_dropout,
+        qk_norm=False,
+    )
+
+
+def build_qwen2_lm(
+    state_dict: Mapping[str, Tensor] | None = None,
+    *,
+    vocab_size: int = 151936,
+    hidden_size: int = 4096,
+    intermediate_size: int = 22016,
+    num_hidden_layers: int = 32,
+    num_attention_heads: int = 32,
+    num_key_value_heads: int | None = 32,
+    max_position_embeddings: int = 32768,
+    rms_norm_eps: float = 1e-6,
+    rope_theta: float = 10000.0,
+    rope_parameters: Mapping[str, Any] | None = None,
+    rope_scaling: Mapping[str, Any] | None = None,
+    tie_word_embeddings: bool = False,
+    hidden_act: str = "silu",
+    attention_dropout: float = 0.0,
+    use_sliding_window: bool = False,
+    layer_types: list[str] | None = None,
+) -> Network:
+    """Build a language model in Qwen2's layout and load Qwen2's weights into it.
+
+    Qwen2 and Qwen2.5 have Llama's layout (see :func:`build_llama_lm`) with biases in the query,
+    key and value projections of attention, but none in its output projection or in the
+    feed-forward layers. The keyword arguments are the values of the same names in Transformers'
+    ``Qwen2Config``, with its defaults, and ``state_dict`` holds the weights of
+    ``Qwen2ForCausalLM`` under its names, which are Llama's with ``self_attn.q_proj.bias``,
+    ``k_proj.bias`` and ``v_proj.bias`` in every layer. :func:`llama_state_dict` returns the
+    weights of the network under these names.
+
+    Raises ``ValueError`` as :func:`build_llama_lm` does, and for sliding-window attention
+    (``use_sliding_window=True`` or a layer type ``"sliding_attention"``), which NEUBAU's layers
+    do not compute. Qwen2.5's published configurations leave it off.
+    """
+
+    _refuse_sliding_windows("build_qwen2_lm", use_sliding_window, layer_types)
+    rope_theta, rotary_scaling = _rope_settings(rope_theta, rope_parameters, rope_scaling)
+    return _build_llama_layout(
+        state_dict,
+        name="qwen2",
+        vocab_size=vocab_size,
+        hidden_size=hidden_size,
+        intermediate_size=intermediate_size,
+        num_hidden_layers=num_hidden_layers,
+        num_attention_heads=num_attention_heads,
+        num_key_value_heads=num_key_value_heads,
+        head_dim=None,
+        max_position_embeddings=max_position_embeddings,
+        rms_norm_eps=rms_norm_eps,
+        rope_theta=rope_theta,
+        rotary_scaling=rotary_scaling,
+        tie_word_embeddings=tie_word_embeddings,
+        attention_bias=True,
+        attention_out_bias=False,
+        mlp_bias=False,
         hidden_act=hidden_act,
         attention_dropout=attention_dropout,
         qk_norm=False,
@@ -171,11 +242,8 @@ def build_qwen3_lm(
     do not compute.
     """
 
-    if use_sliding_window or any(layer_type != "full_attention" for layer_type in layer_types or []):
-        raise ValueError(
-            "build_qwen3_lm: NEUBAU's layers attend to every earlier position, not to a sliding window; got "
-            f"use_sliding_window={use_sliding_window!r}, layer_types={layer_types!r}"
-        )
+    _refuse_sliding_windows("build_qwen3_lm", use_sliding_window, layer_types)
+    rope_theta, rotary_scaling = _rope_settings(rope_theta, rope_parameters, rope_scaling)
     return _build_llama_layout(
         state_dict,
         name="qwen3",
@@ -188,7 +256,8 @@ def build_qwen3_lm(
         head_dim=head_dim,
         max_position_embeddings=max_position_embeddings,
         rms_norm_eps=rms_norm_eps,
-        rope_theta=_rope_theta(rope_theta, rope_parameters, rope_scaling),
+        rope_theta=rope_theta,
+        rotary_scaling=rotary_scaling,
         tie_word_embeddings=tie_word_embeddings,
         attention_bias=attention_bias,
         mlp_bias=False,
@@ -199,15 +268,15 @@ def build_qwen3_lm(
 
 
 def llama_state_dict(network: Network) -> dict[str, Tensor]:
-    """Return the weights of a language model in Llama's or Qwen3's layout under their names.
+    """Return the weights of a language model in Llama's, Qwen2's or Qwen3's layout under their names.
 
-    The names are those of ``LlamaForCausalLM.state_dict()`` in Hugging Face Transformers, and
-    for a network with QK-norm, such as one from :func:`build_qwen3_lm`, those of
-    ``Qwen3ForCausalLM.state_dict()``, so the model with the matching configuration loads them
-    with ``load_state_dict``. ``lm_head.weight`` is the tensor of
-    ``model.embed_tokens.weight`` when the head is tied to the token embedding. ``network`` is a
-    network from :func:`build_llama_lm` or :func:`build_qwen3_lm`, or from
-    :func:`~neubau.factories.build_default_lm` in Llama's layout. As in ``state_dict()``, the
+    The names are those of ``LlamaForCausalLM.state_dict()`` in Hugging Face Transformers, which
+    ``Qwen2ForCausalLM`` shares, and for a network with QK-norm, such as one from
+    :func:`build_qwen3_lm`, those of ``Qwen3ForCausalLM.state_dict()``, so the model with the
+    matching configuration loads them with ``load_state_dict``. ``lm_head.weight`` is the tensor
+    of ``model.embed_tokens.weight`` when the head is tied to the token embedding. ``network`` is
+    a network from :func:`build_llama_lm`, :func:`build_qwen2_lm` or :func:`build_qwen3_lm`, or
+    from :func:`~neubau.factories.build_default_lm` in Llama's layout. As in ``state_dict()``, the
     tensors are detached and share memory with the network: the query, key and value
     projections, and the gate and up projections, are slices of NEUBAU's fused ones. Raises
     ``ValueError`` for a network in another layout.
@@ -232,12 +301,14 @@ def _build_llama_layout(
     max_position_embeddings: int,
     rms_norm_eps: float,
     rope_theta: float,
+    rotary_scaling: RotaryScaling | None,
     tie_word_embeddings: bool,
     attention_bias: bool,
     mlp_bias: bool,
     hidden_act: str,
     attention_dropout: float,
     qk_norm: bool,
+    attention_out_bias: bool | None = None,
 ) -> Network:
     """Build the default language model in Llama's layout, with QK-norm or without, and load ``state_dict``."""
 
@@ -264,10 +335,12 @@ def _build_llama_layout(
         ffn_dropout_p=0.0,
         residual_dropout_p=0.0,
         rotary_base=rope_theta,
+        rotary_scaling=rotary_scaling,
         num_kv_heads=num_key_value_heads,
         head_dim=head_dim,
         qk_norm=qk_norm,
         attention_bias=attention_bias,
+        attention_out_bias=attention_out_bias,
         norm="rms",
         norm_eps=rms_norm_eps,
         gated_ffn=True,
@@ -280,19 +353,40 @@ def _build_llama_layout(
     return network
 
 
-def _rope_theta(rope_theta: float, *parameters: Mapping[str, Any] | None) -> float:
-    """Return the rotary base from ``rope_theta`` or the rotary parameters, refusing scaled positions."""
+def _refuse_sliding_windows(builder: str, use_sliding_window: bool, layer_types: list[str] | None) -> None:
+    """Refuse a configuration whose layers attend within a sliding window."""
 
+    if use_sliding_window or any(layer_type != "full_attention" for layer_type in layer_types or []):
+        raise ValueError(
+            f"{builder}: NEUBAU's layers attend to every earlier position, not to a sliding window; got "
+            f"use_sliding_window={use_sliding_window!r}, layer_types={layer_types!r}"
+        )
+
+
+def _rope_settings(rope_theta: float, *parameters: Mapping[str, Any] | None) -> tuple[float, RotaryScaling | None]:
+    """Return the rotary base and scaling from ``rope_theta`` and the rotary parameters, refusing other scalings."""
+
+    scaling: RotaryScaling | None = None
     for values in parameters:
         if values is None:
             continue
         rope_type = values.get("rope_type", values.get("type", "default"))
-        if rope_type != "default":
+        partial = values.get("partial_rotary_factor", 1.0)
+        if partial != 1.0:
             raise ValueError(
-                f"NEUBAU's rotary positions are not scaled, so rope_type must be 'default'; got {rope_type!r}"
+                f"NEUBAU's rotary positions turn every feature of a head; got partial_rotary_factor={partial!r}"
+            )
+        if rope_type in ("linear", "llama3"):
+            # RotaryScaling has the fields of Transformers, under their names
+            fields = ("factor",) if rope_type == "linear" else ("factor", *_LLAMA3_SCALING_FIELDS)
+            scaling = RotaryScaling.from_value({"kind": rope_type, **{name: values.get(name) for name in fields}})
+        elif rope_type != "default":
+            raise ValueError(
+                "NEUBAU scales rotary positions with rope_type 'linear' or 'llama3' or not at all ('default'); "
+                f"got {rope_type!r}"
             )
         rope_theta = values.get("rope_theta", rope_theta)
-    return float(rope_theta)
+    return float(rope_theta), scaling
 
 
 def _llama_parameters(network: Network) -> dict[str, Tensor]:
@@ -439,4 +533,4 @@ def _load_llama_state_dict(network: Network, state_dict: Mapping[str, Tensor]) -
             target.copy_(tensors[name])
 
 
-__all__ = ["build_llama_lm", "build_qwen3_lm", "llama_state_dict"]
+__all__ = ["build_llama_lm", "build_qwen2_lm", "build_qwen3_lm", "llama_state_dict"]

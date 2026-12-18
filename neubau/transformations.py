@@ -657,6 +657,7 @@ def learned_to_rotary(
             norm_eps=copied.norm_eps,
             rotary=True,
             rotary_base=rotary_base,
+            out_bias=copied.attention_out_bias,
         )
         attention.to(device=old_attention.in_proj_weight.device, dtype=old_attention.in_proj_weight.dtype)
         # MultiheadAttention names its weights as GroupedQueryAttention does

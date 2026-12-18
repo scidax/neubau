@@ -50,11 +50,18 @@ OPTION_VALUES: dict[str, Any] = {
     "head_dim": 6,
     "qk_norm": True,
     "rotary": True,
+    "rotary_scaling": {"kind": "linear", "factor": 4.0},
     "attention_bias": False,
+    "attention_out_bias": True,
     "norm": "rms",
     "norm_eps": 1e-6,
     "gated_ffn": True,
     "ffn_bias": False,
+}
+# The options that an option needs set with it to make a difference
+OPTION_NEEDS: dict[str, dict[str, Any]] = {
+    "rotary_scaling": {"rotary": True},
+    "attention_out_bias": {"attention_bias": False},
 }
 
 
@@ -102,12 +109,13 @@ def test_every_option_a_layer_saves_is_a_requirement() -> None:
 
 @pytest.mark.parametrize("option", LAYER_OPTIONS)
 def test_a_layer_with_an_option_older_versions_lack_is_saved_requiring_it(tmp_path: Path, option: str) -> None:
-    layer = _layer(**{option: OPTION_VALUES[option]})
+    options = {**OPTION_NEEDS.get(option, {}), option: OPTION_VALUES[option]}
+    layer = _layer(**options)
     state_id = save_node(layer, parts_dir=tmp_path)
     manifest = DEFAULT_BACKEND.read_manifest(path=_manifest_path(tmp_path, layer, state_id))
 
     assert manifest["format"] == NODE_PART_FORMAT_WITH_REQUIREMENTS
-    assert manifest["requires"] == [f"layer_option:{option}"]
+    assert manifest["requires"] == sorted(f"layer_option:{name}" for name in options)
     loaded = load_node(layer.object_id, parts_dir=tmp_path)
     assert loaded.to_persisted_config() == layer.to_persisted_config()
     assert loaded.state_id == state_id

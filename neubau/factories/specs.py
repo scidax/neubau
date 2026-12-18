@@ -14,6 +14,7 @@ from neubau.node_types.layer_modules import (
     NORM_KINDS,
     LayerOptions,
     NormKind,
+    RotaryScaling,
 )
 from neubau.node_types.moe import DISPATCH_NAMES, DispatchName, RouterDType
 from neubau.node_types.transformer_blocks import PADDING_SIDES, RIGHT_PADDING_CHECKS, PaddingSide, RightPaddingCheck
@@ -179,8 +180,9 @@ class ModelFactorySpec:
     (multiply token embeddings by ``sqrt(d_model)``) configure the token inputs of every
     family; vision inputs keep sinusoidal positions. ``positional_encoding="rotary"`` adds no
     positions to the token embeddings and turns the queries and keys of the text layers by
-    their positions instead, with base ``rotary_base`` (see
-    :class:`~neubau.node_types.EncoderLayer`); ``"none"`` gives the token inputs no positions
+    their positions instead, with base ``rotary_base`` and frequencies scaled by
+    ``rotary_scaling`` if given (see :class:`~neubau.node_types.EncoderLayer`); ``"none"`` gives
+    the token inputs no positions
     at all. ``padding_idx`` names a padding token
     whose embedding starts at zero and is not trained; the default ``None`` trains every
     token, since the pad mask already marks padding.
@@ -214,7 +216,8 @@ class ModelFactorySpec:
     Layer options of open models such as Llama and Qwen, all off by default, apply to every
     Transformer encoder layer of the default and MoE families, text and vision (see
     :class:`~neubau.node_types.EncoderLayer`): ``num_kv_heads`` (grouped-query attention),
-    ``head_dim``, ``qk_norm``, ``attention_bias``, ``norm`` (``"layer"`` or ``"rms"``) and
+    ``head_dim``, ``qk_norm``, ``attention_bias``, ``attention_out_bias`` (None: that of
+    ``attention_bias``), ``norm`` (``"layer"`` or ``"rms"``) and
     ``norm_eps``, which the trailing norms of the bodies take too, and ``gated_ffn`` and
     ``ffn_bias``, which the default family's layers take; the MoE family's experts are dense
     feed-forward layers with biases, so it refuses ``gated_ffn=True`` and ``ffn_bias=False``,
@@ -235,10 +238,12 @@ class ModelFactorySpec:
     FINGERPRINT_ONLY_WHEN_SET: ClassVar[frozenset[str]] = frozenset(
         {
             "rotary_base",
+            "rotary_scaling",
             "num_kv_heads",
             "head_dim",
             "qk_norm",
             "attention_bias",
+            "attention_out_bias",
             "norm",
             "norm_eps",
             "gated_ffn",
@@ -275,10 +280,12 @@ class ModelFactorySpec:
     right_padding_check: RightPaddingCheck = "first"
     activation_checkpointing: bool = False
     rotary_base: float = DEFAULT_ROTARY_BASE
+    rotary_scaling: RotaryScaling | None = None
     num_kv_heads: int | None = None
     head_dim: int | None = None
     qk_norm: bool = False
     attention_bias: bool = True
+    attention_out_bias: bool | None = None
     norm: NormKind = "layer"
     norm_eps: float = DEFAULT_NORM_EPS
     gated_ffn: bool = False
@@ -372,6 +379,13 @@ class ModelFactorySpec:
         """Validate the layer options of open models."""
 
         _validate_positive_number(spec_name, "rotary_base", self.rotary_base)
+        if self.rotary_scaling is not None:
+            if not isinstance(self.rotary_scaling, RotaryScaling):
+                raise ValueError(
+                    f"{spec_name}.rotary_scaling must be None or a RotaryScaling; got {self.rotary_scaling!r}"
+                )
+            if self.positional_encoding != "rotary":
+                raise ValueError(f"{spec_name}.rotary_scaling needs positional_encoding='rotary'")
         if self.num_kv_heads is not None:
             _validate_int_at_least(spec_name, "num_kv_heads", self.num_kv_heads, 1)
             if self.num_heads % self.num_kv_heads != 0:
@@ -387,6 +401,8 @@ class ModelFactorySpec:
             )
         for field_name in ("qk_norm", "attention_bias", "gated_ffn", "ffn_bias", "tie_embeddings"):
             _validate_bool(spec_name, field_name, getattr(self, field_name))
+        if self.attention_out_bias is not None:
+            _validate_bool(spec_name, "attention_out_bias", self.attention_out_bias)
         _validate_choice(spec_name, "norm", self.norm, set(NORM_KINDS))
         _validate_positive_number(spec_name, "norm_eps", self.norm_eps)
 
@@ -410,16 +426,19 @@ class ModelFactorySpec:
         """Return the layer options of open models for the encoder layers the factories build.
 
         ``text`` says whether the layers process the token inputs; only those take rotary
-        positions.
+        positions, and their scaling.
         """
 
+        rotary = text and self.positional_encoding == "rotary"
         return LayerOptions(
             num_kv_heads=self.num_kv_heads,
             head_dim=self.head_dim,
             qk_norm=self.qk_norm,
-            rotary=text and self.positional_encoding == "rotary",
+            rotary=rotary,
             rotary_base=self.rotary_base,
+            rotary_scaling=self.rotary_scaling if rotary else None,
             attention_bias=self.attention_bias,
+            attention_out_bias=self.attention_out_bias,
             norm=self.norm,
             norm_eps=self.norm_eps,
             gated_ffn=self.gated_ffn,
@@ -429,13 +448,14 @@ class ModelFactorySpec:
     def set_layer_options(self) -> list[str]:
         """Return the names of the layer options of open models that the spec sets, rotary positions included.
 
-        ``rotary_base`` counts with rotary positions only, which it alone configures.
+        ``rotary_base`` and ``rotary_scaling`` count with rotary positions only, which they
+        alone configure.
         """
 
         defaults = ModelFactorySpec()
         names = [
             name
-            for name in sorted(self.FINGERPRINT_ONLY_WHEN_SET - {"rotary_base", "tie_embeddings"})
+            for name in sorted(self.FINGERPRINT_ONLY_WHEN_SET - {"rotary_base", "rotary_scaling", "tie_embeddings"})
             if getattr(self, name) != getattr(defaults, name)
         ]
         if self.positional_encoding == "rotary":

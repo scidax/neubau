@@ -1,4 +1,4 @@
-"""Llama and Qwen3 from Hugging Face Transformers, loaded into NEUBAU's layers."""
+"""Llama, Qwen2 and Qwen3 from Hugging Face Transformers, loaded into NEUBAU's layers."""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ import pytest
 import torch
 
 from neubau import KVCache, Network, generate
-from neubau.factories import build_llama_lm, build_qwen3_lm, llama_state_dict
+from neubau.factories import build_llama_lm, build_qwen2_lm, build_qwen3_lm, llama_state_dict
 from neubau.utils import make_causal_mask
 
 # Hugging Face Transformers is no dependency of NEUBAU; CI installs it in a job of its own
@@ -27,27 +27,55 @@ LLAMA: dict[str, Any] = {
     "rms_norm_eps": 1e-6,
 }
 QWEN3: dict[str, Any] = {**LLAMA, "num_key_value_heads": 1, "head_dim": 16}
+# Llama 3.1's scaling, with the context it was trained on shortened so that the heads'
+# frequencies fall into all three of its ranges
+LLAMA3_SCALING = {
+    "factor": 8.0,
+    "low_freq_factor": 1.0,
+    "high_freq_factor": 4.0,
+    "original_max_position_embeddings": 64,
+}
 MODELS: dict[str, dict[str, Any]] = {
     "llama": {"config": LLAMA, "rope_theta": 500000.0},
     "llama_tied_with_biases": {
         "config": {**LLAMA, "tie_word_embeddings": True, "attention_bias": True, "mlp_bias": True},
         "rope_theta": 10000.0,
     },
+    "llama31": {"config": LLAMA, "rope_theta": 10000.0, "rope_type": "llama3", "scaling": LLAMA3_SCALING},
+    "llama_linear": {"config": LLAMA, "rope_theta": 10000.0, "rope_type": "linear", "scaling": {"factor": 4.0}},
+    "qwen2": {"config": {**LLAMA, "tie_word_embeddings": True}, "rope_theta": 1000000.0},
     "qwen3": {"config": {**QWEN3, "tie_word_embeddings": True}, "rope_theta": 1000000.0},
+}
+# Transformers' configuration and model classes, and NEUBAU's builder, of each family
+FAMILIES: dict[str, tuple[str, str, Any]] = {
+    "llama": ("LlamaConfig", "LlamaForCausalLM", build_llama_lm),
+    "qwen2": ("Qwen2Config", "Qwen2ForCausalLM", build_qwen2_lm),
+    "qwen3": ("Qwen3Config", "Qwen3ForCausalLM", build_qwen3_lm),
 }
 SEQ_LEN = 10
 
 
+def _family(name: str) -> tuple[str, str, Any]:
+    return FAMILIES[name.split("_")[0].removesuffix("31")]
+
+
+def _rope_parameters(name: str) -> dict[str, Any]:
+    model = MODELS[name]
+    return {
+        "rope_type": model.get("rope_type", "default"),
+        "rope_theta": model["rope_theta"],
+        **model.get("scaling", {}),
+    }
+
+
 def _transformers_model(name: str, attn_implementation: str = "eager") -> Any:
-    """A randomly initialised ``LlamaForCausalLM`` or ``Qwen3ForCausalLM``, with random norms and biases."""
+    """A randomly initialised ``LlamaForCausalLM``, ``Qwen2ForCausalLM`` or ``Qwen3ForCausalLM``, with random norms and biases."""
 
     torch.manual_seed(0)
-    model = MODELS[name]
-    qwen3 = name.startswith("qwen3")
-    config_type = transformers.Qwen3Config if qwen3 else transformers.LlamaConfig
-    config = config_type(**model["config"], rope_parameters={"rope_type": "default", "rope_theta": model["rope_theta"]})
+    config_name, model_name, _ = _family(name)
+    config = getattr(transformers, config_name)(**MODELS[name]["config"], rope_parameters=_rope_parameters(name))
     config._attn_implementation = attn_implementation
-    reference = (transformers.Qwen3ForCausalLM if qwen3 else transformers.LlamaForCausalLM)(config)
+    reference = getattr(transformers, model_name)(config)
     # Transformers starts norms at 1 and biases at 0, which would hide a misplaced one
     with torch.no_grad():
         for parameter_name, parameter in reference.named_parameters():
@@ -60,7 +88,9 @@ def _transformers_model(name: str, attn_implementation: str = "eager") -> Any:
 
 def _neubau_model(name: str, state_dict: dict[str, torch.Tensor] | None) -> Network:
     model = MODELS[name]
-    build = build_qwen3_lm if name.startswith("qwen3") else build_llama_lm
+    build = _family(name)[2]
+    if "rope_type" in model:
+        return build(state_dict, **model["config"], rope_parameters=_rope_parameters(name)).eval()
     return build(state_dict, **model["config"], rope_theta=model["rope_theta"]).eval()
 
 

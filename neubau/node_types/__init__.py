@@ -21,7 +21,7 @@ from neubau.node_types.embeddings import (
     TiedTokenProjectionNode,
 )
 from neubau.node_types.io import InputNode, OutputNode
-from neubau.node_types.layer_modules import GatedFeedForward, GroupedQueryAttention, LayerOptions
+from neubau.node_types.layer_modules import GatedFeedForward, GroupedQueryAttention, LayerOptions, RotaryScaling
 from neubau.node_types.moe import (
     FFNExpertNode,
     MoELayerNode,
@@ -82,6 +82,7 @@ __all__ = [
     "RMSNormNode",
     "ReLUNode",
     "ReshapePatchesToImageNode",
+    "RotaryScaling",
     "Schema",
     "Schemas",
     "SelfAttentionNode",

@@ -3,7 +3,7 @@ from __future__ import annotations
 import functools
 import warnings
 import weakref
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, cast
 import torch
 import torch.utils.checkpoint
@@ -32,6 +32,7 @@ from neubau.node_types.layer_modules import (
     GatedFeedForward,
     GroupedQueryAttention,
     NormKind,
+    RotaryScaling,
     make_norm,
     validate_norm,
     validate_optional_count,
@@ -189,8 +190,13 @@ class EncoderLayer(Node):
       from 0 at the start of the input, and with a key-value cache from each sequence's own
       position in it. Attention then depends on how far apart two positions are, not on where
       they are, so left padding shifts no scores.
+    - ``rotary_scaling``: a :class:`~neubau.node_types.layer_modules.RotaryScaling`, or a
+      mapping of its fields, that scales the rotary frequencies for contexts longer than a model
+      first trained on, as Llama 3.1 and later do (``"llama3"``), or ``"linear"``; it needs
+      ``rotary=True``.
     - ``attention_bias``: whether the query, key, value and output projections have biases
-      (Llama's have none).
+      (Llama's have none). ``attention_out_bias``, if given, decides the output projection's
+      bias apart: Qwen2 has biases in its query, key and value projections only.
     - ``norm`` and ``norm_eps``: ``"layer"`` (``torch.nn.LayerNorm``, the default) or ``"rms"``
       (``torch.nn.RMSNorm``, as in Llama) for ``norm1`` and ``norm2``, with epsilon ``norm_eps``
       (default 1e-5, PyTorch's for LayerNorm).
@@ -199,7 +205,8 @@ class EncoderLayer(Node):
       product; ``ffn_bias=False`` leaves out the biases of the feed-forward layers, dense or
       gated. An attached ``ffn_node`` replaces either.
 
-    With ``num_kv_heads``, ``head_dim``, ``qk_norm`` or ``rotary`` set, ``self_attn`` is a
+    With ``num_kv_heads``, ``head_dim``, ``qk_norm`` or ``rotary`` set, or an output bias other
+    than the other projections', ``self_attn`` is a
     :class:`~neubau.node_types.layer_modules.GroupedQueryAttention`, which
     ``torch.nn.MultiheadAttention`` cannot replace, and with ``gated_ffn=True`` ``ffn`` is a
     :class:`~neubau.node_types.layer_modules.GatedFeedForward`. The layer saves these options
@@ -233,7 +240,9 @@ class EncoderLayer(Node):
         qk_norm: bool = False,
         rotary: bool = False,
         rotary_base: float = DEFAULT_ROTARY_BASE,
+        rotary_scaling: RotaryScaling | Mapping[str, Any] | None = None,
         attention_bias: bool = True,
+        attention_out_bias: bool | None = None,
         norm: NormKind = "layer",
         norm_eps: float = DEFAULT_NORM_EPS,
         gated_ffn: bool = False,
@@ -263,7 +272,15 @@ class EncoderLayer(Node):
         self.qk_norm = validate_flag("qk_norm", qk_norm)
         self.rotary = validate_flag("rotary", rotary)
         self.rotary_base = validate_positive_number("rotary_base", rotary_base)
+        self.rotary_scaling = RotaryScaling.from_value(rotary_scaling)
+        if self.rotary_scaling is not None and not self.rotary:
+            raise ValueError(f"{type(self).__name__} {self.name!r}: rotary_scaling needs rotary=True")
         self.attention_bias = validate_flag("attention_bias", attention_bias)
+        self.attention_out_bias = (
+            self.attention_bias
+            if attention_out_bias is None
+            else validate_flag("attention_out_bias", attention_out_bias)
+        )
         self.norm: NormKind = validate_norm(norm)
         self.norm_eps = validate_positive_number("norm_eps", norm_eps)
         self.gated_ffn = validate_flag("gated_ffn", gated_ffn)
@@ -303,6 +320,8 @@ class EncoderLayer(Node):
                 norm_eps=self.norm_eps,
                 rotary=self.rotary,
                 rotary_base=self.rotary_base,
+                rotary_scaling=self.rotary_scaling,
+                out_bias=self.attention_out_bias,
             )
         self.norm1 = make_norm(self.norm, self.d_model, eps=self.norm_eps)
         self.norm2 = make_norm(self.norm, self.d_model, eps=self.norm_eps)
@@ -333,7 +352,7 @@ class EncoderLayer(Node):
         """Whether ``torch.nn.MultiheadAttention`` computes the layer's attention options.
 
         It does without grouped key and value heads, a head size of its own, QK-norm and rotary
-        positions, and with or without biases.
+        positions, and with biases in all projections or in none.
         """
 
         return (
@@ -341,6 +360,7 @@ class EncoderLayer(Node):
             and self.num_heads * self.head_dim == self.d_model
             and not self.qk_norm
             and not self.rotary
+            and self.attention_out_bias == self.attention_bias
         )
 
     @property
@@ -368,8 +388,12 @@ class EncoderLayer(Node):
         if self.rotary:
             options["rotary"] = True
             options["rotary_base"] = self.rotary_base
+        if self.rotary_scaling is not None:
+            options["rotary_scaling"] = self.rotary_scaling.to_config()
         if not self.attention_bias:
             options["attention_bias"] = False
+        if self.attention_out_bias != self.attention_bias:
+            options["attention_out_bias"] = self.attention_out_bias
         if self.norm != "layer":
             options["norm"] = self.norm
         if self.norm_eps != DEFAULT_NORM_EPS:
@@ -470,7 +494,9 @@ class EncoderLayer(Node):
             "qk_norm": payload.get("qk_norm", False),
             "rotary": payload.get("rotary", False),
             "rotary_base": payload.get("rotary_base", DEFAULT_ROTARY_BASE),
+            "rotary_scaling": payload.get("rotary_scaling"),
             "attention_bias": payload.get("attention_bias", True),
+            "attention_out_bias": payload.get("attention_out_bias"),
             "norm": payload.get("norm", "layer"),
             "norm_eps": payload.get("norm_eps", DEFAULT_NORM_EPS),
             "gated_ffn": payload.get("gated_ffn", False),

@@ -214,8 +214,8 @@ torch.save(network.state_dict(), "image_classifier.pt")
 - **One model whose parts you will not share or save separately:** a plain `torch.nn.Module` subclass needs less
   code. NEUBAU's names, ports and schemas help once parts are shared, swapped or saved on their own.
 - **Pretrained models:** use [Hugging Face Transformers](https://github.com/huggingface/transformers). NEUBAU ships
-  no pretrained weights; it loads the published weights of GPT-2, and of Llama, Qwen3 and other models in Llama's
-  layout without scaled rotary positions or sliding windows (see
+  no pretrained weights; it loads the published weights of GPT-2, and of Llama, Qwen2, Qwen3 and other models in
+  Llama's layout without sliding windows (see
   [Builders and factories](https://github.com/scidax/neubau/blob/main/README.md#builders-and-factories)), but no
   other checkpoints yet.
 - **Training infrastructure:** NEUBAU has no training loop and does not save optimiser or scheduler state. Use
@@ -315,11 +315,13 @@ print(logits.shape)  # torch.Size([1, 5, 50257])
 weights = gpt2_state_dict(gpt2)  # back under GPT-2's names, for GPT2LMHeadModel.load_state_dict
 ```
 
-`build_llama_lm` and `build_qwen3_lm` do the same for the weights of Transformers' `LlamaForCausalLM` and
-`Qwen3ForCausalLM`, from the values of their configurations: the default language model with the layer options of
-these models, RMS norms, rotary positions, grouped-query attention, SwiGLU feed-forward layers and, for Qwen3,
-QK-norm. Models in Llama's layout that scale their rotary positions (Llama 3.1 and later) or attend within sliding
-windows are refused. Read their weights as GPT-2's above; here a model with random weights stands in for the file:
+`build_llama_lm`, `build_qwen2_lm` and `build_qwen3_lm` do the same for the weights of Transformers'
+`LlamaForCausalLM`, `Qwen2ForCausalLM` and `Qwen3ForCausalLM`, from the values of their configurations: the default
+language model with the layer options of these models, RMS norms, rotary positions, grouped-query attention, SwiGLU
+feed-forward layers, for Qwen2 biases in the query, key and value projections, and for Qwen3 QK-norm. Rotary
+positions scaled as in Llama 3.1 and later (`rope_type` `"llama3"`) or linearly are scaled as Transformers scales
+them; other scalings and sliding windows are refused. Read their weights as GPT-2's above; here a model with random
+weights stands in for the file:
 
 ```python
 import torch

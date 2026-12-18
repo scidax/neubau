@@ -48,12 +48,12 @@ decoder layers and attention nodes as it is.
   grows. Blocks handed out as sequences grow would let sequences of different lengths share the
   memory.
 
-### Scaled rotary positions and sliding-window attention
+### Sliding-window attention and other rotary scalings
 
-Llama 3.1 and later scale their rotary positions, and Mistral 7B v0.1 and some Qwen models attend
-within a sliding window, so `build_llama_lm` and `build_qwen3_lm` refuse their checkpoints today.
-Qwen2's biases on the query, key and value projections alone belong here too: `attention_bias`
-gives all four projections biases.
+Mistral 7B v0.1 and some Qwen models attend within a sliding window, and some models scale their
+rotary positions in other ways than Llama 3.1's and linear scaling (YaRN, dynamic and LongRoPE
+scaling), so `build_llama_lm`, `build_qwen2_lm` and `build_qwen3_lm` refuse their checkpoints
+today.
 
 ### Growing models from trained ones
 
@@ -132,7 +132,8 @@ the next release.
   threads at once with their own settings, and `torch.compile(network)` runs with its own.
 - **Layer types of open models, and their weights:** grouped-query attention, head sizes of their
   own, QK-norm, rotary positions, RMS norms and SwiGLU as layer options; GPT-2's, Llama's and
-  Qwen3's published weights.
+  Qwen3's published weights; rotary positions scaled as in Llama 3.1 and linearly, and Qwen2's
+  biases on the query, key and value projections alone, with Qwen2's weights.
 - **Text generation:** `KVCache` and `generate`, with compiled steps and flex attention's decoding
   kernel on CUDA devices.
 - **Speed:** the device check worked out once rather than on every call, and a speed test per
