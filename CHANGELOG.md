@@ -450,6 +450,14 @@ version is below 1.0, minor versions may change the public API and the save form
   enabled, so enable them after moving the network. They are no part of the weights, the state
   dict or the state ID; each saved history holds the statistics since its parent state.
 
+### Fixed
+
+- A node whose weight was replaced by another tensor of the same shape, dtype and version, such as
+  a new parameter, an assignment to `.data` or `torch.utils.swap_tensors`, kept the state ID and
+  saved digest of the old weight until a weight changed in place, since the cache of weight
+  digests went by shape, dtype and version alone. The cache now also goes by each weight's
+  storage, through a weak reference that keeps no data alive.
+
 ### Packaging, CI and documentation
 
 - A CI job installs Transformers, pinned, and compares NEUBAU's GPT-2 with `GPT2LMHeadModel`: the

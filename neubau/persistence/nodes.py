@@ -8,8 +8,10 @@ from pathlib import Path
 import shutil
 import sys
 from typing import Any
+import weakref
 
 import torch
+from torch.multiprocessing.reductions import StorageWeakRef
 
 from neubau.callables import callable_id_for, resolve_callable
 from neubau.constants import (
@@ -140,36 +142,53 @@ def _weight_state(node: Any, *, save_context: SaveContext | None = None) -> dict
     }
 
 
-def _weight_version_key(weight_state: dict[str, torch.Tensor]) -> tuple[Any, ...]:
-    """Return a cheap version fingerprint of owned weights (no hashing/sync).
+def _weight_version_key(weight_state: dict[str, torch.Tensor]) -> tuple[Any, ...] | None:
+    """Return a cheap fingerprint of the owned weights' storage and versions (no hashing or sync).
 
-    Uses each tensor's `_version`, which autograd and optimisers bump on
-    in-place mutation, so any training step invalidates a cached digest.
+    Each tensor's ``_version``, which autograd and optimisers bump on in-place mutation, changes
+    the key at every training step. A weak reference to each tensor's storage changes it when
+    another tensor takes a weight's place, whatever its version: a new parameter, an assignment
+    to ``.data`` or ``torch.utils.swap_tensors``. The weak reference keeps the storage's
+    bookkeeping alive, not its data, so no later storage can take its address while the key
+    exists. Writes that bypass PyTorch, such as through a NumPy view of a weight, change neither
+    and go unseen. Returns None for tensors without a storage, such as sparse ones, whose digest
+    is then computed every time.
     """
 
-    return tuple(
-        (
-            key,
-            tuple(weight_state[key].shape),
-            str(weight_state[key].dtype),
-            weight_state[key]._version,
-        )
-        for key in sorted(weight_state)
-    )
+    key = []
+    for name in sorted(weight_state):
+        tensor = weight_state[name]
+        try:
+            storage = StorageWeakRef(tensor.untyped_storage())
+            layout = (tensor.storage_offset(), tuple(tensor.stride()))
+        except (NotImplementedError, RuntimeError):
+            return None
+        key.append((name, tuple(tensor.shape), str(tensor.dtype), tensor._version, layout, storage))
+    return tuple(key)
+
+
+# The digest of each node's own weights and the key it was computed under (see
+# _weight_version_key), apart from the nodes, so that copying or pickling a node copies no weak
+# reference to a storage, which PyTorch would release twice
+_WEIGHT_DIGESTS: weakref.WeakKeyDictionary[Any, tuple[tuple[Any, ...], str | None]] = weakref.WeakKeyDictionary()
 
 
 def _cached_weight_digest(node: Any, weight_state: dict[str, torch.Tensor]) -> str | None:
-    """Return the node-owned weight digest, reusing a version-keyed cache."""
+    """Return the node-owned weight digest, reusing a cache keyed by the weights' storage and versions."""
 
     version_key = _weight_version_key(weight_state)
-    if (
-        getattr(node, "_weight_digest_key", None) == version_key
-        and getattr(node, "_weight_digest_cache", None) is not None
-    ):
-        return node._weight_digest_cache
-    digest = state_dict_digest(weight_state)
-    node._weight_digest_key = version_key
-    node._weight_digest_cache = digest
+    try:
+        cached = _WEIGHT_DIGESTS.get(node)
+        if version_key is not None and cached is not None and cached[0] == version_key:
+            return cached[1]
+        digest = state_dict_digest(weight_state)
+        if version_key is None:
+            _WEIGHT_DIGESTS.pop(node, None)
+        else:
+            _WEIGHT_DIGESTS[node] = (version_key, digest)
+    except TypeError:
+        # A node without weak references keeps no digest
+        digest = state_dict_digest(weight_state)
     return digest
 
 

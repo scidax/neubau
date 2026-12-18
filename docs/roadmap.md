@@ -119,12 +119,6 @@ than plain PyTorch, with a forward pass of 16.6 ms (18.6 in the second run), 13 
 population's training step at 43.9 ms, in 2 % less memory than the second run; the dense and fixed
 models were unchanged.
 
-### Persistence
-
-**The weight digest cache** goes by a tensor's shape, dtype and version, so a node whose tensors
-are replaced by others with the same version can report a stale digest; `gathered_weights`
-clears it for sharded networks.
-
 ### Statistics of more node types
 
 Mixtures count how they route their tokens. Attention and feed-forward layers could count
@@ -155,5 +149,7 @@ the next release.
 - **Files that older versions would misread:** a node that needs something NEUBAU 0.2.0 does not
   have is saved as `neubau.node.v3` with a list of what it requires, which 0.2.0 refuses and
   later versions check.
+- **Digests of replaced weights:** the cache of weight digests goes by each weight's storage as
+  well as its version, so a weight replaced by another tensor changes the node's state ID.
 - **Weight-only quantisation** to 8 or 4 bits (`quantize`), which was not on this list, with
   Inductor's coordinate-descent tuning in compiled caches of 8-bit networks.

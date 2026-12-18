@@ -192,20 +192,11 @@ def gathered_weights(network: Network) -> Iterator[Network]:
                         gathered[id(parameter)] = full
                     module._parameters[name] = full
                     swapped.append((module, name, parameter))
-        _forget_weight_digests(network)
+        # The weight digests follow the gathered tensors by their storage (see neubau.persistence)
         yield network
     finally:
         for module, name, parameter in swapped:
             module._parameters[name] = parameter
-        _forget_weight_digests(network)
-
-
-def _forget_weight_digests(network: Network) -> None:
-    """Make the nodes of ``network`` compute the digests of their weights anew, which other tensors now hold."""
-
-    for visit in walk_child_nodes(network.nodes.values()):
-        visit.node._weight_digest_cache = None
-        visit.node._weight_digest_key = None
 
 
 __all__ = ["gathered_weights", "shard_network", "spread_experts"]

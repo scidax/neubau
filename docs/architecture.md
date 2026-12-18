@@ -836,10 +836,10 @@ gloo aborted the process, so on PyTorch 2.10, which lacks it, `shard_network` re
 networks with sparse mixtures.
 
 Files written from a sharded network are those of an unsharded one. `gathered_weights` swaps
-each sharded weight for a full one, once per weight so that ties stay tied, and clears the
-nodes' cached weight digests, which go by shape, dtype and version and could not tell a gathered
-weight from its shard. Saving, or working out a state ID, with sharded weights outside it
-raises. To load, every process loads the network and shards it again. A network has either
+each sharded weight for a full one, once per weight so that ties stay tied; the nodes' cached
+weight digests go by each weight's storage as well as its shape, dtype and version, so they
+tell a gathered weight from the one before. Saving, or working out a state ID, with sharded
+weights outside it raises. To load, every process loads the network and shards it again. A network has either
 placed experts or sharded weights, not both. Tests run two CPU processes with gloo; compiled
 networks, generation and key-value caches on sharded networks, and NCCL across several GPUs are
 not tested yet.

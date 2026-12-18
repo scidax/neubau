@@ -516,11 +516,6 @@ class Node:
         self.used_in_networks: set[str] = set()
         self.configured_schema: tuple[Schemas, Schemas] | None = None
         self.last_saved_state_id: str | None = None
-        # Version-keyed cache of this node's own-weight digest. Invalidated when
-        # any owned parameter/buffer changes (tracked via tensor `_version`),
-        # so training steps transparently force a recompute on next save.
-        self._weight_digest_cache: str | None = None
-        self._weight_digest_key: tuple[Any, ...] | None = None
         # Run settings: the values this node got from its constructor or an assignment, and the
         # values it holds and runs with outside the forward passes of networks that hold it, which
         # the network that ran it or set its values last gave it (see `run_setting`). A subclass

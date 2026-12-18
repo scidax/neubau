@@ -1,7 +1,9 @@
 from __future__ import annotations
 
-from pathlib import Path
+import copy
+import gc
 import itertools
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -489,6 +491,53 @@ def test_state_id_is_deterministic_and_weight_sensitive() -> None:
         assert node.model is not None
         next(node.model.parameters()).add_(1.0)
     assert node.state_id != first_id  # weight change alters identity
+
+
+def test_state_id_sees_weights_replaced_by_tensors_of_the_same_version(monkeypatch: pytest.MonkeyPatch) -> None:
+    import neubau.persistence.nodes as persistence_nodes
+
+    digest = persistence_nodes.state_dict_digest
+    digests: list[str | None] = []
+
+    def counted(state: dict[str, torch.Tensor]) -> str | None:
+        digests.append(digest(state))
+        return digests[-1]
+
+    monkeypatch.setattr(persistence_nodes, "state_dict_digest", counted)
+    network = _network()
+    node = network.nodes["hidden"]
+    assert node.model is not None
+    linear = node.model
+    first_id = node.state_id
+    assert node.state_id == first_id and len(digests) == 1  # the unchanged weights are hashed once
+
+    # Each replacement has the shape, dtype and version of the weight it replaces
+    def at_version(tensor: torch.Tensor, version: int) -> torch.Tensor:
+        with torch.no_grad():
+            while tensor._version < version:
+                tensor.mul_(1.0)
+        assert tensor._version == version
+        return tensor
+
+    first_values = linear.weight.detach().clone()
+    second_values = first_values + 1.0
+    linear.weight = at_version(torch.nn.Parameter(second_values.clone()), linear.weight._version)
+    second_id = node.state_id
+    assert second_id != first_id
+    version = linear.weight._version
+    linear.weight.data = first_values.clone()
+    assert linear.weight._version == version
+    assert node.state_id == first_id
+    swapped = at_version(torch.nn.Parameter(second_values.clone()), linear.weight._version)
+    torch.utils.swap_tensors(linear.weight, swapped)
+    assert node.state_id == second_id
+    assert len(digests) == 4
+    # A copy keeps nothing of the cache, which holds weak references to the weights' storage
+    copied = copy.deepcopy(node)
+    assert copied.state_id == second_id and len(digests) == 5
+    del copied
+    gc.collect()
+    assert node.state_id == second_id and len(digests) == 5
 
 
 def test_masked_token_mean_pool_persistence_round_trip(tmp_path) -> None:
