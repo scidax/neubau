@@ -163,6 +163,11 @@ CUDA_LAYOUTS = {
 }
 
 
+# Mistral's sliding window, narrower than the prompts and crossing the first block boundary, whose
+# other blocks the decoding kernel skips
+CUDA_LAYOUTS["rotary_grouped_window"] = replace(CUDA_LAYOUTS["rotary_grouped"], sliding_window=48)
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
 @pytest.mark.parametrize("layout", list(CUDA_LAYOUTS))
 @pytest.mark.parametrize("mode", [None, "reduce-overhead"])
@@ -198,5 +203,33 @@ def test_a_compiled_cache_steps_with_flex_decoding_on_cuda(layout: str, mode: st
 
     # Traced for each layer while torch.compile traced the step
     assert calls
+    assert counters["inductor"]["cudagraph_skips"] == 0
+    assert torch.equal(tokens, expected) and torch.equal(again, expected)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+@pytest.mark.parametrize("mode", [None, "reduce-overhead"])
+def test_compiled_steps_with_rolling_buffers_generate_the_tokens_of_a_full_cache_on_cuda(mode: str | None) -> None:
+    from torch._dynamo.utils import counters
+
+    device = torch.device("cuda")
+    torch.manual_seed(0)
+    lm = build_default_lm(CUDA_LAYOUTS["rotary_grouped_window"]).eval().to(device)
+    # Prompts shorter and longer than the window of 48 positions
+    lengths = (40, 120, 131)
+    prompts = torch.randint(0, 40, (3, max(lengths)), device=device)
+    pad_mask = torch.arange(max(lengths), device=device)[None, :] >= torch.tensor(lengths, device=device)[:, None]
+    options: dict[str, Any] = {"pad_mask": pad_mask, "max_new_tokens": 16}
+    expected, _ = generate(lm, prompts, cache=KVCache(lm, batch_size=3, max_len=150), **options)
+
+    torch._dynamo.reset()
+    counters.clear()
+    cache = KVCache(lm, batch_size=3, max_len=150, rolling_windows=True)
+    assert all(cache.rolls(layer) for layer in cache._layers)
+    cache.compile(mode=mode)
+    tokens, _ = generate(lm, prompts, cache=cache, **options)
+    again, _ = generate(lm, prompts, cache=cache, **options)
+    torch._dynamo.reset()
+
     assert counters["inductor"]["cudagraph_skips"] == 0
     assert torch.equal(tokens, expected) and torch.equal(again, expected)

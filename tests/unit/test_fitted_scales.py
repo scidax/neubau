@@ -281,3 +281,23 @@ def test_fitted_scales_save_as_any_others_and_need_calibration(tmp_path: Path) -
     with pytest.raises(ValueError, match="fit_scales must be True or False, got 1"):
         quantize(fresh, fit_scales=1, calibration=inputs)  # type: ignore[arg-type]
     assert not [module for module in fresh.modules() if isinstance(module, QuantizedLinear)]
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+def test_scales_fitted_on_cuda_give_what_those_fitted_on_the_cpu_give() -> None:
+    lm, inputs = _lm_and_inputs()
+    with torch.no_grad():
+        exact = lm(**inputs)["logits"]
+    options = {"bits": 4, "group_size": 16, "copy": True, "outlier_features": 2, "fit_scales": True}
+    on_cpu = quantize(lm, **options, calibration=inputs)  # type: ignore[arg-type]
+    cuda_inputs = {key: value.cuda() for key, value in inputs.items()}
+
+    on_cuda = quantize(lm.cuda(), **options, calibration=cuda_inputs)  # type: ignore[arg-type]
+
+    assert {tensor.device.type for tensor in [*on_cuda.parameters(), *on_cuda.buffers()]} == {"cuda"}
+    with torch.no_grad():
+        cpu_logits = on_cpu(**inputs)["logits"]
+        cuda_logits = on_cuda(**cuda_inputs)["logits"].cpu()
+    # A row may choose another clip ratio where two are nearly as good, so the programs differ by far
+    # less than either differs from the unquantised network, not by nothing
+    assert float((cuda_logits - cpu_logits).norm()) < 0.1 * float((cpu_logits - exact).norm())

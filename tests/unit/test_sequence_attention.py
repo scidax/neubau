@@ -257,3 +257,85 @@ def test_attention_kernel_is_a_run_setting_that_networks_save(tmp_path: Any) -> 
         for visit in walk_child_nodes(loaded.nodes.values())
         if isinstance(visit.node, CausalEncoderLayer)
     )
+
+
+requires_cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA device")
+
+
+def _cuda_lm(layout: str, seq_len: int) -> Any:
+    """Return ``layout``'s network for ``seq_len`` positions on the GPU, with windows of 100 positions."""
+
+    options = {**LAYOUTS[layout], "max_seq_len": seq_len}
+    if "sliding_window" in options:
+        options["sliding_window"] = 100
+    torch.manual_seed(0)
+    lm = build_default_lm(dataclasses.replace(SPEC, **options))
+    with torch.no_grad():
+        for name, parameter in lm.named_parameters():
+            if name.endswith("bias"):
+                parameter.normal_(std=0.1)
+    return lm.cuda()
+
+
+def _cuda_inputs(layout: str, seq_len: int) -> dict[str, Tensor]:
+    """Return inputs on the GPU whose padding covers whole blocks of 128 positions and parts of others."""
+
+    generator = torch.Generator().manual_seed(1)
+    pad_mask = torch.zeros(3, seq_len, dtype=torch.bool)
+    if layout.startswith("right"):
+        pad_mask[1, 150:] = True
+        pad_mask[2, 20:] = True
+    else:
+        pad_mask[1, :200] = True
+        pad_mask[2, :] = True
+    inputs = {
+        "input_ids": torch.randint(0, SPEC.vocab_size, (3, seq_len), generator=generator),
+        "pad_mask": pad_mask,
+        "causal_mask": make_causal_mask(seq_len),
+    }
+    return {key: value.cuda() for key, value in inputs.items()}
+
+
+@requires_cuda
+@pytest.mark.parametrize("layout", sorted(LAYOUTS))
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_flex_attention_on_cuda_trains_as_scaled_dot_product_attention_does(
+    layout: str, dtype: torch.dtype, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seq_len = 300
+    lm = _cuda_lm(layout, seq_len).to(dtype).train()
+    inputs = _cuda_inputs(layout, seq_len)
+    # The positions training scores, with a random weight for each logit
+    weights = torch.randn(3, seq_len, SPEC.vocab_size, generator=torch.Generator().manual_seed(2)).cuda()
+    weights[inputs["pad_mask"]] = 0
+
+    def step(network: Any) -> tuple[Tensor, dict[str, Tensor]]:
+        lm.zero_grad(set_to_none=True)
+        logits = network(**inputs)["logits"]
+        (logits.float() * weights).sum().backward()
+        grads = {
+            name: parameter.grad.float() for name, parameter in lm.named_parameters() if parameter.grad is not None
+        }
+        return logits.detach().float(), grads
+
+    expected, expected_grads = step(lm)
+    calls: list[int] = []
+    original = transformer_blocks.flex_sequence_attention
+
+    def counted(*args: Any) -> Tensor:
+        calls.append(1)
+        return original(*args)
+
+    monkeypatch.setattr(transformer_blocks, "flex_sequence_attention", counted)
+    lm.set_run_settings(attention_kernel="flex")
+    torch._dynamo.reset()
+    logits, grads = step(torch.compile(lm, fullgraph=True))
+    torch._dynamo.reset()
+
+    assert len(calls) == SPEC.num_encoder_layers
+    tolerance = 2e-2 if dtype == torch.bfloat16 else 1e-4
+    torch.testing.assert_close(logits, expected, rtol=tolerance, atol=tolerance)
+    assert grads.keys() == expected_grads.keys()
+    for name, grad in grads.items():
+        error = float((grad - expected_grads[name]).norm() / expected_grads[name].norm().clamp_min(1e-12))
+        assert error < (5e-2 if dtype == torch.bfloat16 else 1e-3), f"{name}: relative error {error:.2e}"

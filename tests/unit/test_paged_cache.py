@@ -156,3 +156,28 @@ def test_paging_options_are_checked() -> None:
         KVCache(lm, batch_size=1, max_len=8, block_size=4, num_blocks=0)
     unpaged = KVCache(lm, batch_size=1, max_len=8)
     assert unpaged.block_size is None and tuple(unpaged.block_table.shape) == (1, 0)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+@pytest.mark.parametrize("layout", sorted(LAYOUTS))
+@pytest.mark.parametrize("mode", [None, "reduce-overhead"])
+def test_a_paged_cache_compiled_on_cuda_generates_the_tokens_of_an_unpaged_one(layout: str, mode: str | None) -> None:
+    from torch._dynamo.utils import counters
+
+    lm = _lm(layout).cuda()
+    prompts, pad_mask = (tensor.cuda() for tensor in _prompts())
+    rolling = layout == "rolling"
+    options: dict[str, Any] = {"pad_mask": pad_mask, "max_new_tokens": 9}
+    expected, _ = generate(lm, prompts, cache=KVCache(lm, batch_size=3, max_len=24, rolling_windows=rolling), **options)
+
+    torch._dynamo.reset()
+    counters.clear()
+    cache = KVCache(lm, batch_size=3, max_len=24, block_size=4, num_blocks=12, rolling_windows=rolling)
+    cache.compile(mode=mode)
+    tokens, _ = generate(lm, prompts, cache=cache, **options)
+    again, _ = generate(lm, prompts, cache=cache, **options)
+    torch._dynamo.reset()
+
+    assert counters["inductor"]["cudagraph_skips"] == 0
+    assert torch.equal(tokens, expected) and torch.equal(again, expected)
+    assert cache.lengths.tolist() == [15, 11, 9] and _held(cache) == [4, 3, 3]

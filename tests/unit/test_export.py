@@ -267,3 +267,28 @@ def test_programs_for_several_shapes_refuse_what_torch_export_would_fix_or_canno
     x = torch.randn(6, 4)
     with torch.no_grad():
         torch.testing.assert_close(program(x=x)["y"], mlp(x=x)["y"])
+
+
+@pytest.mark.parametrize(
+    "device",
+    ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA"))],
+)
+@pytest.mark.parametrize("kind", ["dense", "4-bit_outliers"])
+def test_a_program_exported_on_a_device_runs_there_for_any_batch_and_length(
+    kind: str, device: str, tmp_path: Path
+) -> None:
+    lm = _lm(kind).to(device).eval()
+
+    def placed(inputs: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+        return {key: value.to(device) for key, value in inputs.items()}
+
+    export_network(lm, placed(_shaped(3, 7)), tmp_path / "lm.pt2", any_batch=True, any_length=True)
+
+    program = torch.export.load(tmp_path / "lm.pt2").module()
+    reference = _any_length_network(lm).eval()
+    for batch, length in ((3, 7), (1, 1), (5, SPEC.max_seq_len)):
+        inputs = placed(_shaped(batch, length))
+        with torch.no_grad():
+            logits = program(**inputs)["logits"]
+            assert logits.device.type == device
+            torch.testing.assert_close(logits, reference(**inputs)["logits"], rtol=1e-5, atol=1e-5)

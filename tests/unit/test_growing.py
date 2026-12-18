@@ -12,7 +12,15 @@ from torch import Tensor
 
 from neubau import Network
 from neubau.factories import ModelFactorySpec, PopulationFactorySpec, build_default_lm, build_population_lm
-from neubau.growing import GrowthRecord, deepen_network, grow, merge_networks, stack_layers, widen_network
+from neubau.growing import (
+    GrowthRecord,
+    deepen_network,
+    grow,
+    merge_networks,
+    stack_layers,
+    widen_network,
+    widen_residual,
+)
 from neubau.node_types import CausalEncoderLayer, SparseTopKMoELayerNode
 from neubau.utils import deepcopy_network, make_causal_mask
 
@@ -209,3 +217,34 @@ def test_the_recipes_refuse_what_they_cannot_grow() -> None:
     population = build_population_lm(PopulationFactorySpec(base=SPEC))
     with pytest.raises(ValueError, match="needs a layer with feed-forward layers of its own"):
         merge_networks([population, deepcopy_network(population)])
+
+
+@pytest.mark.parametrize(
+    "device",
+    ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA"))],
+)
+def test_networks_grow_on_their_device_and_keep_their_function(device: str) -> None:
+    lm = _lm(positional_encoding="rotary", norm="rms", gated_ffn=True, activation="silu", num_kv_heads=2).to(device)
+    inputs = {key: value.to(device) for key, value in _inputs().items()}
+    real = ~inputs["pad_mask"]
+    expected = _logits(lm, inputs)[real]
+
+    records = grow(
+        lm,
+        [
+            functools.partial(widen_network, d_ff=48, num_heads=8),
+            deepen_network,
+            functools.partial(widen_residual, factor=2),
+        ],
+        inputs=inputs,
+    )
+
+    assert all(record.exact for record in records)
+    torch.testing.assert_close(_logits(lm, inputs)[real], expected, rtol=1e-4, atol=1e-5)
+    assert {tensor.device.type for tensor in [*lm.parameters(), *lm.buffers()]} == {device}
+    merged = merge_networks([lm, deepcopy_network(lm)], top_k=1)
+    torch.testing.assert_close(_logits(merged, inputs)[real], expected, rtol=1e-4, atol=1e-5)
+    assert {tensor.device.type for tensor in [*merged.parameters(), *merged.buffers()]} == {device}
+    merged.train()
+    merged(**inputs)["logits"].sum().backward()
+    assert all(parameter.grad is not None for parameter in merged.parameters())
