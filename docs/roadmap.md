@@ -20,20 +20,20 @@ decoder layers and attention nodes as it is.
   is: with 4-bit layers in groups of 128, Qwen3 0.6B and 1.7B keep float32's most likely token at
   only 59 and 57 % of LAMBADA positions (8-bit layers: 94 and 95 %), and 4B keeps bfloat16's at
   77 %.
-- **Fast 8-bit generation.** 8-bit layers multiply with their dequantised weight unless Inductor's
-  coordinate-descent tuning fuses one row's product: for several rows always, and for one row
-  compiled without the tuning. Each step then reads the 8-bit weight and writes and reads a
-  bfloat16 copy, about 5 bytes per weight against bfloat16's 2. In GPT-2 small, where launching
-  kernels takes most of a step, this hardly shows; Qwen3 4B on an RTX 4070 generated at half its
-  bfloat16 speed (26.8 against 53.9 tokens per second for one sequence without the tuning, 389
-  against 763 for sixteen). With the tuning one sequence runs faster than in bfloat16: 72.7
-  against 54.4 tokens per second for Qwen3 4B, and 407 against 292 for 0.6B, so `KVCache.compile`
-  could turn the tuning on for networks with 8-bit layers. For several rows, a kernel that reads
-  the 8-bit weight, such as Inductor's matrix multiplication template with the cast fused into
-  it, would fix this. Compiled with `mode="max-autotune"` and prologue fusion, sixteen sequences
-  still ran at 388 tokens per second: Inductor uses its matrix multiplication templates only on
-  GPUs with at least 68 streaming multiprocessors, and the RTX 4070 has 46. The fused kernel
-  needs a larger GPU or its own kernel.
+- **Fast 8-bit generation of several sequences.** 8-bit layers multiply with their dequantised
+  weight unless Inductor's coordinate-descent tuning fuses one row's product: for several rows
+  always, and for one row compiled without the tuning. Each step then reads the 8-bit weight and
+  writes and reads a bfloat16 copy, about 5 bytes per weight against bfloat16's 2. In GPT-2 small,
+  where launching kernels takes most of a step, this hardly shows; Qwen3 4B on an RTX 4070 generated
+  at half its bfloat16 speed (26.8 against 53.9 tokens per second for one sequence without the
+  tuning, 389 against 763 for sixteen). With the tuning one sequence runs faster than in bfloat16:
+  72.7 against 54.4 tokens per second for Qwen3 4B, and 407 against 292 for 0.6B, and
+  `KVCache.compile` now turns the tuning on for networks with 8-bit layers. For several rows, a
+  kernel that reads the 8-bit weight, such as Inductor's matrix multiplication template with the
+  cast fused into it, would fix this. Compiled with `mode="max-autotune"` and prologue fusion,
+  sixteen sequences still ran at 388 tokens per second: Inductor uses its matrix multiplication
+  templates only on GPUs with at least 68 streaming multiprocessors, and the RTX 4070 has 46. The
+  fused kernel needs a larger GPU or its own kernel.
 - **Quantised attention of decoder layers and attention nodes**, and of the tied heads of
   multi-token models, which keep their weights today.
 - **Export of quantised networks**, so that a network quantised in NEUBAU runs elsewhere.
@@ -144,4 +144,5 @@ the next release.
 - **Files that older versions would misread:** a node that needs something NEUBAU 0.2.0 does not
   have is saved as `neubau.node.v3` with a list of what it requires, which 0.2.0 refuses and
   later versions check.
-- **Weight-only quantisation** to 8 or 4 bits (`quantize`), which was not on this list.
+- **Weight-only quantisation** to 8 or 4 bits (`quantize`), which was not on this list, with
+  Inductor's coordinate-descent tuning in compiled caches of 8-bit networks.

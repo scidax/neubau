@@ -648,6 +648,15 @@ dequantised weight behind kernel launches; in Qwen3 4B, where reading the weight
 step, 8-bit layers in this form generated at half the bfloat16 speed, and 4-bit layers, which the
 int4 kernel multiplies without a dequantised copy, one sequence at 2.6 times it.
 
+`KVCache.compile` therefore turns the tuning on for networks with 8-bit layers. A layer picks the
+form of one row's product while `torch.compile` traces it, from
+`torch._inductor.config.coordinate_descent_tuning`, so the cache's network sets that flag for the
+duration of each call it compiles or runs compiled, other than compiled prompts, whose many rows
+take the other form anyway, and restores it afterwards; Dynamo guards on the value it read, so
+the steps compile once. The flag is global, so code compiling in another thread meanwhile sees it
+too. With the tuning, one sequence of Qwen3 4B in 8 bits generated 72.7 tokens per second,
+against 54.4 in bfloat16.
+
 ### Adding a node type
 
 A new persisted library node should normally provide:

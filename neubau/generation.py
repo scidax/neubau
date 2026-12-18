@@ -15,6 +15,7 @@ from numbers import Integral, Real
 from typing import Any, cast
 
 import torch
+import torch._inductor.config as inductor_config
 from torch import Tensor
 
 from neubau.constants import WILDCARD_DIM
@@ -32,6 +33,7 @@ from neubau.node_types.embeddings import PositionalEncodingNode
 from neubau.node_types.io import InputNode
 from neubau.node_types.pooling import MaskedTokenMeanPoolNode
 from neubau.node_types.transformer_blocks import CausalEncoderLayer, DecoderLayer, EncoderLayer
+from neubau.quantization import QuantizedLinear
 from neubau.utils import make_causal_mask, walk_child_nodes
 
 # Node types that combine positions without a cache; a network with one cannot run with a cache.
@@ -167,6 +169,8 @@ class KVCache:
         self.decode_attention = "flex"
         # Whether calls of more than one token per sequence, such as prompts, run compiled too (see compile)
         self.compiles_prompts = False
+        # Whether the compiled calls run with Inductor's coordinate-descent tuning (see compile)
+        self.tunes_steps = False
 
     def _cached_layers(self) -> list[CausalEncoderLayer]:
         """Return the causal layers of the network in the order it runs them, after checking its nodes."""
@@ -277,6 +281,21 @@ class KVCache:
         token per sequence is a step, whatever it follows. Compiled prompts count towards the
         limit above as well: one more graph for each shape of cache, whatever the prompts'
         lengths, and in a model with mixtures one for each piece between the breaks.
+
+        A network with 8-bit layers (:func:`~neubau.quantization.quantize` with ``bits=8``)
+        compiles with Inductor's coordinate-descent tuning, and ``cache.tunes_steps`` then reads
+        True. One sequence's step then multiplies each 8-bit layer in one kernel that reads its
+        8-bit weight, where without the tuning it writes and reads a copy of the weight in the
+        input's dtype: one sequence of Qwen3 4B in 8 bits generated 72.7 tokens per second on an
+        RTX 4070 with the tuning, 26.8 without it and 54.4 in bfloat16. The tuning times variants
+        of each kernel, so the first step takes longer to compile. A layer chooses that form of
+        its product while ``torch.compile`` traces it, from Inductor's
+        ``torch._inductor.config.coordinate_descent_tuning``, so the cache turns that setting on
+        for the duration of each of its calls, other than compiled prompts, and leaves it as it
+        was outside them; other code that compiles in another thread meanwhile sees it on too.
+        This applies with the default backend, Inductor, and whatever ``mode``; options of
+        Inductor that set ``coordinate_descent_tuning`` (``options={"coordinate_descent_tuning":
+        False}``) decide instead.
         """
 
         if decode_attention not in ("flex", "sdpa"):
@@ -304,6 +323,21 @@ class KVCache:
         self.network.compile(**options)
         cast(_CachedNetwork, self.network).compile_prompts(prompt_options)
         self.compiles_prompts = prompt_options is not None
+        self.tunes_steps = self._tunes_with(options)
+        cast(_CachedNetwork, self.network)._tunes_steps = self.tunes_steps
+
+    def _tunes_with(self, options: Mapping[str, Any]) -> bool:
+        """Return whether steps compiled with ``options`` run with coordinate-descent tuning: with 8-bit layers in Inductor, unless set."""
+
+        if options.get("backend", "inductor") != "inductor":
+            return False
+        inductor_options = options.get("options") or {}
+        if "coordinate_descent_tuning" in inductor_options:
+            return False
+        return any(
+            isinstance(module, QuantizedLinear) and module.bits == 8
+            for module in cast(torch.nn.Module, self.network).modules()
+        )
 
     def positions(self, x: Tensor) -> Tensor:
         """Return the positions, ``(batch, seq_len)``, of the new tokens of a call with input ``x``.
@@ -403,6 +437,18 @@ class KVCache:
             )
 
 
+@contextlib.contextmanager
+def _coordinate_descent_tuning() -> Iterator[None]:
+    """Turn on Inductor's coordinate-descent tuning inside, for tracing, guards and compiling alike."""
+
+    previous = inductor_config.coordinate_descent_tuning
+    inductor_config.coordinate_descent_tuning = True
+    try:
+        yield
+    finally:
+        inductor_config.coordinate_descent_tuning = previous
+
+
 class _CachedNetwork(Network):
     """A network over the nodes of another, with inputs of any length, that runs them with a cache.
 
@@ -423,6 +469,8 @@ class _CachedNetwork(Network):
     # The compiled module call that runs calls of more than one token per sequence, if the
     # cache compiles prompts (see KVCache.compile)
     _prompt_call: Callable[..., Any] | None = None
+    # Whether the calls run with Inductor's coordinate-descent tuning (see KVCache.compile)
+    _tunes_steps = False
 
     def __init__(self, source: Network, cache: KVCache) -> None:
         seq_len = _sequence_length(source)
@@ -483,6 +531,9 @@ class _CachedNetwork(Network):
                 # As Network.__call__ runs the module call, with the prompts' compiled one
                 with self._outermost_pass():
                     return prompt_call(*args, **kwargs)
+            if self._tunes_steps:
+                with _coordinate_descent_tuning():
+                    return super().__call__(*args, **kwargs)
             return super().__call__(*args, **kwargs)
         finally:
             self._fixed_dispatch = False

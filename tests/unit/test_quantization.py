@@ -5,7 +5,7 @@ from __future__ import annotations
 import pytest
 import torch
 
-from neubau import Network, QuantizedLinear, quantize
+from neubau import KVCache, Network, QuantizedLinear, generate, quantize
 from neubau.factories import ModelFactorySpec, MoeFactorySpec, build_default_lm, build_moe_lm
 from neubau.node_types import EncoderLayer, FFNExpertNode, SoftmaxGatingNode
 from neubau.node_types.layer_modules import GroupedQueryAttention
@@ -114,6 +114,41 @@ def test_8_bit_layers_scale_the_output_of_one_row_and_the_weight_for_more(bias: 
         torch._dynamo.reset()
         with torch._inductor.config.patch(coordinate_descent_tuning=tuning):
             assert torch.equal(torch.compile(layer, backend="eager")(one_row), expected)
+    torch._dynamo.reset()
+
+
+def test_a_cache_of_8_bit_layers_compiles_with_coordinate_descent_tuning() -> None:
+    lm = quantize(_lm(), bits=8)
+    layer = next(module for module in lm.modules() if isinstance(module, QuantizedLinear))
+    tuning: list[bool] = []
+    handle = layer.register_forward_pre_hook(
+        lambda module, args: tuning.append(bool(torch._inductor.config.coordinate_descent_tuning))
+    )
+    prompts = torch.randint(0, SPEC.vocab_size, (2, 3))
+    try:
+        cache = KVCache(lm, batch_size=2, max_len=SPEC.max_seq_len)
+        assert not cache.tunes_steps
+        cache.compile(mode="reduce-overhead")
+        assert cache.tunes_steps
+        # Run eagerly, which leaves out the compilation but not the setting around the calls
+        with torch.compiler.set_stance("force_eager"):
+            generate(lm, prompts, max_new_tokens=2, cache=cache)
+    finally:
+        handle.remove()
+        torch._dynamo.reset()
+    assert tuning and all(tuning)
+    assert not torch._inductor.config.coordinate_descent_tuning
+
+    # Other backends, Inductor options that set it, and networks without 8-bit layers leave it
+    for network, options in (
+        (lm, {"backend": "aot_eager"}),
+        (lm, {"options": {"coordinate_descent_tuning": False}}),
+        (quantize(_lm(), bits=4, group_size=16), {}),
+        (_lm(), {}),
+    ):
+        cache = KVCache(network, batch_size=2, max_len=SPEC.max_seq_len)
+        cache.compile(**options)
+        assert not cache.tunes_steps
     torch._dynamo.reset()
 
 

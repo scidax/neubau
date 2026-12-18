@@ -221,8 +221,10 @@ torch.save(network.state_dict(), "image_classifier.pt")
 - **Training infrastructure:** NEUBAU has no training loop and does not save optimiser or scheduler state. Use
   plain PyTorch or a training library for loops, mixed precision and distributed training. NEUBAU's own parts
   there are `neubau.shard_network`, which shards a network's weights node by node with PyTorch's FSDP, and
-  `place_experts`, which puts the experts of a mixture on devices of their own. A `Network` takes keyword inputs
-  and returns a dict, so a tool that expects positional inputs or a single output tensor needs a small wrapper.
+  `place_experts`, which puts the experts of a mixture on devices of their own. Both are new and so far tested
+  only on one machine: sharding with gloo on CPU processes, placed experts on a GPU and the CPU. A `Network` takes
+  keyword inputs and returns a dict, so a tool that expects positional inputs or a single output tensor needs a small
+  wrapper.
 - **A stable file format:** the save format may still change before 1.0. Files saved by one version may not load
   with the next.
 
@@ -399,13 +401,13 @@ output feature, or in 4 bits with a scale and zero point per group of input feat
 then generates, compiles, saves and loads as before. Embeddings, norms and routers keep their weights, and so does
 an output head tied to the embedding unless you pass `tied_heads=True`. On an RTX 4070, GPT-2 with 8-bit
 weights, its head included, generated one sequence about 1.5 times as fast as in bfloat16, with Inductor's
-coordinate-descent tuning on (`torch._inductor.config.coordinate_descent_tuning = True`); without it, 8-bit
-layers multiply with their dequantised weight, a little slower than bfloat16. Sixteen sequences generate about as
-fast quantised as in bfloat16. In larger models, where reading the weights takes most of each step, the dequantised
-weight costs more: Qwen3 4B with 8-bit layers, compiled without the tuning, generated at half its bfloat16 speed,
-while 4-bit layers, which PyTorch's int4 kernel multiplies without a dequantised copy, generated one sequence 2.6
-times as fast. Rounding to the nearest 4-bit step costs small models much of their accuracy; the roadmap has
-the numbers. Quantising a network:
+coordinate-descent tuning, which `KVCache.compile` turns on for networks with 8-bit layers (`cache.tunes_steps`);
+compiled without it, 8-bit layers multiply with their dequantised weight, a little slower than bfloat16. Sixteen
+sequences generate about as fast quantised as in bfloat16. In larger models, where reading the weights takes most
+of each step, the tuning matters more: one sequence of Qwen3 4B with 8-bit layers generated 72.7 tokens per second
+with it and 26.8 without it, against 54.4 in bfloat16, and with 4-bit layers, which PyTorch's int4 kernel
+multiplies without a dequantised copy, 139. Rounding to the nearest 4-bit step costs small models much of their
+accuracy; the roadmap has the numbers. Quantising a network:
 
 ```python
 import torch

@@ -344,6 +344,13 @@ version is below 1.0, minor versions may change the public API and the save form
   with their scaled weight instead. With the blocks' layers quantised, that form generated 1,051
   tokens per second for one sequence and 10,793 for 16, against 11,394 in bfloat16 and 11,982
   with 4-bit layers.
+- `KVCache.compile` compiles networks with 8-bit layers with Inductor's coordinate-descent tuning,
+  which it turns on for the duration of the cache's calls and leaves as it was outside them;
+  `cache.tunes_steps` tells whether it does. Other backends than Inductor, and Inductor options
+  that set `coordinate_descent_tuning`, leave it to the caller. On an RTX 4070 one sequence of
+  Qwen3 4B with 8-bit layers generated 72.7 tokens per second with the tuning and 26.8 without
+  it, against 54.4 in bfloat16, and 0.6B 407 against 292 in bfloat16. The first step takes
+  longer to compile, as the tuning times variants of each kernel.
 - `SparseTopKMoELayerNode.place_experts(devices)` places a mixture's experts on devices of their
   own, such as other GPUs: one device per expert, or None for an expert that stays with the
   router; `place_experts(None)` brings them all back. Each placed expert's rows go to its device
@@ -360,7 +367,7 @@ version is below 1.0, minor versions may change the public API and the save form
   raises a `ValueError`, since moving the network or the mixture moves placed experts too, so
   place them again afterwards. The placement is not saved and no part of the state ID, and a
   loaded mixture has no placed experts. `Node.placed_child_nodes()` lists a node's placed
-  children.
+  children. Placed experts are tested on one GPU with experts on the CPU, not across GPUs.
 - `neubau.shard_network(network, mesh=None, *, reshard_after_forward=True, mp_policy=None)` shards
   a network's weights across processes with PyTorch's FSDP (`fully_shard`), node by node: each
   node, with its child nodes, holds a shard of its weights and gathers them for its calls, and
@@ -376,7 +383,7 @@ version is below 1.0, minor versions may change the public API and the save form
   continue, load the network on every process and shard it again. In tests with two CPU
   processes, three optimiser steps of dense, mixture-of-experts and population language models
   gave the weights of training in one process up to 1e-5. A network with placed experts cannot
-  be sharded.
+  be sharded. Sharding is tested only with gloo on CPU processes so far, not with NCCL on GPUs.
 - Saved node states carry a history: the state they were trained from, and what trained them
   since. `Node.record_training(tokens, *, sources=(), tasks=(), steps=1)` and
   `Network.record_training(...)` add a record to every node that trains, child nodes and the
