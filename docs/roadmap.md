@@ -78,7 +78,12 @@ The node transformations change one node at a time. Built on them:
 The speed test's first result, on one CPU thread, puts NEUBAU's dense language model within 2 % of
 the same model in plain PyTorch, but the fixed dispatch 60 % above it for a forward pass and 74 %
 for a training step, and the grouped mixture and population models at 9 graph breaks each. The
-speed test should also time compiled models, which take minutes each on a CPU.
+second, on an RTX 4070 in bfloat16 at the `medium` size, agrees: the dense model within 0.2 % of
+plain PyTorch, the grouped mixture 4 % faster for a forward pass but 10 % slower for a training
+step, in 19 % more memory, and the fixed dispatch 49 % and 80 % slower, in 2.6 times the memory.
+The grouped mixture's and the population's graph breaks come from an operator with a
+data-dependent output shape and a function excluded from compiling (`torch.compiler.disable`).
+The speed test should also time compiled models, which take minutes each on a CPU.
 
 ### Persistence
 

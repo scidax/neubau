@@ -1,0 +1,146 @@
+{
+  "format": "neubau-speed/1",
+  "created": "2026-12-17T15:01:34+00:00",
+  "neubau": {
+    "version": "0.2.0",
+    "commit": "3cf84858d2196e0e85346d96e8267645fc1d743e",
+    "uncommitted_changes": false
+  },
+  "environment": {
+    "python": "3.14.10",
+    "torch": "2.15.0+cu132",
+    "cuda": "13.2",
+    "platform": "Linux-6.18.58.1-microsoft-standard-WSL2-x86_64-with-glibc2.43",
+    "cpu": "AMD Ryzen 9 7900X 12-Core Processor",
+    "cpu_count": 24,
+    "threads": 1,
+    "device": "cuda",
+    "device_name": "NVIDIA GeForce RTX 4070"
+  },
+  "settings": {
+    "size": "medium",
+    "dtype": "bfloat16",
+    "rounds": 10,
+    "round_time": 0.2,
+    "vocab_size": 8192,
+    "d_model": 512,
+    "num_heads": 8,
+    "d_ff": 2048,
+    "num_layers": 6,
+    "moe_layers": [
+      2,
+      2,
+      2
+    ],
+    "num_experts": 8,
+    "batch_size": 8,
+    "seq_len": 512
+  },
+  "models": {
+    "dense": {
+      "parameters": 23371776,
+      "run_settings": {
+        "activation_checkpointing": "False",
+        "padding_side": "right",
+        "right_padding_check": "first"
+      },
+      "max_abs_diff": 0.0,
+      "neubau": {
+        "forward_ms": 4.751,
+        "train_step_ms": 17.6634,
+        "train_step_peak_mb": 777.16,
+        "train_step_cuda_peak_mb": 777.167,
+        "graph_count": 1,
+        "graph_breaks": 0,
+        "break_reasons": []
+      },
+      "plain": {
+        "forward_ms": 4.76,
+        "train_step_ms": 17.6505,
+        "train_step_peak_mb": 777.16,
+        "train_step_cuda_peak_mb": 777.167
+      },
+      "forward_vs_plain": 0.9981,
+      "train_step_vs_plain": 1.0007
+    },
+    "moe": {
+      "parameters": 111586352,
+      "run_settings": {
+        "activation_checkpointing": "False",
+        "dispatch": "grouped",
+        "padding_side": "right",
+        "right_padding_check": "first"
+      },
+      "max_abs_diff": 0.0,
+      "neubau": {
+        "forward_ms": 19.4584,
+        "train_step_ms": 54.9111,
+        "train_step_peak_mb": 1339.567,
+        "train_step_cuda_peak_mb": 1340.076,
+        "graph_count": 10,
+        "graph_breaks": 9,
+        "break_reasons": [
+          "Dynamic shape operator",
+          "Skip inlining `torch.compiler.disable()`d function"
+        ]
+      },
+      "plain": {
+        "forward_ms": 20.2902,
+        "train_step_ms": 49.8131,
+        "train_step_peak_mb": 1123.379,
+        "train_step_cuda_peak_mb": 1139.161
+      },
+      "forward_vs_plain": 0.959,
+      "train_step_vs_plain": 1.1023
+    },
+    "moe_fixed": {
+      "parameters": 111586352,
+      "run_settings": {
+        "activation_checkpointing": "False",
+        "dispatch": "fixed",
+        "padding_side": "right",
+        "right_padding_check": "first"
+      },
+      "max_abs_diff": 6.67572021484375e-06,
+      "neubau": {
+        "forward_ms": 31.7089,
+        "train_step_ms": 90.0116,
+        "train_step_peak_mb": 2902.121,
+        "train_step_cuda_peak_mb": 2904.022,
+        "graph_count": 1,
+        "graph_breaks": 0,
+        "break_reasons": []
+      },
+      "plain": {
+        "forward_ms": 21.2614,
+        "train_step_ms": 49.8914,
+        "train_step_peak_mb": 1123.379,
+        "train_step_cuda_peak_mb": 1145.043
+      },
+      "forward_vs_plain": 1.4914,
+      "train_step_vs_plain": 1.8042
+    },
+    "population": {
+      "parameters": 27575304,
+      "run_settings": {
+        "activation_checkpointing": "False",
+        "dispatch": "grouped",
+        "padding_side": "right",
+        "right_padding_check": "first"
+      },
+      "neubau": {
+        "forward_ms": 20.4645,
+        "train_step_ms": 50.7396,
+        "train_step_peak_mb": 1107.916,
+        "train_step_cuda_peak_mb": 1115.131,
+        "graph_count": 10,
+        "graph_breaks": 9,
+        "break_reasons": [
+          "Dynamic shape operator",
+          "Skip inlining `torch.compiler.disable()`d function"
+        ]
+      }
+    }
+  },
+  "seconds": 46.7
+}
