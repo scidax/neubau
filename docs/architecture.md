@@ -938,6 +938,17 @@ mode. `insert_node` wires the new node's other inputs from the sources of the no
 such as a stack's masks. Other networks and parent nodes that hold the old node keep it, and an
 optimiser must be built again for the new parameters.
 
+Layers can share one `ffn_node`, as causal population layers share their expert pool. A
+transformation of one of them copies that layer with a new `ffn_node`, so the layer leaves the
+pool. `replace_ffn_node` keeps a pool shared instead: the shared node is transformed once, and
+every layer of the network that holds it is replaced by a copy that holds the new one, in one
+step as `replace_node` does, with a population layer's `num_experts` following the pool.
+`dense_to_shared_moe` builds such a pool from dense layers: `experts_per_layer` copies of each
+layer's feed-forward layers under one new router. The router sees a token's hidden state, not
+its layer, so no routing gives every layer its own feed-forward output at once: the conversion is
+approximate and needs repair by training, after which every layer can draw on the feed-forward
+weights of all of them.
+
 Measured on trained 3-layer language models (`d_model=32`, `d_ff=64`, a vocabulary of 64,
 learned positions) on a task that repeats the first half of each sequence, whose best loss is
 about 1.941; the pre-norm model reached 1.946 and the post-norm one 1.949, with logits up to

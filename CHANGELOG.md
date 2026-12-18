@@ -377,6 +377,15 @@ version is below 1.0, minor versions may change the public API and the save form
   they were, turning a feed-forward layer into four experts moved them by 4e-6, and converting
   post-norm to pre-norm layers moved them by up to 11.7, after which 100 optimiser steps brought the
   loss from 2.746 to 1.963, against 1.949 before the conversion.
+- `dense_to_shared_moe(layers, experts_per_layer=...)` turns several dense encoder layers into
+  copies that share one `SparseTopKMoELayerNode`, an expert pool of `experts_per_layer` copies of
+  each layer's feed-forward layers under one new router, as causal population layers share theirs.
+  With two layers or more it is approximate, since the router does not know a token's layer, and
+  needs repair by training; with one it is as exact as `dense_to_moe`.
+  `replace_ffn_node(network, old, new)` gives every layer of a network that holds the `ffn_node`
+  `old` the node `new` instead, all at once, so that a pool stays shared when `widen_feed_forward`,
+  `prune_feed_forward` or `split_expert` transform it; transforming one of its layers gives that
+  layer a pool of its own.
 - `quantize(network, bits=8, group_size=None, nodes=None, tied_heads=False, copy=False)` stores
   the linear weights of a trained network for inference in `QuantizedLinear` modules, in 8 bits
   (symmetric, one scale per output feature) or 4 bits (two to a byte, with a scale and zero point

@@ -137,10 +137,11 @@ The graph is data: `network.nodes`, `network.connections`, `network.execution_or
 connected nodes into one `CompositeNode`. Per-sample shapes are propagated along the edges before a forward pass
 runs any node, so a shape mismatch raises a `ValueError` that names the node and both shapes.
 
-Trained nodes can change too. `neubau.transformations` widens or prunes a feed-forward layer, adds a layer that
-starts at zero output, turns a feed-forward layer into a mixture of experts, splits an expert or converts post-norm
-layers to pre-norm and learned positions to rotary ones. Each operation returns a new node and says whether it
-computes exactly what the old one did; `replace_node` and `insert_node` put it into the network, and
+Trained nodes can change too. `neubau.transformations` widens or prunes a feed-forward layer, adds a layer that starts
+at zero output, turns a feed-forward layer into a mixture of experts, or those of several layers into one expert pool
+that they share, splits an expert or converts post-norm layers to pre-norm and learned positions to rotary ones. Each
+operation returns a new node and says whether it computes exactly what the old one did; `replace_node` and `insert_node`
+put it into the network, `replace_ffn_node` gives every layer that shares a transformed pool the new one, and
 `output_drift` measures how far the outputs moved.
 
 ### Parts shared across networks and saved once

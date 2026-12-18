@@ -59,10 +59,7 @@ it. While the version is below 1.0, planned work may change the API and the save
 The node transformations change one node at a time. Built on them:
 
 - recipes that widen and deepen a model step by step, with repairs by training in between;
-- growing a larger model from smaller trained ones;
-- turning a whole dense model into a mixture of experts, including an expert pool that several
-  layers share: `split_expert` and `widen_feed_forward` applied to one layer of the MoE language
-  model give that layer a mixture of its own, which ends the sharing.
+- growing a larger model from smaller trained ones.
 
 ### Sharded networks
 
@@ -128,7 +125,9 @@ the next release.
   kernel on CUDA devices, and rolling buffers that keep only a sliding window's positions.
 - **Speed:** the device check worked out once rather than on every call, and a speed test per
   release (`benchmarks/speed.py`).
-- **Node transformations:** `neubau.transformations`.
+- **Node transformations:** `neubau.transformations`, with expert pools that several layers
+  share: `dense_to_shared_moe` builds one from dense layers, and `replace_ffn_node` keeps one
+  shared when it is transformed.
 - **Gated experts:** SwiGLU experts in the MoE family and from `dense_to_moe`, and experts without
   biases.
 - **Per-node statistics and history:** the routing of mixtures, and the attention entropy and

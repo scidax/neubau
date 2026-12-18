@@ -4,14 +4,15 @@ Each transformation returns a new node, built from a copy of the original, which
 was, and says whether the new node keeps the original's function exactly (see
 :class:`Transformation`). :func:`replace_node` puts a transformed node in the place of the
 original in a network, and :func:`insert_node` adds one, such as a layer from
-:func:`zero_output_layer`, to a stack. :func:`output_drift` measures how far the outputs move;
+:func:`zero_output_layer`, to a stack; :func:`replace_ffn_node` gives every layer that shares a
+feed-forward node, such as an expert pool, its transformed copy. :func:`output_drift` measures how far the outputs move;
 approximate transformations, such as :func:`post_norm_to_pre_norm` and
 :func:`learned_to_rotary`, need a short repair by training.
 """
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass
 from numbers import Integral, Real
 from typing import Any, Generic, TypeVar, cast
@@ -261,45 +262,24 @@ def dense_to_moe(
     stack: torch.nn.Module
     if isinstance(node, (FeedForwardBlock, FFNExpertNode)):
         stack, name = cast(torch.nn.Module, node.model), node.name
-        d_model, d_ff, dropout_p, activation = node.d_model, node.d_ff, node.dropout_p, node.activation
+        dropout_p, activation = node.dropout_p, node.activation
     else:
         layer = _own_feed_forward_layer(node, "dense_to_moe")
         stack, name = layer.ffn, f"{layer.name}_moe"
-        d_model, d_ff, dropout_p, activation = layer.d_model, layer.d_ff, layer.ffn_dropout_p, layer.activation
-    first, _, second = _feed_forward_layers(stack, node)
-    gated = _is_gated(stack)
+        dropout_p, activation = layer.ffn_dropout_p, layer.activation
 
     # Build the router and the experts
-    gating_node = SoftmaxGatingNode(name=f"{name}_gate", d_model=d_model, num_experts=num_experts)
-    _place_like(gating_node, first.weight)
-    expert_nodes: list[Node] = []
-    for index in range(num_experts):
-        expert = FFNExpertNode(
-            name=f"{name}_expert_{index}",
-            d_model=d_model,
-            d_ff=d_ff,
-            dropout_p=dropout_p,
-            activation=cast(Any, activation),
-            gated_ffn=gated,
-            ffn_bias=first.bias is not None,
-        )
-        _place_like(expert, first.weight)
-        expert_model = cast(torch.nn.Module, expert.model)
-        expert_first, _, expert_second = _feed_forward_layers(expert_model, expert)
-        _copy_linear(first, expert_first)
-        _copy_linear(second, expert_second)
-        _add_noise(expert_model, noise_std, generator)
-        expert_nodes.append(expert)
-    mixture = SparseTopKMoELayerNode(
+    expert_nodes = _expert_copies(
+        stack,
+        node,
         name=name,
-        d_model=d_model,
-        num_experts=num_experts,
-        top_k=top_k,
-        capacity_factor=float(capacity_factor),
-        gating_node=gating_node,
-        expert_nodes=expert_nodes,
+        indices=range(num_experts),
+        dropout_p=dropout_p,
+        activation=activation,
+        noise_std=noise_std,
+        generator=generator,
     )
-    _set_training_mode(mixture, stack.training)
+    mixture = _mixture_of_copies(stack, name=name, top_k=top_k, capacity_factor=capacity_factor, experts=expert_nodes)
 
     # Assemble the result
     transformed: Node
@@ -327,6 +307,110 @@ def dense_to_moe(
         True,
         "The experts are copies of the dense layer and their combine weights sum to one, with no capacity limit.",
     )
+
+
+def dense_to_shared_moe(
+    layers: Sequence[LayerT],
+    *,
+    experts_per_layer: int,
+    top_k: int = 2,
+    capacity_factor: float = 0.0,
+    noise_std: float = 0.0,
+    generator: torch.Generator | None = None,
+    name: str | None = None,
+) -> list[Transformation[LayerT]]:
+    """Return copies of encoder layers that share one :class:`SparseTopKMoELayerNode` of copies of their feed-forward layers.
+
+    The layers, encoder or causal encoder layers with feed-forward layers of their own, of the
+    same sizes, activation, dropout and kind (gated or not, with biases or not), turn into one
+    mixture of experts, an expert pool, that every copy holds as its ``ffn_node``, as causal
+    population layers share theirs: one router, named ``f"{name}_gate"``, and
+    ``experts_per_layer`` copies of each layer's feed-forward layers in the layers' order, plus
+    normal noise of standard deviation ``noise_std`` drawn with ``generator``. ``name`` defaults
+    to ``f"{layers[0].name}_shared_moe"``; ``top_k`` and ``capacity_factor`` are the mixture's.
+    Put each copy in its layer's place with :func:`replace_node`, and keep the pool shared when
+    transforming it with :func:`replace_ffn_node`.
+
+    The router is new and sees only a token's hidden state, not its layer, so it sends the
+    tokens of every layer to copies of any layer's feed-forward layers: with two layers or more
+    the conversion is approximate and needs repair by training, after which every layer can draw
+    on the feed-forward layers of all of them. With a single layer it is :func:`dense_to_moe`
+    with ``num_experts=experts_per_layer``, and as exact.
+    """
+
+    # Validate inputs
+    layers = list(layers)
+    if not layers:
+        raise ValueError("dense_to_shared_moe needs at least one layer")
+    if len({id(layer) for layer in layers}) != len(layers):
+        raise ValueError("dense_to_shared_moe needs every layer once")
+    for layer in layers:
+        _refuse_quantized(layer, "dense_to_shared_moe")
+    first_layer = _own_feed_forward_layer(layers[0], "dense_to_shared_moe")
+
+    def shape(layer: EncoderLayer) -> dict[str, Any]:
+        first, _, _ = _feed_forward_layers(layer.ffn, layer)
+        return {
+            "d_model": layer.d_model,
+            "d_ff": _hidden_units(layer.ffn, layer),
+            "activation": layer.activation,
+            "ffn_dropout_p": layer.ffn_dropout_p,
+            "gated_ffn": _is_gated(layer.ffn),
+            "ffn_bias": first.bias is not None,
+        }
+
+    expected = shape(first_layer)
+    for layer in layers:
+        own = _own_feed_forward_layer(layer, "dense_to_shared_moe")
+        for field, value in shape(own).items():
+            if value != expected[field]:
+                raise ValueError(f"Layer {own.name!r} has {field} {value!r}, expected {expected[field]!r}")
+    experts_per_layer = _validate_count("experts_per_layer", experts_per_layer)
+    top_k = _validate_count("top_k", top_k)
+    noise_std = _validate_non_negative("noise_std", noise_std)
+    if isinstance(capacity_factor, bool) or not isinstance(capacity_factor, Real):
+        raise ValueError(f"capacity_factor must be a number, got {capacity_factor!r}")
+    if top_k > experts_per_layer * len(layers):
+        raise ValueError(f"top_k must be at most the pool's {experts_per_layer * len(layers)} experts, got {top_k}")
+    name = f"{first_layer.name}_shared_moe" if name is None else name
+    if not isinstance(name, str) or not name:
+        raise ValueError(f"name must be a non-empty string, got {name!r}")
+
+    # Build the pool: the copies of each layer's feed-forward layers, in the layers' order
+    experts: list[Node] = []
+    for index, layer in enumerate(layers):
+        experts += _expert_copies(
+            layer.ffn,
+            layer,
+            name=name,
+            indices=range(index * experts_per_layer, (index + 1) * experts_per_layer),
+            dropout_p=layer.ffn_dropout_p,
+            activation=layer.activation,
+            noise_std=noise_std,
+            generator=generator,
+        )
+    mixture = _mixture_of_copies(
+        first_layer.ffn, name=name, top_k=top_k, capacity_factor=capacity_factor, experts=experts
+    )
+
+    # Give every copy of a layer the pool
+    if len(layers) > 1:
+        exact, note = (
+            False,
+            "Not exact: the layers share one new router, which sends the tokens of every layer to copies of any "
+            "layer's feed-forward layers; repair by training.",
+        )
+    elif noise_std > 0:
+        exact, note = False, "Not exact: the experts carry noise, which moves the outputs."
+    elif capacity_factor > 0:
+        exact, note = (
+            False,
+            "Not exact: an expert drops the tokens beyond its capacity limit, which lose its share; the outputs "
+            "stay exact on inputs for which dropped_pairs gives 0.",
+        )
+    else:
+        exact, note = True, "The experts are copies of the layer's feed-forward layers, with no capacity limit."
+    return [Transformation(cast(LayerT, _with_ffn_node(layer, mixture)), exact, note) for layer in layers]
 
 
 def split_expert(
@@ -700,20 +784,59 @@ def replace_node(network: Network, key: str, node: Node) -> None:
     if not isinstance(node, Node):
         raise ValueError(f"node must be a Node, got {type(node).__name__}")
 
-    # Replace the node and carry its run settings over
-    previous = network.nodes[key]
-    _restructure(network, {**network.nodes, key: node}, network.connections)
-    _set_training_mode(node, network.training)
+    _replace_nodes(network, {key: node})
+
+
+def replace_ffn_node(network: Network, old: Node, new: Node) -> list[str]:
+    """Give every layer of ``network`` whose ``ffn_node`` is ``old`` the node ``new`` instead, in place.
+
+    Several layers can share one ``ffn_node``, such as the expert pool of causal population
+    layers or of the layers :func:`dense_to_shared_moe` returns. A transformation of one of the
+    layers gives that layer a node of its own, which ends the sharing; to keep it, transform
+    the shared node itself, as :func:`widen_feed_forward`, :func:`prune_feed_forward` and
+    :func:`split_expert` take a mixture, and put the result in its place with this function.
+    Each layer among ``network.nodes`` that holds ``old`` is replaced, all at once and as by
+    :func:`replace_node`, by a copy that holds ``new``; a causal population layer's
+    ``num_experts`` follows ``new``. Returns the keys of the replaced layers. Layers of other
+    networks, and those inside other nodes, such as composite ones, keep ``old``. Raises
+    ``ValueError``, and leaves the network unchanged, when no layer holds ``old`` or ``new``
+    does not fit.
+    """
+
+    # Validate inputs
+    if not isinstance(old, Node) or not isinstance(new, Node):
+        raise ValueError(f"old and new must be nodes, got {type(old).__name__} and {type(new).__name__}")
+    keys = [
+        key
+        for key, node in network.nodes.items()
+        if isinstance(node, EncoderLayer) and getattr(node, "ffn_node", None) is old
+    ]
+    if not keys:
+        raise ValueError(f"No layer of network '{network.name}' has the ffn_node {old.name!r}")
+    _refuse_quantized(new, "replace_ffn_node")
+
+    _replace_nodes(network, {key: _with_ffn_node(cast(EncoderLayer, network.nodes[key]), new) for key in keys})
+    return keys
+
+
+def _replace_nodes(network: Network, replacements: dict[str, Node]) -> None:
+    """Put each node of ``replacements`` in the place of the node under its key, all at once (see :func:`replace_node`)."""
+
+    # Replace the nodes and carry their run settings over
+    previous = {key: network.nodes[key] for key in replacements}
+    _restructure(network, {**network.nodes, **replacements}, network.connections)
     records = network._node_run_settings
-    targets = {visit.child_path: visit.node for visit in walk_child_nodes([node])}
-    for visit in walk_child_nodes([previous]):
-        target = targets.get(visit.child_path)
-        record = records.get(str(visit.node.object_id))
-        if target is None or target is visit.node or not record:
-            continue
-        taken = {name: value for name, value in record.items() if name in type(target).RUN_SETTINGS}
-        if taken:
-            records.setdefault(str(target.object_id), {}).update(taken)
+    for key, node in replacements.items():
+        _set_training_mode(node, network.training)
+        targets = {visit.child_path: visit.node for visit in walk_child_nodes([node])}
+        for visit in walk_child_nodes([previous[key]]):
+            target = targets.get(visit.child_path)
+            record = records.get(str(visit.node.object_id))
+            if target is None or target is visit.node or not record:
+                continue
+            taken = {name: value for name, value in record.items() if name in type(target).RUN_SETTINGS}
+            if taken:
+                records.setdefault(str(target.object_id), {}).update(taken)
     present = {str(visit.node.object_id) for visit in walk_child_nodes(network.nodes.values())}
     network._node_run_settings = {object_id: values for object_id, values in records.items() if object_id in present}
     network._run_settings_plan = None
@@ -901,10 +1024,28 @@ def _edit_mixture(node: Node, edit: Callable[[MoELayerNode], MoELayerNode], oper
     new_mixture = edit(mixture)
     if mixture is node:
         return new_mixture
-    copied = cast(EncoderLayer, node.clone())
-    copied.ffn_node = new_mixture
+    return _with_ffn_node(cast(EncoderLayer, node), new_mixture)
+
+
+def _with_ffn_node(layer: EncoderLayer, ffn_node: Node) -> EncoderLayer:
+    """Return a copy of ``layer`` that holds ``ffn_node``; a causal population layer's ``num_experts`` follows it."""
+
+    if getattr(ffn_node, "d_model", layer.d_model) != layer.d_model:
+        raise ValueError(
+            f"Layer {layer.name!r} has d_model {layer.d_model}, but its new ffn_node {ffn_node.name!r} has "
+            f"{getattr(ffn_node, 'd_model', None)}"
+        )
+    if isinstance(layer, SparseTopKCausalEncoderPopulationLayerNode) and not isinstance(
+        ffn_node, SparseTopKMoELayerNode
+    ):
+        raise ValueError(
+            f"The causal population layer {layer.name!r} needs a SparseTopKMoELayerNode as its ffn_node, "
+            f"got {type(ffn_node).__name__} {ffn_node.name!r}"
+        )
+    copied = cast(EncoderLayer, layer.clone())
+    copied.ffn_node = ffn_node
     if isinstance(copied, SparseTopKCausalEncoderPopulationLayerNode):
-        copied.num_experts = len(new_mixture.expert_nodes)
+        copied.num_experts = len(cast(SparseTopKMoELayerNode, ffn_node).expert_nodes)
     copied._build_model()
     return copied
 
@@ -1035,6 +1176,62 @@ def _feed_forward_layers(
             "nor a gated one"
         )
     return stack[0], stack[1], stack[3]
+
+
+def _expert_copies(
+    stack: torch.nn.Module,
+    owner: Node,
+    *,
+    name: str,
+    indices: Iterable[int],
+    dropout_p: float,
+    activation: Any,
+    noise_std: float,
+    generator: torch.Generator | None,
+) -> list[Node]:
+    """Return :class:`FFNExpertNode` copies of the feed-forward ``stack``, named ``f"{name}_expert_{index}"``, with noise."""
+
+    first, _, second = _feed_forward_layers(stack, owner)
+    experts: list[Node] = []
+    for index in indices:
+        expert = FFNExpertNode(
+            name=f"{name}_expert_{index}",
+            d_model=first.in_features,
+            d_ff=_hidden_units(stack, owner),
+            dropout_p=dropout_p,
+            activation=cast(Any, activation),
+            gated_ffn=_is_gated(stack),
+            ffn_bias=first.bias is not None,
+        )
+        _place_like(expert, first.weight)
+        expert_model = cast(torch.nn.Module, expert.model)
+        expert_first, _, expert_second = _feed_forward_layers(expert_model, expert)
+        _copy_linear(first, expert_first)
+        _copy_linear(second, expert_second)
+        _add_noise(expert_model, noise_std, generator)
+        experts.append(expert)
+    return experts
+
+
+def _mixture_of_copies(
+    stack: torch.nn.Module, *, name: str, top_k: int, capacity_factor: float, experts: list[Node]
+) -> SparseTopKMoELayerNode:
+    """Return a mixture of ``experts`` with a new router, placed like ``stack`` and in its training mode."""
+
+    reference = next(stack.parameters())
+    gating_node = SoftmaxGatingNode(name=f"{name}_gate", d_model=reference.shape[-1], num_experts=len(experts))
+    _place_like(gating_node, reference)
+    mixture = SparseTopKMoELayerNode(
+        name=name,
+        d_model=gating_node.d_model,
+        num_experts=len(experts),
+        top_k=top_k,
+        capacity_factor=float(capacity_factor),
+        gating_node=gating_node,
+        expert_nodes=experts,
+    )
+    _set_training_mode(mixture, stack.training)
+    return mixture
 
 
 def _refuse_quantized(node: Any, operation: str) -> None:
@@ -1197,12 +1394,14 @@ def _validate_non_negative(name: str, value: Any) -> float:
 __all__ = [
     "Transformation",
     "dense_to_moe",
+    "dense_to_shared_moe",
     "dropped_pairs",
     "insert_node",
     "learned_to_rotary",
     "output_drift",
     "post_norm_to_pre_norm",
     "prune_feed_forward",
+    "replace_ffn_node",
     "replace_node",
     "split_expert",
     "widen_feed_forward",

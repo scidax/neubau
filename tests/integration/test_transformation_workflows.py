@@ -11,10 +11,14 @@ import torch
 from neubau import (
     CausalEncoderLayer,
     FeedForwardBlock,
+    FFNExpertNode,
     GatedFeedForward,
     Network,
+    SoftmaxGatingNode,
+    SparseTopKCausalEncoderPopulationLayerNode,
     SparseTopKMoELayerNode,
     dense_to_moe,
+    dense_to_shared_moe,
     insert_node,
     learned_to_rotary,
     load_network,
@@ -22,6 +26,7 @@ from neubau import (
     output_drift,
     post_norm_to_pre_norm,
     prune_feed_forward,
+    replace_ffn_node,
     replace_node,
     save_network,
     save_node,
@@ -30,7 +35,9 @@ from neubau import (
     zero_output_layer,
 )
 from neubau.factories import ModelFactorySpec, MoeFactorySpec, build_default_lm, build_moe_lm
-from neubau.utils import deepcopy_network, make_causal_mask
+from neubau.factories.population import build_population_lm
+from neubau.factories.specs import PopulationFactorySpec
+from neubau.utils import deepcopy_network, make_causal_mask, walk_child_nodes
 
 SEQ = 8
 # Outputs of exact transformations agree up to float32 rounding
@@ -442,3 +449,110 @@ def test_learned_positions_become_rotary_and_repair(norm_first: bool, tmp_path: 
     torch.testing.assert_close(_logits(loaded, inputs), _logits(network, inputs))
     before, after = _repair(original, network, inputs)
     assert after < before
+
+
+# Shared expert pools
+
+
+def _population_lm() -> Network:
+    spec = PopulationFactorySpec(
+        base=ModelFactorySpec(norm_first=True, max_seq_len=SEQ, num_encoder_layers=2, ffn_dropout_p=0.0),
+        num_experts=4,
+        capacity_factor=0.0,
+    )
+    return build_population_lm(spec).eval()
+
+
+def _ffn_nodes(network: Network) -> list[Any]:
+    return [node.ffn_node for node in network.nodes.values() if isinstance(node, CausalEncoderLayer)]
+
+
+def test_a_dense_stack_becomes_one_shared_pool_and_repairs(tmp_path: Path) -> None:
+    network = _lm(norm_first=True, layers=3)
+    original = deepcopy_network(network)
+    inputs = _inputs()
+    keys = [f"text_encoder_{index}" for index in range(3)]
+
+    results = dense_to_shared_moe([cast(CausalEncoderLayer, network.nodes[key]) for key in keys], experts_per_layer=2)
+    for key, result in zip(keys, results, strict=True):
+        replace_node(network, key, result.node)
+
+    pool = cast(SparseTopKMoELayerNode, cast(CausalEncoderLayer, network.nodes["text_encoder_0"]).ffn_node)
+    assert all(ffn_node is pool for ffn_node in _ffn_nodes(network)) and pool.num_experts == 6
+    # The pool's parameters count once, and the dense layers' feed-forward parameters are gone
+    pool_parameters = sum(parameter.numel() for parameter in pool.model.parameters())
+    dense_parameters = sum(
+        parameter.numel()
+        for key in keys
+        for parameter in cast(CausalEncoderLayer, original.nodes[key]).ffn.parameters()
+    )
+    assert sum(parameter.numel() for parameter in network.parameters()) == (
+        sum(parameter.numel() for parameter in original.parameters()) - dense_parameters + pool_parameters
+    )
+    drift = output_drift(original, network, **inputs)
+    print(f"three dense layers to one shared pool: drift {drift:.4g}")
+    assert 0 < drift < math.inf
+    network.set_run_settings(dispatch="fixed")
+    torch.testing.assert_close(_compiled_logits(network, inputs), _logits(network, inputs), rtol=0, atol=EXACT)
+    loaded = _round_trip(network, tmp_path)
+    loaded_pools = _ffn_nodes(loaded)
+    assert all(ffn_node is loaded_pools[0] for ffn_node in loaded_pools)
+    torch.testing.assert_close(_logits(loaded, inputs), _logits(network, inputs))
+    before, after = _repair(original, network, inputs)
+    assert after < before
+
+
+def test_a_transformed_pool_stays_shared_by_every_layer(tmp_path: Path) -> None:
+    network = _population_lm()
+    original = deepcopy_network(network)
+    inputs = _inputs()
+    pool = cast(SparseTopKMoELayerNode, _ffn_nodes(network)[0])
+    keys = [key for key, node in network.nodes.items() if isinstance(node, CausalEncoderLayer)]
+    network.set_run_settings(dispatch="fixed")
+
+    # Widening every expert of the pool keeps the function
+    widened = widen_feed_forward(pool, d_ff=pool.expert_nodes[0].d_ff + 8)
+    assert replace_ffn_node(network, pool, widened.node) == keys
+    assert widened.exact and all(ffn_node is widened.node for ffn_node in _ffn_nodes(network))
+    torch.testing.assert_close(
+        _valid(_logits(network, inputs), inputs), _valid(_logits(original, inputs), inputs), rtol=0, atol=EXACT
+    )
+
+    # Splitting an expert gives every layer the larger pool
+    split = split_expert(widened.node, expert=0)
+    replace_ffn_node(network, widened.node, split.node)
+    layers = [cast(SparseTopKCausalEncoderPopulationLayerNode, network.nodes[key]) for key in keys]
+    assert all(layer.ffn_node is split.node and layer.num_experts == pool.num_experts + 1 for layer in layers)
+    assert cast(SparseTopKMoELayerNode, split.node).dispatch == "fixed"
+    assert not any(visit.node is pool for visit in walk_child_nodes(network.nodes.values()))
+    assert 0 < output_drift(original, network, **inputs) < math.inf
+    torch.testing.assert_close(_compiled_logits(network, inputs), _logits(network, inputs), rtol=0, atol=EXACT)
+    loaded = _round_trip(network, tmp_path)
+    loaded_pools = _ffn_nodes(loaded)
+    assert all(ffn_node is loaded_pools[0] for ffn_node in loaded_pools)
+    torch.testing.assert_close(_logits(loaded, inputs), _logits(network, inputs))
+
+
+def test_replace_ffn_node_rejects_nodes_that_do_not_fit_and_leaves_the_network_unchanged() -> None:
+    network = _population_lm()
+    pool = cast(SparseTopKMoELayerNode, _ffn_nodes(network)[0])
+    nodes = dict(network.nodes)
+    width = pool.d_model // 2
+    narrow = SparseTopKMoELayerNode(
+        name="narrow",
+        d_model=width,
+        num_experts=2,
+        gating_node=SoftmaxGatingNode(name="narrow_gate", d_model=width, num_experts=2),
+        expert_nodes=[FFNExpertNode(name=f"narrow_{index}", d_model=width, d_ff=16) for index in range(2)],
+    )
+
+    with pytest.raises(ValueError, match="No layer of network 'lm' has the ffn_node 'narrow'"):
+        replace_ffn_node(network, narrow, pool)
+    with pytest.raises(ValueError, match=f"has d_model {pool.d_model}, but its new ffn_node 'narrow' has {width}"):
+        replace_ffn_node(network, pool, narrow)
+    dense = FeedForwardBlock("dense", d_model=pool.d_model, d_ff=16)
+    with pytest.raises(ValueError, match="needs a SparseTopKMoELayerNode as its ffn_node, got FeedForwardBlock"):
+        replace_ffn_node(network, pool, dense)
+    with pytest.raises(ValueError, match="old and new must be nodes"):
+        replace_ffn_node(network, pool, "pool")  # type: ignore[arg-type]
+    assert network.nodes == nodes and all(ffn_node is pool for ffn_node in _ffn_nodes(network))

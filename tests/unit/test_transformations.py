@@ -26,6 +26,7 @@ from neubau import (
     SparseTopKEncoderPopulationLayerNode,
     SparseTopKMoELayerNode,
     dense_to_moe,
+    dense_to_shared_moe,
     dropped_pairs,
     learned_to_rotary,
     output_drift,
@@ -972,3 +973,100 @@ def test_transformations_refuse_quantised_layers(kind: str, transform: Callable[
     node = _quantised(_node(kind))
     with pytest.raises(ValueError, match=f"{operation} cannot change quantised layers"):
         transform(node)
+
+
+# Shared expert pools
+
+
+def test_layers_share_a_pool_of_copies_of_their_feed_forward_layers() -> None:
+    layers = [cast(CausalEncoderLayer, _node("causal_encoder")) for _ in range(3)]
+
+    results = dense_to_shared_moe(layers, experts_per_layer=2, top_k=2)
+
+    pool = cast(SparseTopKMoELayerNode, results[0].node.ffn_node)
+    assert all(result.node.ffn_node is pool for result in results)
+    assert not any(result.exact for result in results) and "repair by training" in results[0].note
+    assert pool.name == "causal_shared_moe" and pool.gating_node.name == "causal_shared_moe_gate"
+    assert pool.num_experts == 6 and pool.top_k == 2 and pool.capacity_factor == 0.0
+    for index, expert in enumerate(pool.expert_nodes):
+        assert expert.name == f"causal_shared_moe_expert_{index}"
+        assert torch.equal(_stack(expert)[0].weight, _stack(layers[index // 2])[0].weight)
+        assert torch.equal(_stack(expert)[3].bias, _stack(layers[index // 2])[3].bias)
+    for layer, result in zip(layers, results, strict=True):
+        assert layer.ffn_node is None and result.node is not layer
+        assert torch.equal(result.node.self_attn.in_proj_weight, layer.self_attn.in_proj_weight)
+    arguments = _arguments(layers[0])
+    assert 0 < output_drift(layers[0], results[0].node, *arguments) < math.inf
+
+
+def test_a_single_layer_becomes_a_pool_of_its_own_exactly() -> None:
+    layer = _node("causal_encoder")
+    arguments = _arguments(layer)
+
+    result = dense_to_shared_moe([cast(CausalEncoderLayer, layer)], experts_per_layer=3, top_k=2)[0]
+    noisy = dense_to_shared_moe([cast(CausalEncoderLayer, layer)], experts_per_layer=2, noise_std=0.1)[0]
+    limited = dense_to_shared_moe(
+        [cast(CausalEncoderLayer, layer)], experts_per_layer=2, capacity_factor=1.0, name="limited"
+    )[0]
+
+    assert result.exact and cast(SparseTopKMoELayerNode, result.node.ffn_node).num_experts == 3
+    # Without a pad mask, as the mixture gives zero output at padding
+    assert output_drift(layer, result.node, arguments[0], None, arguments[2]) < EXACT
+    assert not noisy.exact and "noise" in noisy.note
+    assert not limited.exact and "capacity limit" in limited.note
+    assert cast(SparseTopKMoELayerNode, limited.node.ffn_node).name == "limited"
+
+
+def test_gated_layers_share_a_pool_of_gated_experts_without_biases() -> None:
+    layers = [cast(CausalEncoderLayer, _node("open_causal_encoder")) for _ in range(2)]
+
+    results = dense_to_shared_moe(layers, experts_per_layer=1, top_k=1)
+
+    pool = cast(SparseTopKMoELayerNode, results[1].node.ffn_node)
+    expert = cast(FFNExpertNode, pool.expert_nodes[1])
+    assert expert.gated_ffn and not expert.ffn_bias
+    stack = cast(GatedFeedForward, expert.model)
+    assert torch.equal(stack.gate_up_proj.weight, cast(GatedFeedForward, layers[1].ffn).gate_up_proj.weight)
+    assert torch.isfinite(results[1].node(*_arguments(layers[1]))[0]).all()
+
+
+@pytest.mark.parametrize(
+    ("layers", "options", "message"),
+    [
+        (lambda: [], {}, "at least one layer"),
+        (lambda: [_node("decoder")], {}, "cannot give the DecoderLayer"),
+        (lambda: [_node("causal_encoder_with_moe")], {}, "needs a layer with feed-forward layers of its own"),
+        (lambda: [_node("causal_population")], {}, "needs a layer with feed-forward layers of its own"),
+        (
+            lambda: [_node("causal_encoder"), CausalEncoderLayer("wide", d_model=D_MODEL, num_heads=HEADS, d_ff=24)],
+            {},
+            "Layer 'wide' has d_ff 24, expected 16",
+        ),
+        (
+            lambda: [_node("causal_encoder"), _node("open_causal_encoder")],
+            {},
+            "Layer 'open' has activation 'silu', expected 'relu'",
+        ),
+        (lambda: [_node("causal_encoder")], {"top_k": 3, "experts_per_layer": 2}, "at most the pool's 2 experts"),
+        (lambda: [_node("causal_encoder")], {"experts_per_layer": 0}, "experts_per_layer must be an integer >= 1"),
+        (lambda: [_node("causal_encoder")], {"name": ""}, "name must be a non-empty string"),
+        (lambda: [_node("causal_encoder")], {"noise_std": -1.0}, "noise_std must be a finite number >= 0"),
+        (lambda: [_node("causal_encoder")], {"capacity_factor": "1"}, "capacity_factor must be a number"),
+    ],
+)
+def test_dense_to_shared_moe_rejects_invalid_requests(
+    layers: Callable[[], list[Any]], options: dict[str, Any], message: str
+) -> None:
+    with pytest.raises(ValueError, match=message):
+        dense_to_shared_moe(layers(), **{"experts_per_layer": 2, **options})
+
+
+def test_dense_to_shared_moe_rejects_a_repeated_or_quantised_layer() -> None:
+    layer = _node("causal_encoder")
+    with pytest.raises(ValueError, match="every layer once"):
+        dense_to_shared_moe([layer, layer], experts_per_layer=2)  # type: ignore[list-item]
+    quantized = quantize(Network("quantised", nodes={"layer": layer}), copy=True).nodes["layer"]
+    with pytest.raises(ValueError, match="cannot change quantised layers"):
+        dense_to_shared_moe([layer, cast(CausalEncoderLayer, quantized)], experts_per_layer=2)  # type: ignore[list-item]
+    with pytest.raises(ValueError, match="cannot change quantised layers"):
+        dense_to_shared_moe([cast(CausalEncoderLayer, quantized)], experts_per_layer=2)
