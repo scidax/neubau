@@ -448,22 +448,29 @@ version is below 1.0, minor versions may change the public API and the save form
   a network without placed experts keeps its state ID and the marker `neubau.network.v2`.
   `Node.placed_child_nodes()` lists a node's placed children. Placed experts are tested on one GPU
   with experts on the CPU, not across GPUs.
-- `neubau.shard_network(network, mesh=None, *, reshard_after_forward=True, mp_policy=None)` shards
-  a network's weights across processes with PyTorch's FSDP (`fully_shard`), node by node: each
-  node, with its child nodes, holds a shard of its weights and gathers them for its calls, and
-  weights that several nodes use, such as a token embedding tied to the output head, are sharded
-  with the network as a whole. The network is sharded in place and returned; call it, not its
-  `forward`, build the optimiser afterwards and leave its nodes as they are. Each process feeds
-  its own batch, and the gradients are averaged as with `DistributedDataParallel`. A mixture's
-  experts get other tokens on each process, so sharding a network with sparse mixtures needs
+- `neubau.shard_network(network, mesh=None, *, reshard_after_forward=True, mp_policy=None)` shards a
+  network's weights across processes with PyTorch's FSDP (`fully_shard`), node by node: each node,
+  with its child nodes, holds a shard of its weights and gathers them for its calls, and weights
+  that several nodes use, such as a token embedding tied to the output head, are sharded with the
+  network as a whole. The network is sharded in place and returned; call it, not its `forward`,
+  build the optimiser afterwards and leave its nodes as they are. Each process feeds its own batch,
+  and the gradients are averaged as with `DistributedDataParallel`. A mixture's experts get other
+  tokens on each process, so sharding a network with sparse mixtures needs
   `FSDPModule.set_reduce_scatter_unused_params`, which PyTorch 2.10 lacks: there it raises a
-  `ValueError`, and dense networks shard. Saving a node or network, or working out a state ID,
-  while its weights are sharded raises a `ValueError`: `neubau.gathered_weights(network)` gives
-  the nodes their full weights while it lasts, so that they save as usual, on one process. To
-  continue, load the network on every process and shard it again. In tests with two CPU
-  processes, three optimiser steps of dense, mixture-of-experts and population language models
-  gave the weights of training in one process up to 1e-5. A network with placed experts cannot
-  be sharded. Sharding is tested only with gloo on CPU processes so far, not with NCCL on GPUs.
+  `ValueError`, and dense networks shard. Saving a node or network, or working out a state ID, while
+  its weights are sharded raises a `ValueError`: `neubau.gathered_weights(network)` gives the nodes
+  their full weights while it lasts, so that they save as usual, on one process. To continue, load
+  the network on every process and shard it again. In tests with two CPU processes, three optimiser
+  steps of dense, mixture-of-experts and population language models gave the weights of training in
+  one process up to 1e-5. A network with placed experts cannot be sharded. A `KVCache` made after
+  sharding runs the nodes through their FSDP units, and gathers the weights the network shards
+  itself around each of its calls, so each process extends its own prompts with `generate`; every
+  process must make the same number of calls, so a `stop_token` that ends one process's sequences
+  before the others' would leave them waiting. In tests with two CPU processes, a sharded network
+  compiled in place (`network.compile()`) trained as the uncompiled one did, and generation with a
+  cache, eagerly and compiled, gave the tokens of one process with the whole network; these compiled
+  with PyTorch's `aot_eager` backend, not with Inductor. Sharding is tested only with gloo on CPU
+  processes so far, not with NCCL on GPUs.
 - `neubau.save_optimizer_state(network, optimizer, path)` saves the state of an optimiser that
   trains a network's weights, such as AdamW's step counts and moments and each parameter group's
   settings, in a directory, with `torch.distributed.checkpoint`, keyed by the names of the network's

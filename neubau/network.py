@@ -89,6 +89,17 @@ class Network(torch.nn.Module):
     # its own mapping; this empty one is never changed
     _node_runners: Mapping[str, Callable[..., Any]] = {}
 
+    def _call_as_root(self, call: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+        """Return ``call(*args, **kwargs)``, with the weights of a sharded network gathered around it.
+
+        ``shard_network`` registers this method with FSDP, which then gathers the weights the
+        network shards itself, such as a token embedding tied to the output head, before the
+        call, as around the network's own calls, and shards them again after it. A key-value
+        cache's network, which runs the same nodes, runs its calls inside it.
+        """
+
+        return call(*args, **kwargs)
+
     def __init__(
         self,
         name: str,

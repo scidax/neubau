@@ -11,7 +11,15 @@ import torch.distributed as dist
 from torch.distributed.checkpoint.state_dict import StateDictOptions, get_optimizer_state_dict
 import torch.multiprocessing as mp
 
-from neubau import Network, gathered_weights, load_optimizer_state, save_optimizer_state, shard_network
+from neubau import (
+    KVCache,
+    Network,
+    gathered_weights,
+    generate,
+    load_optimizer_state,
+    save_optimizer_state,
+    shard_network,
+)
 from neubau.factories import (
     ModelFactorySpec,
     MoeFactorySpec,
@@ -141,6 +149,29 @@ def _optimiser_state_round(kind: str, rank: int, mesh: Any, out_dir: Path, resul
     results[f"{kind} resumed object"] = saved[0]
 
 
+# Prompts of this many tokens, extended by this many
+PROMPT_LEN, NEW_TOKENS = 3, 4
+
+
+def _prompts(rank: int | None = None) -> torch.Tensor:
+    """Return the prompts, or this process's share of them."""
+
+    prompts = _batch(STEPS + 1)[:, :PROMPT_LEN]
+    return prompts if rank is None else prompts.chunk(WORLD_SIZE)[rank]
+
+
+def _generations(lm: Network, rank: int) -> list[torch.Tensor]:
+    """Extend this process's prompts greedily with a cache, eagerly and then compiled."""
+
+    prompts = _prompts(rank)
+    cache = KVCache(lm, batch_size=prompts.shape[0], max_len=PROMPT_LEN + NEW_TOKENS)
+    eager, _ = generate(lm, prompts, max_new_tokens=NEW_TOKENS, cache=cache)
+    # aot_eager traces forward passes as Inductor does, without compiling kernels
+    cache.compile(backend="aot_eager")
+    compiled, _ = generate(lm, prompts, max_new_tokens=NEW_TOKENS, cache=cache)
+    return [eager, compiled]
+
+
 def _record_full_weights(lm: Network, record: list[tuple[bool, int]]) -> None:
     """Record, at each node's call, whether its weights are full and how many weights of other nodes are."""
 
@@ -204,6 +235,15 @@ def _shard_worker(rank: int, init_file: str, out_dir: str) -> None:
             input_ids = _batch(STEPS).chunk(WORLD_SIZE)[rank]
             with torch.no_grad():
                 results[f"{kind} losses"] = [_loss(lm.eval(), input_ids).item(), _loss(loaded.eval(), input_ids).item()]
+            results[f"{kind} generated"] = _generations(lm, rank)
+            if kind != "population":
+                compiled = shard_network(_build(kind), None if default_mesh else mesh)
+                compiled.compile(backend="aot_eager")
+                _train(compiled, rank)
+                with gathered_weights(compiled):
+                    results[f"{kind} compiled weights"] = {
+                        name: weight.detach().clone() for name, weight in compiled.named_parameters()
+                    }
         for kind in ("default", "moe"):
             if kind in _kinds():
                 _optimiser_state_round(kind, rank, mesh, Path(out_dir), results)
@@ -370,6 +410,34 @@ def test_optimiser_state_needs_an_optimiser_of_the_networks_weights(tmp_path: Pa
             operation(lm, other, tmp_path)
         with pytest.raises(ValueError, match="needs a torch.optim.Optimizer, got dict"):
             operation(lm, {}, tmp_path)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("kind", list(BUILDERS))
+def test_a_sharded_network_generates_with_a_cache_as_a_whole_one_does(
+    sharded_runs: tuple[list[dict[str, Any]], Path], kind: str
+) -> None:
+    # Each process extends its share of the prompts as one process with the whole network and
+    # every prompt does, with a cache's network running eagerly and compiled
+    _need(kind)
+    runs, out_dir = sharded_runs
+    whole = Network.load(runs[0][f"{kind} object"], parts_dir=out_dir / kind).eval()
+    expected, _ = generate(whole, _prompts(), max_new_tokens=NEW_TOKENS)
+    for rank, run in enumerate(runs):
+        eager, compiled = run[f"{kind} generated"]
+        assert eager.shape == (expected.shape[0] // WORLD_SIZE, NEW_TOKENS)
+        assert torch.equal(eager, expected.chunk(WORLD_SIZE)[rank])
+        assert torch.equal(compiled, eager)
+
+
+@pytest.mark.parametrize("kind", ["default", "moe"])
+def test_a_compiled_sharded_network_trains_as_an_uncompiled_one(
+    sharded_runs: tuple[list[dict[str, Any]], Path], kind: str
+) -> None:
+    _need(kind)
+    runs, _ = sharded_runs
+    for run in runs:
+        for name, weight in run[f"{kind} weights"].items():
+            torch.testing.assert_close(run[f"{kind} compiled weights"][name], weight, rtol=0.0, atol=1e-6, msg=name)
 
 
 def test_sharded_weights_save_only_when_gathered(sharded_runs: tuple[list[dict[str, Any]], Path]) -> None:

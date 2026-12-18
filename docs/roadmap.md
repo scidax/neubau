@@ -64,8 +64,8 @@ The node transformations change one node at a time. Built on them:
 
 ### Sharded networks
 
-- **Tests of sharded networks under `torch.compile`, with key-value caches, and with NCCL on
-  several GPUs**, which have run only with gloo on CPU processes so far.
+- **Tests of sharded networks with NCCL on several GPUs, and compiled by Inductor**, which
+  have run only with gloo on CPU processes, compiled with the `aot_eager` backend, so far.
 
 ### Mixtures as fast as dense models
 
@@ -112,7 +112,7 @@ the next release.
 - **Models on several devices:** experts of a mixture on devices of their own (`place_experts`,
   `spread_experts`), which stay there when the network moves and which networks save, and
   weights sharded node by node with FSDP (`shard_network`), with checkpoints of their optimiser
-  state (`save_optimizer_state`).
+  state (`save_optimizer_state`), and key-value caches and compiling that work on them.
 - **Run settings in threads and in compiled wrappers:** networks that share nodes run in several
   threads at once with their own settings, and `torch.compile(network)` runs with its own.
 - **Layer types of open models, and their weights:** grouped-query attention, head sizes of their

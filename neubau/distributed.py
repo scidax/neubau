@@ -87,17 +87,18 @@ def shard_network(
     without tokens, gets a zero gradient rather than none (this needs
     ``FSDPModule.set_reduce_scatter_unused_params``, which older PyTorch versions lack; networks
     without sparse mixtures shard without it). Save the network or its nodes inside
-    :func:`gathered_weights`, and the optimiser's state with :func:`save_optimizer_state`; to
-    load into a sharded network, load the network on every process
-    (on the CPU, for a model larger than one device) and shard it. Experts placed on devices of
-    their own (:meth:`~neubau.node_types.SparseTopKMoELayerNode.place_experts`) cannot be
-    sharded, and the network's nodes must not change afterwards.
+    :func:`gathered_weights`, and the optimiser's state with :func:`save_optimizer_state`.
+    Key-value caches made after sharding run the network's nodes as the network does (see
+    :class:`~neubau.generation.KVCache`). To load into a sharded network, load the network on
+    every process (on the CPU, for a model larger than one device) and shard it. Experts placed
+    on devices of their own (:meth:`~neubau.node_types.SparseTopKMoELayerNode.place_experts`)
+    cannot be sharded, and the network's nodes must not change afterwards.
     """
 
     # Validate inputs
     if not (torch.distributed.is_available() and torch.distributed.is_initialized()):
         raise ValueError("shard_network needs an initialised process group (torch.distributed.init_process_group)")
-    from torch.distributed.fsdp import FSDPModule, MixedPrecisionPolicy, fully_shard
+    from torch.distributed.fsdp import FSDPModule, MixedPrecisionPolicy, fully_shard, register_fsdp_forward_method
 
     if isinstance(network, FSDPModule):
         raise ValueError(f"Network '{network.name}' is sharded already")
@@ -157,6 +158,8 @@ def shard_network(
         for sharded in (network, *units.values()):
             cast(FSDPModule, sharded).set_reduce_scatter_unused_params(True)
     network._node_runners = units
+    # A key-value cache's network runs the network's nodes inside this method (see KVCache)
+    register_fsdp_forward_method(network, "_call_as_root")
     # The weights moved to the mesh's device
     _note_device_change()
     return network

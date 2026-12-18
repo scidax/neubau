@@ -868,9 +868,15 @@ sharded weight for a full one, once per weight so that ties stay tied; the nodes
 digests go by each weight's storage as well as its shape, dtype and version, so they tell a gathered
 weight from the one before. Saving, or working out a state ID, with sharded weights outside it
 raises. To load, every process loads the network and shards it again. A network has either placed
-experts or sharded weights, not both. Tests run two CPU processes with gloo; compiled networks,
-generation and key-value caches on sharded networks, and NCCL across several GPUs are not tested
-yet.
+experts or sharded weights, not both.
+
+A key-value cache's network shares the source network's nodes but is a network of its own, which
+FSDP does not know. It calls the nodes through the source's `_node_runners`, so each node's unit
+gathers its weights, and runs each outermost call inside `Network._call_as_root`, which
+`shard_network` registers with FSDP (`register_fsdp_forward_method`), so that the weights the
+network shards itself are gathered around it as around the network's own calls. Unsharded, that
+method only calls. Tests run two CPU processes with gloo, and compile with the `aot_eager` backend;
+Inductor and NCCL across several GPUs are not tested with sharded networks yet.
 
 An optimiser's state is no part of NEUBAU's files, but `save_optimizer_state` and
 `load_optimizer_state` keep it in a directory of its own with `torch.distributed.checkpoint`.

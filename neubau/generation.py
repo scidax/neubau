@@ -124,6 +124,15 @@ class KVCache:
     ``scaled_dot_product_attention`` in every call, compiled one-token steps on CUDA devices
     included (see :meth:`compile`).
 
+    A cache of a sharded network (:func:`~neubau.distributed.shard_network`) runs the nodes
+    through the network's FSDP units, which gather each node's weights around its call, as
+    the network's own calls do, and gathers the weights the network shards itself, such as a
+    tied token embedding, around each of its calls. Make it after sharding, on every process:
+    each process extends its own prompts, and all of them must call the cache's network
+    equally often, since each call gathers weights from all of them. :func:`generate` stops
+    early on a process whose sequences have all stopped, so give the processes the same
+    ``max_new_tokens`` and no ``stop_token``, or prompts that stop together.
+
     Copying a node or network does not copy its cache: the copy holds the same cache, which
     has buffers for the original layers only, so a copy of ``cache.network`` or of a layer
     raises ``ValueError`` when it runs with it. Make a new cache from a copied network.
@@ -606,6 +615,7 @@ class _CachedNetwork(Network):
             for node, state in states:
                 node._restore_schema_state(state)
         self._run_settings = {**source._run_settings, "kv_cache": cache}
+        self._node_runners = source._node_runners
         self._node_run_settings = {key: dict(values) for key, values in source._node_run_settings.items()}
         self._plan_run_settings()
 
@@ -623,6 +633,10 @@ class _CachedNetwork(Network):
         if _RUN_STATE.settings is not None:
             return super().__call__(*args, **kwargs)
         self.kv_cache._next_slot = 0
+        source = self.kv_cache.source
+        # The nodes of a sharded network run through its units, which gather their weights,
+        # whenever it was sharded (see shard_network)
+        self._node_runners = source._node_runners
         length = self._call_length(kwargs)
         # Known before the call, so the compiled step sees the same dispatch every time
         fixed_steps = self._compiled or self.kv_cache._eager_fixed_dispatch
@@ -632,17 +646,23 @@ class _CachedNetwork(Network):
         # eagerly and others compiled, which leaves no count of turns to check
         self.kv_cache._checks_turns = not (self._compiled or prompt_call is not None)
         try:
-            if prompt_call is not None:
-                # As Network.__call__ runs the module call, with the prompts' compiled one
-                with self._outermost_pass():
-                    return prompt_call(*args, **kwargs)
-            if self._tunes_steps:
-                with _coordinate_descent_tuning():
-                    return super().__call__(*args, **kwargs)
-            return super().__call__(*args, **kwargs)
+            # A sharded network gathers the weights it shards itself around the call
+            return source._call_as_root(self._call_outermost, prompt_call, *args, **kwargs)
         finally:
             self._fixed_dispatch = False
             self.kv_cache._checks_turns = True
+
+    def _call_outermost(self, prompt_call: Callable[..., Any] | None, *args: Any, **kwargs: Any) -> Any:
+        """Run an outermost call, with the prompts' compiled module call if given."""
+
+        if prompt_call is not None:
+            # As Network.__call__ runs the module call, with the prompts' compiled one
+            with self._outermost_pass():
+                return prompt_call(*args, **kwargs)
+        if self._tunes_steps:
+            with _coordinate_descent_tuning():
+                return super().__call__(*args, **kwargs)
+        return super().__call__(*args, **kwargs)
 
     def compile(self, *args: Any, **kwargs: Any) -> None:
         """Compile in place, after which calls of one token per sequence use the fixed dispatch."""
