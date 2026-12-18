@@ -3,6 +3,8 @@ from __future__ import annotations
 from collections.abc import Iterator, Sequence
 from typing import TYPE_CHECKING, Any, cast
 import contextlib
+import os
+import warnings
 
 import torch
 
@@ -85,7 +87,8 @@ def shard_network(
     without tokens, gets a zero gradient rather than none (this needs
     ``FSDPModule.set_reduce_scatter_unused_params``, which older PyTorch versions lack; networks
     without sparse mixtures shard without it). Save the network or its nodes inside
-    :func:`gathered_weights`; to load into a sharded network, load the network on every process
+    :func:`gathered_weights`, and the optimiser's state with :func:`save_optimizer_state`; to
+    load into a sharded network, load the network on every process
     (on the CPU, for a model larger than one device) and shard it. Experts placed on devices of
     their own (:meth:`~neubau.node_types.SparseTopKMoELayerNode.place_experts`) cannot be
     sharded, and the network's nodes must not change afterwards.
@@ -199,4 +202,78 @@ def gathered_weights(network: Network) -> Iterator[Network]:
             module._parameters[name] = parameter
 
 
-__all__ = ["gathered_weights", "shard_network", "spread_experts"]
+def save_optimizer_state(network: Network, optimizer: torch.optim.Optimizer, path: str | os.PathLike[str]) -> None:
+    """Save the state of ``optimizer``, which trains weights of ``network``, in the directory ``path``.
+
+    The state, such as Adam's step counts and moments, and the settings of each parameter group,
+    such as the learning rate, is keyed by the names of the network's weights
+    (``network.named_parameters()``), which sharding leaves as they are. Every process of a
+    sharded network (see :func:`shard_network`) calls this after the same steps, and each writes
+    its shards of the state with ``torch.distributed.checkpoint``, which gathers nothing; an
+    unsharded network in one process saves the same way. :func:`load_optimizer_state` loads the
+    state into the optimiser of the same network on any number of processes, sharded or not. Save
+    the weights alongside, inside :func:`gathered_weights`; a learning-rate scheduler's state is
+    small enough for ``torch.save``.
+    """
+
+    import torch.distributed.checkpoint as dcp
+    from torch.distributed.checkpoint.state_dict import get_optimizer_state_dict
+
+    _check_trains(network, optimizer, "save_optimizer_state")
+    state = {"optimizer": get_optimizer_state_dict(network, optimizer)}
+    with _one_process_intended():
+        dcp.save(state, checkpoint_id=os.fspath(path), no_dist=not _in_process_group())
+
+
+def load_optimizer_state(network: Network, optimizer: torch.optim.Optimizer, path: str | os.PathLike[str]) -> None:
+    """Load into ``optimizer`` the state that :func:`save_optimizer_state` saved in the directory ``path``.
+
+    ``optimizer`` trains the weights of ``network``, under the names they were saved with, on as
+    many processes as it likes: build it over the network's parameters after sharding, and call
+    this on every process. Each reads the shards of the state that its weights need. The state
+    replaces the optimiser's settings, such as its learning rate, with the saved ones. An optimiser
+    without state takes one step first, with zero gradients and a learning rate of zero (see
+    ``torch.distributed.checkpoint.state_dict``), which leaves the weights as they are and their
+    gradients at zero.
+    """
+
+    import torch.distributed.checkpoint as dcp
+    from torch.distributed.checkpoint.state_dict import get_optimizer_state_dict, set_optimizer_state_dict
+
+    _check_trains(network, optimizer, "load_optimizer_state")
+    state = {"optimizer": get_optimizer_state_dict(network, optimizer)}
+    with _one_process_intended():
+        dcp.load(state, checkpoint_id=os.fspath(path), no_dist=not _in_process_group())
+    set_optimizer_state_dict(network, optimizer, state["optimizer"])
+
+
+@contextlib.contextmanager
+def _one_process_intended() -> Iterator[None]:
+    """Silence ``torch.distributed.checkpoint``'s warning that it assumes one process without a process group."""
+
+    with warnings.catch_warnings():
+        warnings.filterwarnings("ignore", message="torch.distributed is disabled, unavailable or uninitialized")
+        yield
+
+
+def _in_process_group() -> bool:
+    """Return whether this process belongs to an initialised process group."""
+
+    return torch.distributed.is_available() and torch.distributed.is_initialized()
+
+
+def _check_trains(network: Network, optimizer: torch.optim.Optimizer, operation: str) -> None:
+    """Raise ``ValueError`` unless ``optimizer`` trains only weights of ``network``."""
+
+    if not isinstance(optimizer, torch.optim.Optimizer):
+        raise ValueError(f"{operation} needs a torch.optim.Optimizer, got {type(optimizer).__name__}")
+    weights = {id(parameter) for parameter in network.parameters()}
+    foreign = sum(id(parameter) not in weights for group in optimizer.param_groups for parameter in group["params"])
+    if foreign:
+        raise ValueError(
+            f"{operation}: the optimiser trains {foreign} weights that network '{network.name}' does not hold; "
+            "build it over the network's parameters, after sharding"
+        )
+
+
+__all__ = ["gathered_weights", "load_optimizer_state", "save_optimizer_state", "shard_network", "spread_experts"]

@@ -1,5 +1,11 @@
 from neubau.callables import callable_id_for, register_callable, resolve_callable
-from neubau.distributed import gathered_weights, shard_network, spread_experts
+from neubau.distributed import (
+    gathered_weights,
+    load_optimizer_state,
+    save_optimizer_state,
+    shard_network,
+    spread_experts,
+)
 from neubau.generation import KVCache, generate
 from neubau.history import NodeHistory, StateRef, TrainingRecord
 from neubau.network import Connection, Network
@@ -130,6 +136,7 @@ __all__ = [
     "dropped_pairs",
     "format_device_mismatch",
     "gathered_weights",
+    "load_optimizer_state",
     "generate",
     "insert_node",
     "learned_to_rotary",
@@ -148,6 +155,7 @@ __all__ = [
     "save_checkpoint",
     "save_network",
     "save_node",
+    "save_optimizer_state",
     "shard_network",
     "split_expert",
     "spread_experts",

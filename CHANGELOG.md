@@ -464,6 +464,18 @@ version is below 1.0, minor versions may change the public API and the save form
   processes, three optimiser steps of dense, mixture-of-experts and population language models
   gave the weights of training in one process up to 1e-5. A network with placed experts cannot
   be sharded. Sharding is tested only with gloo on CPU processes so far, not with NCCL on GPUs.
+- `neubau.save_optimizer_state(network, optimizer, path)` saves the state of an optimiser that
+  trains a network's weights, such as AdamW's step counts and moments and each parameter group's
+  settings, in a directory, with `torch.distributed.checkpoint`, keyed by the names of the network's
+  weights, which sharding leaves as they are. Each process of a sharded network writes its own
+  shards, and nothing is gathered. `neubau.load_optimizer_state(network, optimizer, path)` loads the
+  state into the optimiser of the same network on any number of processes, sharded or not, each
+  reading the shards its weights need; an unsharded network in one process saves and loads the same
+  way. Both raise a `ValueError` for an optimiser that trains weights the network does not hold. In
+  tests with two CPU processes, fresh sharded networks and AdamW optimisers loaded from the saved
+  weights and state continued training as the saved ones did, and one process loaded the two
+  processes' shards into exactly the state they held. A learning-rate scheduler's state is not part
+  of it.
 - Saved node states carry a history: the state they were trained from, and what trained them
   since. `Node.record_training(tokens, *, sources=(), tasks=(), steps=1)` and
   `Network.record_training(...)` add a record to every node that trains, child nodes and the

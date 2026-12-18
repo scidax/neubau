@@ -218,13 +218,13 @@ torch.save(network.state_dict(), "image_classifier.pt")
   other models in Llama's layout (see
   [Builders and factories](https://github.com/scidax/neubau/blob/main/README.md#builders-and-factories)), but no
   other checkpoints yet.
-- **Training infrastructure:** NEUBAU has no training loop and does not save optimiser or scheduler state. Use
-  plain PyTorch or a training library for loops, mixed precision and distributed training. NEUBAU's own parts
-  there are `neubau.shard_network`, which shards a network's weights node by node with PyTorch's FSDP, and
-  `place_experts`, which puts the experts of a mixture on devices of their own. Both are new and so far tested
-  only on one machine: sharding with gloo on CPU processes, placed experts on a GPU and the CPU. A `Network` takes
-  keyword inputs and returns a dict, so a tool that expects positional inputs or a single output tensor needs a small
-  wrapper.
+- **Training infrastructure:** NEUBAU has no training loop and does not save a learning-rate scheduler's state; it saves
+  an optimiser's state with `save_optimizer_state`, sharded or not, outside its own files. Use plain PyTorch or a
+  training library for loops, mixed precision and distributed training. NEUBAU's own parts there are
+  `neubau.shard_network`, which shards a network's weights node by node with PyTorch's FSDP, and `place_experts`, which
+  puts the experts of a mixture on devices of their own. Both are new and so far tested only on one machine: sharding
+  with gloo on CPU processes, placed experts on a GPU and the CPU. A `Network` takes keyword inputs and returns a dict,
+  so a tool that expects positional inputs or a single output tensor needs a small wrapper.
 - **A stable file format:** the save format may still change before 1.0. Files saved by one version may not load
   with the next.
 

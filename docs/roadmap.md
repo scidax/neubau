@@ -64,9 +64,6 @@ The node transformations change one node at a time. Built on them:
 
 ### Sharded networks
 
-- **Checkpoints of a sharded network's optimiser state.** NEUBAU saves the weights of a sharded
-  network inside `gathered_weights`, but each process holds only its shard of the optimiser's
-  state, so `torch.save` of it is no checkpoint (`torch.distributed.checkpoint` is one way).
 - **Tests of sharded networks under `torch.compile`, with key-value caches, and with NCCL on
   several GPUs**, which have run only with gloo on CPU processes so far.
 
@@ -114,7 +111,8 @@ the next release.
 
 - **Models on several devices:** experts of a mixture on devices of their own (`place_experts`,
   `spread_experts`), which stay there when the network moves and which networks save, and
-  weights sharded node by node with FSDP (`shard_network`).
+  weights sharded node by node with FSDP (`shard_network`), with checkpoints of their optimiser
+  state (`save_optimizer_state`).
 - **Run settings in threads and in compiled wrappers:** networks that share nodes run in several
   threads at once with their own settings, and `torch.compile(network)` runs with its own.
 - **Layer types of open models, and their weights:** grouped-query attention, head sizes of their

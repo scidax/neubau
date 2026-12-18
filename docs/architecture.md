@@ -863,14 +863,22 @@ without tokens on one of them; `set_reduce_scatter_unused_params` does that, and
 gloo aborted the process, so on PyTorch 2.10, which lacks it, `shard_network` refuses
 networks with sparse mixtures.
 
-Files written from a sharded network are those of an unsharded one. `gathered_weights` swaps
-each sharded weight for a full one, once per weight so that ties stay tied; the nodes' cached
-weight digests go by each weight's storage as well as its shape, dtype and version, so they
-tell a gathered weight from the one before. Saving, or working out a state ID, with sharded
-weights outside it raises. To load, every process loads the network and shards it again. A network has either
-placed experts or sharded weights, not both. Tests run two CPU processes with gloo; compiled
-networks, generation and key-value caches on sharded networks, and NCCL across several GPUs are
-not tested yet.
+Files written from a sharded network are those of an unsharded one. `gathered_weights` swaps each
+sharded weight for a full one, once per weight so that ties stay tied; the nodes' cached weight
+digests go by each weight's storage as well as its shape, dtype and version, so they tell a gathered
+weight from the one before. Saving, or working out a state ID, with sharded weights outside it
+raises. To load, every process loads the network and shards it again. A network has either placed
+experts or sharded weights, not both. Tests run two CPU processes with gloo; compiled networks,
+generation and key-value caches on sharded networks, and NCCL across several GPUs are not tested
+yet.
+
+An optimiser's state is no part of NEUBAU's files, but `save_optimizer_state` and
+`load_optimizer_state` keep it in a directory of its own with `torch.distributed.checkpoint`.
+`get_optimizer_state_dict` keys the state by the names of the network's weights. `shard_network`
+keeps the units it shards in `_node_runners`, outside the module tree, so a sharded network's
+weights keep the names of an unsharded one, and the same checkpoint loads into either, on any number
+of processes: each process writes the shards of the state it holds and reads those its own weights
+need. Without a process group the checkpoint is written and read by one process.
 
 ### Transforming trained nodes
 

@@ -1,15 +1,17 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+import copy
 from pathlib import Path
 from typing import Any
 
 import pytest
 import torch
 import torch.distributed as dist
+from torch.distributed.checkpoint.state_dict import StateDictOptions, get_optimizer_state_dict
 import torch.multiprocessing as mp
 
-from neubau import Network, gathered_weights, shard_network
+from neubau import Network, gathered_weights, load_optimizer_state, save_optimizer_state, shard_network
 from neubau.factories import (
     ModelFactorySpec,
     MoeFactorySpec,
@@ -90,6 +92,55 @@ def _train(lm: Network, rank: int | None = None, device: str = "cpu") -> None:
         optimiser.zero_grad()
 
 
+def _adamw(lm: Network) -> torch.optim.AdamW:
+    return torch.optim.AdamW(lm.parameters(), lr=0.01, weight_decay=0.1)
+
+
+def _steps(lm: Network, optimiser: torch.optim.Optimizer, steps: range, rank: int | None = None) -> list[float]:
+    """Train ``lm`` on the batches of ``steps``, or on this process's share of them, and return the losses."""
+
+    losses = []
+    for step in steps:
+        input_ids = _batch(step)
+        loss = _loss(lm, input_ids if rank is None else input_ids.chunk(WORLD_SIZE)[rank])
+        loss.backward()
+        optimiser.step()
+        optimiser.zero_grad()
+        losses.append(loss.item())
+    return losses
+
+
+# The steps before an optimiser's state is saved, and those after
+SAVED_STEPS, LATER_STEPS = range(STEPS), range(STEPS, STEPS + 2)
+
+
+def _optimiser_state_round(kind: str, rank: int, mesh: Any, out_dir: Path, results: dict[str, Any]) -> None:
+    """Train with AdamW, save its state and the weights, and continue; then resume from them in fresh objects."""
+
+    lm = shard_network(_build(kind), mesh)
+    optimiser = _adamw(lm)
+    _steps(lm, optimiser, SAVED_STEPS, rank)
+    save_optimizer_state(lm, optimiser, out_dir / f"{kind} optimiser")
+    full = get_optimizer_state_dict(lm, optimiser, options=StateDictOptions(full_state_dict=True))
+    # A copy: the state holds the optimiser's own tensors, which the later steps change
+    results[f"{kind} saved state"] = copy.deepcopy(full)
+    with gathered_weights(lm):
+        if rank == 0:
+            lm.save(parts_dir=out_dir / f"{kind} resumed")
+    saved = [lm.object_id]
+    dist.broadcast_object_list(saved, src=0)
+    results[f"{kind} continued"] = _steps(lm, optimiser, LATER_STEPS, rank)
+    with gathered_weights(lm):
+        results[f"{kind} continued weights"] = {name: weight.detach().clone() for name, weight in lm.named_parameters()}
+
+    resumed = shard_network(Network.load(saved[0], parts_dir=out_dir / f"{kind} resumed").train(), mesh)
+    fresh = torch.optim.AdamW(resumed.parameters(), lr=1.0)
+    load_optimizer_state(resumed, fresh, out_dir / f"{kind} optimiser")
+    results[f"{kind} learning rate"] = fresh.param_groups[0]["lr"]
+    results[f"{kind} resumed"] = _steps(resumed, fresh, LATER_STEPS, rank)
+    results[f"{kind} resumed object"] = saved[0]
+
+
 def _record_full_weights(lm: Network, record: list[tuple[bool, int]]) -> None:
     """Record, at each node's call, whether its weights are full and how many weights of other nodes are."""
 
@@ -153,6 +204,9 @@ def _shard_worker(rank: int, init_file: str, out_dir: str) -> None:
             input_ids = _batch(STEPS).chunk(WORLD_SIZE)[rank]
             with torch.no_grad():
                 results[f"{kind} losses"] = [_loss(lm.eval(), input_ids).item(), _loss(loaded.eval(), input_ids).item()]
+        for kind in ("default", "moe"):
+            if kind in _kinds():
+                _optimiser_state_round(kind, rank, mesh, Path(out_dir), results)
         _expect_error(results, "sharded twice", lambda: shard_network(lm, mesh))
         _expect_error(results, "unlinked", lambda: shard_network(Network("unlinked"), mesh))
         placed = _build("moe")
@@ -255,6 +309,67 @@ def test_sharded_network_saves_whole_and_loads_into_sharded_or_whole_networks(
     whole = Network.load(runs[0][f"{kind} object"], parts_dir=out_dir / kind)
     for name, weight in whole.named_parameters():
         torch.testing.assert_close(weight.detach(), runs[0][f"{kind} weights"][name], rtol=0.0, atol=0.0)
+
+
+@pytest.mark.parametrize("kind", ["default", "moe"])
+def test_a_sharded_optimisers_state_resumes_training_on_as_many_processes_or_one(
+    sharded_runs: tuple[list[dict[str, Any]], Path], kind: str
+) -> None:
+    _need(kind)
+    runs, out_dir = sharded_runs
+    # Fresh networks and optimisers on two processes continue as the saved ones did, with the
+    # saved learning rate
+    for run in runs:
+        assert run[f"{kind} learning rate"] == 0.01
+        torch.testing.assert_close(run[f"{kind} resumed"], run[f"{kind} continued"], rtol=0.0, atol=1e-6)
+    # One process loads the shards into the state the two held, and continues with the whole
+    # batches as the two did with half each. Its weights are compared through the losses: AdamW
+    # turns the rounding noise in the gradients of key biases, which change no output, into steps.
+    whole = Network.load(runs[0][f"{kind} resumed object"], parts_dir=out_dir / f"{kind} resumed").train()
+    optimiser = _adamw(whole)
+    load_optimizer_state(whole, optimiser, out_dir / f"{kind} optimiser")
+    loaded = get_optimizer_state_dict(whole, optimiser)
+    saved = runs[0][f"{kind} saved state"]
+    assert loaded["param_groups"] == saved["param_groups"]
+    assert loaded["state"].keys() == saved["state"].keys()
+    for name, values in saved["state"].items():
+        for key, value in values.items():
+            torch.testing.assert_close(loaded["state"][name][key], value, rtol=0.0, atol=0.0, msg=f"{name} {key}")
+    halves = torch.tensor([run[f"{kind} continued"] for run in runs]).mean(dim=0)
+    losses = torch.tensor(_steps(whole, optimiser, LATER_STEPS))
+    # Sharded, an expert without tokens gets a zero gradient, with which AdamW still steps it; in
+    # one process it gets none and stays. The mixture's losses part after the first step.
+    compared = len(LATER_STEPS) if kind == "default" else 1
+    torch.testing.assert_close(losses[:compared], halves[:compared], rtol=0.0, atol=1e-5)
+
+
+def test_an_unsharded_optimisers_state_resumes_training(tmp_path: Path) -> None:
+    lm = _build("default")
+    optimiser = _adamw(lm)
+    _steps(lm, optimiser, SAVED_STEPS)
+    save_optimizer_state(lm, optimiser, tmp_path / "optimiser")
+    lm.save(parts_dir=tmp_path)
+    continued = _steps(lm, optimiser, LATER_STEPS)
+
+    resumed = Network.load(lm.object_id, parts_dir=tmp_path).train()
+    fresh = _adamw(resumed)
+    load_optimizer_state(resumed, fresh, tmp_path / "optimiser")
+    assert fresh.state_dict()["state"][0]["step"] == float(len(SAVED_STEPS))
+    assert _steps(resumed, fresh, LATER_STEPS) == continued
+
+    # Without the saved state the steps differ
+    restarted = Network.load(lm.object_id, parts_dir=tmp_path).train()
+    assert _steps(restarted, _adamw(restarted), LATER_STEPS) != continued
+
+
+def test_optimiser_state_needs_an_optimiser_of_the_networks_weights(tmp_path: Path) -> None:
+    lm = _build("default")
+    other = torch.optim.SGD(_build("default").parameters(), lr=0.1)
+    for operation in (save_optimizer_state, load_optimizer_state):
+        with pytest.raises(ValueError, match=r"the optimiser trains \d+ weights that network .* does not hold"):
+            operation(lm, other, tmp_path)
+        with pytest.raises(ValueError, match="needs a torch.optim.Optimizer, got dict"):
+            operation(lm, {}, tmp_path)  # type: ignore[arg-type]
 
 
 def test_sharded_weights_save_only_when_gathered(sharded_runs: tuple[list[dict[str, Any]], Path]) -> None:
