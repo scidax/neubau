@@ -6,7 +6,7 @@ from collections.abc import Callable
 from dataclasses import replace
 import math
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import pytest
 import torch
@@ -35,6 +35,7 @@ from neubau.node_types import (
     PositionalEncodingNode,
     RMSNormNode,
     RotaryScaling,
+    SparseTopKMoELayerNode,
     TiedTokenProjectionNode,
 )
 from neubau.node_types.layer_modules import apply_rotary, rotary_angles
@@ -1173,9 +1174,19 @@ def test_moe_family_takes_the_attention_and_norm_options() -> None:
     tokens, _ = generate(lm, prompts, max_new_tokens=4)
     assert tokens.shape == (2, 4)
 
-    for changes in ({"gated_ffn": True}, {"ffn_bias": False}):
-        with pytest.raises(ValueError, match="experts of the MoE family are dense feed-forward layers"):
-            MoeFactorySpec(base=replace(base, **changes))
+    # The experts take the feed-forward options of the layers of open models, SwiGLU included
+    swiglu = build_moe_lm(
+        MoeFactorySpec(
+            base=replace(base, gated_ffn=True, ffn_bias=False, activation="silu"), num_experts=2, capacity_factor=0.0
+        )
+    ).eval()
+    mixtures = [node for node in swiglu.nodes.values() if isinstance(node, CausalEncoderLayer)]
+    assert mixtures and all(
+        isinstance(expert.model, GatedFeedForward) and expert.model.gate_up_proj.bias is None
+        for layer in mixtures
+        for expert in cast(SparseTopKMoELayerNode, layer.ffn_node).expert_nodes
+    )
+    assert generate(swiglu, prompts, max_new_tokens=4)[0].shape == (2, 4)
 
     # Every text layer of the MoE family takes the sliding window, or none
     windowed = build_moe_lm(MoeFactorySpec(base=replace(base, sliding_window=3), num_experts=2, capacity_factor=0.0))

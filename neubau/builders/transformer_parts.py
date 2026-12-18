@@ -222,6 +222,8 @@ def build_sparse_top2_moe_ffn_node(
     use_noisy_gating: bool = False,
     input_jitter_eps: float | None = None,
     dispatch: DispatchName = "grouped",
+    gated_ffn: bool = False,
+    ffn_bias: bool = True,
 ) -> SparseTopKMoELayerNode:
     """Create a node-centric sparse top-k MoE FFN layer.
 
@@ -229,6 +231,8 @@ def build_sparse_top2_moe_ffn_node(
     `SoftmaxGatingNode` and `num_experts` child `FFNExpertNode` instances. The
     children remain accessible via `node.gating_node` and `node.expert_nodes`.
     `dispatch` selects how tokens reach the experts; see `SparseTopKMoELayerNode`.
+    `gated_ffn` and `ffn_bias` go to every expert, so that `gated_ffn=True` with
+    `activation="silu"` makes SwiGLU experts.
     """
 
     validate_activation_name(activation)
@@ -248,6 +252,8 @@ def build_sparse_top2_moe_ffn_node(
             d_ff=int(d_ff),
             dropout_p=float(ffn_dropout_p),
             activation=activation,
+            gated_ffn=gated_ffn,
+            ffn_bias=ffn_bias,
         )
         for expert_index in range(int(num_experts))
     ]
@@ -278,12 +284,14 @@ def build_sparse_top2_moe_ffn_nodes(
     use_noisy_gating: bool = False,
     input_jitter_eps: float | None = None,
     dispatch: DispatchName = "grouped",
+    gated_ffn: bool = False,
+    ffn_bias: bool = True,
 ) -> list[Node]:
     """Build one `SparseTopKMoELayerNode` per encoder layer.
 
     Produces ``num_layers`` independent MoE FFN nodes named
     ``f"{prefix}moe_ffn_{i}"`` for use with the ``ffn_nodes`` argument of the
-    encoder builders. ``dispatch`` is passed to every node.
+    encoder builders. ``dispatch``, ``gated_ffn`` and ``ffn_bias`` are passed to every node.
     """
 
     if num_layers <= 0:
@@ -301,6 +309,8 @@ def build_sparse_top2_moe_ffn_nodes(
             use_noisy_gating=bool(use_noisy_gating),
             input_jitter_eps=input_jitter_eps,
             dispatch=dispatch,
+            gated_ffn=gated_ffn,
+            ffn_bias=ffn_bias,
         )
         for layer_index in range(int(num_layers))
     ]

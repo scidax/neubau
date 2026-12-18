@@ -221,9 +221,8 @@ class ModelFactorySpec:
     ``norm_eps``, which the trailing norms of the bodies take too, ``sliding_window``, which
     only the text layers take, all of them or, in the default family, those whose indices
     ``sliding_window_layers`` lists, and ``gated_ffn`` and
-    ``ffn_bias``, which the default family's layers take; the MoE family's experts are dense
-    feed-forward layers with biases, so it refuses ``gated_ffn=True`` and ``ffn_bias=False``,
-    and the population family refuses all of these options. ``activation="silu"`` with
+    ``ffn_bias``, which the default family's layers take and the MoE family's experts, and the
+    population family refuses all of these options. ``activation="silu"`` with
     ``gated_ffn=True`` is SwiGLU. ``tie_embeddings=False`` gives the language model an output
     projection of its own (``lm_head``, a bias-free
     :class:`~neubau.node_types.FullyConnectedNode`) instead of the token embedding; the
@@ -587,12 +586,6 @@ class MoeFactorySpec:
             raise ValueError(
                 f"{spec_name}: the MoE family gives the sliding window to every text layer, so "
                 f"base.sliding_window_layers must be None; got {self.base.sliding_window_layers!r}"
-            )
-        if self.base.gated_ffn or not self.base.ffn_bias:
-            raise ValueError(
-                f"{spec_name}: the experts of the MoE family are dense feed-forward layers with biases, so "
-                f"base.gated_ffn must be False and base.ffn_bias True; got gated_ffn={self.base.gated_ffn}, "
-                f"ffn_bias={self.base.ffn_bias}"
             )
 
     def effective_activation(self) -> ActivationName:

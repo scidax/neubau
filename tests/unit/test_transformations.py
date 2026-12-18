@@ -786,15 +786,22 @@ def test_a_layer_without_feed_forward_biases_becomes_a_mixture_exactly() -> None
     mixture = cast(SparseTopKMoELayerNode, cast(CausalEncoderLayer, result.node).ffn_node)
     assert result.exact
     for expert in mixture.expert_nodes:
-        assert torch.equal(cast(torch.Tensor, _stack(expert)[0].bias), torch.zeros(D_FF))
+        assert _stack(expert)[0].bias is None and _stack(expert)[3].bias is None
         assert torch.equal(_stack(expert)[3].weight, cast(torch.nn.Linear, layer.ffn[3]).weight)
     arguments = _arguments(layer)
     assert output_drift(layer, result.node, arguments[0], None, arguments[2]) < EXACT
 
 
-def test_dense_to_moe_refuses_gated_feed_forward_layers() -> None:
-    with pytest.raises(ValueError, match="gated feed-forward layers of 'open'"):
-        dense_to_moe(_node("open_causal_encoder"), num_experts=2)
+def test_dense_to_moe_gives_the_layers_of_open_models_gated_experts() -> None:
+    layer = _node("open_causal_encoder")
+
+    result = dense_to_moe(layer, num_experts=2)
+
+    mixture = cast(SparseTopKMoELayerNode, cast(CausalEncoderLayer, result.node).ffn_node)
+    assert result.exact
+    assert all(isinstance(expert.model, GatedFeedForward) for expert in mixture.expert_nodes)
+    arguments = _arguments(layer)
+    assert output_drift(layer, result.node, arguments[0], None, arguments[2]) < EXACT
 
 
 @pytest.mark.parametrize("norm_first", [False, True])

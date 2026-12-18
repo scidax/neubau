@@ -60,9 +60,7 @@ The node transformations change one node at a time. Built on them:
 - growing a larger model from smaller trained ones;
 - turning a whole dense model into a mixture of experts, including an expert pool that several
   layers share: `split_expert` and `widen_feed_forward` applied to one layer of the MoE language
-  model give that layer a mixture of its own, which ends the sharing;
-- gated experts, so that the MoE family and `dense_to_moe` take the SwiGLU layers of Llama-style
-  models, which they refuse today.
+  model give that layer a mixture of its own, which ends the sharing.
 
 ### Sharded networks and placed experts
 
@@ -132,6 +130,8 @@ the next release.
 - **Speed:** the device check worked out once rather than on every call, and a speed test per
   release (`benchmarks/speed.py`).
 - **Node transformations:** `neubau.transformations`.
+- **Gated experts:** SwiGLU experts in the MoE family and from `dense_to_moe`, and experts without
+  biases.
 - **Per-node statistics and history.**
 - **Mixture-of-experts layers in one compiled graph:** `dispatch="fixed"`.
 - **Files that older versions would misread:** a node that needs something NEUBAU 0.2.0 does not

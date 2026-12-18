@@ -22,7 +22,8 @@ from typing import Any
 from neubau.constants import NODE_PART_FORMAT_WITH_REQUIREMENTS
 
 #: The options of the layers of open models (see ``EncoderLayer``), each saved only when it is
-#: set; ``rotary_base`` comes with ``rotary``.
+#: set; ``rotary_base`` comes with ``rotary``. Experts (``FFNExpertNode``) save ``gated_ffn``
+#: and ``ffn_bias`` in the same way.
 LAYER_OPTIONS: tuple[str, ...] = (
     "num_kv_heads",
     "head_dim",

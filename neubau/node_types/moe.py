@@ -16,17 +16,28 @@ from neubau.node_types.base_node import (
     run_setting,
     validate_kv_cache,
 )
+from neubau.node_types.layer_modules import GatedFeedForward
 from neubau.utils import (
     ActivationName,
     ensure_int_list,
     get_activation_module,
     resolve_router_dtype,
     validate_activation_name,
+    validate_flag,
 )
 
 
 class FFNExpertNode(Node):
-    """Feed-forward expert used by MoE-style nodes."""
+    """Feed-forward expert used by MoE-style nodes.
+
+    The expert is a dense feed-forward layer, ``Linear, activation, Dropout, Linear``, or with
+    ``gated_ffn=True`` a :class:`~neubau.node_types.layer_modules.GatedFeedForward`,
+    ``down(act(gate(x)) * up(x))`` with the dropout on the product, which is SwiGLU with
+    ``activation="silu"``, as in the feed-forward layers of Llama-style models.
+    ``ffn_bias=False`` leaves out the biases of both projections. The two options are those of
+    the same names of :class:`~neubau.node_types.EncoderLayer`, and the expert saves each only
+    where it is set, so experts saved before load unchanged.
+    """
 
     def __init__(
         self,
@@ -36,6 +47,8 @@ class FFNExpertNode(Node):
         d_ff: int,
         dropout_p: float = 0.0,
         activation: ActivationName = "gelu",
+        gated_ffn: bool = False,
+        ffn_bias: bool = True,
     ) -> None:
         """Create a feed-forward expert."""
 
@@ -45,23 +58,39 @@ class FFNExpertNode(Node):
         self.d_ff = int(d_ff)
         self.dropout_p = float(dropout_p)
         self.activation = str(activation)
-        self.model = torch.nn.Sequential(
-            torch.nn.Linear(self.d_model, self.d_ff),
-            get_activation_module(self.activation),
-            torch.nn.Dropout(self.dropout_p),
-            torch.nn.Linear(self.d_ff, self.d_model),
-        )
+        self.gated_ffn = validate_flag("gated_ffn", gated_ffn)
+        self.ffn_bias = validate_flag("ffn_bias", ffn_bias)
+        if self.gated_ffn:
+            self.model = GatedFeedForward(
+                self.d_model,
+                self.d_ff,
+                activation=validate_activation_name(self.activation),
+                dropout_p=self.dropout_p,
+                bias=self.ffn_bias,
+            )
+        else:
+            self.model = torch.nn.Sequential(
+                torch.nn.Linear(self.d_model, self.d_ff, bias=self.ffn_bias),
+                get_activation_module(self.activation),
+                torch.nn.Dropout(self.dropout_p),
+                torch.nn.Linear(self.d_ff, self.d_model, bias=self.ffn_bias),
+            )
         self.trainable = True
 
     def to_persisted_config(self) -> dict[str, Any]:
         """Return persisted expert configuration."""
 
-        return {
+        config: dict[str, Any] = {
             "d_model": self.d_model,
             "d_ff": self.d_ff,
             "dropout_p": self.dropout_p,
             "activation": self.activation,
         }
+        if self.gated_ffn:
+            config["gated_ffn"] = True
+        if not self.ffn_bias:
+            config["ffn_bias"] = False
+        return config
 
     @classmethod
     def from_persisted_config(cls, *, name: str, payload: dict[str, Any]) -> FFNExpertNode:
@@ -73,6 +102,8 @@ class FFNExpertNode(Node):
             d_ff=int(payload["d_ff"]),
             dropout_p=float(payload.get("dropout_p", 0.0)),
             activation=validate_activation_name(payload.get("activation", "gelu")),
+            gated_ffn=payload.get("gated_ffn", False),
+            ffn_bias=payload.get("ffn_bias", True),
         )
 
     def configure_from_schema(self, input_schema: Schema) -> Schema:
@@ -308,14 +339,16 @@ class SparseTopKMoELayerNode(MoELayerNode):
       tokens form one contiguous block, and each expert runs its own module on its block.
       When the computation runs in bfloat16 (CPU, or CUDA with compute capability 8.0 or
       newer), plain :class:`FFNExpertNode` experts with the same settings (``d_model`` and
-      ``d_ff`` multiples of 8, the same activation and dropout, train or eval mode included)
-      form a class, and the experts of each class of two or more instead run in two grouped
-      matrix multiplications (``torch.nn.functional.grouped_mm``) on their stacked weights.
-      That path computes the experts' ``Linear``, activation, ``Dropout``, ``Linear`` stack
-      itself, so it takes only experts whose modules run their own class's ``forward`` with no
-      module hooks. Each class's weights are stacked once per forward pass of the outermost
-      network, and every call of the pass shares the stack, which backward keeps:
-      ``2 * num_experts * d_model * d_ff * 2`` bytes, however many layers share the mixture,
+      ``d_ff`` multiples of 8, the same activation (``"relu"``, ``"gelu"``, ``"gelu_tanh"`` or
+      ``"silu"``), dropout, gating and biases, train or eval mode included) form a class, and
+      the experts of each class of two or more instead run in two grouped matrix
+      multiplications (``torch.nn.functional.grouped_mm``) on their stacked weights. That path
+      computes the experts' ``Linear``, activation, ``Dropout``, ``Linear`` stack, or their
+      gated layer (``gated_ffn=True``), itself, so it takes only experts whose modules run
+      their own class's ``forward`` with no module hooks. Each class's weights are stacked once
+      per forward pass of the outermost network, and every call of the pass shares the stack,
+      which backward keeps: ``2 * num_experts * d_model * d_ff * 2`` bytes, three times
+      ``num_experts * d_model * d_ff * 2`` for gated experts, however many layers share the mixture,
       as ``"loop"`` keeps one copy per forward pass under autocast, from autocast's cast cache
       (see the architecture notes for measured sizes). Called outside a network, the layer
       stacks in each call. Each expert keeps its own parameters, which receive their own
@@ -940,19 +973,20 @@ class SparseTopKMoELayerNode(MoELayerNode):
         gradients; an expert that no call of the pass routed tokens to gets none, as in the loop.
         """
 
-        modules = [cast(torch.nn.Sequential, expert.model) for expert in experts]
-        first_layers = [cast(torch.nn.Linear, module[0]) for module in modules]
-        second_layers = [cast(torch.nn.Linear, module[3]) for module in modules]
+        first_layers, second_layers = _expert_projections(experts)
         first_weight, second_weight = _stacked_expert_weights(
             [[layer.weight for layer in first_layers], [layer.weight for layer in second_layers]], counts_list, dtype
         )
 
-        # Core computation: Linear, the experts' activation and dropout, Linear
+        # Core computation: Linear, the experts' activation, gating and dropout, Linear
         offsets = torch.cumsum(counts, dim=0, dtype=torch.int32)
         hidden = torch.nn.functional.grouped_mm(expert_input.to(dtype), first_weight.transpose(-2, -1), offs=offsets)
-        hidden = hidden + _block_bias(first_layers, counts_list, dtype)
-        hidden = modules[0][2](modules[0][1](hidden))
+        if first_layers[0].bias is not None:
+            hidden = hidden + _block_bias(first_layers, counts_list, dtype)
+        hidden = _expert_hidden(experts[0], hidden)
         output = torch.nn.functional.grouped_mm(hidden, second_weight.transpose(-2, -1), offs=offsets)
+        if second_layers[0].bias is None:
+            return output
         return output + _block_bias(second_layers, counts_list, dtype)
 
     def _dispatch_fixed(
@@ -1085,13 +1119,11 @@ class SparseTopKMoELayerNode(MoELayerNode):
         offsets = torch.cumsum(sizes, dim=0, dtype=torch.int32)
         tokens = torch.div(pairs, k, rounding_mode="floor")
 
-        # Core computation: Linear, the experts' activation and dropout, Linear
-        modules = [cast(torch.nn.Sequential, expert.model) for expert in self.expert_nodes]
+        # Core computation: Linear, the experts' activation, gating and dropout, Linear
         one_hot = torch.nn.functional.one_hot(block, num_experts + 1).to(dtype)
-        first_layers = [cast(torch.nn.Linear, module[0]) for module in modules]
-        second_layers = [cast(torch.nn.Linear, module[3]) for module in modules]
+        first_layers, second_layers = _expert_projections(self.expert_nodes)
         hidden = _grouped_linear(first_layers, routed_x.index_select(0, tokens).to(dtype), offsets, one_hot, dtype)
-        hidden = modules[0][2](modules[0][1](hidden))
+        hidden = _expert_hidden(self.expert_nodes[0], hidden)
         expert_output = _grouped_linear(second_layers, hidden, offsets, one_hot, dtype)
 
         # Combine the weighted expert outputs per token; the last block adds zeros
@@ -1280,22 +1312,52 @@ def _run_expert_stack(experts: list[Node], expert_input: Tensor) -> Tensor:
     their slices of the gradient: zero for an expert whose block holds only filler.
     """
 
-    modules = [cast(torch.nn.Sequential, expert.model) for expert in experts]
-    first_layers = [cast(torch.nn.Linear, module[0]) for module in modules]
-    second_layers = [cast(torch.nn.Linear, module[3]) for module in modules]
+    first_layers, second_layers = _expert_projections(experts)
 
-    # Core computation: Linear, the experts' activation and dropout, Linear
-    hidden = torch.baddbmm(
-        torch.stack([cast(Tensor, layer.bias) for layer in first_layers]).unsqueeze(1),
-        expert_input,
-        torch.stack([layer.weight for layer in first_layers]).transpose(1, 2),
-    )
-    hidden = modules[0][2](modules[0][1](hidden))
-    return torch.baddbmm(
-        torch.stack([cast(Tensor, layer.bias) for layer in second_layers]).unsqueeze(1),
-        hidden,
-        torch.stack([layer.weight for layer in second_layers]).transpose(1, 2),
-    )
+    # Core computation: Linear, the experts' activation, gating and dropout, Linear
+    hidden = _batched_linear(first_layers, expert_input)
+    return _batched_linear(second_layers, _expert_hidden(experts[0], hidden))
+
+
+def _batched_linear(layers: list[torch.nn.Linear], x: Tensor) -> Tensor:
+    """Apply each of ``layers`` to its block of ``x``, ``(len(layers), rows, in_features)``, over stacked weights."""
+
+    weights = torch.stack([layer.weight for layer in layers]).transpose(1, 2)
+    if layers[0].bias is None:
+        return torch.bmm(x, weights)
+    return torch.baddbmm(torch.stack([cast(Tensor, layer.bias) for layer in layers]).unsqueeze(1), x, weights)
+
+
+def _expert_projections(experts: Sequence[Node]) -> tuple[list[torch.nn.Linear], list[torch.nn.Linear]]:
+    """Return the input and output projections of a class of experts, dense or gated (see ``_grouped_ffn_settings``)."""
+
+    first_layers: list[torch.nn.Linear] = []
+    second_layers: list[torch.nn.Linear] = []
+    for expert in experts:
+        module = expert.model
+        if isinstance(module, GatedFeedForward):
+            first_layers.append(module.gate_up_proj)
+            second_layers.append(module.down_proj)
+        else:
+            stack = cast(torch.nn.Sequential, module)
+            first_layers.append(cast(torch.nn.Linear, stack[0]))
+            second_layers.append(cast(torch.nn.Linear, stack[3]))
+    return first_layers, second_layers
+
+
+def _expert_hidden(expert: Node, hidden: Tensor) -> Tensor:
+    """Apply the activation and dropout of a class of experts, which ``expert`` belongs to, to their input projection's output.
+
+    A gated expert's input projection computes the gate, then the up projection; the
+    activation of the gate multiplies the up projection before the dropout.
+    """
+
+    module = expert.model
+    if isinstance(module, GatedFeedForward):
+        gate, up = hidden.split(module.d_ff, dim=-1)
+        return cast(Tensor, module.dropout(module.activation(gate) * up))
+    stack = cast(torch.nn.Sequential, module)
+    return cast(Tensor, stack[2](stack[1](hidden)))
 
 
 def _run_expert_blocks(experts: list[Node], expert_input: Tensor, counts: list[int]) -> Tensor:
@@ -1496,17 +1558,21 @@ def _grouped_linear(
     """Apply each layer to its block of rows of ``x``, and zero weights to one last block, in ``dtype``.
 
     ``offsets`` ends the blocks, one per layer and then the last, and ``one_hot`` marks each
-    row's block. The biases are added through ``one_hot``, in a matrix multiplication whose
-    backward sums each bias's gradient over its block with float32 accumulation, as in
-    ``nn.Linear``, not in bfloat16 additions row by row. The weights are stacked in each call.
+    row's block. The biases, where the layers have them, are added through ``one_hot``, in a
+    matrix multiplication whose backward sums each bias's gradient over its block with float32
+    accumulation, as in ``nn.Linear``, not in bfloat16 additions row by row. The weights are
+    stacked in each call.
     """
 
     weight = layers[0].weight
     weights = torch.stack([*(layer.weight.to(dtype) for layer in layers), weight.new_zeros(weight.shape, dtype=dtype)])
+    output = torch.nn.functional.grouped_mm(x, weights.transpose(-2, -1), offs=offsets)
+    if layers[0].bias is None:
+        return output
     biases = torch.stack(
         [*(cast(Tensor, layer.bias).to(dtype) for layer in layers), weight.new_zeros(weight.shape[0], dtype=dtype)]
     )
-    return torch.nn.functional.grouped_mm(x, weights.transpose(-2, -1), offs=offsets) + one_hot @ biases
+    return output + one_hot @ biases
 
 
 def _block_bias(layers: list[torch.nn.Linear], counts: list[int], dtype: torch.dtype) -> Tensor:
@@ -1542,22 +1608,25 @@ def _grouped_ffn_settings(module: Any) -> tuple[Any, ...] | None:
     """Return the settings grouped kernels need to match across experts, or None.
 
     None unless ``module`` is the ``Linear, activation, Dropout, Linear`` stack of an
-    :class:`FFNExpertNode` whose modules all run their own class's ``forward`` without hooks:
-    the grouped path computes the stack itself and would skip anything else. A parametrised
-    ``Linear`` qualifies, since its ``weight`` gives the parametrised value.
+    :class:`FFNExpertNode`, or its :class:`GatedFeedForward`, whose modules all run their own
+    class's ``forward`` without hooks: the grouped path computes the stack itself and would
+    skip anything else. A parametrised ``Linear`` qualifies, since its ``weight`` gives the
+    parametrised value. The settings start with ``d_model`` and ``d_ff``.
     """
 
-    if not _runs_class_forward(module, torch.nn.Sequential) or type(module) is not torch.nn.Sequential:
+    parts: tuple[Any, ...]
+    if _runs_class_forward(module, GatedFeedForward) and type(module) is GatedFeedForward:
+        parts = (module.gate_up_proj, module.activation, module.dropout, module.down_proj)
+    elif _runs_class_forward(module, torch.nn.Sequential) and type(module) is torch.nn.Sequential and len(module) == 4:
+        parts = tuple(module)
+    else:
         return None
-    if len(module) != 4:
-        return None
-    first, activation, dropout, second = module
+    first, activation, dropout, second = parts
     if not (
         _runs_class_forward(first, torch.nn.Linear)
         and _runs_class_forward(second, torch.nn.Linear)
-        and first.bias is not None
-        and second.bias is not None
-        and type(activation) in (torch.nn.ReLU, torch.nn.GELU)
+        and (first.bias is None) == (second.bias is None)
+        and type(activation) in (torch.nn.ReLU, torch.nn.GELU, torch.nn.SiLU)
         and _runs_class_forward(activation, type(activation))
         and type(dropout) is torch.nn.Dropout
         and _runs_class_forward(dropout, torch.nn.Dropout)
@@ -1565,11 +1634,13 @@ def _grouped_ffn_settings(module: Any) -> tuple[Any, ...] | None:
         return None
     return (
         first.in_features,
-        first.out_features,
+        second.in_features,
         type(activation),
         getattr(activation, "approximate", None),
         float(dropout.p),
         bool(dropout.training),
+        isinstance(module, GatedFeedForward),
+        first.bias is not None,
     )
 
 

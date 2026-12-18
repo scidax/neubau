@@ -232,10 +232,10 @@ def dense_to_moe(
     ``node`` is a :class:`FeedForwardBlock` or an :class:`FFNExpertNode`, which becomes a
     mixture of the same name, or an encoder or causal encoder layer with its own feed-forward
     layers, whose copy gets the mixture, named ``f"{name}_moe"``, as its ``ffn_node``. Every
-    expert is an :class:`FFNExpertNode` with the weights of the feed-forward layers, zero biases
-    where they have none (``ffn_bias=False``), plus normal noise of standard deviation
-    ``noise_std`` drawn with ``generator``. Gated feed-forward layers (``gated_ffn=True``) are
-    refused, since the experts are dense. The router starts with the initial weights of a new
+    expert is an :class:`FFNExpertNode` with the weights of the feed-forward layers, plus normal
+    noise of standard deviation ``noise_std`` drawn with ``generator``, gated
+    (``gated_ffn=True``) where the layers are, such as the SwiGLU layers of Llama-style models,
+    and without biases (``ffn_bias=False``) where the layers have none. The router starts with the initial weights of a new
     :class:`SoftmaxGatingNode`; ``top_k`` and ``capacity_factor`` are the mixture's.
 
     The top-k combine weights of the mixture sum to one, so a mixture of equal experts gives
@@ -266,11 +266,8 @@ def dense_to_moe(
         layer = _own_feed_forward_layer(node, "dense_to_moe")
         stack, name = layer.ffn, f"{layer.name}_moe"
         d_model, d_ff, dropout_p, activation = layer.d_model, layer.d_ff, layer.ffn_dropout_p, layer.activation
-    if _is_gated(stack):
-        raise ValueError(
-            f"dense_to_moe cannot copy the gated feed-forward layers of {node.name!r} into experts, which are dense"
-        )
     first, _, second = _feed_forward_layers(stack, node)
+    gated = _is_gated(stack)
 
     # Build the router and the experts
     gating_node = SoftmaxGatingNode(name=f"{name}_gate", d_model=d_model, num_experts=num_experts)
@@ -283,6 +280,8 @@ def dense_to_moe(
             d_ff=d_ff,
             dropout_p=dropout_p,
             activation=cast(Any, activation),
+            gated_ffn=gated,
+            ffn_bias=first.bias is not None,
         )
         _place_like(expert, first.weight)
         expert_model = cast(torch.nn.Module, expert.model)

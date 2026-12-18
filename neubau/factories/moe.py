@@ -26,6 +26,7 @@ from neubau.factories.common import (
 )
 from neubau.factories.specs import FactoryState, MoeFactorySpec
 from neubau.network import Network
+from neubau.node_types.layer_modules import LayerOptions
 from neubau.node_types import (
     FullyConnectedNode,
     InputNode,
@@ -78,7 +79,15 @@ def _build_moe_ffn_nodes(spec: MoeFactorySpec, *, prefix: str, num_layers: int) 
         router_dtype=spec.router_dtype,
         use_noisy_gating=spec.use_noisy_gating,
         input_jitter_eps=spec.input_jitter_eps,
+        gated_ffn=spec.base.gated_ffn,
+        ffn_bias=spec.base.ffn_bias,
     )
+
+
+def _layer_options(spec: MoeFactorySpec, *, text: bool) -> LayerOptions:
+    """Return the layer options of the encoder layers, whose experts, not the layers, take ``gated_ffn`` and ``ffn_bias``."""
+
+    return {**spec.base.layer_options(text=text), "gated_ffn": False, "ffn_bias": True}
 
 
 def _build_encoder_block(
@@ -109,7 +118,7 @@ def _build_encoder_block(
             include_trailing_layer_norm=False,
             norm_first=spec.base.norm_first,
             residual_dropout_p=spec.residual_dropout_p,
-            **spec.base.layer_options(text=True),
+            **_layer_options(spec, text=True),
         )
     elif encoder_kind == "encoder":
         nodes = build_shared_encoder_nodes(
@@ -125,7 +134,7 @@ def _build_encoder_block(
             include_trailing_layer_norm=False,
             norm_first=spec.base.norm_first,
             residual_dropout_p=spec.residual_dropout_p,
-            **spec.base.layer_options(text=False),
+            **_layer_options(spec, text=False),
         )
     else:
         raise ValueError(f"encoder_kind must be 'causal' or 'encoder', got {encoder_kind!r}")

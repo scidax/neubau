@@ -227,10 +227,21 @@ version is below 1.0, minor versions may change the public API and the save form
   bias-free `FullyConnectedNode` that the models built with one `FactoryState` share; multi-token
   heads stay tied to the token embedding. The default and MoE families pass the options to every
   encoder layer, text and vision, and the norm options to the trailing norms. The MoE family's
-  experts are dense feed-forward layers with biases, so it refuses `gated_ffn=True` and
-  `ffn_bias=False`, and the population family refuses all layer options. The new fields count in
-  `spec_fingerprint` only where they differ from their defaults, so existing specs keep their
-  fingerprints.
+  experts take `gated_ffn` and `ffn_bias` in place of its layers, and the population family refuses
+  all layer options. The new fields count in `spec_fingerprint` only where they differ from their
+  defaults, so existing specs keep their fingerprints.
+- `FFNExpertNode` takes `gated_ffn` and `ffn_bias`, the feed-forward options of `EncoderLayer`: with
+  `gated_ffn=True` an expert is a `GatedFeedForward`, which with `activation="silu"` is SwiGLU, as
+  in the feed-forward layers of Llama-style models, and `ffn_bias=False` leaves out the biases of
+  both projections. `build_sparse_top2_moe_ffn_node` and `build_sparse_top2_moe_ffn_nodes` pass them
+  to every expert, and the MoE family passes `base.gated_ffn` and `base.ffn_bias` to its experts.
+  `dense_to_moe` gives gated layers gated experts, and layers without biases experts without biases.
+  The grouped dispatch runs a class of gated or bias-free experts in two grouped matrix
+  multiplications in bfloat16, as it runs dense ones, the gate and up projections in the first, and
+  the fixed dispatch in two batched ones in any dtype; gating, biases and the activation, now
+  `"silu"` too, set the class. An expert saves the options only where they are set, so experts saved
+  before load unchanged, and one that sets them requires them, so that NEUBAU 0.2.0 refuses it
+  rather than load it as a dense expert with biases. Gated experts have run on the CPU only.
 - `neubau.factories.build_llama_lm` builds a language model in Llama's layout from the values of
   Transformers' `LlamaConfig`, by default those of Llama 2 7B, and loads `LlamaForCausalLM`'s
   weights into it: pre-norm layers with RMS norms, rotary positions of base `rope_theta`,
@@ -356,15 +367,14 @@ version is below 1.0, minor versions may change the public API and the save form
   one, give it the network's training mode, and leave the network unchanged when a node does not
   fit. `output_drift` gives the largest difference between the outputs of two nodes or networks
   in evaluation mode. The operations take the layer options of open models, gated and bias-free
-  feed-forward layers included; `dense_to_moe` refuses gated feed-forward layers, since experts
-  are dense. All but `post_norm_to_pre_norm` raise a `ValueError` for a node that has quantised
-  layers, or whose child nodes have: transform a network before quantising it. Transformed nodes
-  save, load and compile like any node of their type. On trained 3-layer language models with
-  `d_model=32`, whose logits reach about 13, widening a feed-forward layer and deepening a
-  pre-norm stack left the logits as they were, turning a feed-forward layer into four experts
-  moved them by 4e-6, and converting post-norm to pre-norm layers moved them by up to 11.7, after
-  which 100 optimiser steps brought the loss from 2.746 to 1.963, against 1.949 before the
-  conversion.
+  feed-forward layers included, which `dense_to_moe` turns into gated and bias-free experts. All but
+  `post_norm_to_pre_norm` raise a `ValueError` for a node that has quantised layers, or whose child
+  nodes have: transform a network before quantising it. Transformed nodes save, load and compile
+  like any node of their type. On trained 3-layer language models with `d_model=32`, whose logits
+  reach about 13, widening a feed-forward layer and deepening a pre-norm stack left the logits as
+  they were, turning a feed-forward layer into four experts moved them by 4e-6, and converting
+  post-norm to pre-norm layers moved them by up to 11.7, after which 100 optimiser steps brought the
+  loss from 2.746 to 1.963, against 1.949 before the conversion.
 - `quantize(network, bits=8, group_size=None, nodes=None, tied_heads=False, copy=False)` stores
   the linear weights of a trained network for inference in `QuantizedLinear` modules, in 8 bits
   (symmetric, one scale per output feature) or 4 bits (two to a byte, with a scale and zero point

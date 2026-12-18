@@ -164,12 +164,13 @@ its nodes (see "Run settings" below).
 
 `SparseTopKMoELayerNode` sorts its token-expert pairs by expert (`dispatch="grouped"`, the
 default), so each expert's pairs form a contiguous block. In bfloat16, plain `FFNExpertNode`
-experts whose modules run their own `forward` without hooks form classes by their settings:
-sizes, activation, dropout, and train or eval mode. The experts of a class with two or more
-members run in two grouped matrix multiplications on their stacked weights; every other expert
-runs its own module on its block. The weights stay owned by the expert nodes, so the child-node
-contract above and per-node persistence are unchanged. `dispatch="loop"` runs the experts in
-turn, as 0.1.0 did.
+experts whose modules run their own `forward` without hooks form classes by their settings: sizes,
+activation, dropout, gating, biases, and train or eval mode. A gated expert's gate and up
+projections are one weight, so its class runs in the same two multiplications as a dense one. The
+experts of a class with two or more members run in two grouped matrix multiplications on their
+stacked weights; every other expert runs its own module on its block. The weights stay owned by the
+expert nodes, so the child-node contract above and per-node persistence are unchanged.
+`dispatch="loop"` runs the experts in turn, as 0.1.0 did.
 
 The grouped path stacks the weights of each class once per forward pass of the outermost
 network, casting them to bfloat16 as it copies them: with float32 weights that reads 4 and
@@ -378,11 +379,11 @@ The factories apply the options to every encoder layer of the default and MoE fa
 vision, and `norm` and `norm_eps` to the trailing norms of their bodies (`build_norm_node`). With
 `positional_encoding="rotary"` the text layers turn their queries and keys, and the token inputs'
 `PositionalEncodingNode` keeps only its dropout and length check (`encoding="none"`); vision
-inputs keep their sinusoidal patch positions. The MoE family's experts are `FFNExpertNode`s with
-biases, so it refuses `gated_ffn=True` and `ffn_bias=False`, and population layers take none of
-the options. The new spec fields count in `spec_fingerprint` only where they are set, so specs
-that leave them alone keep their fingerprints, and with them the keys under which a
-`FactoryState` shares nodes.
+inputs keep their sinusoidal patch positions. The MoE family passes `gated_ffn` and `ffn_bias` to
+its experts, `FFNExpertNode`s, rather than to its layers, whose feed-forward layers the mixtures
+replace, and population layers take none of the options. The new spec fields count in
+`spec_fingerprint` only where they are set, so specs that leave them alone keep their fingerprints,
+and with them the keys under which a `FactoryState` shares nodes.
 
 ### Run settings
 
@@ -883,21 +884,21 @@ Widening adds hidden units whose output weights are zero. A zero-output layer ha
 and biases in the output projection of its attention and in the output layer of its
 feed-forward stack, so in a pre-norm stack the residual stream passes through it unchanged,
 while in a post-norm stack its two norms still act.
-`dense_to_moe` copies the layer's weights into each expert's own module, so the experts load as
-saved, and since the combine weights of the selected experts add up to one, any routing gives
-the dense output. Its router starts from a fresh router's random weights: a zero router would be
-exact too, but would give every expert the same gradients, so they would never part.
-`split_expert` gives the new expert the split expert's router weights and lowers both router
-biases by ln 2, so each half gets half the probability and the other experts keep theirs; in a
-top-k mixture the selection changes, so only tokens that select neither half keep their output.
-`post_norm_to_pre_norm` moves the norms by half a layer: in a post-norm stack `norm1` normalises
-what the feed-forward layers read and `norm2` what the next layer's attention reads, so each
-copy's `norm2` takes its layer's `norm1` and its `norm1` the previous layer's `norm2`. On a
-trained model this moved the outputs less, and repaired faster, than keeping every norm where
-it was. `learned_to_rotary` gives the
-positional-encoding node the encoding `"none"` and its layers rotary positions, which swaps
-their `MultiheadAttention` for `GroupedQueryAttention` over the same weights; the result is the
-network the factory builds with `positional_encoding="rotary"`.
+`dense_to_moe` copies the layer's weights into each expert's own module, gated or dense, with biases
+or without, as the layer has them, so the experts load as saved, and since the combine weights of
+the selected experts add up to one, any routing gives the dense output. Its router starts from a
+fresh router's random weights: a zero router would be exact too, but would give every expert the
+same gradients, so they would never part. `split_expert` gives the new expert the split expert's
+router weights and lowers both router biases by ln 2, so each half gets half the probability and the
+other experts keep theirs; in a top-k mixture the selection changes, so only tokens that select
+neither half keep their output. `post_norm_to_pre_norm` moves the norms by half a layer: in a
+post-norm stack `norm1` normalises what the feed-forward layers read and `norm2` what the next
+layer's attention reads, so each copy's `norm2` takes its layer's `norm1` and its `norm1` the
+previous layer's `norm2`. On a trained model this moved the outputs less, and repaired faster, than
+keeping every norm where it was. `learned_to_rotary` gives the positional-encoding node the encoding
+`"none"` and its layers rotary positions, which swaps their `MultiheadAttention` for
+`GroupedQueryAttention` over the same weights; the result is the network the factory builds with
+`positional_encoding="rotary"`.
 
 `replace_node` and `insert_node` change a network's nodes and connections in one step: they
 configure schemas, register modules and apply run settings, and if anything fails they restore
