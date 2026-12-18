@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import functools
-import math
 import warnings
 import weakref
 from collections.abc import Callable, Mapping
@@ -34,12 +33,22 @@ from neubau.node_types.layer_modules import (
     GroupedQueryAttention,
     NormKind,
     RotaryScaling,
-    SplitProjectionAttention,
     _additive_mask,
     make_norm,
     validate_norm,
     validate_optional_count,
     validate_positive_number,
+)
+from neubau.node_types.layer_statistics import (
+    active_counts,
+    attention_queries_and_keys,
+    describe_activity,
+    describe_mean,
+    describe_rms,
+    entropy_sums,
+    feed_forward_with_activity,
+    mean_square_sums,
+    score_mask,
 )
 from neubau.utils import (
     ActivationName,
@@ -76,16 +85,42 @@ def validate_right_padding_check(value: Any) -> RightPaddingCheck:
 
 
 # The statistics an encoder layer counts (see EncoderLayer)
-LAYER_STATISTICS: tuple[str, ...] = ("tokens", "attention_entropy", "attention_rms", "feed_forward_rms")
-# The most attention scores that counting their entropy holds at once
-_ENTROPY_CHUNK_SCORES = 1 << 24
+LAYER_STATISTICS: tuple[str, ...] = (
+    "tokens",
+    "attention_entropy",
+    "attention_rms",
+    "feed_forward_rms",
+    "unit_activity",
+)
+# The statistics a decoder layer counts (see DecoderLayer)
+DECODER_STATISTICS: tuple[str, ...] = (
+    "tokens",
+    "attention_entropy",
+    "cross_attention_entropy",
+    "attention_rms",
+    "cross_attention_rms",
+    "feed_forward_rms",
+    "unit_activity",
+)
+# The statistics a feed-forward block counts (see FeedForwardBlock)
+FEED_FORWARD_STATISTICS: tuple[str, ...] = ("tokens", "output_rms", "unit_activity")
 
 # With right_padding_check="first", the most batches without padding a layer checks per network and mode
 RIGHT_PADDING_BATCHES_WITHOUT_PADDING = 8
 
 
 class FeedForwardBlock(Node):
-    """Transformer feed-forward block preserving sequence length."""
+    """Transformer feed-forward block preserving sequence length.
+
+    With ``statistics_enabled`` set, the block counts statistics of every token it gets while it
+    trains, padding included, since it takes no pad mask (see
+    :meth:`~neubau.node_types.base_node.Node.statistics`): ``tokens``, their number;
+    ``output_rms``, the root mean square of the features of its output; and ``unit_activity``,
+    for each hidden unit, the share of the tokens for which its activation is above zero, so
+    that units that are never active can be pruned (:func:`~neubau.transformations.prune_feed_forward`).
+    """
+
+    STATISTICS: ClassVar[tuple[str, ...]] = FEED_FORWARD_STATISTICS
 
     def __init__(
         self,
@@ -147,7 +182,35 @@ class FeedForwardBlock(Node):
 
         if self.model is None:
             raise ValueError(f"FeedForwardBlock {self.name!r} has no model")
-        return (self.model(x),)
+        if not self._counts_statistics() or x.numel() == 0:
+            return (self.model(x),)
+        output, active = feed_forward_with_activity(self.model, x)
+        with torch.no_grad():
+            self._statistics_counter("tokens", (), x.device).add_(x.numel() // self.d_model)
+            sums = output.float().square().mean(dim=-1).sum().reshape(1)
+            self._statistics_counter("sums", (1,), x.device, torch.float64).add_(sums)
+            self._statistics_counter("active", (self.d_ff,), x.device).add_(active_counts(active, None))
+        return (output,)
+
+    def _statistics_counter_shapes(self) -> dict[str, tuple[int, ...]]:
+        """Return the counters: the tokens, the sum of their outputs' mean squares, and each unit's active tokens."""
+
+        return {"tokens": (), "sums": (1,), "active": (self.d_ff,)}
+
+    def _statistics_counter_dtype(self, name: str) -> torch.dtype:
+        """Return the dtype of the counter ``name``: the sums are floating-point."""
+
+        return torch.float64 if name == "sums" else torch.long
+
+    def _describe_statistics(self, counts: dict[str, Any]) -> dict[str, Any]:
+        """Return the block's statistics (see the class docstring) from the counters' values."""
+
+        tokens = int(counts.get("tokens", 0))
+        return {
+            "tokens": tokens,
+            "output_rms": describe_rms(counts.get("sums", [0.0])[0], tokens),
+            "unit_activity": describe_activity(counts.get("active"), tokens, self.d_ff),
+        }
 
 
 class EncoderLayer(Node):
@@ -239,10 +302,13 @@ class EncoderLayer(Node):
     one that spreads it evenly over ``n`` keys, and 0 for a token that sees no key; and
     ``attention_rms`` and ``feed_forward_rms``, the root mean square of the features of the
     attention and feed-forward sub-layers' outputs, the updates they add to the residual stream
-    before dropout. The entropy needs the attention weights, which the fused attention kernels
-    never hold, so counting computes them once more, without gradients, in chunks of at most
-    2**24 scores: about as much work again as the attention's scores, and memory for one chunk.
-    Calls with a key-value cache count nothing.
+    before dropout; and ``unit_activity``, for each hidden unit of the layer's own feed-forward
+    layers, the share of the tokens for which its activation, of the gate in a gated layer, is
+    above zero, empty for a layer with an ``ffn_node``, which counts its own statistics, if any.
+    The entropy needs the attention weights, which the fused attention kernels never hold, so
+    counting computes them once more, without gradients, in chunks of at most 2**24 scores:
+    about as much work again as the attention's scores, and memory for one chunk. Calls with a
+    key-value cache count nothing.
     """
 
     RUN_SETTINGS: ClassVar[dict[str, Any]] = {"activation_checkpointing": False}
@@ -632,23 +698,31 @@ class EncoderLayer(Node):
         ffn_value = self.ffn_node(x, pad_mask)
         return ffn_value[0] if isinstance(ffn_value, tuple) else ffn_value
 
+    def _counted_feed_forward(self, x: Tensor, pad_mask: Tensor | None, counting: bool) -> tuple[Tensor, Tensor | None]:
+        """Apply the feed-forward sub-layer, and return where the dense FFN's units are active when ``counting``."""
+
+        if counting and self.ffn_node is None:
+            return feed_forward_with_activity(self.ffn, x)
+        return self._feed_forward(x, pad_mask), None
+
     def _encode(self, x: Tensor, pad_mask: Tensor | None, attn_mask: Tensor | None = None) -> Tensor:
         """Apply the attention and FFN sub-layers with the configured norm placement."""
 
+        counting = self._counts_statistics()
         if self.norm_first:
             attention_input = self.norm1(x)
             attended = self._self_attention(attention_input, pad_mask, attn_mask)
             x = x + self.dropout(attended)
-            fed = self._feed_forward(self.norm2(x), pad_mask)
+            fed, active = self._counted_feed_forward(self.norm2(x), pad_mask, counting)
             output = x + self.dropout(fed)
         else:
             attention_input = x
             attended = self._self_attention(x, pad_mask, attn_mask)
             x = self.norm1(x + self.dropout(attended))
-            fed = self._feed_forward(x, pad_mask)
+            fed, active = self._counted_feed_forward(x, pad_mask, counting)
             output = self.norm2(x + self.dropout(fed))
-        if self._counts_statistics():
-            self._count_layer_statistics(attention_input, attended, fed, pad_mask, attn_mask)
+        if counting:
+            self._count_layer_statistics(attention_input, attended, fed, pad_mask, attn_mask, active=active)
         return output
 
     # Statistics
@@ -661,11 +735,14 @@ class EncoderLayer(Node):
         fed: Tensor,
         pad_mask: Tensor | None,
         attn_mask: Tensor | None,
+        *,
+        active: Tensor | None = None,
     ) -> None:
         """Add one call's statistics (see the class docstring) to the counters, in place on the device.
 
         ``attention_input`` is the input of the attention sub-layer, ``attended`` its output and
-        ``fed`` the feed-forward sub-layer's output, each ``(B, T, d_model)``.
+        ``fed`` the feed-forward sub-layer's output, each ``(B, T, d_model)``, and ``active``,
+        ``(B, T, d_ff)``, where the units of the layer's own feed-forward layers are active.
         """
 
         batch_size, seq_len = int(attention_input.shape[0]), int(attention_input.shape[1])
@@ -678,11 +755,13 @@ class EncoderLayer(Node):
             sums = torch.cat(
                 (
                     self._attention_entropy(attention_input, pad_mask, attn_mask, weight),
-                    torch.stack([(update.float().square().mean(dim=-1) * weight).sum() for update in (attended, fed)]),
+                    mean_square_sums((attended, fed), weight),
                 )
             )
             self._statistics_counter("tokens", (), device).add_(real.sum())
             self._statistics_counter("sums", (self.num_heads + 2,), device, torch.float64).add_(sums)
+            if active is not None:
+                self._statistics_counter("active", (int(active.shape[-1]),), device).add_(active_counts(active, real))
 
     def _attention_entropy(
         self, x: Tensor, pad_mask: Tensor | None, attn_mask: Tensor | None, weight: Tensor
@@ -692,25 +771,9 @@ class EncoderLayer(Node):
         ``x`` is the attention's input, ``(B, T, d_model)``, and ``weight`` ``(B, T)``.
         """
 
-        batch_size, seq_len = int(x.shape[0]), int(x.shape[1])
-        query, key = _attention_queries_and_keys(self.self_attn, x)
-        with torch.autocast(device_type=x.device.type, enabled=False):
-            query, key = query.float(), key.float()
-            if key.shape[1] != query.shape[1]:
-                # Grouped-query attention: consecutive query heads share a key head
-                key = key.repeat_interleave(query.shape[1] // key.shape[1], dim=1)
-            keys = key.transpose(-1, -2) * query.shape[-1] ** -0.5
-            mask = self._attention_score_mask(seq_len, pad_mask, attn_mask, x.device)
-            rows = max(1, _ENTROPY_CHUNK_SCORES // (batch_size * int(query.shape[1]) * seq_len))
-            totals = []
-            for start in range(0, seq_len, rows):
-                scores = torch.matmul(query[:, :, start : start + rows], keys)
-                if mask is not None:
-                    scores = scores + mask[..., start : start + rows, :]
-                # A row without a visible key is NaN: no weights, so no entropy
-                entropy = torch.special.entr(torch.softmax(scores, dim=-1)).sum(dim=-1).nan_to_num(nan=0.0)
-                totals.append((entropy * weight[:, None, start : start + rows]).sum(dim=(0, 2)))
-            return torch.stack(totals).sum(dim=0)
+        query, key = attention_queries_and_keys(self.self_attn, x)
+        mask = self._attention_score_mask(int(x.shape[1]), pad_mask, attn_mask, x.device)
+        return entropy_sums(query, key, mask, weight)
 
     def _attention_score_mask(
         self, seq_len: int, pad_mask: Tensor | None, attn_mask: Tensor | None, device: torch.device
@@ -721,23 +784,16 @@ class EncoderLayer(Node):
         ``MultiheadAttention`` does.
         """
 
-        mask: Tensor | None = None
-        if attn_mask is not None:
-            additive = _additive_mask(attn_mask, torch.float32)
-            mask = (
-                additive.view(1, 1, seq_len, seq_len)
-                if additive.ndim == 2
-                else additive.view(-1, self.num_heads, seq_len, seq_len)
-            )
-        if pad_mask is not None:
-            padding = _additive_mask(pad_mask, torch.float32).view(-1, 1, 1, seq_len)
-            mask = padding if mask is None else mask + padding
-        return mask
+        _ = device
+        return score_mask(seq_len, seq_len, self.num_heads, pad_mask, attn_mask)
 
     def _statistics_counter_shapes(self) -> dict[str, tuple[int, ...]]:
-        """Return the counters: the tokens counted, and the sums of their entropies and mean squares."""
+        """Return the counters: the tokens, the sums of their entropies and mean squares, and each unit's active tokens."""
 
-        return {"tokens": (), "sums": (self.num_heads + 2,)}
+        shapes: dict[str, tuple[int, ...]] = {"tokens": (), "sums": (self.num_heads + 2,)}
+        if self.ffn_node is None:
+            shapes["active"] = (self.d_ff,)
+        return shapes
 
     def _statistics_counter_dtype(self, name: str) -> torch.dtype:
         """Return the dtype of the counter ``name``: the sums are floating-point."""
@@ -749,16 +805,14 @@ class EncoderLayer(Node):
 
         tokens = int(counts.get("tokens", 0))
         sums = counts.get("sums", [0.0] * (self.num_heads + 2))
-
-        def mean(total: float) -> float:
-            # Sums since an earlier state may round below zero
-            return max(total / tokens, 0.0) if tokens else 0.0
-
         return {
             "tokens": tokens,
-            "attention_entropy": [mean(total) for total in sums[:-2]],
-            "attention_rms": math.sqrt(mean(sums[-2])),
-            "feed_forward_rms": math.sqrt(mean(sums[-1])),
+            "attention_entropy": [describe_mean(total, tokens) for total in sums[:-2]],
+            "attention_rms": describe_rms(sums[-2], tokens),
+            "feed_forward_rms": describe_rms(sums[-1], tokens),
+            "unit_activity": (
+                describe_activity(counts.get("active"), tokens, self.d_ff) if self.ffn_node is None else []
+            ),
         }
 
     def _run_sublayers(self, sublayers: Callable[..., Any], *args: Tensor | None) -> Any:
@@ -1115,30 +1169,6 @@ class CausalEncoderLayer(EncoderLayer):
         return (self._run_sublayers(self._encode, x, pad_mask, causal_mask),)
 
 
-def _attention_queries_and_keys(
-    attention: torch.nn.MultiheadAttention | SplitProjectionAttention | GroupedQueryAttention, x: Tensor
-) -> tuple[Tensor, Tensor]:
-    """Return the queries ``(B, heads, T, head_dim)`` and keys ``(B, kv_heads, T, head_dim)`` that ``attention`` makes of ``x``.
-
-    Rotary positions count from 0, as in the layers' calls without a key-value cache.
-    """
-
-    if isinstance(attention, GroupedQueryAttention):
-        query, key, _ = attention.project_qkv(x)
-        return query, key
-    batch_size, seq_len, _ = x.shape
-    heads = attention.num_heads
-    projected: tuple[Tensor, ...]
-    if isinstance(attention, SplitProjectionAttention):
-        projected = (attention.q_proj(x), attention.k_proj(x))
-    else:
-        weights = attention.in_proj_weight.chunk(3)
-        biases = (None, None) if attention.in_proj_bias is None else attention.in_proj_bias.chunk(3)
-        projected = tuple(torch.nn.functional.linear(x, weights[part], biases[part]) for part in range(2))
-    query, key = (part.view(batch_size, seq_len, heads, -1).transpose(1, 2) for part in projected)
-    return query, key
-
-
 def _within_window(query_positions: Tensor, key_positions: Tensor, window: int) -> Tensor:
     """Return where a key lies at or before its query, and fewer than ``window`` positions before it.
 
@@ -1151,7 +1181,20 @@ def _within_window(query_positions: Tensor, key_positions: Tensor, window: int) 
 
 
 class DecoderLayer(Node):
-    """Transformer decoder layer with self-attention, cross-attention, and FFN."""
+    """Transformer decoder layer with self-attention, cross-attention, and FFN.
+
+    With ``statistics_enabled`` set, the layer counts statistics of the real target tokens it
+    decodes, those its target pad mask leaves, while it trains (see
+    :meth:`~neubau.node_types.base_node.Node.statistics`), as :class:`EncoderLayer` does:
+    ``tokens``; ``attention_entropy`` and ``cross_attention_entropy``, for each head, the mean
+    entropy in nats of a token's self-attention weights and of its weights over the memory;
+    ``attention_rms``, ``cross_attention_rms`` and ``feed_forward_rms``, the root mean square of
+    the three sub-layers' updates; and ``unit_activity``, the share of the tokens for which each
+    hidden unit's activation is above zero. Counting computes the attention weights once more,
+    without gradients.
+    """
+
+    STATISTICS: ClassVar[tuple[str, ...]] = DECODER_STATISTICS
 
     def __init__(
         self,
@@ -1309,15 +1352,106 @@ class DecoderLayer(Node):
         a query whose keys are all masked (see ``_attend``).
         """
 
+        counting = self._counts_statistics()
+        target = x
         attn_out = _empty_attention_output(x, x)
         if attn_out is None:
             attn_out = _attend(self.self_attn, x, x, x, key_padding_mask=tgt_pad_mask, attn_mask=causal_mask)
         x = self.norm1(x + self.dropout(attn_out))
+        cross_input = x
         cross_out = _empty_attention_output(x, memory)
         if cross_out is None:
             cross_out = _attend(self.cross_attn, x, memory, memory, key_padding_mask=memory_pad_mask)
         x = self.norm2(x + self.dropout(cross_out))
-        return (self.norm3(x + self.dropout(self.ffn(x))),)
+        if not counting:
+            return (self.norm3(x + self.dropout(self.ffn(x))),)
+        fed, active = feed_forward_with_activity(self.ffn, x)
+        output = self.norm3(x + self.dropout(fed))
+        self._count_decoder_statistics(
+            (target, attn_out, tgt_pad_mask, causal_mask),
+            (cross_input, memory, cross_out, memory_pad_mask),
+            fed,
+            active,
+        )
+        return (output,)
+
+    # Statistics
+    # ------------------------------------------------------------------
+
+    def _count_decoder_statistics(
+        self,
+        attention: tuple[Tensor, Tensor, Tensor | None, Tensor | None],
+        cross_attention: tuple[Tensor, Tensor, Tensor, Tensor | None],
+        fed: Tensor,
+        active: Tensor,
+    ) -> None:
+        """Add one call's statistics (see the class docstring) to the counters, in place on the device.
+
+        ``attention`` holds the self-attention's input, output, target pad mask and causal mask,
+        ``cross_attention`` the cross-attention's input, memory, output and memory pad mask.
+        """
+
+        target, attended, tgt_pad_mask, causal_mask = attention
+        cross_input, memory, crossed, memory_pad_mask = cross_attention
+        batch_size, seq_len = int(target.shape[0]), int(target.shape[1])
+        if batch_size == 0 or seq_len == 0:
+            return
+        device = target.device
+        with torch.no_grad():
+            real = (
+                torch.ones((batch_size, seq_len), dtype=torch.bool, device=device)
+                if tgt_pad_mask is None
+                else ~tgt_pad_mask
+            )
+            weight = real.to(torch.float32)
+            query, key = attention_queries_and_keys(self.self_attn, target)
+            self_mask = score_mask(seq_len, seq_len, self.num_heads, tgt_pad_mask, causal_mask)
+            cross_query, cross_key = attention_queries_and_keys(self.cross_attn, cross_input, memory)
+            cross_mask = score_mask(seq_len, int(memory.shape[1]), self.num_heads, memory_pad_mask, None)
+            sums = torch.cat(
+                (
+                    entropy_sums(query, key, self_mask, weight),
+                    entropy_sums(cross_query, cross_key, cross_mask, weight),
+                    mean_square_sums((attended, crossed, fed), weight),
+                )
+            )
+            self._statistics_counter("tokens", (), device).add_(real.sum())
+            self._statistics_counter("sums", (2 * self.num_heads + 3,), device, torch.float64).add_(sums)
+            self._statistics_counter("active", (self.d_ff,), device).add_(active_counts(active, real))
+
+    def _statistics_counter_shapes(self) -> dict[str, tuple[int, ...]]:
+        """Return the counters: the tokens, the sums of their entropies and mean squares, and each unit's active tokens."""
+
+        return {"tokens": (), "sums": (2 * self.num_heads + 3,), "active": (self.d_ff,)}
+
+    def _statistics_counter_dtype(self, name: str) -> torch.dtype:
+        """Return the dtype of the counter ``name``: the sums are floating-point."""
+
+        return torch.float64 if name == "sums" else torch.long
+
+    def _describe_statistics(self, counts: dict[str, Any]) -> dict[str, Any]:
+        """Return the layer statistics (see the class docstring) from the counters' values."""
+
+        tokens = int(counts.get("tokens", 0))
+        heads = self.num_heads
+        sums = counts.get("sums", [0.0] * (2 * heads + 3))
+        return {
+            "tokens": tokens,
+            "attention_entropy": [describe_mean(total, tokens) for total in sums[:heads]],
+            "cross_attention_entropy": [describe_mean(total, tokens) for total in sums[heads : 2 * heads]],
+            "attention_rms": describe_rms(sums[-3], tokens),
+            "cross_attention_rms": describe_rms(sums[-2], tokens),
+            "feed_forward_rms": describe_rms(sums[-1], tokens),
+            "unit_activity": describe_activity(counts.get("active"), tokens, self.d_ff),
+        }
 
 
-__all__ = ["CausalEncoderLayer", "DecoderLayer", "EncoderLayer", "FeedForwardBlock"]
+__all__ = [
+    "DECODER_STATISTICS",
+    "FEED_FORWARD_STATISTICS",
+    "LAYER_STATISTICS",
+    "CausalEncoderLayer",
+    "DecoderLayer",
+    "EncoderLayer",
+    "FeedForwardBlock",
+]

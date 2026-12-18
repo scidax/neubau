@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import Any, cast
+from typing import Any, ClassVar, cast
 
 import torch
 from torch import Tensor
@@ -13,15 +13,94 @@ from neubau.node_types.base_node import (
     validate_batch_sequence_hidden,
     validate_batch_sequence_mask,
 )
+from neubau.node_types.layer_statistics import (
+    AttentionModule,
+    attention_queries_and_keys,
+    describe_mean,
+    describe_rms,
+    entropy_sums,
+    mean_square_sums,
+    score_mask,
+)
 from neubau.utils import ensure_int_list
 
+# The statistics an attention node counts (see _AttentionStatisticsNode)
+ATTENTION_STATISTICS: tuple[str, ...] = ("tokens", "attention_entropy", "output_rms")
 
-class MultiHeadAttentionNode(Node):
+
+class _AttentionStatisticsNode(Node):
+    """An attention node that counts statistics of its queries while it trains.
+
+    With ``statistics_enabled`` set (see :meth:`~neubau.node_types.base_node.Node.statistics`),
+    the node counts ``tokens``, the queries it attends for, those a pad mask leaves where it
+    takes one for its queries; ``attention_entropy``, for each head, their mean entropy in nats
+    of the attention weights before dropout, 0 for a query that sees no key; and ``output_rms``,
+    the root mean square of the features of its output. Counting computes the attention weights
+    once more, without gradients.
+    """
+
+    STATISTICS: ClassVar[tuple[str, ...]] = ATTENTION_STATISTICS
+    num_heads: int
+
+    def _count_attention_statistics(
+        self,
+        query: Tensor,
+        key: Tensor,
+        attended: Tensor,
+        *,
+        query_pad_mask: Tensor | None = None,
+        key_padding_mask: Tensor | None = None,
+        attn_mask: Tensor | None = None,
+    ) -> None:
+        """Add one call's statistics to the counters, in place on the device."""
+
+        batch_size, query_len, key_len = int(query.shape[0]), int(query.shape[1]), int(key.shape[1])
+        device = query.device
+        with torch.no_grad():
+            real = (
+                torch.ones((batch_size, query_len), dtype=torch.bool, device=device)
+                if query_pad_mask is None
+                else ~query_pad_mask
+            )
+            weight = real.to(torch.float32)
+            queries, keys = attention_queries_and_keys(cast(AttentionModule, self.model), query, key)
+            mask = score_mask(query_len, key_len, self.num_heads, key_padding_mask, attn_mask)
+            sums = torch.cat((entropy_sums(queries, keys, mask, weight), mean_square_sums((attended,), weight)))
+            self._statistics_counter("tokens", (), device).add_(real.sum())
+            self._statistics_counter("sums", (self.num_heads + 1,), device, torch.float64).add_(sums)
+
+    def _statistics_counter_shapes(self) -> dict[str, tuple[int, ...]]:
+        """Return the counters: the queries counted, and the sums of their entropies and mean squares."""
+
+        return {"tokens": (), "sums": (self.num_heads + 1,)}
+
+    def _statistics_counter_dtype(self, name: str) -> torch.dtype:
+        """Return the dtype of the counter ``name``: the sums are floating-point."""
+
+        return torch.float64 if name == "sums" else torch.long
+
+    def _describe_statistics(self, counts: dict[str, Any]) -> dict[str, Any]:
+        """Return the attention statistics (see the class docstring) from the counters' values."""
+
+        tokens = int(counts.get("tokens", 0))
+        sums = counts.get("sums", [0.0] * (self.num_heads + 1))
+        return {
+            "tokens": tokens,
+            "attention_entropy": [describe_mean(total, tokens) for total in sums[:-1]],
+            "output_rms": describe_rms(sums[-1], tokens),
+        }
+
+
+class MultiHeadAttentionNode(_AttentionStatisticsNode):
     """Multi-head attention node with explicit Q/K/V inputs.
 
     Expects `(B, S, D)` tensors for `query`, `key`, and `value`, plus a boolean
     `key_padding_mask` shaped `(B, S)` where True indicates padding, and a
     boolean `attn_mask` shaped `(tgt_len, src_len)`.
+
+    With ``statistics_enabled`` set, the node counts ``tokens``, ``attention_entropy`` and
+    ``output_rms`` of every query while it trains, as the attention nodes do: the mean entropy
+    in nats of each head's attention weights, and the root mean square of the output's features.
     """
 
     def __init__(
@@ -181,20 +260,29 @@ class MultiHeadAttentionNode(Node):
         empty = _empty_attention_output(query, key)
         if empty is not None:
             return (empty,)
-        return (
-            _attend(
-                cast(torch.nn.MultiheadAttention, self.model),
-                query,
-                key,
-                value,
-                key_padding_mask=key_padding_mask,
-                attn_mask=attn_mask,
-            ),
+        attended = _attend(
+            cast(torch.nn.MultiheadAttention, self.model),
+            query,
+            key,
+            value,
+            key_padding_mask=key_padding_mask,
+            attn_mask=attn_mask,
         )
+        if self._counts_statistics():
+            self._count_attention_statistics(
+                query, key, attended, key_padding_mask=key_padding_mask, attn_mask=attn_mask
+            )
+        return (attended,)
 
 
-class SelfAttentionNode(Node):
-    """Self-attention over one sequence with a required pad mask."""
+class SelfAttentionNode(_AttentionStatisticsNode):
+    """Self-attention over one sequence with a required pad mask.
+
+    With ``statistics_enabled`` set, the node counts ``tokens``, ``attention_entropy`` and
+    ``output_rms`` of the real tokens, those the pad mask leaves, while it trains: the mean
+    entropy in nats of each head's attention weights, and the root mean square of the output's
+    features.
+    """
 
     def __init__(
         self,
@@ -291,11 +379,20 @@ class SelfAttentionNode(Node):
         empty = _empty_attention_output(x, x)
         if empty is not None:
             return (empty,)
-        return (_attend(cast(torch.nn.MultiheadAttention, self.model), x, x, x, key_padding_mask=pad_mask),)
+        attended = _attend(cast(torch.nn.MultiheadAttention, self.model), x, x, x, key_padding_mask=pad_mask)
+        if self._counts_statistics():
+            self._count_attention_statistics(x, x, attended, query_pad_mask=pad_mask, key_padding_mask=pad_mask)
+        return (attended,)
 
 
-class CrossAttentionNode(Node):
-    """Cross-attention from a query sequence into a memory sequence."""
+class CrossAttentionNode(_AttentionStatisticsNode):
+    """Cross-attention from a query sequence into a memory sequence.
+
+    With ``statistics_enabled`` set, the node counts ``tokens``, ``attention_entropy`` and
+    ``output_rms`` of every query while it trains: the mean entropy in nats of each head's
+    attention weights over the memory, 0 for a query whose memory is all padding, and the root
+    mean square of the output's features.
+    """
 
     def __init__(
         self,
@@ -408,9 +505,12 @@ class CrossAttentionNode(Node):
         empty = _empty_attention_output(x, memory)
         if empty is not None:
             return (empty,)
-        return (
-            _attend(cast(torch.nn.MultiheadAttention, self.model), x, memory, memory, key_padding_mask=memory_pad_mask),
+        attended = _attend(
+            cast(torch.nn.MultiheadAttention, self.model), x, memory, memory, key_padding_mask=memory_pad_mask
         )
+        if self._counts_statistics():
+            self._count_attention_statistics(x, memory, attended, key_padding_mask=memory_pad_mask)
+        return (attended,)
 
 
-__all__ = ["CrossAttentionNode", "MultiHeadAttentionNode", "SelfAttentionNode"]
+__all__ = ["ATTENTION_STATISTICS", "CrossAttentionNode", "MultiHeadAttentionNode", "SelfAttentionNode"]

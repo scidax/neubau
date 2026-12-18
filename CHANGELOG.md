@@ -555,6 +555,18 @@ version is below 1.0, minor versions may change the public API and the save form
   windows and the attention with a module per projection; a network compiled with `fullgraph=True`
   counts what eager mode counts. Calls with a key-value cache count nothing, and the sequence-routed
   population layer counts its routing only, its expert layers their own statistics.
+- Encoder layers with feed-forward layers of their own also count `unit_activity`, for each hidden
+  unit the share of the real tokens for which its activation, of the gate in a gated layer, is above
+  zero, so that units never active can be found and pruned; it is empty for a layer with an
+  `ffn_node`. Decoder layers count `tokens`, `attention_entropy` and `cross_attention_entropy`,
+  `attention_rms`, `cross_attention_rms` and `feed_forward_rms`, and `unit_activity`, for the real
+  target tokens. `FeedForwardBlock` counts `tokens`, `output_rms` and `unit_activity` of every
+  token, as it takes no pad mask, and the attention nodes (`MultiHeadAttentionNode`,
+  `SelfAttentionNode` and `CrossAttentionNode`) `tokens`, `attention_entropy` and `output_rms` of
+  their queries, those of a self-attention node that its pad mask leaves. The counts match those
+  worked out apart from the nodes, through `MultiheadAttention`'s own attention weights and the
+  feed-forward layers' activations, also with a module per projection, as quantisation gives the
+  attention; a compiled sequence-to-sequence network counts what eager mode counts.
 
 ### Fixed
 

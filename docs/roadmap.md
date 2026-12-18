@@ -97,13 +97,6 @@ than plain PyTorch, with a forward pass of 16.6 ms (18.6 in the second run), 13 
 population's training step at 43.9 ms, in 2 % less memory than the second run; the dense and fixed
 models were unchanged.
 
-### Statistics of more node types
-
-Mixtures count how they route their tokens, and encoder layers the entropy of their attention
-weights and the size of their sub-layers' updates. Decoder layers, attention and feed-forward
-nodes of their own, and the hidden units of feed-forward layers, such as how often each is
-active, count nothing yet.
-
 ## Done since 0.2.0
 
 These items are done and described under "Unreleased" in the changelog. They leave this list with
@@ -130,8 +123,9 @@ the next release.
   shared when it is transformed.
 - **Gated experts:** SwiGLU experts in the MoE family and from `dense_to_moe`, and experts without
   biases.
-- **Per-node statistics and history:** the routing of mixtures, and the attention entropy and
-  updates of encoder layers.
+- **Per-node statistics and history:** the routing of mixtures; the attention entropy, updates
+  and active hidden units of encoder and decoder layers; and the statistics of attention nodes
+  and feed-forward blocks.
 - **Mixture-of-experts layers in one compiled graph:** `dispatch="fixed"`.
 - **Files that older versions would misread:** a node that needs something NEUBAU 0.2.0 does not
   have is saved as `neubau.node.v3` with a list of what it requires, which 0.2.0 refuses and

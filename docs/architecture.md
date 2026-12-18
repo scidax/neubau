@@ -1067,7 +1067,12 @@ without gradients and outside autocast, and takes the softmax of their scores un
 masks, a few query rows at a time so that no more than 2**24 scores exist at once; the loop has a
 fixed length for a fixed shape, so it compiles into the graph. A recomputation by activation
 checkpointing in backward does not count (`torch._C._current_graph_task_id()` is -1 only outside
-backward). Counting is a switch of the node rather than a run setting, since run settings belong to
+backward). Decoder layers, feed-forward blocks and the attention nodes count in the same way, with
+the functions of `neubau.node_types.layer_statistics`. The share of the tokens for which a hidden
+unit is active needs the activations inside a feed-forward stack, which calling it as one module
+hides, so a counting call runs the stack's modules one by one instead, the same operations in the
+same order, and adds up where each unit's activation is above zero in a whole-count counter of
+`d_ff` entries. Counting is a switch of the node rather than a run setting, since run settings belong to
 networks, which cache networks copy, while the counts belong to the node; a mixture that several
 layers share counts every call.
 

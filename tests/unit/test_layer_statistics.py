@@ -2,14 +2,15 @@ from __future__ import annotations
 
 import math
 from collections.abc import Callable, Iterator
-from typing import Any
+from typing import Any, cast
 
 import pytest
 import torch
 from torch import Tensor
 
-import neubau.node_types.transformer_blocks as transformer_blocks
+import neubau.node_types.layer_statistics as layer_statistics
 from neubau import Network
+from neubau.builders.seq2seq_model import build_seq2seq_transformer_network
 from neubau.factories import (
     ModelFactorySpec,
     MoeFactorySpec,
@@ -20,12 +21,17 @@ from neubau.factories import (
 )
 from neubau.node_types import (
     CausalEncoderLayer,
+    CrossAttentionNode,
+    DecoderLayer,
     EncoderLayer,
+    FeedForwardBlock,
     FullyConnectedNode,
+    MultiHeadAttentionNode,
+    SelfAttentionNode,
     SparseTopKCausalEncoderPopulationLayerNode,
     SparseTopKMoELayerNode,
 )
-from neubau.node_types.layer_modules import GroupedQueryAttention, SplitProjectionAttention
+from neubau.node_types.layer_modules import GatedFeedForward, GroupedQueryAttention, SplitProjectionAttention
 from neubau.utils import make_causal_mask
 
 D_MODEL, BATCH, SEQ_LEN = 8, 3, 6
@@ -81,6 +87,7 @@ KINDS: dict[str, tuple[dict[str, Any], bool, bool]] = {
         False,
     ),
     "split_projections": ({"norm_first": True}, True, False),
+    "gated_post_norm": ({"gated_ffn": True, "activation": "silu", "ffn_bias": False}, False, False),
 }
 
 
@@ -141,15 +148,14 @@ def _expected(layer: EncoderLayer, kind: str, x: Tensor) -> dict[str, Any]:
         entropy = torch.special.entr(weights).sum(dim=-1)  # (B, heads, T)
         mean_entropy = entropy.transpose(0, 1)[:, real].mean(dim=-1)
         attended = layer._self_attention(attention_input, pad_mask, blocked)
-        if layer.norm_first:
-            fed = layer._feed_forward(layer.norm2(x + attended), pad_mask)
-        else:
-            fed = layer._feed_forward(layer.norm1(x + attended), pad_mask)
+        ffn_input = layer.norm2(x + attended) if layer.norm_first else layer.norm1(x + attended)
+        fed = layer._feed_forward(ffn_input, pad_mask)
     return {
         "tokens": int(real.sum()),
         "attention_entropy": mean_entropy.tolist(),
         "attention_rms": float(attended[real].square().mean().sqrt()),
         "feed_forward_rms": float(fed[real].square().mean().sqrt()),
+        "unit_activity": _activity(layer.ffn, ffn_input, real),
     }
 
 
@@ -163,11 +169,13 @@ def test_a_layer_counts_the_attention_entropy_and_the_updates_of_its_real_tokens
     _call(layer, kind, x)
 
     statistics = layer.statistics()
-    assert set(statistics) == {"tokens", "attention_entropy", "attention_rms", "feed_forward_rms"}
+    assert set(statistics) == {"tokens", "attention_entropy", "attention_rms", "feed_forward_rms", "unit_activity"}
     assert statistics["tokens"] == 2 * expected["tokens"]
     assert statistics["attention_entropy"] == pytest.approx(expected["attention_entropy"], rel=1e-5, abs=1e-6)
     assert statistics["attention_rms"] == pytest.approx(expected["attention_rms"], rel=1e-5)
     assert statistics["feed_forward_rms"] == pytest.approx(expected["feed_forward_rms"], rel=1e-5)
+    assert statistics["unit_activity"] == pytest.approx(expected["unit_activity"], abs=1e-6)
+    assert len(statistics["unit_activity"]) == 16 and 0 < sum(statistics["unit_activity"]) < 16
     # Real tokens see at most every position, and most of them more than one
     assert all(0.0 < entropy < math.log(SEQ_LEN) for entropy in statistics["attention_entropy"])
 
@@ -176,7 +184,7 @@ def test_the_entropy_is_the_same_in_chunks_of_any_size(monkeypatch: pytest.Monke
     x = torch.randn(BATCH, SEQ_LEN, D_MODEL)
     counted = []
     for chunk_scores in (1 << 24, 4 * SEQ_LEN * BATCH, 1):
-        monkeypatch.setattr(transformer_blocks, "_ENTROPY_CHUNK_SCORES", chunk_scores)
+        monkeypatch.setattr(layer_statistics, "ENTROPY_CHUNK_SCORES", chunk_scores)
         layer = _layer("causal_window")
         layer.statistics_enabled = True
         _call(layer, "causal_window", x)
@@ -194,6 +202,7 @@ def test_a_layer_counts_in_training_mode_only_and_once_with_activation_checkpoin
         "attention_entropy": [0.0] * 4,
         "attention_rms": 0.0,
         "feed_forward_rms": 0.0,
+        "unit_activity": [0.0] * 16,
     }
     layer.statistics_enabled = True
     assert layer.model is not None
@@ -275,6 +284,8 @@ def test_a_network_enables_the_statistics_of_the_types_it_is_given() -> None:
     assert len(layers) == sum(isinstance(node, EncoderLayer) for node in lm.nodes.values())
     assert len(layers) >= 2
     assert all(entry["tokens"] == 13 for entry in layers.values())
+    # The mixtures do the layers' feed-forward work
+    assert all(entry["unit_activity"] == [] for entry in layers.values())
 
     with pytest.raises(ValueError, match="FullyConnectedNode counts no statistics"):
         lm.enable_statistics(types=FullyConnectedNode)
@@ -296,3 +307,212 @@ def test_a_causal_population_layer_counts_the_layer_statistics_and_its_mixture_t
     assert statistics[population.name]["tokens"] == 13
     assert statistics[population.name]["feed_forward_rms"] > 0.0
     assert statistics[population.moe_node.name]["tokens"] == 13
+
+
+# Feed-forward blocks, decoder layers and attention nodes
+
+
+def _activity(stack: torch.nn.Module, h: Tensor, real: Tensor | None) -> list[float]:
+    """Return the share of the tokens ``real`` marks for which each unit of ``stack`` is active, apart from counting."""
+
+    with torch.no_grad():
+        if isinstance(stack, GatedFeedForward):
+            pre = stack.gate_up_proj(h)[..., : stack.d_ff]
+            active = stack.activation(pre) > 0
+        else:
+            active = stack[1](stack[0](h)) > 0
+    if real is None:
+        real = torch.ones(active.shape[:-1], dtype=torch.bool)
+    return (active[real].float().mean(dim=0)).tolist()
+
+
+def _weights(attention: torch.nn.MultiheadAttention, query: Tensor, key: Tensor, **masks: Tensor | None) -> Tensor:
+    """Return each head's attention weights, ``(B, heads, T, S)``, worked out by ``MultiheadAttention``."""
+
+    _, weights = attention(query, key, key, need_weights=True, average_attn_weights=False, **masks)
+    return weights
+
+
+def _mean_entropy(weights: Tensor, real: Tensor) -> list[float]:
+    entropy = torch.special.entr(weights).sum(dim=-1)  # (B, heads, T)
+    return entropy.transpose(0, 1)[:, real].mean(dim=-1).tolist()
+
+
+def test_a_feed_forward_block_counts_every_token_and_its_active_units() -> None:
+    torch.manual_seed(0)
+    block = FeedForwardBlock("ffn", d_model=D_MODEL, d_ff=16, activation="gelu")
+    assert block.model is not None
+    with torch.no_grad():
+        first = cast(torch.nn.Linear, block.model[0])
+        first.bias[0], first.bias[1] = -1e3, 1e3
+    block.model.train()
+    block.statistics_enabled = True
+    x = torch.randn(BATCH, SEQ_LEN, D_MODEL)
+
+    output = block(x)[0].detach()
+    block(x)
+
+    statistics = block.statistics()
+    assert set(statistics) == {"tokens", "output_rms", "unit_activity"}
+    assert statistics["tokens"] == 2 * BATCH * SEQ_LEN
+    assert statistics["output_rms"] == pytest.approx(float(output.square().mean().sqrt()), rel=1e-5)
+    assert statistics["unit_activity"] == pytest.approx(_activity(block.model, x, None), abs=1e-6)
+    # A unit that is never active can go, and one always active stays
+    assert statistics["unit_activity"][:2] == [0.0, 1.0]
+    torch.testing.assert_close(output, block.model(x), rtol=0, atol=0)
+    block.model.eval()
+    block(x)
+    assert block.statistics()["tokens"] == 2 * BATCH * SEQ_LEN
+
+
+def _decoder(**options: Any) -> DecoderLayer:
+    torch.manual_seed(0)
+    layer = DecoderLayer("decoder", d_model=D_MODEL, num_heads=2, d_ff=16, **options)
+    assert layer.model is not None
+    layer.model.train()
+    return layer
+
+
+def _decoder_inputs() -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor]:
+    torch.manual_seed(1)
+    memory_len = SEQ_LEN + 2
+    memory_pad_mask = torch.zeros(BATCH, memory_len, dtype=torch.bool)
+    memory_pad_mask[0, -3:] = True
+    return (
+        torch.randn(BATCH, SEQ_LEN, D_MODEL),
+        _pad_mask(True),
+        torch.randn(BATCH, memory_len, D_MODEL),
+        memory_pad_mask,
+        make_causal_mask(SEQ_LEN),
+    )
+
+
+def test_a_decoder_layer_counts_both_attentions_its_updates_and_its_active_units() -> None:
+    layer = _decoder()
+    layer.statistics_enabled = True
+    x, tgt_pad_mask, memory, memory_pad_mask, causal_mask = _decoder_inputs()
+    real = ~tgt_pad_mask
+    # Worked out apart from counting, without dropout
+    with torch.no_grad():
+        self_weights = _weights(layer.self_attn, x, x, key_padding_mask=tgt_pad_mask, attn_mask=causal_mask)
+        attended = layer.self_attn(x, x, x, key_padding_mask=tgt_pad_mask, attn_mask=causal_mask)[0]
+        h = layer.norm1(x + attended)
+        cross_weights = _weights(layer.cross_attn, h, memory, key_padding_mask=memory_pad_mask)
+        crossed = layer.cross_attn(h, memory, memory, key_padding_mask=memory_pad_mask)[0]
+        h = layer.norm2(h + crossed)
+        fed = layer.ffn(h)
+
+    layer(x, tgt_pad_mask, memory, memory_pad_mask, causal_mask)
+
+    statistics = layer.statistics()
+    assert set(statistics) == {
+        "tokens",
+        "attention_entropy",
+        "cross_attention_entropy",
+        "attention_rms",
+        "cross_attention_rms",
+        "feed_forward_rms",
+        "unit_activity",
+    }
+    assert statistics["tokens"] == int(real.sum())
+    assert statistics["attention_entropy"] == pytest.approx(_mean_entropy(self_weights, real), rel=1e-5)
+    assert statistics["cross_attention_entropy"] == pytest.approx(_mean_entropy(cross_weights, real), rel=1e-5)
+    for name, update in (("attention_rms", attended), ("cross_attention_rms", crossed), ("feed_forward_rms", fed)):
+        assert statistics[name] == pytest.approx(float(update[real].square().mean().sqrt()), rel=1e-5), name
+    assert statistics["unit_activity"] == pytest.approx(_activity(layer.ffn, h, real), abs=1e-6)
+    # The causal mask narrows the self-attention, and the memory is longer
+    assert statistics["attention_entropy"][0] < statistics["cross_attention_entropy"][0]
+
+
+def test_a_quantised_decoder_layer_counts_as_one_with_split_projections() -> None:
+    inputs = _decoder_inputs()
+    plain, split = _decoder(), _decoder()
+    for name in ("self_attn", "cross_attn"):
+        attention = SplitProjectionAttention.from_multihead_attention(getattr(split, name))
+        setattr(split, name, attention)
+        split.model[name] = attention  # type: ignore[index]
+    for layer in (plain, split):
+        layer.statistics_enabled = True
+        layer(*inputs)
+    expected = plain.statistics()
+    # pytest.approx compares the lists of a mapping exactly, so each statistic on its own
+    for name, value in split.statistics().items():
+        assert value == pytest.approx(expected[name], rel=1e-5), name
+
+
+def test_attention_nodes_count_the_entropy_and_the_output_of_their_queries() -> None:
+    torch.manual_seed(0)
+    x, tgt_pad_mask, memory, memory_pad_mask, causal_mask = _decoder_inputs()
+    nodes = {
+        "self": SelfAttentionNode("self", d_model=D_MODEL, num_heads=2),
+        "cross": CrossAttentionNode("cross", d_model=D_MODEL, num_heads=2),
+        "multi_head": MultiHeadAttentionNode("multi_head", d_model=D_MODEL, num_heads=2),
+    }
+    # Each query sees the keys up to two positions after its own
+    blocked = torch.ones(SEQ_LEN, SEQ_LEN + 2, dtype=torch.bool).triu(3)
+    calls: dict[str, tuple[tuple[Tensor, ...], Tensor, Tensor, dict[str, Tensor | None]]] = {
+        "self": ((x, tgt_pad_mask), x, ~tgt_pad_mask, {"key_padding_mask": tgt_pad_mask}),
+        "cross": (
+            (x, memory, memory_pad_mask),
+            memory,
+            torch.ones_like(tgt_pad_mask),
+            {"key_padding_mask": memory_pad_mask},
+        ),
+        "multi_head": (
+            (x, memory, memory, memory_pad_mask, blocked),
+            memory,
+            torch.ones_like(tgt_pad_mask),
+            {"key_padding_mask": memory_pad_mask, "attn_mask": blocked},
+        ),
+    }
+    for name, node in nodes.items():
+        arguments, key, real, masks = calls[name]
+        attention = cast(torch.nn.MultiheadAttention, node.model)
+        attention.train()
+        node.statistics_enabled = True
+        with torch.no_grad():
+            weights = _weights(attention, x, key, **masks)
+            output = attention(x, key, key, **masks)[0]
+
+        node(*arguments)
+
+        statistics = node.statistics()
+        assert set(statistics) == {"tokens", "attention_entropy", "output_rms"}
+        assert statistics["tokens"] == int(real.sum()), name
+        assert statistics["attention_entropy"] == pytest.approx(_mean_entropy(weights, real), rel=1e-5), name
+        assert statistics["output_rms"] == pytest.approx(float(output[real].square().mean().sqrt()), rel=1e-5), name
+
+
+def test_a_compiled_sequence_to_sequence_network_counts_the_statistics_of_eager_mode() -> None:
+    networks = []
+    for _ in range(2):
+        torch.manual_seed(0)
+        networks.append(
+            build_seq2seq_transformer_network(
+                name="s2s", src_vocab_size=40, tgt_vocab_size=40, d_model=16, num_heads=4, d_ff=32, max_len=6
+            ).train()
+        )
+    eager, compiled_network = networks
+    for network in networks:
+        network.enable_statistics()
+    generator = torch.Generator().manual_seed(1)
+    padding = torch.tensor([[False] * 6, [False] * 4 + [True] * 2])
+    inputs = {
+        "src_ids": torch.randint(0, 40, (2, 6), generator=generator),
+        "tgt_in_ids": torch.randint(0, 40, (2, 6), generator=generator),
+        "src_pad_mask": padding,
+        "tgt_pad_mask": padding,
+        "causal_mask": make_causal_mask(6),
+    }
+    compiled = torch.compile(compiled_network, backend="aot_eager", fullgraph=True)
+    eager(**inputs)["logits"].sum().backward()
+    compiled(**inputs)["logits"].sum().backward()
+
+    statistics, expected = compiled_network.statistics(), eager.statistics()
+    assert {type(compiled_network.nodes[name]).__name__ for name in statistics} >= {"DecoderLayer", "EncoderLayer"}
+    assert statistics.keys() == expected.keys()
+    for name, entry in statistics.items():
+        for statistic, value in entry.items():
+            assert value == pytest.approx(expected[name][statistic], rel=1e-5), (name, statistic)
+    decoder = next(entry for name, entry in statistics.items() if "cross_attention_entropy" in entry)
+    assert decoder["tokens"] == 10 and len(decoder["unit_activity"]) == 32
