@@ -6,6 +6,8 @@ among its top-level nodes, in place:
 
 - :func:`widen_network` gives every layer's feed-forward layers more hidden units, its attention
   more heads, or both, keeping the network's function exactly;
+- :func:`widen_residual` widens the residual stream, ``d_model``, by a whole factor, keeping the
+  network's function exactly too;
 - :func:`deepen_network` inserts new layers after given ones, which start at zero output and
   keep the function of a pre-norm network exactly, or start as copies of the layers before them;
 - :func:`grow` runs a list of such steps and calls a repair, the caller's own training, after
@@ -20,18 +22,36 @@ longer has: a repair makes its own.
 
 from __future__ import annotations
 
+import copy
+import math
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from typing import Any, Literal, cast
 
 import torch
+from torch import Tensor
 
 from neubau.network import Network
 from neubau.node_types.base_node import Node
-from neubau.node_types.transformer_blocks import EncoderLayer
+from neubau.node_types.dense import FullyConnectedNode
+from neubau.node_types.embeddings import EmbeddingNode, PositionalEncodingNode, TiedTokenProjectionNode
+from neubau.node_types.io import InputNode, OutputNode
+from neubau.node_types.moe import FFNExpertNode, MoELayerNode, SoftmaxGatingNode, SparseTopKMoELayerNode
+from neubau.node_types.transformer_blocks import CausalEncoderLayer, EncoderLayer, FeedForwardBlock
+from neubau.node_types.vision import LayerNormNode, RMSNormNode
+from neubau.quantization import QuantizedLinear
 from neubau.transformations import (
+    NodeT,
+    _adopt_settings,
     _check_head_growth,
     _expert_copies,
+    _feed_forward_layers,
+    _generator_device,
+    _incoming,
+    _mixture_like,
+    _place_like,
+    _replace_nodes,
+    _validate_non_negative,
     _mixture_of_copies,
     _own_feed_forward_layer,
     add_attention_heads,
@@ -152,6 +172,325 @@ def _widen_feed_forward_layers(
         else:
             changed.extend(replace_ffn_node(network, node, widened))
     return changed
+
+
+def widen_residual(
+    network: Network,
+    *,
+    factor: int = 2,
+    split_std: float | None = None,
+    generator: torch.Generator | None = None,
+) -> GrowthRecord:
+    """Widen ``network``'s residual stream, ``d_model``, ``factor`` times, in place, keeping its function exactly.
+
+    Every feature of the stream becomes ``factor`` copies of itself: the stream ``x`` becomes ``x``
+    repeated ``factor`` times along its last dimension, as Shen et al. (2022) grow transformers in
+    width. A layer norm or RMS norm over the copies computes the mean and variance, or the root
+    mean square, of ``x`` itself, so with its scales and biases copied it outputs copies of what it
+    did. Each weight that writes to the stream gets ``factor`` copies of its rows, so it writes
+    copies, and each weight that reads it ``factor`` parts of its columns that add up to them, so
+    its products stay as they were. The attention keeps its heads, their number and size, and the
+    feed-forward layers their hidden units: only the stream widens. A layer that attended with
+    ``torch.nn.MultiheadAttention``, whose heads must fill ``d_model``, attends with
+    :class:`~neubau.node_types.layer_modules.GroupedQueryAttention` afterwards, which computes the
+    same up to rounding. An embedding that multiplies its vectors by ``sqrt(d_model)`` divides its
+    copies by ``sqrt(factor)``. A tied output head projects with the embedding's weights, whose
+    copies would multiply the logits by ``factor`` (by ``sqrt(factor)`` with that scaling), so the
+    norm node before it divides its scales and biases by as much; that norm must feed the head
+    alone.
+
+    The parts are the columns divided by ``factor`` plus noise that adds up to zero over the parts:
+    draws from a normal distribution with standard deviation ``split_std``, by default that of the
+    weight, using ``generator``, less their mean over the parts. With equal parts the copies of
+    each feature would get the same gradients and stay copies, so the wider network could compute
+    no more than the narrow one; the noise makes the copies' gradients differ, as Net2Net's random
+    split does (Chen et al., 2016). ``split_std=0`` gives equal parts. A tied output head reads the
+    stream through the embedding's copies, which start equal, since the embedding also writes the
+    stream, and grow apart with the stream's copies.
+
+    The network's top-level nodes may be inputs and outputs, token embeddings
+    (:class:`~neubau.node_types.EmbeddingNode`), positional encodings, encoder and causal encoder
+    layers, with feed-forward layers of their own, dense or gated, or an ``ffn_node`` that is a
+    feed-forward node or a mixture of them (shared ones widen once and stay shared), layer and RMS
+    norm nodes, tied output heads, and fully connected heads that read the stream and feed output
+    nodes alone. A sinusoidal encoding becomes a learned one that holds copies of its table, since
+    the sinusoids of a wider stream are others: ``max_len`` times the new ``d_model`` parameters,
+    which then train. Other nodes are refused before anything changes, among them the population
+    layers, whose attention has no head size of its own, and quantised nodes. The changed nodes are
+    new objects with the old ones' names, options, run settings and modes; an optimiser made before
+    the step holds parameters the network no longer has.
+    """
+
+    # Validate inputs
+    if isinstance(factor, bool) or not isinstance(factor, int) or factor < 2:
+        raise ValueError(f"factor must be an integer >= 2, got {factor!r}")
+    if split_std is not None:
+        split_std = _validate_non_negative("split_std", split_std)
+
+    def split(weight: Tensor) -> Tensor:
+        """Return ``factor`` parts of ``weight``'s columns, side by side, that add up to them."""
+
+        std = float(weight.detach().float().std()) if split_std is None else split_std
+        draws = torch.randn((factor, *weight.shape), generator=generator, device=_generator_device(generator))
+        draws = draws.to(device=weight.device, dtype=weight.dtype).mul_(std)
+        parts = weight.detach() / factor + (draws - draws.mean(dim=0, keepdim=True))
+        return torch.cat(list(parts.unbind(0)), dim=1)
+
+    before = _parameter_count(network)
+    layers = stack_layers(network)
+    if not layers:
+        raise ValueError(f"Network '{network.name}' has no encoder layers to widen")
+    d_model = cast(EncoderLayer, network.nodes[layers[0]]).d_model
+    problems = [
+        f"{key!r}: {problem}"
+        for key, node in network.nodes.items()
+        if (problem := _residual_problem(network, key, node, d_model)) is not None
+    ]
+    if problems:
+        raise ValueError(f"widen_residual cannot widen network '{network.name}': {'; '.join(problems)}")
+
+    # The norms before tied heads divide their outputs by what the tied weights multiply the logits by
+    divisors: dict[str, float] = {}
+    for key, node in network.nodes.items():
+        if isinstance(node, TiedTokenProjectionNode):
+            embedding = cast(EmbeddingNode, node.embedding_node)
+            divisors[_incoming(network, key)[0].source] = factor / (math.sqrt(factor) if embedding.scale else 1.0)
+
+    # Build every node anew, then put them in at once
+    built: dict[int, Node] = {}
+    replacements = {
+        key: _widened(node, factor, built, split, divisors.get(key, 1.0))
+        for key, node in network.nodes.items()
+        if not isinstance(node, (InputNode, OutputNode))
+    }
+    _replace_nodes(network, replacements)
+    return GrowthRecord(f"widen_residual(factor={factor})", tuple(layers), (before, _parameter_count(network)), True)
+
+
+# The node types that widen_residual widens inside other nodes: in an ``ffn_node``, and a tied head's embedding
+_CHILD_TYPES = (EmbeddingNode, FeedForwardBlock, FFNExpertNode, SoftmaxGatingNode, MoELayerNode)
+
+
+def _residual_problem(network: Network, key: str, node: Node, d_model: int) -> str | None:
+    """Return why :func:`widen_residual` cannot widen ``node``, the network's node ``key``, or None."""
+
+    if isinstance(node, (InputNode, OutputNode)):
+        return None
+    for visit in _walk(node):
+        model = visit.model
+        if model is not None and any(isinstance(module, QuantizedLinear) for module in model.modules()):
+            return f"{type(visit).__name__} {visit.name!r} is quantised"
+    for visit in _walk(node):
+        width = _stream_width(visit)
+        if visit is node:
+            if width is None:
+                return f"{type(node).__name__} is not a node type that widen_residual widens"
+        elif width is None or not isinstance(visit, _CHILD_TYPES):
+            return f"it holds {type(visit).__name__} {visit.name!r}, which widen_residual does not widen inside a node"
+        if width != d_model:
+            return f"{type(visit).__name__} {visit.name!r} has a width of {width}, not the stack's d_model of {d_model}"
+    if isinstance(node, FullyConnectedNode) and not all(
+        isinstance(network.nodes[connection.target], OutputNode) for connection in network.connections.get(key, [])
+    ):
+        return "a fully connected node widens only as a head, whose outputs go to output nodes alone"
+    if isinstance(node, TiedTokenProjectionNode):
+        if not any(other is node.embedding_node for other in network.nodes.values()):
+            return "its embedding is not a node of the network"
+        incoming = _incoming(network, key)
+        source = incoming[0].source if len(incoming) == 1 else None
+        if source is None or not isinstance(network.nodes[source], (LayerNormNode, RMSNormNode)):
+            return "a tied head needs a layer or RMS norm node before it, which makes up for the embedding's copies"
+        if any(connection.target != key for connection in network.connections.get(source, [])):
+            return f"the norm {source!r} before it feeds other nodes too, which its divided outputs would change"
+    return None
+
+
+def _stream_width(node: Node) -> int | None:
+    """Return the width of the residual stream ``node`` reads or writes, or None for a node type :func:`widen_residual` does not widen."""
+
+    if isinstance(node, (EmbeddingNode, PositionalEncodingNode, TiedTokenProjectionNode)):
+        return None if node.d_model is None else int(node.d_model)
+    if isinstance(node, (LayerNormNode, RMSNormNode)):
+        return int(node.normalized_shape)
+    if isinstance(node, FullyConnectedNode):
+        return int(node.in_features)
+    if type(node) in (EncoderLayer, CausalEncoderLayer, FeedForwardBlock, FFNExpertNode, SoftmaxGatingNode):
+        return int(cast(Any, node).d_model)
+    if type(node) in (MoELayerNode, SparseTopKMoELayerNode):
+        return _stream_width(cast(MoELayerNode, node).gating_node)
+    return None
+
+
+def _walk(node: Node) -> list[Node]:
+    """Return ``node`` and its child nodes, each once."""
+
+    seen: dict[int, Node] = {}
+    pending = [node]
+    while pending:
+        current = pending.pop()
+        if id(current) not in seen:
+            seen[id(current)] = current
+            pending.extend(current.child_nodes())
+    return list(seen.values())
+
+
+def _tiled(tensor: Tensor, factor: int, dim: int, divisor: float = 1.0) -> Tensor:
+    """Return ``factor`` copies of ``tensor`` side by side along ``dim``, divided by ``divisor``."""
+
+    tiled = torch.cat([tensor.detach()] * factor, dim=dim)
+    return tiled if divisor == 1.0 else tiled / divisor
+
+
+def _widened(
+    node: Node,
+    factor: int,
+    built: dict[int, Node],
+    split: Callable[[Tensor], Tensor],
+    divisor: float = 1.0,
+) -> Node:
+    """Return a node like ``node`` for a stream ``factor`` times as wide (see :func:`widen_residual`).
+
+    ``built`` holds the nodes made already, by the ids of the old ones, and ``split`` gives the
+    columns of a weight that reads the stream.
+    """
+
+    if id(node) in built:
+        return built[id(node)]
+    width = cast(int, _stream_width(node)) * factor
+    payload = node.to_persisted_config() if not isinstance(node, TiedTokenProjectionNode) else {}
+    # A sinusoidal encoding has a table but no parameters, and becomes a learned one of its dtype
+    reference = next(
+        (
+            tensor
+            for visit in _walk(node)
+            if visit.model is not None
+            for tensor in (*visit.model.parameters(), *visit.model.buffers())
+            if tensor.is_floating_point()
+        ),
+        None,
+    )
+
+    def placed(new: NodeT) -> NodeT:
+        """Move ``new`` to the device and dtype of ``node`` before weights are copied into it, which would round them."""
+
+        if reference is not None:
+            _place_like(new, reference)
+        return new
+
+    new: Node
+    with torch.no_grad():
+        if isinstance(node, EmbeddingNode):
+            new = placed(EmbeddingNode.from_persisted_config(name=node.name, payload={**payload, "d_model": width}))
+            scale = math.sqrt(factor) if node.scale else 1.0
+            cast(torch.nn.Embedding, new.model).weight.copy_(
+                _tiled(cast(torch.nn.Embedding, node.model).weight, factor, 1, scale)
+            )
+        elif isinstance(node, PositionalEncodingNode):
+            # The sinusoids of a wider stream differ from copies of these, so a learned table holds the copies
+            encoding = "learned" if node.encoding == "sinusoidal" else node.encoding
+            new = placed(
+                PositionalEncodingNode.from_persisted_config(
+                    name=node.name, payload={**payload, "d_model": width, "encoding": encoding}
+                )
+            )
+            if encoding == "learned":
+                if node.encoding == "sinusoidal":
+                    old_table = cast(Tensor, getattr(node.model, "pe"))[0]
+                else:
+                    old_table = cast(
+                        torch.nn.Embedding, cast(torch.nn.ModuleDict, node.model)["position_embedding"]
+                    ).weight
+                new_table = cast(torch.nn.Embedding, cast(torch.nn.ModuleDict, new.model)["position_embedding"])
+                new_table.weight.copy_(_tiled(old_table, factor, 1))
+        elif isinstance(node, (LayerNormNode, RMSNormNode)):
+            new = placed(
+                type(node).from_persisted_config(name=node.name, payload={**payload, "normalized_shape": width})
+            )
+            cast(torch.nn.Module, new.model).load_state_dict(
+                {
+                    name: _tiled(tensor, factor, 0, divisor)
+                    for name, tensor in cast(torch.nn.Module, node.model).state_dict().items()
+                }
+            )
+        elif isinstance(node, FullyConnectedNode):
+            new = placed(
+                FullyConnectedNode.from_persisted_config(name=node.name, payload={**payload, "in_features": width})
+            )
+            linear, new_linear = cast(torch.nn.Linear, node.model), cast(torch.nn.Linear, new.model)
+            new_linear.weight.copy_(split(linear.weight))
+            if linear.bias is not None:
+                new_linear.bias.copy_(linear.bias)
+        elif isinstance(node, TiedTokenProjectionNode):
+            embedding = _widened(cast(EmbeddingNode, node.embedding_node), factor, built, split)
+            new = TiedTokenProjectionNode(node.name, embedding_node=cast(EmbeddingNode, embedding), d_model=width)
+        elif isinstance(node, (FeedForwardBlock, FFNExpertNode)):
+            new = placed(type(node).from_persisted_config(name=node.name, payload={**payload, "d_model": width}))
+            _widen_stack(cast(torch.nn.Module, node.model), cast(torch.nn.Module, new.model), node, factor, split)
+        elif isinstance(node, SoftmaxGatingNode):
+            new = placed(SoftmaxGatingNode.from_persisted_config(name=node.name, payload={**payload, "d_model": width}))
+            router, new_router = cast(torch.nn.Linear, node.model), cast(torch.nn.Linear, new.model)
+            new_router.weight.copy_(split(router.weight))
+            new_router.bias.copy_(router.bias)
+        elif isinstance(node, MoELayerNode):
+            new = _mixture_like(
+                node,
+                name=node.name,
+                gating_node=cast(SoftmaxGatingNode, _widened(node.gating_node, factor, built, split)),
+                expert_nodes=[_widened(expert, factor, built, split) for expert in node.expert_nodes],
+                d_model=width,
+            )
+        else:
+            new = _widened_layer(cast(EncoderLayer, node), factor, built, split, placed)
+    _adopt_settings(node, new)
+    new.description, new.metadata = node.description, copy.deepcopy(node.metadata)
+    built[id(node)] = new
+    return new
+
+
+def _widened_layer(
+    layer: EncoderLayer,
+    factor: int,
+    built: dict[int, Node],
+    split: Callable[[Tensor], Tensor],
+    placed: Callable[[EncoderLayer], EncoderLayer],
+) -> EncoderLayer:
+    """Return an encoder or causal encoder layer like ``layer`` for a stream ``factor`` times as wide, placed by ``placed``."""
+
+    width = layer.d_model * factor
+    ffn_node = None if layer.ffn_node is None else _widened(layer.ffn_node, factor, built, split)
+    options = type(layer)._options_from_payload(layer.to_persisted_config())
+    options.update(d_model=width, num_kv_heads=layer.num_kv_heads, head_dim=layer.head_dim)
+    new = placed(type(layer)(name=layer.name, ffn_node=ffn_node, **options))
+    attention, new_attention = layer.self_attn, new.self_attn
+    new_attention.in_proj_weight.copy_(split(attention.in_proj_weight))
+    if attention.in_proj_bias is not None and new_attention.in_proj_bias is not None:
+        new_attention.in_proj_bias.copy_(attention.in_proj_bias)
+    new_attention.out_proj.weight.copy_(_tiled(attention.out_proj.weight, factor, 0))
+    if attention.out_proj.bias is not None and new_attention.out_proj.bias is not None:
+        new_attention.out_proj.bias.copy_(_tiled(attention.out_proj.bias, factor, 0))
+    for name in ("q_norm", "k_norm"):
+        if getattr(attention, name, None) is not None:
+            getattr(new_attention, name).load_state_dict(getattr(attention, name).state_dict())
+    for old_norm, new_norm in ((layer.norm1, new.norm1), (layer.norm2, new.norm2)):
+        new_norm.load_state_dict({name: _tiled(tensor, factor, 0) for name, tensor in old_norm.state_dict().items()})
+    if layer.ffn_node is None:
+        _widen_stack(layer.ffn, new.ffn, layer, factor, split)
+    return new
+
+
+def _widen_stack(
+    stack: torch.nn.Module, new_stack: torch.nn.Module, owner: Node, factor: int, split: Callable[[Tensor], Tensor]
+) -> None:
+    """Fill the feed-forward stack ``new_stack`` with the weights of ``stack`` for a stream ``factor`` times as wide."""
+
+    first, _, second = _feed_forward_layers(stack, owner)
+    new_first, _, new_second = _feed_forward_layers(new_stack, owner)
+    new_first.weight.copy_(split(first.weight))
+    if first.bias is not None:
+        new_first.bias.copy_(first.bias)
+    new_second.weight.copy_(_tiled(second.weight, factor, 0))
+    if second.bias is not None:
+        new_second.bias.copy_(_tiled(second.bias, factor, 0))
 
 
 def deepen_network(
@@ -337,4 +676,5 @@ __all__ = [
     "merge_networks",
     "stack_layers",
     "widen_network",
+    "widen_residual",
 ]

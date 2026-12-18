@@ -143,8 +143,9 @@ that they share, splits an expert or converts post-norm layers to pre-norm and l
 operation returns a new node and says whether it computes exactly what the old one did; `replace_node` and `insert_node`
 put it into the network, `replace_ffn_node` gives every layer that shares a transformed pool the new one, and
 `output_drift` measures how far the outputs moved. `neubau.growing` applies them to whole stacks: `widen_network`, for
-more hidden units or attention heads, and `deepen_network`, step by step with repairs by training in between (`grow`),
-and `merge_networks`, which turns trained branches of one model into the experts of a larger one.
+more hidden units or attention heads, `widen_residual`, for a wider residual stream, and `deepen_network`, step by step
+with repairs by training in between (`grow`), and `merge_networks`, which turns trained branches of one model into the
+experts of a larger one.
 
 ### Parts shared across networks and saved once
 

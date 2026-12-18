@@ -1184,15 +1184,20 @@ def _mixture_of(node: Node, operation: str) -> MoELayerNode:
 
 
 def _mixture_like(
-    mixture: MoELayerNode, *, name: str, gating_node: SoftmaxGatingNode, expert_nodes: list[Node]
+    mixture: MoELayerNode,
+    *,
+    name: str,
+    gating_node: SoftmaxGatingNode,
+    expert_nodes: list[Node],
+    d_model: int | None = None,
 ) -> MoELayerNode:
-    """Return a mixture of the type and settings of ``mixture`` over the given router and experts."""
+    """Return a mixture of the type and settings of ``mixture`` over the given router and experts, and ``d_model`` if given."""
 
     new: MoELayerNode
     if isinstance(mixture, SparseTopKMoELayerNode):
         new = SparseTopKMoELayerNode(
             name=name,
-            d_model=mixture.d_model,
+            d_model=mixture.d_model if d_model is None else d_model,
             num_experts=len(expert_nodes),
             top_k=mixture.top_k,
             capacity_factor=mixture.capacity_factor,

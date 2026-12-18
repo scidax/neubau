@@ -65,12 +65,10 @@ it. While the version is below 1.0, planned work may change the API and the save
 
 ### Growing models from trained ones
 
-The recipes of `neubau.growing` widen feed-forward layers and attention, deepen stacks and merge
-branches into experts. Not there yet:
-
-- widening the residual stream (`d_model`);
-- a measurement of how a model grown step by step trains against one of its final size trained
-  from the start, and of how far a repair brings merged branches.
+The recipes of `neubau.growing` widen feed-forward layers, attention and the residual stream,
+deepen stacks and merge branches into experts. Not there yet: a measurement of how a model grown
+step by step trains against one of its final size trained from the start, of how far a repair
+brings merged branches, and of how a widened residual stream learns.
 
 ### Sharded networks
 
@@ -142,8 +140,9 @@ the next release.
 - **Block masks for padded prompts and training:** flex attention for calls of several tokens
   (`attention_kernel="flex"`).
 - **Growing recipes:** `widen_network`, for more hidden units or attention heads
-  (`add_attention_heads`), `deepen_network` and `grow`, with repairs in between, and
-  `merge_networks`, larger models from trained branches.
+  (`add_attention_heads`), `widen_residual`, for a wider residual stream (`d_model`),
+  `deepen_network` and `grow`, with repairs in between, and `merge_networks`, larger models from
+  trained branches.
 - **Files that older versions would misread:** a node that needs something NEUBAU 0.2.0 does not
   have is saved as `neubau.node.v3` with a list of what it requires, which 0.2.0 refuses and
   later versions check.

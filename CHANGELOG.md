@@ -422,6 +422,16 @@ version is below 1.0, minor versions may change the public API and the save form
   `widen_network(network, d_ff=..., num_heads=..., num_kv_heads=...)` widens every layer's
   feed-forward layers, a shared expert pool once, its attention to more heads
   (`add_attention_heads`, below), or both, and keeps the function exactly.
+  `widen_residual(network, factor=2, split_std=None)` widens the residual stream, `d_model`, by a
+  whole factor and keeps the function exactly too: each feature becomes `factor` copies of itself,
+  which layer and RMS norms treat as the feature itself, weights that write the stream copy their
+  rows, and weights that read it split their columns into parts that add up to them, with noise that
+  sums to zero over the parts so that the copies can learn apart, as in Net2Net. The heads, their
+  size and the hidden units stay as they are. A sinusoidal positional encoding becomes a learned one
+  that holds copies of its table, an embedding scaled by `sqrt(d_model)` divides its copies by
+  `sqrt(factor)`, and the norm before a tied head divides its outputs by what the embedding's copies
+  multiply the logits by. Population layers, quantised nodes and node types it does not know are
+  refused before anything changes.
   `deepen_network(network, after=None, init="zero")` inserts a layer after each layer that `after`
   names, every layer by default: one that starts at zero output, exact in a pre-norm network, or
   with `init="copy"` a copy of the layer before it, which is not.

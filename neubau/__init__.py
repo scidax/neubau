@@ -66,7 +66,15 @@ from neubau.persistence import (
 )
 from neubau.export import export_network
 from neubau.quantization import QuantizedLinear, quantize
-from neubau.growing import GrowthRecord, deepen_network, grow, merge_networks, stack_layers, widen_network
+from neubau.growing import (
+    GrowthRecord,
+    deepen_network,
+    grow,
+    merge_networks,
+    stack_layers,
+    widen_network,
+    widen_residual,
+)
 from neubau.transformations import (
     Transformation,
     add_attention_heads,
@@ -176,4 +184,5 @@ __all__ = [
     "merge_networks",
     "stack_layers",
     "widen_network",
+    "widen_residual",
 ]

@@ -1049,11 +1049,25 @@ any. `add_attention_heads` keeps the head size and widens the attention: the hea
 `GroupedQueryAttention`. In a layer with grouped key and value heads, query head `h` reads key and
 value head `h // group`, so the old query heads must keep their places within the groups: the new
 heads of each group follow its old ones, and new key and value heads start new groups. A group may
-grow but not shrink, since its old heads stay with their key and value head. `merge_networks`
-follows the Branch-Train-MiX method, which found that branches trained from one base on different
-data stay close enough in their attention and embeddings for the mean of those to serve all of them,
-while their feed-forward layers become experts that a new router chooses between, so that a repair
-mostly trains the router. NEUBAU has not measured this itself yet.
+grow but not shrink, since its old heads stay with their key and value head. `widen_residual` widens
+`d_model` by copying features, as Shen et al. (2022) grow transformers in width: the stream `x`
+becomes `factor` copies of `x`, whose mean and variance, or root mean square, are those of `x`, so a
+norm with copied scales and biases outputs copies of what it did, and the attention, which keeps its
+head size, keeps the scale of its scores. The weights that read the stream need columns that add up
+to the old ones over the copies of each feature. Equal parts would give the copies equal gradients,
+so they would stay copies and the wider model could learn nothing the narrow one could not; the
+parts therefore differ by noise that sums to zero over them, as in the random split of Net2Net (Chen
+et al., 2016). Two parts of a network depend on `d_model` itself: an embedding scaled by
+`sqrt(d_model)`, whose copies are divided by `sqrt(factor)`, and the sinusoidal table, whose
+frequencies depend on `d_model` and whose wider version holds other sinusoids; a learned table
+holding copies of the old one takes its place. A tied head reads the stream with the embedding's
+copies, which multiply the logits by `factor`, or `sqrt(factor)` with the scaled embedding, and the
+norm before it divides its scales and biases by as much; that norm must feed the head alone, since
+it divides its output for every node it feeds. NEUBAU has not measured how a widened model trains
+yet. `merge_networks` follows the Branch-Train-MiX method, which found that branches trained from
+one base on different data stay close enough in their attention and embeddings for the mean of those
+to serve all of them, while their feed-forward layers become experts that a new router chooses
+between, so that a repair mostly trains the router. NEUBAU has not measured this itself yet.
 
 ## Persistence
 
