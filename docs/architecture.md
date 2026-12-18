@@ -609,9 +609,15 @@ weights. On an RTX 4070, over 256 LAMBADA passages, GPT-2 with 8-bit layers kept
 token of its bfloat16 model at 91.7 % of positions (mean KL divergence 0.025); with the head in
 8 bits too, at 77.9 %, and with it in 4 bits at 18 %. On a CPU, over 8 passages, 4-bit layers
 kept 77.7 % in groups of 128 and 81.0 % in groups of 32. On the RTX 4070, with the
-steps as CUDA graphs, one sequence generated 1,115 tokens per second in bfloat16, 1,628 with
-8-bit layers and head, and 2,005 with 4-bit layers and an 8-bit head. Batches of several
-sequences are currently slower quantised than in bfloat16.
+steps as CUDA graphs and Inductor's coordinate-descent tuning, one sequence generated 1,115
+tokens per second in bfloat16, 1,628 with 8-bit layers and head, and 2,005 with 4-bit layers and
+an 8-bit head. The 8-bit figure needs the tuning, which fuses the cast, the multiplication and the
+scaling of one row into a kernel that reads the 8-bit weight; without it 8-bit layers fell to 407
+tokens per second. Compiled, the same form for several rows becomes PyTorch's int8 matrix
+multiplication (`_weight_int8pack_mm`), which is several times slower than a floating-point one,
+so 8-bit layers multiply several rows with their scaled weight instead. With the blocks' layers
+quantised, 16 sequences generated 10,793 tokens per second with 8-bit layers (1,543 in the one-row
+form) and 11,982 with 4-bit ones, against 11,394 in bfloat16.
 
 ### Adding a node type
 

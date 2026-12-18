@@ -72,11 +72,18 @@ class QuantizedLinear(torch.nn.Module):
 
     With ``bits=8`` ``weight`` holds ``torch.int8`` values, ``(out_features, in_features)``, and
     ``scales`` one scale per output feature, ``(out_features,)``: the weight is
-    ``weight * scales[:, None]``, symmetric, with the largest magnitude of each row at 127. The
-    forward pass computes ``linear(x, weight.to(x.dtype)) * scales``, as gpt-fast's
-    ``WeightOnlyInt8Linear`` does, which ``torch.compile`` can fuse into one kernel that reads the
-    8-bit weight. In float16 and under autocast the scales multiply the weight instead, since sums
-    of products with integer weights up to 127 can exceed float16's range.
+    ``weight * scales[:, None]``, symmetric, with the largest magnitude of each row at 127. For one
+    row at a time, such as a step of one sequence, the forward pass computes
+    ``linear(x, weight.to(x.dtype)) * scales``, as gpt-fast's ``WeightOnlyInt8Linear`` does, which
+    ``torch.compile`` with Inductor's coordinate-descent tuning
+    (``torch._inductor.config.coordinate_descent_tuning = True``, as gpt-fast sets) fuses into one
+    kernel that reads the 8-bit weight. For more rows the scales multiply the weight first, and the
+    product goes to an ordinary floating-point matrix multiplication: compiled, the first form
+    becomes PyTorch's int8 matrix multiplication, which is several times slower for more than one
+    row. The scales also multiply the weight first in float16 and under autocast, since sums of
+    products with integer weights up to 127 can exceed float16's range. The two forms round
+    differently, so in bfloat16 a row's output can differ slightly between a batch of one and a
+    larger batch.
 
     With ``bits=4`` each run of ``group_size`` input features of an output feature has a scale and
     a zero point, ``scales`` and ``zeros``, ``(out_features, in_features // group_size)``, and its
@@ -247,7 +254,8 @@ class QuantizedLinear(torch.nn.Module):
 
         if self.group_size is None:
             weight = self.weight.to(x.dtype)
-            if x.dtype == torch.float16 or torch.is_autocast_enabled(x.device.type):
+            rows = x.numel() // self.in_features
+            if rows > 1 or x.dtype == torch.float16 or torch.is_autocast_enabled(x.device.type):
                 return torch.nn.functional.linear(x, weight * self.scales.to(x.dtype)[:, None], self.bias)
             output = torch.nn.functional.linear(x, weight) * self.scales.to(x.dtype)
             return output if self.bias is None else output + self.bias

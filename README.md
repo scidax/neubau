@@ -396,8 +396,9 @@ compilation, and each later one runs faster: GPT-2's 64-token prompts took 1.9 i
 output feature, or in 4 bits with a scale and zero point per group of input features (128 by default). The network
 then generates, compiles, saves and loads as before. Embeddings, norms and routers keep their weights, and so does
 an output head tied to the embedding unless you pass `tied_heads=True`. On an RTX 4070, GPT-2 with 8-bit
-weights, its head included, generated one sequence about 1.5 times as fast as in bfloat16, but batches of several
-sequences are currently slower quantised:
+weights, its head included, generated one sequence about 1.5 times as fast as in bfloat16, with Inductor's
+coordinate-descent tuning on (`torch._inductor.config.coordinate_descent_tuning = True`). Sixteen sequences
+generate about as fast quantised as in bfloat16:
 
 ```python
 import torch

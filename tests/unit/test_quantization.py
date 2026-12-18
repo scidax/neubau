@@ -94,6 +94,36 @@ def test_quantised_layers_compute_close_to_their_float_layers(
     assert ((output - expected).float().norm() / expected.float().norm()).item() < bound
 
 
+@pytest.mark.parametrize("bias", [False, True])
+def test_8_bit_layers_scale_the_output_of_one_row_and_the_weight_for_more(bias: bool) -> None:
+    linear = torch.nn.Linear(64, 32, bias=bias)
+    layer = QuantizedLinear.from_weight(linear.weight, linear.bias, bits=8)
+    one_row = torch.randn(1, 1, 64)
+    rows = torch.randn(4, 1, 64)
+    weight, scales = layer.weight.to(torch.float32), layer.scales
+
+    scaled_output = torch.nn.functional.linear(one_row, weight) * scales
+    expected_one = scaled_output if linear.bias is None else scaled_output + linear.bias
+    expected_rows = torch.nn.functional.linear(rows, weight * scales[:, None], linear.bias)
+    assert torch.equal(layer(one_row), expected_one)
+    assert torch.equal(layer(rows), expected_rows)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+def test_compiled_8_bit_layers_multiply_several_rows_without_pytorchs_int8_kernel() -> None:
+    from torch._inductor.utils import run_and_get_code
+
+    linear = torch.nn.Linear(768, 3072).to(device="cuda", dtype=torch.bfloat16)
+    layer = QuantizedLinear.from_weight(linear.weight, linear.bias, bits=8)
+    compiled = torch.compile(layer)
+    x = torch.randn(16, 1, 768, device="cuda", dtype=torch.bfloat16)
+
+    with torch.no_grad():
+        output, code = run_and_get_code(compiled, x)
+    assert not any("int8pack" in source for source in code)
+    torch.testing.assert_close(output, layer(x), rtol=0.02, atol=0.02)
+
+
 def test_4_bit_layers_lay_out_their_weights_for_pytorchs_int4_kernel() -> None:
     if not hasattr(torch.ops.aten, "_weight_int4pack_mm_for_cpu"):
         pytest.skip("this PyTorch has no int4 kernel for CPUs")
