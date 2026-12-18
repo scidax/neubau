@@ -26,9 +26,14 @@ decoder layers and attention nodes as it is.
   bfloat16 copy, about 5 bytes per weight against bfloat16's 2. In GPT-2 small, where launching
   kernels takes most of a step, this hardly shows; Qwen3 4B on an RTX 4070 generated at half its
   bfloat16 speed (26.8 against 53.9 tokens per second for one sequence without the tuning, 389
-  against 763 for sixteen). A kernel that reads the 8-bit weight for several rows, such as
-  Inductor's matrix multiplication template with the cast fused into it, would fix this. One
-  sequence of Qwen3 with the tuning is not measured yet.
+  against 763 for sixteen). With the tuning one sequence runs faster than in bfloat16: 72.7
+  against 54.4 tokens per second for Qwen3 4B, and 407 against 292 for 0.6B, so `KVCache.compile`
+  could turn the tuning on for networks with 8-bit layers. For several rows, a kernel that reads
+  the 8-bit weight, such as Inductor's matrix multiplication template with the cast fused into
+  it, would fix this. Compiled with `mode="max-autotune"` and prologue fusion, sixteen sequences
+  still ran at 388 tokens per second: Inductor uses its matrix multiplication templates only on
+  GPUs with at least 68 streaming multiprocessors, and the RTX 4070 has 46. The fused kernel
+  needs a larger GPU or its own kernel.
 - **Quantised attention of decoder layers and attention nodes**, and of the tied heads of
   multi-token models, which keep their weights today.
 - **Export of quantised networks**, so that a network quantised in NEUBAU runs elsewhere.
@@ -81,9 +86,25 @@ for a training step, and the grouped mixture and population models at 9 graph br
 second, on an RTX 4070 in bfloat16 at the `medium` size, agrees: the dense model within 0.2 % of
 plain PyTorch, the grouped mixture 4 % faster for a forward pass but 10 % slower for a training
 step, in 19 % more memory, and the fixed dispatch 49 % and 80 % slower, in 2.6 times the memory.
-The grouped mixture's and the population's graph breaks come from an operator with a
+The grouped mixture's and the population's graph breaks came from an operator with a
 data-dependent output shape and a function excluded from compiling (`torch.compiler.disable`).
-The speed test should also time compiled models, which take minutes each on a CPU.
+The first, the gather of the tokens a pad mask leaves, is gone: the grouped dispatch marks the
+padding instead, so a compiled forward pass of the mixture model runs 26 graphs instead of 30.
+The second is the eager part of the grouped dispatch, which reads the block sizes on the host
+by design. Each of its breaks splits every function on the way to it, the layer and the
+mixture among them, into graphs of their own; PyTorch's
+`torch._dynamo.config.nested_graph_breaks`, off by default, halves that, to 14 graphs. The fixed dispatch,
+which compiles into one graph, now computes only the pairs its experts keep when they form one
+class of the grouped dispatch, in bfloat16: on a CPU, at the `small` size, its forward pass
+took 10.4 ms instead of 15.3 and its training step 36.9 ms instead of 43.6, against the grouped
+mixture's 10.4 and 35.8. On GPUs it does so only where PyTorch's grouped matrix
+multiplications read nothing on the host, compute capability 9.x and 10.x; it is not measured
+there. On others, such as the RTX 4070, A100 and RTX 3090, the blocks stay, 49 and 80 % slower
+than plain PyTorch on the RTX 4070 without a capacity limit; a grouped kernel of NEUBAU's own,
+in Triton, would serve them. The speed test should also time compiled models, which take minutes
+each on a CPU. A second CUDA run of the speed test, before these two changes, put the grouped
+mixture's training step at 47.0 ms (54.9 at 0.2.0), 4 % slower than plain PyTorch, and the
+population's at 46.4 ms (50.7).
 
 ### Persistence
 
