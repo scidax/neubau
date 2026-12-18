@@ -101,13 +101,13 @@ mixture's 10.4 and 35.8. On GPUs it does so only where PyTorch's grouped matrix
 multiplications read nothing on the host, compute capability 9.x and 10.x; it is not measured
 there. On others, such as the RTX 4070, A100 and RTX 3090, the blocks stay, 49 and 80 % slower
 than plain PyTorch on the RTX 4070 without a capacity limit; a grouped kernel of NEUBAU's own,
-in Triton, would serve them. The speed test should also time compiled models, which take minutes
-each on a CPU. A second CUDA run of the speed test, before these two changes, put the grouped
-mixture's training step at 47.0 ms (54.9 at 0.2.0), 4 % slower than plain PyTorch, and the
-population's at 46.4 ms (50.7). A third, after them, put it at 44.4 ms, 2 % faster than plain
-PyTorch, with a forward pass of 16.6 ms (18.6 in the second run), 13 % faster, and the
-population's training step at 43.9 ms, in 2 % less memory than the second run; the dense and
-fixed models were unchanged.
+in Triton, would serve them. The speed test now also times compiled models (`--compile`), which take
+minutes each on a CPU; no GPU has run it yet. A second CUDA run of the speed test, before these two
+changes, put the grouped mixture's training step at 47.0 ms (54.9 at 0.2.0), 4 % slower than plain
+PyTorch, and the population's at 46.4 ms (50.7). A third, after them, put it at 44.4 ms, 2 % faster
+than plain PyTorch, with a forward pass of 16.6 ms (18.6 in the second run), 13 % faster, and the
+population's training step at 43.9 ms, in 2 % less memory than the second run; the dense and fixed
+models were unchanged.
 
 ### Persistence
 

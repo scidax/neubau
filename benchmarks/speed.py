@@ -4,7 +4,7 @@ Run it from the repository root before each release, and compare the result with
 release's, so that a slowdown shows before the release:
 
     python -m benchmarks.speed run
-    python -m benchmarks.speed run --device cuda --size medium --dtype bfloat16
+    python -m benchmarks.speed run --device cuda --size medium --dtype bfloat16 --compile
     python -m benchmarks.speed compare benchmarks/results/OLD.json benchmarks/results/NEW.json
 
 ``run`` builds representative language models with NEUBAU's factories, all in GPT-2's layout
@@ -29,10 +29,18 @@ makes of the training-mode forward pass (``torch._dynamo.explain``). It writes t
 file under ``benchmarks/results/``, named after the NEUBAU version and commit, the device and
 the size, with the machine, the Python and PyTorch versions and the settings.
 
+With ``--compile`` it also times both models wrapped with ``torch.compile``, with Inductor or
+the backend given (``--compile aot_eager``), after the eager ones and alternating as they do:
+``compiled_forward_ms`` and ``compiled_train_step_ms``, and the seconds of the first compiled
+forward pass and training step, which compile the model (``compile_s``). Compiling takes
+minutes per model on a CPU, so it is off by default. A model that fails to compile records the
+error (``compile_error``) and the run goes on.
+
 ``compare OLD NEW`` prints the changes and exits with status 1 if NEUBAU got slower by more than
 ``--threshold`` (default 10 %): in a time relative to the plain model where both files have one,
-which cancels most of the noise of the machine, otherwise in the time itself; in peak memory;
-or if a model has more graph breaks. Absolute times are comparable only between runs on the
+which cancels most of the noise of the machine, otherwise in the time itself, compiled times
+included where both files have them; in peak memory; if a model has more graph breaks; or if it
+failed to compile. Absolute times are comparable only between runs on the
 same machine.
 """
 
@@ -90,7 +98,7 @@ ROOT = Path(__file__).resolve().parent.parent
 RESULTS = ROOT / "benchmarks" / "results"
 FORMAT = "neubau-speed/1"
 MODELS = ("dense", "moe", "moe_fixed", "population")
-TIME_METRICS = ("forward_ms", "train_step_ms")
+TIME_METRICS = ("forward_ms", "train_step_ms", "compiled_forward_ms", "compiled_train_step_ms")
 MEMORY_METRICS = ("train_step_peak_mb", "train_step_cuda_peak_mb")
 # Calls before timing; NEUBAU's right-padding check reads the first 8 batches of each mode
 WARMUP_CALLS = 10
@@ -462,8 +470,9 @@ def measure_model(
     rounds: int,
     round_time: float,
     log: Callable[[str], None],
+    compile_backend: str | None = None,
 ) -> dict[str, Any]:
-    """Build model ``name`` and its plain counterpart and measure both."""
+    """Build model ``name`` and its plain counterpart and measure both, also compiled with ``compile_backend`` if given."""
 
     torch.manual_seed(0)
     network = build_network(name, size).to(device)
@@ -479,11 +488,15 @@ def measure_model(
     }
     models: dict[str, torch.nn.Module] = {"neubau": network} if plain is None else {"neubau": network, "plain": plain}
 
-    def logits(model_name: str) -> torch.Tensor:
+    def call(model: Callable[..., Any], model_name: str) -> torch.Tensor:
+        """Return the logits of ``model``, the module of ``model_name`` or a compiled wrapper of it."""
+
         if model_name == "neubau":
-            return network(**inputs)["logits"]
-        assert plain is not None
-        return plain(input_ids)
+            return model(**inputs)["logits"]
+        return model(input_ids)
+
+    def logits(model_name: str) -> torch.Tensor:
+        return call(models[model_name], model_name)
 
     result: dict[str, Any] = {
         "parameters": sum(parameter.numel() for parameter in network.parameters()),
@@ -504,19 +517,22 @@ def measure_model(
     for model in models.values():
         model.to(dtype)
 
-    def forward(model_name: str) -> Callable[[], object]:
+    def forward(model_name: str, model: Callable[..., Any] | None = None) -> Callable[[], object]:
+        runs = models[model_name] if model is None else model
+
         def step() -> object:
             with torch.no_grad():
-                return logits(model_name)
+                return call(runs, model_name)
 
         return step
 
-    def train_step(model_name: str) -> Callable[[], object]:
-        model = models[model_name]
+    def train_step(model_name: str, model: Callable[..., Any] | None = None) -> Callable[[], object]:
+        module = models[model_name]
+        runs = module if model is None else model
 
         def step() -> object:
-            model.zero_grad(set_to_none=True)
-            loss = F.cross_entropy(logits(model_name).float().flatten(0, 1), targets.flatten())
+            module.zero_grad(set_to_none=True)
+            loss = F.cross_entropy(call(runs, model_name).float().flatten(0, 1), targets.flatten())
             loss.backward()
             return loss
 
@@ -543,11 +559,44 @@ def measure_model(
         model.zero_grad(set_to_none=True)
         entry.update(_peak_memory(train_step(model_name), device))
         result[model_name] = entry
+    if compile_backend is not None:
+        log(f"{name}: compiled forward passes and training steps")
+        # In wrappers of their own, so that the modules stay as they are
+        torch._dynamo.reset()
+        wrappers = {model_name: torch.compile(model, backend=compile_backend) for model_name, model in models.items()}
+        compile_seconds = dict.fromkeys(models, 0.0)
+        try:
+            for training, make_step, metric in (
+                (False, forward, "compiled_forward_ms"),
+                (True, train_step, "compiled_train_step_ms"),
+            ):
+                for model in models.values():
+                    model.train(training)
+                steps = {model_name: make_step(model_name, wrappers[model_name]) for model_name in models}
+                # The first call of each compiles
+                for model_name, step in steps.items():
+                    _synchronize(device)
+                    start = time.perf_counter()
+                    step()
+                    _synchronize(device)
+                    compile_seconds[model_name] += time.perf_counter() - start
+                times = _time_alternating(steps, device=device, rounds=rounds, round_time=round_time)
+                for model_name, value in times.items():
+                    result[model_name][metric] = value
+            for model_name, seconds in compile_seconds.items():
+                result[model_name]["compile_s"] = round(seconds, 1)
+        except Exception as error:  # noqa: BLE001 - a model that fails to compile is a result too
+            message = f"{type(error).__name__}: {(str(error).strip().splitlines() or [''])[0][:200]}"
+            log(f"{name}: compiling failed: {message}")
+            result["compile_error"] = message
+        finally:
+            torch._dynamo.reset()
     if plain is not None:
         for metric in TIME_METRICS:
-            result[f"{metric.removesuffix('_ms')}_vs_plain"] = round(
-                result["neubau"][metric] / result["plain"][metric], 4
-            )
+            if metric in result["neubau"] and metric in result["plain"]:
+                result[f"{metric.removesuffix('_ms')}_vs_plain"] = round(
+                    result["neubau"][metric] / result["plain"][metric], 4
+                )
     log(f"{name}: graph breaks")
     result["neubau"].update(_graph_breaks(network, inputs))
     return result
@@ -597,14 +646,15 @@ def describe_run(device: torch.device) -> dict[str, Any]:
 
 
 def default_output(record: dict[str, Any]) -> Path:
-    """Return the default path of a result file: version, commit, device, size and a dtype other than float32."""
+    """Return the default path of a result file: version, commit, device, size, a dtype other than float32 and compiling."""
 
     neubau_info = record["neubau"]
     settings = record["settings"]
     commit = (neubau_info["commit"] or "nocommit")[:7] + ("-changed" if neubau_info["uncommitted_changes"] else "")
     dtype = "" if settings["dtype"] == "float32" else f"-{settings['dtype']}"
     device = str(record["environment"]["device"]).split(":")[0]
-    return RESULTS / f"{neubau_info['version']}-{commit}-{device}-{settings['size']}{dtype}.json"
+    compiled = "-compiled" if settings.get("compile") else ""
+    return RESULTS / f"{neubau_info['version']}-{commit}-{device}-{settings['size']}{dtype}{compiled}.json"
 
 
 def run(args: argparse.Namespace) -> int:
@@ -630,13 +680,21 @@ def run(args: argparse.Namespace) -> int:
         "dtype": args.dtype,
         "rounds": args.rounds,
         "round_time": args.round_time,
+        "compile": args.compile,
         **asdict(size),
     }
     started = time.perf_counter()
     record["models"] = {}
     for name in names:
         record["models"][name] = measure_model(
-            name, size, device=device, dtype=dtype, rounds=args.rounds, round_time=args.round_time, log=log
+            name,
+            size,
+            device=device,
+            dtype=dtype,
+            rounds=args.rounds,
+            round_time=args.round_time,
+            log=log,
+            compile_backend=args.compile,
         )
         # Free the model before the next one is built
         gc.collect()
@@ -654,18 +712,27 @@ def run(args: argparse.Namespace) -> int:
 def summary(record: dict[str, Any]) -> str:
     """Return a table of a result file's measurements."""
 
-    lines = [f"{'model':<12}{'':<8}{'forward ms':>12}{'train ms':>12}{'peak MiB':>12}{'graphs':>8}{'breaks':>8}"]
+    compiled_metrics = ("compiled_forward_ms", "compiled_train_step_ms")
+    compiled = bool(record["settings"].get("compile"))
+    header = f"{'model':<12}{'':<8}{'forward ms':>12}{'train ms':>12}"
+    header += f"{'compiled fwd':>16}{'compiled train':>16}" if compiled else ""
+    lines = [header + f"{'peak MiB':>12}{'graphs':>8}{'breaks':>8}"]
+    errors: list[str] = []
     for name, model in record["models"].items():
+        if "compile_error" in model:
+            errors.append(f"{name}: compiling failed: {model['compile_error']}")
         for implementation in ("neubau", "plain"):
             entry = model.get(implementation)
             if entry is None:
                 continue
+            columns = f"{entry['forward_ms']:>12.3f}{entry['train_step_ms']:>12.3f}"
+            if compiled:
+                columns += "".join(
+                    f"{entry[metric]:>16.3f}" if metric in entry else f"{'-':>16}" for metric in compiled_metrics
+                )
             graphs = f"{entry['graph_count']:>8}{entry['graph_breaks']:>8}" if "graph_count" in entry else ""
-            lines.append(
-                f"{name:<12}{implementation:<8}{entry['forward_ms']:>12.3f}{entry['train_step_ms']:>12.3f}"
-                f"{entry['train_step_peak_mb']:>12.2f}{graphs}"
-            )
-    return "\n".join(lines)
+            lines.append(f"{name:<12}{implementation:<8}{columns}{entry['train_step_peak_mb']:>12.2f}{graphs}")
+    return "\n".join(lines + errors)
 
 
 def _change(old: float, new: float) -> float:
@@ -697,12 +764,15 @@ def compare_records(old: dict[str, Any], new: dict[str, Any], threshold: float) 
             change = _change(old_value, new_value)
             relative = ""
             decisive = change
-            if metric in TIME_METRICS and "plain" in before and "plain" in after:
+            if metric in TIME_METRICS and metric in before.get("plain", {}) and metric in after.get("plain", {}):
                 decisive = _change(old_value / before["plain"][metric], new_value / after["plain"][metric])
                 relative = f"{decisive:>+10.1%}"
             lines.append(f"{name:<12}{metric:<26}{old_value:>12.3f}{new_value:>12.3f}{change:>+9.1%}{relative}")
             if decisive > threshold:
                 slowdowns.append(f"{name} {metric}: {decisive:+.1%}" + (" relative to plain" if relative else ""))
+        if "compile_error" in after:
+            lines.append(f"{name:<12}compiling failed: {after['compile_error']}")
+            slowdowns.append(f"{name} failed to compile")
         old_breaks, new_breaks = before["neubau"]["graph_breaks"], after["neubau"]["graph_breaks"]
         lines.append(f"{name:<12}{'graph_breaks':<26}{old_breaks:>12}{new_breaks:>12}")
         if new_breaks > old_breaks:
@@ -755,6 +825,13 @@ def main(argv: list[str] | None = None) -> int:
     )
     run_parser.add_argument("--batch-size", type=int, help="batch size instead of the preset's")
     run_parser.add_argument("--seq-len", type=int, help="sequence length instead of the preset's")
+    run_parser.add_argument(
+        "--compile",
+        nargs="?",
+        const="inductor",
+        metavar="BACKEND",
+        help="also time the models compiled with torch.compile and BACKEND (default inductor); minutes per model on a CPU",
+    )
     run_parser.add_argument("--output", help="result file (default: benchmarks/results/<version>-<commit>-...)")
     compare_parser = commands.add_parser("compare", help="compare two result files")
     compare_parser.add_argument("old")

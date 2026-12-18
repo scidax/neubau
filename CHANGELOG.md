@@ -440,10 +440,13 @@ version is below 1.0, minor versions may change the public API and the save form
   versions and the NEUBAU commit to a JSON file under `benchmarks/results/`. `python -m
   benchmarks.speed compare OLD NEW` lists the changes and exits with status 1 when NEUBAU got
   slower than `--threshold` (10 % by default) allows, relative to the plain models where both
-  files have them, used more memory or broke the graph more often. The first result, on one CPU
-  thread in float32, is recorded: NEUBAU's dense model took 1.5 % longer for a forward pass and
-  0.6 % for a training step than plain PyTorch, the grouped mixture 3 % and 7 % with 9 graph
-  breaks, and the fixed mixture 60 % and 74 % with one graph.
+  files have them, used more memory, broke the graph more often or failed to compile. With
+  `--compile` it also times both implementations wrapped with `torch.compile`, Inductor by default
+  or the backend given, and records the seconds the first calls take to compile; this takes minutes
+  per model on a CPU and is off by default. The first result, on one CPU thread in float32, is
+  recorded: NEUBAU's dense model took 1.5 % longer for a forward pass and 0.6 % for a training step
+  than plain PyTorch, the grouped mixture 3 % and 7 % with 9 graph breaks, and the fixed mixture
+  60 % and 74 % with one graph.
 - Tests compare the Llama and Qwen3 layouts with `LlamaForCausalLM` and `Qwen3ForCausalLM` where
   Transformers is installed, and otherwise with a Llama written in plain PyTorch.
 - The README shows how to load Llama's and Qwen3's weights, quantise a model for generation and
