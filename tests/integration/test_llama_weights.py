@@ -1,4 +1,4 @@
-"""Llama's, Qwen2's and Qwen3's weights in NEUBAU's layers, checked against a plain PyTorch Llama."""
+"""Llama's, Qwen2's, Qwen3's and Phi-3's weights in NEUBAU's layers, checked against a plain PyTorch Llama."""
 
 from __future__ import annotations
 
@@ -27,10 +27,12 @@ from neubau.factories import (
     build_gpt2_lm,
     build_llama_lm,
     build_mistral_lm,
+    build_phi3_lm,
     build_qwen2_lm,
     build_qwen3_lm,
     gpt2_state_dict,
     llama_state_dict,
+    phi3_state_dict,
 )
 from neubau.utils import make_causal_mask
 
@@ -108,6 +110,28 @@ def _random_weights(
     return weights
 
 
+def _phi3_weights(weights: dict[str, Tensor]) -> dict[str, Tensor]:
+    """Llama-named weights under Phi-3's names, with the query, key and value and the gate and up projections fused."""
+
+    fused: dict[str, Tensor] = {}
+    for name, tensor in weights.items():
+        if name.endswith(("self_attn.q_proj.weight", "mlp.gate_proj.weight")):
+            module, projection, _ = name.rsplit(".", 2)
+            parts = ("q_proj", "k_proj", "v_proj") if projection == "q_proj" else ("gate_proj", "up_proj")
+            joined = "qkv_proj" if projection == "q_proj" else "gate_up_proj"
+            fused[f"{module}.{joined}.weight"] = torch.cat([weights[f"{module}.{part}.weight"] for part in parts])
+        elif not name.endswith(("k_proj.weight", "v_proj.weight", "up_proj.weight")) or "gate_up" in name:
+            fused[name] = tensor
+    return fused
+
+
+def _rotary_dim(config: dict[str, Any], head_dim: int) -> int:
+    """The features of each head that turn, as Phi-3 works them out; all of them for the other families."""
+
+    parameters = config.get("rope_scaling") or config.get("rope_parameters") or {}
+    return int(head_dim * parameters.get("partial_rotary_factor", config.get("partial_rotary_factor", 1.0)))
+
+
 def _rms_norm(x: Tensor, weight: Tensor, eps: float) -> Tensor:
     return weight * (x * torch.rsqrt(x.square().mean(dim=-1, keepdim=True) + eps))
 
@@ -139,6 +163,8 @@ def _scaled_frequencies(
         base = base * (factor * seq_len / max_positions - (factor - 1)) ** (head_dim / (head_dim - 2))
         return torch.tensor([base ** (-2 * index / head_dim) for index in range(head_dim // 2)]), 1.0
     if kind == "longrope":
+        # Phi-3 keeps its original context beside its rotary parameters
+        original = config.get("original_max_position_embeddings", original)
         factors = scaling["long_factor"] if seq_len > original else scaling["short_factor"]
         factor = factor or max_positions / original
         attention = math.sqrt(1 + math.log(factor) / math.log(original)) if factor > 1 else 1.0
@@ -198,15 +224,16 @@ def _sliding_window(config: dict[str, Any]) -> tuple[int | None, set[int]]:
 
 
 def _reference_logits(weights: dict[str, Tensor], config: dict[str, Any], input_ids: Tensor) -> Tensor:
-    """Llama's forward pass in plain PyTorch: no padding, positions from 0, QK-norm, scaled rotary positions and sliding windows where given."""
+    """Llama's forward pass in plain PyTorch: no padding, positions from 0, QK-norm, scaled rotary positions, partly turned heads and sliding windows where given."""
 
     batch_size, seq_len = input_ids.shape
     hidden, heads = config["hidden_size"], config["num_attention_heads"]
     head_dim = config.get("head_dim") or hidden // heads
     kv_heads = config.get("num_key_value_heads") or heads
     eps = config["rms_norm_eps"]
+    turning = _rotary_dim(config, head_dim)
     inverse_frequencies, attention = _scaled_frequencies(
-        1.0 / (config["rope_theta"] ** (torch.arange(0, head_dim, 2).float() / head_dim)),
+        1.0 / (config["rope_theta"] ** (torch.arange(0, turning, 2).float() / turning)),
         config.get("rope_scaling") or config.get("rope_parameters"),
         config,
         seq_len,
@@ -216,8 +243,9 @@ def _reference_logits(weights: dict[str, Tensor], config: dict[str, Any], input_
     cos, sin = angles.cos() * attention, angles.sin() * attention
 
     def rotate(x: Tensor) -> Tensor:
-        half = head_dim // 2
-        return x * cos + torch.cat((-x[..., half:], x[..., :half]), dim=-1) * sin
+        half, rest = turning // 2, x[..., turning:]
+        x = x[..., :turning]
+        return torch.cat((x * cos + torch.cat((-x[..., half:], x[..., :half]), dim=-1) * sin, rest), dim=-1)
 
     distance = torch.arange(seq_len)[:, None] - torch.arange(seq_len)[None, :]
     window, windowed = _sliding_window(config)
@@ -336,15 +364,36 @@ MODELS: dict[str, tuple[Callable[..., Network], dict[str, Any], dict[str, Any]]]
         },
         {"qk_norm": True},
     ),
+    # Phi-3 loads its weights under fused names, and Phi-4-mini turns half of each head and ties its head
+    "phi3": (build_phi3_lm, LLAMA, {}),
+    "phi4_mini": (build_phi3_lm, {**LLAMA, "partial_rotary_factor": 0.5, "tie_word_embeddings": True}, {}),
+    "phi3_longrope": (
+        build_phi3_lm,
+        {
+            **LLAMA,
+            "original_max_position_embeddings": 6,
+            "rope_parameters": {
+                "rope_type": "longrope",
+                "partial_rotary_factor": 0.5,
+                "short_factor": [1.0, 1.5],
+                "long_factor": [2.0, 6.0],
+            },
+        },
+        {},
+    ),
+    "phi3_windowed": (build_phi3_lm, {**LLAMA, "sliding_window": 3}, {}),
 }
 
 
 def _model(name: str) -> tuple[Network, dict[str, Tensor], dict[str, Any]]:
+    """A model of ``MODELS`` with random weights, which come back under Llama's names."""
+
     build, config, weight_options = MODELS[name]
     weights = _random_weights(config, **weight_options)
     if config.get("tie_word_embeddings"):
         del weights["lm_head.weight"]
-    return build(weights, **config).eval(), weights, config
+    loaded = _phi3_weights(weights) if build is build_phi3_lm else weights
+    return build(loaded, **config).eval(), weights, config
 
 
 @pytest.mark.parametrize("name", list(MODELS))
@@ -382,6 +431,65 @@ def test_llama_state_dict_gives_back_the_loaded_weights_as_views_of_the_network(
     fused = layer.self_attn.in_proj_weight
     key = exported["model.layers.0.self_attn.k_proj.weight"]
     assert key.untyped_storage().data_ptr() == fused.untyped_storage().data_ptr() and not key.requires_grad
+
+
+@pytest.mark.parametrize("name", [name for name, (build, _, _) in MODELS.items() if build is build_phi3_lm])
+def test_phi3_state_dict_gives_back_the_fused_projections_of_the_network(name: str) -> None:
+    lm, weights, _ = _model(name)
+    exported = phi3_state_dict(lm)
+
+    fused = _phi3_weights(weights)
+    assert set(exported) == set(fused) | {"lm_head.weight"}
+    for key, tensor in fused.items():
+        assert torch.equal(exported[key], tensor), key
+    layer = lm.nodes["text_encoder_1"]
+    assert isinstance(layer, CausalEncoderLayer) and isinstance(layer.self_attn, GroupedQueryAttention)
+    qkv = exported["model.layers.1.self_attn.qkv_proj.weight"]
+    assert qkv.data_ptr() == layer.self_attn.in_proj_weight.data_ptr() and not qkv.requires_grad
+    # Phi-3's layers have no biases and no QK-norm
+    with pytest.raises(ValueError, match="is not in Phi-3's layout: 'text_encoder_0' has biases or QK-norm"):
+        phi3_state_dict(_model("qwen3")[0])
+
+
+def test_phi3_lm_reads_its_rotary_parameters_and_dropout_as_transformers_does() -> None:
+    def layer(lm: Network) -> CausalEncoderLayer:
+        node = lm.nodes["text_encoder_0"]
+        assert isinstance(node, CausalEncoderLayer)
+        return node
+
+    # "su" and "yarn" are LongRoPE, whose original context is the one beside the rotary parameters,
+    # and partial_rotary_factor among them wins over the argument
+    rope_scaling = {
+        "type": "su",
+        "short_factor": [1.0, 1.0],
+        "long_factor": [2.0, 2.0],
+        "partial_rotary_factor": 0.5,
+        "original_max_position_embeddings": 99,
+    }
+    lm = build_phi3_lm(
+        **LLAMA, original_max_position_embeddings=8, rope_scaling=rope_scaling, partial_rotary_factor=0.25
+    )
+    assert layer(lm).rotary_dim == 4
+    assert layer(lm).rotary_scaling == RotaryScaling(
+        "longrope", 2.0, original_max_position_embeddings=8, short_factor=(1.0, 1.0), long_factor=(2.0, 2.0)
+    )
+    assert layer(build_phi3_lm(**LLAMA, partial_rotary_factor=1.0)).rotary_dim is None
+    # resid_pdrop drops the outputs of attention and the feed-forward layer; Transformers drops no embeddings
+    dropped = layer(build_phi3_lm(**LLAMA, resid_pdrop=0.1, embd_pdrop=0.2, attention_dropout=0.05))
+    assert (dropped.residual_dropout_p, dropped.attention_dropout_p, dropped.ffn_dropout_p) == (0.1, 0.05, 0.0)
+
+
+def test_phi3_lm_refuses_state_dicts_under_llama_names() -> None:
+    weights = _random_weights(LLAMA)
+    with pytest.raises(
+        ValueError,
+        match=r"Phi-3 state dict does not fit .*missing model\.layers\.0\.self_attn\.qkv_proj\.weight, model\.layers\.0\.mlp",
+    ):
+        build_phi3_lm(weights, **LLAMA)
+    fused = _phi3_weights(weights)
+    fused["model.layers.1.self_attn.qkv_proj.weight"] = torch.zeros(16, 32)
+    with pytest.raises(ValueError, match=r"qkv_proj\.weight \(16, 32\), expected \(64, 32\)"):
+        build_phi3_lm(fused, **LLAMA)
 
 
 def test_llama_lm_takes_any_length_up_to_its_positions_and_right_padding() -> None:
@@ -521,6 +629,21 @@ def test_llama_lm_names_the_configuration_a_state_dict_does_not_fit() -> None:
             "head_dim // 2 = 4; got 1",
         ),
         (build_llama_lm, {"rope_parameters": {"partial_rotary_factor": 0.5}}, "got partial_rotary_factor=0.5"),
+        (build_phi3_lm, {"rope_parameters": {"rope_type": "dynamic", "factor": 2.0}}, "or not at all; got 'dynamic'"),
+        (build_phi3_lm, {"partial_rotary_factor": 0.4}, "turns 3 of the 8 features of each head"),
+        (build_phi3_lm, {"partial_rotary_factor": 0.1}, "turns 0 of the 8 features of each head"),
+        (
+            build_phi3_lm,
+            {
+                "rope_parameters": {
+                    "rope_type": "longrope",
+                    "partial_rotary_factor": 0.5,
+                    "short_factor": [1.0] * 4,
+                    "long_factor": [1.0] * 4,
+                }
+            },
+            "rotary_dim // 2 = 2; got 4",
+        ),
         (build_qwen2_lm, {"layer_types": ["full_attention", "chunked_attention"]}, "build_qwen2_lm: layer_types"),
         (build_qwen3_lm, {"layer_types": ["full_attention"]}, "for each of the 2 layers"),
         (build_mistral_lm, {"sliding_window": 0}, "sliding_window must be an integer >= 1"),

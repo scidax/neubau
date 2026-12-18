@@ -1,14 +1,15 @@
-"""Language models in the layout of Llama, Mistral, Qwen2 and Qwen3, and their published weights.
+"""Language models in the layout of Llama, Mistral, Qwen2, Qwen3 and Phi-3, and their published weights.
 
 Llama, and the many models that share its layout (Mistral with sliding-window attention,
 TinyLlama, SmolLM, Qwen2 with biases in its query, key and value projections, Qwen3 with
-QK-norm), are pre-norm Transformers with RMSNorm, rotary positions, grouped-query attention and
-SwiGLU feed-forward layers. :func:`build_llama_lm`, :func:`build_mistral_lm`,
-:func:`build_qwen2_lm` and :func:`build_qwen3_lm` build NEUBAU's default language model with
+QK-norm, Phi-3 and Phi-4-mini with fused projections), are pre-norm Transformers with RMSNorm,
+rotary positions, grouped-query attention and SwiGLU feed-forward layers.
+:func:`build_llama_lm`, :func:`build_mistral_lm`, :func:`build_qwen2_lm`,
+:func:`build_qwen3_lm` and :func:`build_phi3_lm` build NEUBAU's default language model with
 these layer options (see :class:`~neubau.factories.ModelFactorySpec`) and load the weights of
-Hugging Face Transformers' ``LlamaForCausalLM``, ``MistralForCausalLM``, ``Qwen2ForCausalLM``
-and ``Qwen3ForCausalLM`` into it; :func:`llama_state_dict` returns a network's weights under
-those names.
+Hugging Face Transformers' ``LlamaForCausalLM``, ``MistralForCausalLM``, ``Qwen2ForCausalLM``,
+``Qwen3ForCausalLM`` and ``Phi3ForCausalLM`` into it; :func:`llama_state_dict` and
+:func:`phi3_state_dict` return a network's weights under those names.
 """
 
 from __future__ import annotations
@@ -375,6 +376,97 @@ def build_qwen3_lm(
     )
 
 
+def build_phi3_lm(
+    state_dict: Mapping[str, Tensor] | None = None,
+    *,
+    vocab_size: int = 32064,
+    hidden_size: int = 3072,
+    intermediate_size: int = 8192,
+    num_hidden_layers: int = 32,
+    num_attention_heads: int = 32,
+    num_key_value_heads: int | None = None,
+    resid_pdrop: float = 0.0,
+    embd_pdrop: float = 0.0,
+    attention_dropout: float = 0.0,
+    hidden_act: str = "silu",
+    max_position_embeddings: int = 4096,
+    original_max_position_embeddings: int = 4096,
+    rms_norm_eps: float = 1e-5,
+    rope_theta: float = 10000.0,
+    rope_parameters: Mapping[str, Any] | None = None,
+    rope_scaling: Mapping[str, Any] | None = None,
+    partial_rotary_factor: float = 1.0,
+    tie_word_embeddings: bool = False,
+    sliding_window: int | None = None,
+    max_seq_len: int | None = None,
+) -> Network:
+    """Build a language model in the layout of Phi-3 and Phi-4-mini and load their weights into it.
+
+    Phi-3 and Phi-4-mini have Llama's layout (see :func:`build_llama_lm`) without biases, with
+    heads of ``hidden_size // num_attention_heads`` features. Phi-3's models with a context of
+    128K positions scale their rotary positions with LongRoPE, for which ``rope_type``
+    ``"longrope"`` (or ``"su"`` and ``"yarn"``, which Transformers reads as ``"longrope"`` for
+    Phi-3) takes ``short_factor`` and ``long_factor`` and the context the model was first trained
+    on, ``original_max_position_embeddings``, which Phi-3 keeps beside ``rope_parameters``.
+    Phi-4-mini turns only the first ``int(head_dim * partial_rotary_factor)`` features of each
+    head (see ``rotary_dim`` of :class:`~neubau.node_types.EncoderLayer`) and ties its output
+    head to the token embedding. With ``sliding_window`` every layer attends within a window of
+    that many positions, as in Mistral (see :func:`build_mistral_lm`). ``resid_pdrop`` is the
+    dropout on the attention and feed-forward outputs before the residual connection;
+    ``embd_pdrop`` changes nothing, as Transformers applies no dropout to the embeddings.
+
+    The keyword arguments are the values of the same names in Transformers' ``Phi3Config``, with
+    its defaults (those of Phi-3-mini), besides ``max_seq_len`` as in :func:`build_llama_lm`.
+    ``state_dict`` holds the weights of ``Phi3ForCausalLM`` under its names, which are Llama's
+    with the query, key and value projections fused into ``self_attn.qkv_proj.weight`` and the
+    gate and up projections into ``mlp.gate_up_proj.weight``, in NEUBAU's order, so they load
+    into NEUBAU's fused projections as they are. :func:`phi3_state_dict` returns the weights of
+    the network under these names. A key-value cache keeps the keys and values of earlier calls,
+    and with LongRoPE their frequencies, where ``Phi3ForCausalLM.generate`` computes the whole
+    sequence again once it outgrows ``original_max_position_embeddings``.
+
+    Raises ``ValueError`` as :func:`build_llama_lm` does, but for a ``rope_type`` other than
+    ``"default"`` and ``"longrope"``, as Transformers does, and for a ``partial_rotary_factor``
+    that turns an odd number of features.
+    """
+
+    rope_theta, rotary_scaling, rotary_dim = _phi3_rope_settings(
+        rope_theta,
+        max_position_embeddings,
+        original_max_position_embeddings,
+        partial_rotary_factor,
+        hidden_size // num_attention_heads,
+        rope_scaling or rope_parameters,
+    )
+    _ = embd_pdrop
+    return _build_llama_layout(
+        state_dict,
+        name="phi3",
+        vocab_size=vocab_size,
+        hidden_size=hidden_size,
+        intermediate_size=intermediate_size,
+        num_hidden_layers=num_hidden_layers,
+        num_attention_heads=num_attention_heads,
+        num_key_value_heads=num_key_value_heads,
+        head_dim=None,
+        max_position_embeddings=max_position_embeddings,
+        max_seq_len=max_seq_len,
+        rms_norm_eps=rms_norm_eps,
+        rope_theta=rope_theta,
+        rotary_scaling=rotary_scaling,
+        tie_word_embeddings=tie_word_embeddings,
+        attention_bias=False,
+        mlp_bias=False,
+        hidden_act=hidden_act,
+        attention_dropout=attention_dropout,
+        qk_norm=False,
+        sliding_window=sliding_window,
+        rotary_dim=rotary_dim,
+        residual_dropout=resid_pdrop,
+        fused_names=True,
+    )
+
+
 def llama_state_dict(network: Network) -> dict[str, Tensor]:
     """Return the weights of a language model in Llama's, Mistral's, Qwen2's or Qwen3's layout under their names.
 
@@ -392,6 +484,22 @@ def llama_state_dict(network: Network) -> dict[str, Tensor]:
     """
 
     weights = _llama_parameters(network)
+    weights.setdefault(_HEAD_NAME, weights[_EMBEDDING_NAME])
+    return weights
+
+
+def phi3_state_dict(network: Network) -> dict[str, Tensor]:
+    """Return the weights of a language model in Phi-3's layout under the names of ``Phi3ForCausalLM.state_dict()``.
+
+    ``network`` is a network from :func:`build_phi3_lm`, or one in Llama's layout (see
+    :func:`llama_state_dict`) without biases and QK-norm, which Phi-3 does not have. The query,
+    key and value projections are NEUBAU's fused one itself, as are the gate and up
+    projections, and ``lm_head.weight`` is the tensor of ``model.embed_tokens.weight`` when the
+    head is tied to the token embedding. As in ``state_dict()``, the tensors are detached and
+    share memory with the network. Raises ``ValueError`` for a network in another layout.
+    """
+
+    weights = _llama_parameters(network, fused=True)
     weights.setdefault(_HEAD_NAME, weights[_EMBEDDING_NAME])
     return weights
 
@@ -421,8 +529,14 @@ def _build_llama_layout(
     attention_out_bias: bool | None = None,
     sliding_window: int | None = None,
     sliding_window_layers: tuple[int, ...] | None = None,
+    rotary_dim: int | None = None,
+    residual_dropout: float = 0.0,
+    fused_names: bool = False,
 ) -> Network:
-    """Build the default language model in Llama's layout, with QK-norm or without, and load ``state_dict``."""
+    """Build the default language model in Llama's layout, with QK-norm or without, and load ``state_dict``.
+
+    ``fused_names`` says that ``state_dict`` holds Phi-3's fused projections.
+    """
 
     if hidden_act not in _ACTIVATIONS:
         raise ValueError(f"hidden_act must be one of {sorted(_ACTIVATIONS)}, got {hidden_act!r}")
@@ -445,7 +559,7 @@ def _build_llama_layout(
         embedding_dropout_p=0.0,
         attention_dropout_p=attention_dropout,
         ffn_dropout_p=0.0,
-        residual_dropout_p=0.0,
+        residual_dropout_p=residual_dropout,
         rotary_base=rope_theta,
         rotary_scaling=rotary_scaling,
         num_kv_heads=num_key_value_heads,
@@ -460,10 +574,11 @@ def _build_llama_layout(
         tie_embeddings=tie_word_embeddings,
         sliding_window=sliding_window,
         sliding_window_layers=sliding_window_layers,
+        rotary_dim=rotary_dim,
     )
     network = _with_any_length_inputs(build_default_lm(spec), name=name)
     if state_dict is not None:
-        _load_llama_state_dict(network, state_dict)
+        _load_llama_state_dict(network, state_dict, fused=fused_names)
     return network
 
 
@@ -534,15 +649,49 @@ def _rope_settings(
     return float(rope_theta), scaling
 
 
-def _llama_parameters(network: Network) -> dict[str, Tensor]:
+def _phi3_rope_settings(
+    rope_theta: float,
+    max_position_embeddings: int,
+    original_max_position_embeddings: int,
+    partial_rotary_factor: float,
+    head_dim: int,
+    parameters: Mapping[str, Any] | None,
+) -> tuple[float, RotaryScaling | None, int | None]:
+    """Return the rotary base, scaling and turning features of a head as ``Phi3Config`` works them out.
+
+    ``partial_rotary_factor`` in the rotary parameters wins over the argument; ``"su"`` and
+    ``"yarn"`` mean ``"longrope"``, whose original context is ``original_max_position_embeddings``.
+    """
+
+    values = dict(parameters or {})
+    factor = float(values.pop("partial_rotary_factor", partial_rotary_factor))
+    rope_type = values.pop("rope_type", values.pop("type", "default"))
+    if rope_type in ("su", "yarn"):
+        rope_type = "longrope"
+    if rope_type not in ("default", "longrope"):
+        raise ValueError(f"Phi-3 scales rotary positions with rope_type 'longrope' or not at all; got {rope_type!r}")
+    if rope_type == "longrope":
+        values["original_max_position_embeddings"] = original_max_position_embeddings
+    rope_theta, scaling = _rope_settings(rope_theta, max_position_embeddings, {**values, "rope_type": rope_type})
+    rotary_dim = int(head_dim * factor)
+    if rotary_dim % 2 or not 2 <= rotary_dim <= head_dim:
+        raise ValueError(
+            f"partial_rotary_factor={factor!r} turns {rotary_dim} of the {head_dim} features of each head; "
+            "NEUBAU turns an even number of them, at least 2"
+        )
+    return rope_theta, scaling, None if rotary_dim == head_dim else rotary_dim
+
+
+def _llama_parameters(network: Network, *, fused: bool = False) -> dict[str, Tensor]:
     """Map Llama's parameter names to the parameters of ``network``, or to slices of its fused ones.
 
-    The head is listed only when it is a projection of its own.
+    With ``fused`` the names are Phi-3's, whose fused projections are NEUBAU's. The head is
+    listed only when it is a projection of its own.
     """
 
     # Validate the layout
     def layout_error(problem: str) -> ValueError:
-        return ValueError(f"Network {network.name!r} is not in Llama's layout: {problem}")
+        return ValueError(f"Network {network.name!r} is not in {'Phi-3' if fused else 'Llama'}'s layout: {problem}")
 
     nodes = network.nodes
     embedding = nodes.get("text_embed")
@@ -573,6 +722,8 @@ def _llama_parameters(network: Network) -> dict[str, Tensor]:
                 f"{layer.name!r} must be a pre-norm CausalEncoderLayer with RMS norms, rotary positions and a gated "
                 "feed-forward layer of its own"
             )
+        if fused and (layer.attention_bias or layer.attention_out_bias or layer.ffn_bias or layer.qk_norm):
+            raise layout_error(f"{layer.name!r} has biases or QK-norm, which Phi-3's layers do not have")
         layers.append(layer)
     if not layers:
         raise layout_error("it has no layer 'text_encoder_0'")
@@ -583,6 +734,14 @@ def _llama_parameters(network: Network) -> dict[str, Tensor]:
         prefix = f"model.layers.{index}."
         attention = cast(GroupedQueryAttention, layer.self_attn)
         ffn = cast(GatedFeedForward, layer.ffn)
+        parameters[f"{prefix}input_layernorm.weight"] = cast(torch.nn.RMSNorm, layer.norm1).weight
+        parameters[f"{prefix}post_attention_layernorm.weight"] = cast(torch.nn.RMSNorm, layer.norm2).weight
+        if fused:
+            parameters[f"{prefix}self_attn.qkv_proj.weight"] = attention.in_proj_weight
+            parameters[f"{prefix}self_attn.o_proj.weight"] = attention.out_proj.weight
+            parameters[f"{prefix}mlp.gate_up_proj.weight"] = ffn.gate_up_proj.weight
+            parameters[f"{prefix}mlp.down_proj.weight"] = ffn.down_proj.weight
+            continue
         query_size = attention.num_heads * attention.head_dim
         key_size = attention.num_kv_heads * attention.head_dim
         projections = {
@@ -607,8 +766,6 @@ def _llama_parameters(network: Network) -> dict[str, Tensor]:
         parameters[f"{prefix}mlp.down_proj.weight"] = ffn.down_proj.weight
         if ffn.down_proj.bias is not None:
             parameters[f"{prefix}mlp.down_proj.bias"] = ffn.down_proj.bias
-        parameters[f"{prefix}input_layernorm.weight"] = cast(torch.nn.RMSNorm, layer.norm1).weight
-        parameters[f"{prefix}post_attention_layernorm.weight"] = cast(torch.nn.RMSNorm, layer.norm2).weight
     parameters["model.norm.weight"] = cast(torch.nn.RMSNorm, final_norm.model).weight
     if not tied:
         parameters[_HEAD_NAME] = cast(torch.nn.Linear, cast(FullyConnectedNode, head).model).weight
@@ -616,18 +773,19 @@ def _llama_parameters(network: Network) -> dict[str, Tensor]:
     return {name: tensor.detach() for name, tensor in parameters.items()}
 
 
-def _load_llama_state_dict(network: Network, state_dict: Mapping[str, Tensor]) -> None:
-    """Copy a Llama state dict into a network in Llama's layout, after checking every tensor."""
+def _load_llama_state_dict(network: Network, state_dict: Mapping[str, Tensor], *, fused: bool = False) -> None:
+    """Copy a Llama state dict, or with ``fused`` a Phi-3 one, into a network in Llama's layout, after checking every tensor."""
 
-    targets = _llama_parameters(network)
+    targets = _llama_parameters(network, fused=fused)
     tied = _HEAD_NAME not in targets
+    family = "Phi-3" if fused else "Llama"
 
     tensors: dict[str, Tensor] = {}
     head: Tensor | None = None
     unexpected: list[str] = []
     for key, value in state_dict.items():
         if not isinstance(value, Tensor):
-            raise ValueError(f"Llama state dict entry {key!r} must be a tensor, got {type(value).__name__}")
+            raise ValueError(f"{family} state dict entry {key!r} must be a tensor, got {type(value).__name__}")
         if _IGNORED_NAMES.fullmatch(key):
             continue
         if tied and key == _HEAD_NAME:
@@ -653,7 +811,7 @@ def _load_llama_state_dict(network: Network, state_dict: Mapping[str, Tensor]) -
         problems = [f"missing {_listed(missing)}"] if missing else []
         problems += [f"unexpected {_listed(unexpected)}"] if unexpected else []
         raise ValueError(
-            f"Llama state dict does not fit a model with {configuration}: {'; '.join(problems)}. "
+            f"{family} state dict does not fit a model with {configuration}: {'; '.join(problems)}. "
             "Pass the configuration values of the checkpoint."
         )
     mis_shaped = []
@@ -662,13 +820,13 @@ def _load_llama_state_dict(network: Network, state_dict: Mapping[str, Tensor]) -
         if tuple(value.shape) != tuple(target.shape):
             mis_shaped.append(f"{name} {tuple(value.shape)}, expected {tuple(target.shape)}")
         elif not value.is_floating_point():
-            raise ValueError(f"Llama state dict entry {name!r} must be floating point, got {value.dtype}")
+            raise ValueError(f"{family} state dict entry {name!r} must be floating point, got {value.dtype}")
     if mis_shaped:
-        raise ValueError(f"Llama state dict tensors do not fit a model with {configuration}: {_listed(mis_shaped)}")
+        raise ValueError(f"{family} state dict tensors do not fit a model with {configuration}: {_listed(mis_shaped)}")
     token_embedding = tensors[_EMBEDDING_NAME]
     if head is not None and head is not token_embedding and not torch.equal(head, token_embedding):
         raise ValueError(
-            f"Llama state dict entry {_HEAD_NAME!r} differs from {_EMBEDDING_NAME!r}, but the model ties its output "
+            f"{family} state dict entry {_HEAD_NAME!r} differs from {_EMBEDDING_NAME!r}, but the model ties its output "
             "head to the token embedding; pass tie_word_embeddings=False"
         )
 
@@ -678,4 +836,12 @@ def _load_llama_state_dict(network: Network, state_dict: Mapping[str, Tensor]) -
             target.copy_(tensors[name])
 
 
-__all__ = ["build_llama_lm", "build_mistral_lm", "build_qwen2_lm", "build_qwen3_lm", "llama_state_dict"]
+__all__ = [
+    "build_llama_lm",
+    "build_mistral_lm",
+    "build_phi3_lm",
+    "build_qwen2_lm",
+    "build_qwen3_lm",
+    "llama_state_dict",
+    "phi3_state_dict",
+]

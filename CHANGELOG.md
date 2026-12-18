@@ -193,7 +193,9 @@ version is below 1.0, minor versions may change the public API and the save form
   `original_max_position_embeddings`; `"yarn"`, with YaRN's optional `beta_fast`, `beta_slow`,
   `mscale`, `mscale_all_dim`, `truncate` and `attention_factor`, which multiplies the queries and
   keys too; and `"longrope"`, with a `short_factor` and a `long_factor` for each frequency, chosen
-  by a call's largest position, and an `attention_factor`; `attention_bias`, and
+  by a call's largest position, and an `attention_factor`; `rotary_dim`, the number of features of
+  each head, the first ones, that the rotary positions turn (default all), as Phi-4-mini's
+  `partial_rotary_factor` sets it, while the others pass unturned; `attention_bias`, and
   `attention_out_bias`, which gives the output projection a bias of its own, as Qwen2's query, key
   and value projections alone have biases; `norm`, `"layer"` or `"rms"`, with `norm_eps` (default
   1e-5); `gated_ffn`, a feed-forward layer `down(act(gate(x)) * up(x))` with the dropout on the
@@ -217,9 +219,9 @@ version is below 1.0, minor versions may change the public API and the save form
   `neubau.builders.build_norm_node` builds a `LayerNormNode` or, for `norm="rms"`, an
   `RMSNormNode`. The builders of encoder bodies take the layer options, pass them to every layer
   and build their trailing norm with `build_norm_node`.
-- `ModelFactorySpec` takes the layer options, `positional_encoding="rotary"` with `rotary_base` and
-  `rotary_scaling`, and `tie_embeddings`. Rotary positions apply to the text layers, whose token
-  inputs then add none; vision inputs keep sinusoidal patch positions, and
+- `ModelFactorySpec` takes the layer options, `positional_encoding="rotary"` with `rotary_base`,
+  `rotary_scaling` and `rotary_dim`, and `tie_embeddings`. Rotary positions apply to the text
+  layers, whose token inputs then add none; vision inputs keep sinusoidal patch positions, and
   `positional_encoding="none"` gives the token inputs no positions at all. With
   `tie_embeddings=False` a language model projects with an output head of its own, `lm_head`, a
   bias-free `FullyConnectedNode` that the models built with one `FactoryState` share; multi-token
@@ -273,6 +275,23 @@ version is below 1.0, minor versions may change the public API and the save form
   `Qwen3ForCausalLM` to 1e-5, with padding on either side and with a cache, and greedy `generate`
   gives Transformers' tokens, compiled or not. The decoding kernel's windowed block mask is tested
   on the CPU; it has not run on a GPU yet.
+- `neubau.factories.build_phi3_lm` builds Phi-3's and Phi-4-mini's models from the values of
+  Transformers' `Phi3Config`, by default Phi-3-mini's, and loads `Phi3ForCausalLM`'s weights into
+  it: Llama's layout without biases, whose fused `qkv_proj` and `gate_up_proj` are NEUBAU's fused
+  projections as they are. `phi3_state_dict` returns a network's weights under these names.
+  `partial_rotary_factor`, with which Phi-4-mini turns half of each head, gives the layers'
+  `rotary_dim`; LongRoPE (`rope_type` `"longrope"`, or `"su"` and `"yarn"`, which Transformers reads
+  as LongRoPE for Phi-3) takes its original context from the `original_max_position_embeddings`
+  beside the rotary parameters, as `Phi3Config` does; `sliding_window` applies to every layer;
+  `resid_pdrop` becomes `residual_dropout_p`, and `embd_pdrop` changes nothing, as in Transformers.
+  Other scalings, and a `partial_rotary_factor` that turns an odd number of features, raise a
+  `ValueError`. With random weights in small configurations, the logits agree with a plain PyTorch
+  model and with `Phi3ForCausalLM` to 1e-5, with padding on either side and with a cache, greedy
+  `generate` gives Transformers' tokens, compiled or not, and Transformers loads `phi3_state_dict`
+  and computes NEUBAU's logits. With LongRoPE a cache keeps the keys of earlier calls with their
+  frequencies, which agrees with Transformers' cache step by step; `Phi3ForCausalLM.generate`
+  instead computes the whole sequence again once it outgrows the original context, so its tokens may
+  differ from there on.
 - `gpt2_state_dict` refuses networks whose layers use the options of open models.
 - Networks that share nodes can run in several threads at once, each with its own run settings,
   and a network wrapped with `torch.compile(network)` runs with its own. The outermost network

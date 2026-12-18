@@ -1,4 +1,4 @@
-"""Llama, Mistral, Qwen2 and Qwen3 from Hugging Face Transformers, loaded into NEUBAU's layers."""
+"""Llama, Mistral, Qwen2, Qwen3 and Phi-3 from Hugging Face Transformers, loaded into NEUBAU's layers."""
 
 from __future__ import annotations
 
@@ -8,7 +8,15 @@ import pytest
 import torch
 
 from neubau import KVCache, Network, generate
-from neubau.factories import build_llama_lm, build_mistral_lm, build_qwen2_lm, build_qwen3_lm, llama_state_dict
+from neubau.factories import (
+    build_llama_lm,
+    build_mistral_lm,
+    build_phi3_lm,
+    build_qwen2_lm,
+    build_qwen3_lm,
+    llama_state_dict,
+    phi3_state_dict,
+)
 from neubau.utils import make_causal_mask
 
 # Hugging Face Transformers is no dependency of NEUBAU; CI installs it in a job of its own
@@ -35,6 +43,8 @@ LLAMA3_SCALING = {
     "high_freq_factor": 4.0,
     "original_max_position_embeddings": 64,
 }
+# Phi3Config's padding token, 32000, would lie past the small vocabulary
+PHI3_TOKENS = {"pad_token_id": 0, "bos_token_id": 1, "eos_token_id": 2}
 MODELS: dict[str, dict[str, Any]] = {
     "llama": {"config": LLAMA, "rope_theta": 500000.0},
     "llama_tied_with_biases": {
@@ -100,20 +110,44 @@ MODELS: dict[str, dict[str, Any]] = {
         },
         "rope_theta": 1000000.0,
     },
+    # Phi-3 fuses its projections under names of its own; Phi-4-mini turns half of each head and
+    # ties its head; LongRoPE here with Phi-3's original context beside the rotary parameters
+    "phi3": {"config": LLAMA, "rope_theta": 10000.0, "transformers": PHI3_TOKENS},
+    "phi4_mini": {
+        "config": {**LLAMA, "tie_word_embeddings": True},
+        "rope_theta": 10000.0,
+        "rope_type": "default",
+        "scaling": {"partial_rotary_factor": 0.5},
+        "transformers": PHI3_TOKENS,
+    },
+    "phi3_longrope": {
+        "config": {**LLAMA, "original_max_position_embeddings": 6},
+        "rope_theta": 10000.0,
+        "rope_type": "longrope",
+        "scaling": {"partial_rotary_factor": 0.5, "short_factor": [1.0, 1.5], "long_factor": [2.0, 6.0]},
+        "transformers": PHI3_TOKENS,
+    },
+    "phi3_windowed": {"config": {**LLAMA, "sliding_window": 4}, "rope_theta": 10000.0, "transformers": PHI3_TOKENS},
 }
-# Transformers' configuration and model classes, and NEUBAU's builder, of each family
-FAMILIES: dict[str, tuple[str, str, Any]] = {
-    "llama": ("LlamaConfig", "LlamaForCausalLM", build_llama_lm),
-    "mistral": ("MistralConfig", "MistralForCausalLM", build_mistral_lm),
-    "qwen2": ("Qwen2Config", "Qwen2ForCausalLM", build_qwen2_lm),
-    "qwen3": ("Qwen3Config", "Qwen3ForCausalLM", build_qwen3_lm),
+# Transformers' configuration and model classes, and NEUBAU's builder and export, of each family;
+# Phi-4-mini is a Phi3ForCausalLM
+FAMILIES: dict[str, tuple[str, str, Any, Any]] = {
+    "llama": ("LlamaConfig", "LlamaForCausalLM", build_llama_lm, llama_state_dict),
+    "mistral": ("MistralConfig", "MistralForCausalLM", build_mistral_lm, llama_state_dict),
+    "qwen2": ("Qwen2Config", "Qwen2ForCausalLM", build_qwen2_lm, llama_state_dict),
+    "qwen3": ("Qwen3Config", "Qwen3ForCausalLM", build_qwen3_lm, llama_state_dict),
+    "phi3": ("Phi3Config", "Phi3ForCausalLM", build_phi3_lm, phi3_state_dict),
+    "phi4": ("Phi3Config", "Phi3ForCausalLM", build_phi3_lm, phi3_state_dict),
 }
 # The models whose frequencies change with the largest position of a call
-CALL_DEPENDENT = ["llama_dynamic", "llama_longrope"]
+CALL_DEPENDENT = ["llama_dynamic", "llama_longrope", "phi3_longrope"]
+# Phi3ForCausalLM.generate computes the whole sequence again once it outgrows LongRoPE's original
+# context, where NEUBAU's cache keeps the keys of the earlier calls
+RECOMPUTED_IN_GENERATE = ["phi3_longrope"]
 SEQ_LEN = 10
 
 
-def _family(name: str) -> tuple[str, str, Any]:
+def _family(name: str) -> tuple[str, str, Any, Any]:
     return FAMILIES[name.split("_")[0].removesuffix("31")]
 
 
@@ -127,11 +161,14 @@ def _rope_parameters(name: str) -> dict[str, Any]:
 
 
 def _transformers_model(name: str, attn_implementation: str = "eager") -> Any:
-    """A randomly initialised ``LlamaForCausalLM``, ``Qwen2ForCausalLM`` or ``Qwen3ForCausalLM``, with random norms and biases."""
+    """A randomly initialised model of Transformers' family of ``name``, with random norms and biases."""
 
     torch.manual_seed(0)
-    config_name, model_name, _ = _family(name)
-    config = getattr(transformers, config_name)(**MODELS[name]["config"], rope_parameters=_rope_parameters(name))
+    config_name, model_name, _, _ = _family(name)
+    model = MODELS[name]
+    config = getattr(transformers, config_name)(
+        **model["config"], **model.get("transformers", {}), rope_parameters=_rope_parameters(name)
+    )
     config._attn_implementation = attn_implementation
     reference = getattr(transformers, model_name)(config)
     # Transformers starts norms at 1 and biases at 0, which would hide a misplaced one
@@ -254,7 +291,7 @@ def test_cached_logits_follow_transformers_cache_as_the_frequencies_change(name:
 
 
 @pytest.mark.parametrize("compiled", [False, True], ids=["eager", "compiled"])
-@pytest.mark.parametrize("name", list(MODELS))
+@pytest.mark.parametrize("name", [name for name in MODELS if name not in RECOMPUTED_IN_GENERATE])
 def test_greedy_generation_gives_transformers_tokens(name: str, compiled: bool) -> None:
     reference = _transformers_model(name)
     lm = _neubau_model(name, reference.state_dict())
@@ -281,11 +318,11 @@ def test_greedy_generation_gives_transformers_tokens(name: str, compiled: bool) 
 
 
 @pytest.mark.parametrize("name", list(MODELS))
-def test_llama_state_dict_loads_into_transformers_and_gives_neubaus_logits(name: str) -> None:
+def test_exported_state_dicts_load_into_transformers_and_give_neubaus_logits(name: str) -> None:
     torch.manual_seed(1)
     lm = _neubau_model(name, None)
     reference = _transformers_model(name)
-    reference.load_state_dict(llama_state_dict(lm), strict=True)
+    reference.load_state_dict(_family(name)[3](lm), strict=True)
 
     input_ids = torch.randint(0, LLAMA["vocab_size"], (2, SEQ_LEN))
     attention_mask = _attention_mask("none")[:2]

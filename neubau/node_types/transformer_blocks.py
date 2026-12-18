@@ -194,6 +194,10 @@ class EncoderLayer(Node):
       mapping of its fields, that scales the rotary frequencies for contexts longer than a model
       first trained on, as Llama 3.1 and later do (``"llama3"``), or ``"linear"``; it needs
       ``rotary=True``.
+    - ``rotary_dim``: the number of features of each head, the first ones, that the rotary
+      positions turn (default all ``head_dim``), as Phi-4-mini's ``partial_rotary_factor`` sets
+      it; the others pass unturned. It needs ``rotary=True``, and must be even and at most
+      ``head_dim``.
     - ``attention_bias``: whether the query, key, value and output projections have biases
       (Llama's have none). ``attention_out_bias``, if given, decides the output projection's
       bias apart: Qwen2 has biases in its query, key and value projections only.
@@ -255,6 +259,7 @@ class EncoderLayer(Node):
         gated_ffn: bool = False,
         ffn_bias: bool = True,
         sliding_window: int | None = None,
+        rotary_dim: int | None = None,
     ) -> None:
         """Create an encoder layer."""
 
@@ -283,6 +288,11 @@ class EncoderLayer(Node):
         self.rotary_scaling = RotaryScaling.from_value(rotary_scaling)
         if self.rotary_scaling is not None and not self.rotary:
             raise ValueError(f"{type(self).__name__} {self.name!r}: rotary_scaling needs rotary=True")
+        given_rotary_dim = validate_optional_count("rotary_dim", rotary_dim)
+        if given_rotary_dim is not None and not self.rotary:
+            raise ValueError(f"{type(self).__name__} {self.name!r}: rotary_dim needs rotary=True")
+        # All of each head turns unless rotary_dim says otherwise, so a rotary_dim of head_dim is no option
+        self.rotary_dim = None if given_rotary_dim == self.head_dim else given_rotary_dim
         self.attention_bias = validate_flag("attention_bias", attention_bias)
         self.attention_out_bias = (
             self.attention_bias
@@ -318,9 +328,14 @@ class EncoderLayer(Node):
                     f"{type(self).__name__} {self.name!r}: num_kv_heads={self.num_kv_heads} must divide "
                     f"num_heads={self.num_heads}"
                 )
-            if self.rotary and self.head_dim % 2:
+            if self.rotary and self.rotary_dim is None and self.head_dim % 2:
                 raise ValueError(
                     f"{type(self).__name__} {self.name!r}: rotary positions need an even head_dim, got {self.head_dim}"
+                )
+            if self.rotary_dim is not None and (self.rotary_dim % 2 or self.rotary_dim > self.head_dim):
+                raise ValueError(
+                    f"{type(self).__name__} {self.name!r}: rotary_dim must be even and at most "
+                    f"head_dim={self.head_dim}, got {self.rotary_dim}"
                 )
             self.self_attn = GroupedQueryAttention(
                 self.d_model,
@@ -335,6 +350,7 @@ class EncoderLayer(Node):
                 rotary_base=self.rotary_base,
                 rotary_scaling=self.rotary_scaling,
                 out_bias=self.attention_out_bias,
+                rotary_dim=self.rotary_dim,
             )
         self.norm1 = make_norm(self.norm, self.d_model, eps=self.norm_eps)
         self.norm2 = make_norm(self.norm, self.d_model, eps=self.norm_eps)
@@ -403,6 +419,8 @@ class EncoderLayer(Node):
             options["rotary_base"] = self.rotary_base
         if self.rotary_scaling is not None:
             options["rotary_scaling"] = self.rotary_scaling.to_config()
+        if self.rotary_dim is not None:
+            options["rotary_dim"] = self.rotary_dim
         if not self.attention_bias:
             options["attention_bias"] = False
         if self.attention_out_bias != self.attention_bias:
@@ -517,6 +535,7 @@ class EncoderLayer(Node):
             "gated_ffn": payload.get("gated_ffn", False),
             "ffn_bias": payload.get("ffn_bias", True),
             "sliding_window": payload.get("sliding_window"),
+            "rotary_dim": payload.get("rotary_dim"),
         }
 
     @classmethod

@@ -58,10 +58,12 @@ OPTION_VALUES: dict[str, Any] = {
     "gated_ffn": True,
     "ffn_bias": False,
     "sliding_window": 3,
+    "rotary_dim": 2,
 }
 # The options that an option needs set with it to make a difference
 OPTION_NEEDS: dict[str, dict[str, Any]] = {
     "rotary_scaling": {"rotary": True},
+    "rotary_dim": {"rotary": True},
     "attention_out_bias": {"attention_bias": False},
 }
 

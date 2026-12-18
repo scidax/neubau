@@ -187,16 +187,20 @@ class RotaryScaling:
                 config[name] = list(value) if isinstance(value, tuple) else value
         return config
 
-    def check_head_dim(self, head_dim: int) -> None:
-        """Raise ``ValueError`` unless the scaling fits heads of ``head_dim`` features."""
+    def check_head_dim(self, head_dim: int, *, name: str = "head_dim") -> None:
+        """Raise ``ValueError`` unless the scaling fits heads that turn ``head_dim`` features.
+
+        ``name`` names the number in the message: ``"rotary_dim"`` where only part of each head
+        turns.
+        """
 
         if self.short_factor is not None and len(self.short_factor) != head_dim // 2:
             raise ValueError(
-                f"longrope rotary_scaling needs one short_factor and long_factor per pair of a head's features, "
-                f"head_dim // 2 = {head_dim // 2}; got {len(self.short_factor)}"
+                f"longrope rotary_scaling needs one short_factor and long_factor per pair of turning features, "
+                f"{name} // 2 = {head_dim // 2}; got {len(self.short_factor)}"
             )
         if self.kind == "dynamic" and head_dim <= 2:
-            raise ValueError(f"dynamic rotary_scaling needs head_dim > 2, got {head_dim}")
+            raise ValueError(f"dynamic rotary_scaling needs {name} > 2, got {head_dim}")
 
     @property
     def attention_scaling(self) -> float:
@@ -310,6 +314,7 @@ class LayerOptions(TypedDict, total=False):
     rotary: bool
     rotary_base: float
     rotary_scaling: RotaryScaling | None
+    rotary_dim: int | None
     attention_bias: bool
     attention_out_bias: bool | None
     norm: NormKind
@@ -409,7 +414,8 @@ class GroupedQueryAttention(torch.nn.Module):
     With ``rotary=True`` the queries and keys then turn by their positions (see
     :func:`rotary_angles`, base ``rotary_base``, frequencies scaled by ``rotary_scaling`` if
     given), so attention depends on how far apart two positions are rather than on where they
-    are.
+    are. ``rotary_dim``, if given, turns only the first ``rotary_dim`` features of each head, as
+    Phi-4-mini's ``partial_rotary_factor`` does, and leaves the others as they are.
 
     The attribute names follow ``torch.nn.MultiheadAttention``, so an encoder layer reads the
     projection weights, ``dropout`` (on the attention weights in training mode) and
@@ -437,6 +443,7 @@ class GroupedQueryAttention(torch.nn.Module):
         rotary_base: float = DEFAULT_ROTARY_BASE,
         rotary_scaling: RotaryScaling | None = None,
         out_bias: bool | None = None,
+        rotary_dim: int | None = None,
     ) -> None:
         super().__init__()
         self.embed_dim = int(d_model)
@@ -449,12 +456,18 @@ class GroupedQueryAttention(torch.nn.Module):
         self.head_dim = self.embed_dim // self.num_heads if head_dim is None else int(head_dim)
         if self.num_heads % self.num_kv_heads:
             raise ValueError(f"num_kv_heads={self.num_kv_heads} must divide num_heads={self.num_heads}")
-        if rotary and self.head_dim % 2:
-            raise ValueError(f"rotary positions need an even head_dim, got {self.head_dim}")
+        if rotary_dim is not None and not rotary:
+            raise ValueError("rotary_dim needs rotary=True")
+        self.rotary_dim = self.head_dim if rotary_dim is None else int(rotary_dim)
+        if rotary_dim is not None and not 2 <= self.rotary_dim <= self.head_dim:
+            raise ValueError(f"rotary_dim must be from 2 to head_dim={self.head_dim}, got {self.rotary_dim}")
+        if rotary and self.rotary_dim % 2:
+            dimension = "head_dim" if rotary_dim is None else "rotary_dim"
+            raise ValueError(f"rotary positions need an even {dimension}, got {self.rotary_dim}")
         if rotary_scaling is not None and not rotary:
             raise ValueError("rotary_scaling needs rotary=True")
         if rotary_scaling is not None:
-            rotary_scaling.check_head_dim(self.head_dim)
+            rotary_scaling.check_head_dim(self.rotary_dim, name="head_dim" if rotary_dim is None else "rotary_dim")
         self.dropout = float(dropout)
         self.rotary = bool(rotary)
         self.rotary_base = float(rotary_base)
@@ -502,12 +515,23 @@ class GroupedQueryAttention(torch.nn.Module):
             if positions is None:
                 positions = torch.arange(seq_len, device=x.device)
             cos, sin = rotary_angles(
-                positions, head_dim=self.head_dim, base=self.rotary_base, dtype=query.dtype, scaling=self.rotary_scaling
+                positions,
+                head_dim=self.rotary_dim,
+                base=self.rotary_base,
+                dtype=query.dtype,
+                scaling=self.rotary_scaling,
             )
-            # (T, head_dim) broadcasts over batch and heads, (B, T, head_dim) over heads
+            # (T, rotary_dim) broadcasts over batch and heads, (B, T, rotary_dim) over heads
             if cos.dim() == 3:
                 cos, sin = cos.unsqueeze(1), sin.unsqueeze(1)
-            query, key = apply_rotary(query, cos, sin), apply_rotary(key, cos, sin)
+            if self.rotary_dim == self.head_dim:
+                query, key = apply_rotary(query, cos, sin), apply_rotary(key, cos, sin)
+            else:
+                # Only the first rotary_dim features of each head turn
+                query = torch.cat(
+                    (apply_rotary(query[..., : self.rotary_dim], cos, sin), query[..., self.rotary_dim :]), -1
+                )
+                key = torch.cat((apply_rotary(key[..., : self.rotary_dim], cos, sin), key[..., self.rotary_dim :]), -1)
         return query, key, value
 
     def project_output(self, attended: Tensor) -> Tensor:
@@ -564,6 +588,7 @@ class GroupedQueryAttention(torch.nn.Module):
             f"d_model={self.embed_dim}, num_heads={self.num_heads}, num_kv_heads={self.num_kv_heads}, "
             f"head_dim={self.head_dim}, qk_norm={self.q_norm is not None}, rotary={self.rotary}, "
             f"rotary_base={self.rotary_base}"
+            + ("" if self.rotary_dim == self.head_dim else f", rotary_dim={self.rotary_dim}")
             + ("" if self.rotary_scaling is None else f", rotary_scaling={self.rotary_scaling}")
         )
 

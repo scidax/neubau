@@ -308,9 +308,9 @@ checks reuse their cached results there, so the repeat costs no host sync.
 
 ### Layer options of open models
 
-`EncoderLayer` and `CausalEncoderLayer` take the options that open models such as Llama, Mistral
-and Qwen add to GPT-2's layer: `num_kv_heads`, `head_dim`, `qk_norm`, `rotary` with
-`rotary_base` and `rotary_scaling`, `attention_bias` with `attention_out_bias`, `norm` with
+`EncoderLayer` and `CausalEncoderLayer` take the options that open models such as Llama, Mistral and
+Qwen add to GPT-2's layer: `num_kv_heads`, `head_dim`, `qk_norm`, `rotary` with `rotary_base`,
+`rotary_scaling` and `rotary_dim`, `attention_bias` with `attention_out_bias`, `norm` with
 `norm_eps`, `gated_ffn`, `ffn_bias` and, for causal layers, `sliding_window`. They are options of
 the existing layers rather than layer types of their own, so the builders, the mixture wiring, the
 key-value cache and persistence serve them unchanged. Unlike the options above, they change what a
@@ -329,26 +329,28 @@ scales of QK-norm. The causal paths read both modules in the same way, and the l
 one `scaled_dot_product_attention` call with `enable_gqa`, each key and value head serving
 `num_heads // num_kv_heads` consecutive query heads. QK-norm normalises each query and key head
 before the rotary positions turn it. The rotary angles follow the "rotate half" convention of
-Transformers' Llama and are computed in float32 from the positions in every call: a buffer of
-them would be rounded when the network is cast to bfloat16, and would be state to save. A
-`RotaryScaling` lowers the frequencies before they meet the positions, in Transformers'
-operations and order: `"linear"` divides them all by its factor; `"llama3"`, Llama 3.1's,
-divides only those whose wavelength is above the context the model first trained on, divided
-by `low_freq_factor`, and moves those between that and the context divided by
-`high_freq_factor` smoothly towards their divided value; `"dynamic"` raises the base once a
-call's largest position passes that context; `"yarn"` divides the frequencies that turn few
-times over that context, keeps those that turn many times and ramps those between, and
-multiplies the cosine and sine, and so the queries and keys, by its attention factor; and
-`"longrope"` divides each frequency by a factor of its own, from one list within that context
-and another beyond it, with an attention factor too. Dynamic scaling and LongRoPE thus depend on
-the largest position of a call, padding included, as in Transformers: a sequence's outputs can
-depend on the other sequences of its batch, and a cache's keys keep the frequencies of the call
-that computed them, which agrees with Transformers' cache but not with one pass over the whole
-sequence. The layer saves the scaling as a mapping of its fields. Positions
-count from the start of the input, or with a key-value cache from each sequence's own length
-(`KVCache.new_positions`); since rotary attention depends only on how far apart two positions are,
-left padding changes no output at a token. `GatedFeedForward` computes `down(act(gate(x)) * up(x))`
-with one fused `gate_up_proj`, whose rows hold the gate first, and drops out the product.
+Transformers' Llama and are computed in float32 from the positions in every call: a buffer of them
+would be rounded when the network is cast to bfloat16, and would be state to save. With `rotary_dim`
+only the first `rotary_dim` features of each head turn, with the frequencies spread over them as
+over a head of that size, and the others pass unturned, as Phi-4-mini's `partial_rotary_factor` has
+it. A `RotaryScaling` lowers the frequencies before they meet the positions, in Transformers'
+operations and order: `"linear"` divides them all by its factor; `"llama3"`, Llama 3.1's, divides
+only those whose wavelength is above the context the model first trained on, divided by
+`low_freq_factor`, and moves those between that and the context divided by `high_freq_factor`
+smoothly towards their divided value; `"dynamic"` raises the base once a call's largest position
+passes that context; `"yarn"` divides the frequencies that turn few times over that context, keeps
+those that turn many times and ramps those between, and multiplies the cosine and sine, and so the
+queries and keys, by its attention factor; and `"longrope"` divides each frequency by a factor of
+its own, from one list within that context and another beyond it, with an attention factor too.
+Dynamic scaling and LongRoPE thus depend on the largest position of a call, padding included, as in
+Transformers: a sequence's outputs can depend on the other sequences of its batch, and a cache's
+keys keep the frequencies of the call that computed them, which agrees with Transformers' cache but
+not with one pass over the whole sequence. The layer saves the scaling as a mapping of its fields.
+Positions count from the start of the input, or with a key-value cache from each sequence's own
+length (`KVCache.new_positions`); since rotary attention depends only on how far apart two positions
+are, left padding changes no output at a token. `GatedFeedForward` computes
+`down(act(gate(x)) * up(x))` with one fused `gate_up_proj`, whose rows hold the gate first, and
+drops out the product.
 
 A causal layer with `sliding_window` lets each position see itself and the
 `sliding_window - 1` positions before it, as Transformers' `sliding_window` does, with the
@@ -1126,23 +1128,26 @@ mean loss, 3.62579. In bfloat16 NEUBAU's model agreed with float32's most likely
 3.64068; Transformers' model in bfloat16 gave 88.58 %, 0.01830 and 3.64071. NEUBAU's bfloat16
 is thus as close to float32 as Transformers' own.
 
-`factories.llama` does the same for Llama's layout, which Mistral, TinyLlama, SmolLM, Qwen2
-and Qwen3 share. `build_llama_lm`, `build_mistral_lm`, `build_qwen2_lm` and `build_qwen3_lm` turn
-the values of Transformers' `LlamaConfig`, `MistralConfig`, `Qwen2Config` and `Qwen3Config` into a
-`ModelFactorySpec` with the layer options of these models (see "Layer options of open models"),
-build it with `build_default_lm`, and copy a state dict with their names into the nodes. Qwen2's
-query, key and value projections have biases and its output projection has none
-(`attention_bias=True`, `attention_out_bias=False`). Mistral 7B v0.1 attends within a sliding window
-of 4,096 positions in every layer; Qwen2 and Qwen3 with `use_sliding_window=True` in the layers from
-`max_window_layers` on, or in those `layer_types` names `"sliding_attention"`:
+`factories.llama` does the same for Llama's layout, which Mistral, TinyLlama, SmolLM, Qwen2, Qwen3,
+Phi-3 and Phi-4-mini share. `build_llama_lm`, `build_mistral_lm`, `build_qwen2_lm`, `build_qwen3_lm`
+and `build_phi3_lm` turn the values of Transformers' `LlamaConfig`, `MistralConfig`, `Qwen2Config`,
+`Qwen3Config` and `Phi3Config` into a `ModelFactorySpec` with the layer options of these models (see
+"Layer options of open models"), build it with `build_default_lm`, and copy a state dict with their
+names into the nodes. Qwen2's query, key and value projections have biases and its output projection
+has none (`attention_bias=True`, `attention_out_bias=False`). Mistral 7B v0.1 attends within a
+sliding window of 4,096 positions in every layer; Qwen2 and Qwen3 with `use_sliding_window=True` in
+the layers from `max_window_layers` on, or in those `layer_types` names `"sliding_attention"`. Phi-3
+has no biases and fuses its projections in NEUBAU's order under names of its own:
 
-| Llama, Mistral, Qwen2 and Qwen3 | NEUBAU |
+| Llama, Mistral, Qwen2, Qwen3 and Phi-3 | NEUBAU |
 | --- | --- |
 | `model.embed_tokens` | `text_embed`, without `embedding_scale` |
 | `model.layers.N.self_attn.q_proj`, `k_proj`, `v_proj` | slices of `self_attn.in_proj_weight` and `in_proj_bias` of the `CausalEncoderLayer` `text_encoder_N`: queries, then keys, then values |
+| `model.layers.N.self_attn.qkv_proj` (Phi-3) | `self_attn.in_proj_weight` itself |
 | `model.layers.N.self_attn.o_proj` | `self_attn.out_proj` |
 | `model.layers.N.self_attn.q_norm`, `k_norm` (Qwen3) | `self_attn.q_norm`, `self_attn.k_norm` |
 | `model.layers.N.mlp.gate_proj`, `up_proj` | slices of `ffn.gate_up_proj`, the gate first |
+| `model.layers.N.mlp.gate_up_proj` (Phi-3) | `ffn.gate_up_proj` itself |
 | `model.layers.N.mlp.down_proj` | `ffn.down_proj` |
 | `model.layers.N.input_layernorm`, `post_attention_layernorm` | `norm1`, `norm2` |
 | `model.norm` | the trailing `RMSNormNode` `text_encoder_ln` |
@@ -1151,23 +1156,28 @@ of 4,096 positions in every layer; Qwen2 and Qwen3 with `use_sliding_window=True
 The token inputs' `text_pos` has the encoding `"none"`, as the positions enter as rotary
 positions in the layers. Every name and shape is checked, and every tensor must be floating
 point, before anything is copied; the rotary frequencies that older checkpoints save
-(`rotary_emb.inv_freq`) are ignored. The rotary parameters (`rope_parameters`, or
-`rope_scaling` in configurations written before Transformers 5) give the base and, with
-`rope_type` `"llama3"` (Llama 3.1 and later), `"linear"`, `"dynamic"`, `"yarn"` or
-`"longrope"`, the `RotaryScaling`, with Transformers' defaults: `original_max_position_embeddings`
-is `max_position_embeddings` unless given, and always for dynamic scaling, and the factor of YaRN
-and LongRoPE is the ratio of the two. Other scalings (such as `"proportional"`) and rotary
-positions on only part of each head (`partial_rotary_factor`) are refused, since the layers
-compute neither. `max_seq_len`, a keyword of NEUBAU's own, is the longest input, by default
-`max_position_embeddings`; a larger one lets dynamic scaling, and YaRN in configurations such as
-Qwen2.5's whose `max_position_embeddings` is the original context, reach the context they stretch
-to. `llama_state_dict`
-returns the parameters under these names, the slices as views of the fused tensors. Tests
-compare the networks with a Llama written in plain PyTorch and, where Transformers is
-installed, with `LlamaForCausalLM`, `MistralForCausalLM`, `Qwen2ForCausalLM` and
-`Qwen3ForCausalLM` of small random configurations, scaled rotary positions and sliding windows
-shorter than the sequences included, to 1e-5; dynamic scaling and LongRoPE step by step with
-Transformers' cache, as their frequencies change while it grows.
+(`rotary_emb.inv_freq`) are ignored. The rotary parameters (`rope_parameters`, or `rope_scaling` in
+configurations written before Transformers 5) give the base and, with `rope_type` `"llama3"` (Llama
+3.1 and later), `"linear"`, `"dynamic"`, `"yarn"` or `"longrope"`, the `RotaryScaling`, with
+Transformers' defaults: `original_max_position_embeddings` is `max_position_embeddings` unless
+given, and always for dynamic scaling, and the factor of YaRN and LongRoPE is the ratio of the two.
+Other scalings (such as `"proportional"`) are refused, since the layers do not compute them.
+`build_phi3_lm` turns `partial_rotary_factor` into the layers' `rotary_dim`,
+`int(head_dim * partial_rotary_factor)` as in Transformers, reads `"su"` and `"yarn"` as LongRoPE,
+and takes LongRoPE's original context from the `original_max_position_embeddings` beside the rotary
+parameters, as `Phi3Config` does; the Llama builders refuse `partial_rotary_factor`, as Llama's
+attention in Transformers turns every feature of a head. `max_seq_len`, a keyword of NEUBAU's own,
+is the longest input, by default `max_position_embeddings`; a larger one lets dynamic scaling, and
+YaRN in configurations such as Qwen2.5's whose `max_position_embeddings` is the original context,
+reach the context they stretch to. `llama_state_dict` returns the parameters under these names, the
+slices as views of the fused tensors, and `phi3_state_dict` under Phi-3's, the fused tensors
+themselves. Tests compare the networks with a Llama written in plain PyTorch and, where Transformers
+is installed, with `LlamaForCausalLM`, `MistralForCausalLM`, `Qwen2ForCausalLM`, `Qwen3ForCausalLM`
+and `Phi3ForCausalLM` of small random configurations, scaled rotary positions, partly turned heads
+and sliding windows shorter than the sequences included, to 1e-5; dynamic scaling and LongRoPE step
+by step with Transformers' cache, as their frequencies change while it grows. Phi-3's generation
+with LongRoPE is not compared: `Phi3ForCausalLM.generate` computes the whole sequence again once it
+outgrows the original context, where NEUBAU's cache keeps the keys of the earlier calls.
 
 ## Architectural invariants
 

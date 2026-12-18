@@ -36,6 +36,7 @@ LAYER_OPTIONS: tuple[str, ...] = (
     "gated_ffn",
     "ffn_bias",
     "sliding_window",
+    "rotary_dim",
 )
 # Values that NEUBAU 0.2.0 did not have
 _NEW_ACTIVATIONS = ("silu",)

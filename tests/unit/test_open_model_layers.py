@@ -99,6 +99,8 @@ OPTIONS: dict[str, dict[str, Any]] = {
     },
     "no_output_bias": {"attention_out_bias": False},
     "sliding_window": {"sliding_window": 3},
+    # Half of each head turns, as in Phi-4-mini, here with heads wider than d_model / num_heads
+    "partial_rotary": {"rotary": True, "head_dim": 6, "rotary_dim": 4},
     "mistral": {
         "num_kv_heads": 2,
         "rotary": True,
@@ -153,6 +155,8 @@ LLAMA31_SPEC = replace(LLAMA_SPEC, rotary_base=5e5, rotary_scaling=LLAMA3_SCALIN
 QWEN2_SPEC = replace(LLAMA_SPEC, attention_bias=True, attention_out_bias=False, rotary_base=1e6, tie_embeddings=True)
 MISTRAL_SPEC = replace(LLAMA_SPEC, sliding_window=3)
 QWEN2_WINDOWED_SPEC = replace(QWEN2_SPEC, sliding_window=3, sliding_window_layers=(1,))
+# Phi-4-mini's layout: Llama's with a tied head and half of each head turned
+PHI4_MINI_SPEC = replace(LLAMA_SPEC, rotary_dim=2, tie_embeddings=True)
 SPECS = {
     "llama": LLAMA_SPEC,
     "qwen3": QWEN3_SPEC,
@@ -160,6 +164,7 @@ SPECS = {
     "qwen2": QWEN2_SPEC,
     "mistral": MISTRAL_SPEC,
     "qwen2_windowed": QWEN2_WINDOWED_SPEC,
+    "phi4_mini": PHI4_MINI_SPEC,
 }
 
 
@@ -276,15 +281,17 @@ def _reference_attention(attention: GroupedQueryAttention, x: torch.Tensor, bloc
     if attention.q_norm is not None and attention.k_norm is not None:
         query, key = attention.q_norm(query), attention.k_norm(key)
     if attention.rotary:
-        half = head_dim // 2
-        frequencies = attention.rotary_base ** (-torch.arange(half, dtype=torch.float64) * 2 / head_dim)
+        # The first rotary_dim features of each head turn, in pairs half of them apart
+        turning = attention.rotary_dim
+        half = turning // 2
+        frequencies = attention.rotary_base ** (-torch.arange(half, dtype=torch.float64) * 2 / turning)
         turns = torch.polar(
             torch.ones(seq_len, half, dtype=torch.float64), torch.arange(seq_len)[:, None] * frequencies
         )
 
         def rotate(tensor: torch.Tensor) -> torch.Tensor:
-            pairs = torch.complex(tensor[..., :half].double(), tensor[..., half:].double()) * turns[:, None, :]
-            return torch.cat((pairs.real, pairs.imag), dim=-1).float()
+            pairs = torch.complex(tensor[..., :half].double(), tensor[..., half:turning].double()) * turns[:, None, :]
+            return torch.cat((pairs.real.float(), pairs.imag.float(), tensor[..., turning:]), dim=-1)
 
         query, key = rotate(query), rotate(key)
     group = heads // kv_heads
@@ -295,9 +302,12 @@ def _reference_attention(attention: GroupedQueryAttention, x: torch.Tensor, bloc
     return attention.out_proj(attended.reshape(batch_size, seq_len, heads * head_dim))
 
 
-@pytest.mark.parametrize("name", ["grouped_query", "multi_query_head_dim", "qk_norm", "rotary", "qwen3"])
+@pytest.mark.parametrize(
+    "name", ["grouped_query", "multi_query_head_dim", "qk_norm", "rotary", "qwen3", "partial_rotary"]
+)
 def test_grouped_query_attention_computes_attention_with_shared_key_and_value_heads(name: str) -> None:
-    options = {key: value for key, value in OPTIONS[name].items() if key in ("num_kv_heads", "head_dim", "qk_norm")}
+    names = ("num_kv_heads", "head_dim", "qk_norm", "rotary_dim")
+    options = {key: value for key, value in OPTIONS[name].items() if key in names}
     torch.manual_seed(0)
     attention = GroupedQueryAttention(
         D_MODEL,
@@ -543,6 +553,10 @@ def test_sliding_windows_hide_the_positions_before_them() -> None:
         ({"num_kv_heads": 0}, "num_kv_heads must be None or an integer >= 1"),
         ({"num_kv_heads": True}, "num_kv_heads must be None or an integer >= 1"),
         ({"head_dim": 5, "rotary": True}, "rotary positions need an even head_dim, got 5"),
+        ({"rotary_dim": 2}, "rotary_dim needs rotary=True"),
+        ({"rotary": True, "rotary_dim": 0}, "rotary_dim must be None or an integer >= 1"),
+        ({"rotary": True, "rotary_dim": 3}, "rotary_dim must be even and at most head_dim=4, got 3"),
+        ({"rotary": True, "rotary_dim": 6}, "rotary_dim must be even and at most head_dim=4, got 6"),
         ({"head_dim": 2.0}, "head_dim must be None or an integer >= 1"),
         ({"rotary": 1}, "rotary must be True or False"),
         ({"qk_norm": "yes"}, "qk_norm must be True or False"),
@@ -637,7 +651,21 @@ def test_sliding_windows_hide_the_positions_before_them() -> None:
                     "long_factor": [1.0],
                 },
             },
-            r"one short_factor and long_factor per pair of a head's features, head_dim // 2 = 2; got 1",
+            r"one short_factor and long_factor per pair of turning features, head_dim // 2 = 2; got 1",
+        ),
+        (
+            {
+                "rotary": True,
+                "rotary_dim": 2,
+                "rotary_scaling": {
+                    "kind": "longrope",
+                    "factor": 2.0,
+                    "original_max_position_embeddings": 8,
+                    "short_factor": [1.0, 1.0],
+                    "long_factor": [1.0, 1.0],
+                },
+            },
+            r"per pair of turning features, rotary_dim // 2 = 1; got 2",
         ),
         (
             {
@@ -685,6 +713,25 @@ def test_sliding_windows_hide_the_positions_before_them() -> None:
 def test_layers_refuse_invalid_options(options: dict[str, Any], message: str) -> None:
     with pytest.raises(ValueError, match=message):
         CausalEncoderLayer(name="layer", d_model=D_MODEL, num_heads=HEADS, d_ff=D_FF, **options)
+
+
+def test_heads_of_odd_size_turn_an_even_number_of_their_features() -> None:
+    layer = _layer(CausalEncoderLayer, rotary=True, head_dim=5, rotary_dim=4)
+    attention = layer.self_attn
+    assert isinstance(attention, GroupedQueryAttention) and attention.rotary_dim == 4
+    assert "rotary_dim=4" in repr(attention)
+    x = torch.randn(2, 6, D_MODEL)
+    blocked = make_causal_mask(6)[None].expand(2, -1, -1)
+    with torch.no_grad():
+        torch.testing.assert_close(
+            attention(x, attn_mask=make_causal_mask(6)),
+            _reference_attention(attention, x, blocked),
+            rtol=1e-4,
+            atol=1e-5,
+        )
+    # A rotary_dim of the whole head is no option
+    full = _layer(CausalEncoderLayer, rotary=True, rotary_dim=D_MODEL // HEADS)
+    assert full.rotary_dim is None and "rotary_dim" not in full.to_persisted_config()
 
 
 def test_heads_need_not_divide_d_model_with_a_head_size_of_their_own() -> None:
@@ -931,10 +978,16 @@ def test_spec_fingerprints_stay_the_same_unless_an_option_is_set() -> None:
         "29b7821b9b493021b214fb85d9ab715df8647c76a6bdc286bf5024d0e0f7370b"
     )
     fingerprints = {spec_fingerprint(ModelFactorySpec())}
-    for changes in ({"num_kv_heads": 1}, {"norm": "rms"}, {"tie_embeddings": False}, {"positional_encoding": "rotary"}):
+    for changes in (
+        {"num_kv_heads": 1},
+        {"norm": "rms"},
+        {"tie_embeddings": False},
+        {"positional_encoding": "rotary"},
+        {"positional_encoding": "rotary", "rotary_dim": 2},
+    ):
         fingerprints.add(spec_fingerprint(ModelFactorySpec(**changes)))
         fingerprints.add(spec_fingerprint(MoeFactorySpec(base=ModelFactorySpec(**changes))))
-    assert len(fingerprints) == 9
+    assert len(fingerprints) == 11
 
 
 @pytest.mark.parametrize(
@@ -944,6 +997,9 @@ def test_spec_fingerprints_stay_the_same_unless_an_option_is_set() -> None:
         ({"num_kv_heads": 0}, "num_kv_heads must be an integer >= 1"),
         ({"head_dim": 0}, "head_dim must be an integer >= 1"),
         ({"positional_encoding": "rotary", "head_dim": 3}, "rotary positions need an even head size"),
+        ({"rotary_dim": 2}, "rotary_dim needs positional_encoding='rotary'"),
+        ({"positional_encoding": "rotary", "rotary_dim": 1}, "rotary_dim must be an integer >= 2"),
+        ({"positional_encoding": "rotary", "rotary_dim": 6}, "rotary_dim must be even and at most the head size 4"),
         ({"rotary_base": -1.0}, "rotary_base must be finite and > 0"),
         ({"qk_norm": 1}, "qk_norm must be bool"),
         ({"tie_embeddings": "no"}, "tie_embeddings must be bool"),

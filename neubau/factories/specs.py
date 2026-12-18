@@ -181,9 +181,9 @@ class ModelFactorySpec:
     family; vision inputs keep sinusoidal positions. ``positional_encoding="rotary"`` adds no
     positions to the token embeddings and turns the queries and keys of the text layers by
     their positions instead, with base ``rotary_base`` and frequencies scaled by
-    ``rotary_scaling`` if given (see :class:`~neubau.node_types.EncoderLayer`); ``"none"`` gives
-    the token inputs no positions
-    at all. ``padding_idx`` names a padding token
+    ``rotary_scaling`` if given, turning the first ``rotary_dim`` features of each head if given
+    and all of them otherwise (see :class:`~neubau.node_types.EncoderLayer`); ``"none"`` gives
+    the token inputs no positions at all. ``padding_idx`` names a padding token
     whose embedding starts at zero and is not trained; the default ``None`` trains every
     token, since the pad mask already marks padding.
 
@@ -241,6 +241,7 @@ class ModelFactorySpec:
         {
             "rotary_base",
             "rotary_scaling",
+            "rotary_dim",
             "num_kv_heads",
             "head_dim",
             "qk_norm",
@@ -297,6 +298,7 @@ class ModelFactorySpec:
     tie_embeddings: bool = True
     sliding_window: int | None = None
     sliding_window_layers: tuple[int, ...] | None = None
+    rotary_dim: int | None = None
 
     def __post_init__(self) -> None:
         """Validate shared model dimensions and task configuration."""
@@ -401,13 +403,25 @@ class ModelFactorySpec:
                 )
         if self.head_dim is not None:
             _validate_int_at_least(spec_name, "head_dim", self.head_dim, 1)
-        if self.positional_encoding == "rotary" and self.effective_head_dim() % 2 != 0:
+        if self.rotary_dim is not None:
+            _validate_int_at_least(spec_name, "rotary_dim", self.rotary_dim, 2)
+            if self.positional_encoding != "rotary":
+                raise ValueError(f"{spec_name}.rotary_dim needs positional_encoding='rotary'")
+            if self.rotary_dim % 2 or self.rotary_dim > self.effective_head_dim():
+                raise ValueError(
+                    f"{spec_name}.rotary_dim must be even and at most the head size "
+                    f"{self.effective_head_dim()}; got {self.rotary_dim}"
+                )
+        elif self.positional_encoding == "rotary" and self.effective_head_dim() % 2 != 0:
             raise ValueError(
                 f"{spec_name}: rotary positions need an even head size; got head_dim={self.effective_head_dim()}"
             )
         if isinstance(self.rotary_scaling, RotaryScaling):
+            turning = self.effective_head_dim() if self.rotary_dim is None else self.rotary_dim
             try:
-                self.rotary_scaling.check_head_dim(self.effective_head_dim())
+                self.rotary_scaling.check_head_dim(
+                    turning, name="head_dim" if self.rotary_dim is None else "rotary_dim"
+                )
             except ValueError as error:
                 raise ValueError(f"{spec_name}: {error}") from None
         for field_name in ("qk_norm", "attention_bias", "gated_ffn", "ffn_bias", "tie_embeddings"):
@@ -467,6 +481,7 @@ class ModelFactorySpec:
             rotary=rotary,
             rotary_base=self.rotary_base,
             rotary_scaling=self.rotary_scaling if rotary else None,
+            rotary_dim=self.rotary_dim if rotary else None,
             attention_bias=self.attention_bias,
             attention_out_bias=self.attention_out_bias,
             norm=self.norm,
@@ -479,14 +494,15 @@ class ModelFactorySpec:
     def set_layer_options(self) -> list[str]:
         """Return the names of the layer options of open models that the spec sets, rotary positions included.
 
-        ``rotary_base`` and ``rotary_scaling`` count with rotary positions only, which they
-        alone configure.
+        ``rotary_base``, ``rotary_scaling`` and ``rotary_dim`` count with rotary positions only,
+        which they alone configure.
         """
 
         defaults = ModelFactorySpec()
+        rotary_fields = {"rotary_base", "rotary_scaling", "rotary_dim"}
         names = [
             name
-            for name in sorted(self.FINGERPRINT_ONLY_WHEN_SET - {"rotary_base", "rotary_scaling", "tie_embeddings"})
+            for name in sorted(self.FINGERPRINT_ONLY_WHEN_SET - rotary_fields - {"tie_embeddings"})
             if getattr(self, name) != getattr(defaults, name)
         ]
         if self.positional_encoding == "rotary":

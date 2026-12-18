@@ -214,8 +214,8 @@ torch.save(network.state_dict(), "image_classifier.pt")
 - **One model whose parts you will not share or save separately:** a plain `torch.nn.Module` subclass needs less
   code. NEUBAU's names, ports and schemas help once parts are shared, swapped or saved on their own.
 - **Pretrained models:** use [Hugging Face Transformers](https://github.com/huggingface/transformers). NEUBAU ships
-  no pretrained weights; it loads the published weights of GPT-2, and of Llama, Mistral, Qwen2, Qwen3 and other
-  models in Llama's layout (see
+  no pretrained weights; it loads the published weights of GPT-2, and of Llama, Mistral, Qwen2, Qwen3, Phi-3 and
+  other models in Llama's layout (see
   [Builders and factories](https://github.com/scidax/neubau/blob/main/README.md#builders-and-factories)), but no
   other checkpoints yet.
 - **Training infrastructure:** NEUBAU has no training loop and does not save optimiser or scheduler state. Use
@@ -317,15 +317,16 @@ print(logits.shape)  # torch.Size([1, 5, 50257])
 weights = gpt2_state_dict(gpt2)  # back under GPT-2's names, for GPT2LMHeadModel.load_state_dict
 ```
 
-`build_llama_lm`, `build_mistral_lm`, `build_qwen2_lm` and `build_qwen3_lm` do the same for the weights of
-Transformers' `LlamaForCausalLM`, `MistralForCausalLM`, `Qwen2ForCausalLM` and `Qwen3ForCausalLM`, from the values
-of their configurations: the default language model with the layer options of these models, RMS norms, rotary
-positions, grouped-query attention, SwiGLU feed-forward layers, for Mistral 7B v0.1 and windowed Qwen layers
-attention within a sliding window, for Qwen2 biases in the query, key and value projections, and for Qwen3 QK-norm.
-Rotary positions scaled as in Llama 3.1 and later (`rope_type` `"llama3"`), linearly, by dynamic NTK scaling, YaRN or
-LongRoPE are scaled as Transformers scales them; other scalings are refused. `max_seq_len`, NEUBAU's own keyword, lets
-inputs run past `max_position_embeddings`, as dynamic scaling and Qwen2.5's YaRN do. Read their weights as GPT-2's
-above; here a model with random weights stands in for the file:
+`build_llama_lm`, `build_mistral_lm`, `build_qwen2_lm`, `build_qwen3_lm` and `build_phi3_lm` do the same for the weights
+of Transformers' `LlamaForCausalLM`, `MistralForCausalLM`, `Qwen2ForCausalLM`, `Qwen3ForCausalLM` and `Phi3ForCausalLM`,
+from the values of their configurations: the default language model with the layer options of these models, RMS norms,
+rotary positions, grouped-query attention, SwiGLU feed-forward layers, for Mistral 7B v0.1 and windowed Qwen layers
+attention within a sliding window, for Qwen2 biases in the query, key and value projections, for Qwen3 QK-norm, and for
+Phi-3 fused projections under names of their own and, in Phi-4-mini, rotary positions on half of each head. Rotary
+positions scaled as in Llama 3.1 and later (`rope_type` `"llama3"`), linearly, by dynamic NTK scaling, YaRN or LongRoPE
+are scaled as Transformers scales them; other scalings are refused. `max_seq_len`, NEUBAU's own keyword, lets inputs run
+past `max_position_embeddings`, as dynamic scaling and Qwen2.5's YaRN do. Read their weights as GPT-2's above; here a
+model with random weights stands in for the file:
 
 ```python
 import torch
