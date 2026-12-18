@@ -93,6 +93,10 @@ OPTIONS: dict[str, dict[str, Any]] = {
             "original_max_position_embeddings": 64,
         },
     },
+    "yarn_rotary": {
+        "rotary": True,
+        "rotary_scaling": {"kind": "yarn", "factor": 4.0, "original_max_position_embeddings": 8},
+    },
     "no_output_bias": {"attention_out_bias": False},
     "sliding_window": {"sliding_window": 3},
     "mistral": {
@@ -348,6 +352,99 @@ def test_scaled_rotary_positions_lower_the_frequencies_as_llama_3_1_and_linear_s
     assert ratios[0] == 1.0 and ratios[-1] == 1 / 8 and any(1 / 8 < ratio < 1 for ratio in ratios)
 
 
+def _yarn_frequency(index: int, head_dim: int, base: float, scaling: RotaryScaling) -> float:
+    """YaRN's frequency of the feature pair ``index``: divided below its ramp, kept above it, mixed along it."""
+
+    original = scaling.original_max_position_embeddings
+    assert original is not None
+
+    def pair_turning(rotations: float) -> float:
+        return head_dim * math.log(original / (rotations * 2 * math.pi)) / (2 * math.log(base))
+
+    low, high = pair_turning(scaling.beta_fast or 32), pair_turning(scaling.beta_slow or 1)
+    if scaling.truncate is not False:
+        low, high = math.floor(low), math.ceil(high)
+    low, high = max(low, 0), min(high, head_dim - 1)
+    divided = min(max((index - low) / (high - low), 0.0), 1.0)
+    frequency = base ** (-2 * index / head_dim)
+    return frequency / scaling.factor * divided + frequency * (1 - divided)
+
+
+def test_dynamic_yarn_and_longrope_scaling_give_their_frequencies_and_attention_factors() -> None:
+    head_dim, base = 16, 10000.0
+    pairs = range(head_dim // 2)
+    frequencies = [base ** (-2 * index / head_dim) for index in pairs]
+
+    def check(
+        scaling: RotaryScaling, positions: list[Any], row: int, expected: list[float], attention: float = 1.0
+    ) -> None:
+        # The angles of the last position of ``row`` against the expected frequencies
+        cos, sin = rotary_angles(
+            torch.tensor(positions), head_dim=head_dim, base=base, dtype=torch.float64, scaling=scaling
+        )
+        if cos.dim() == 3:
+            cos, sin, position = cos[row], sin[row], positions[row][-1]
+        else:
+            position = positions[-1]
+        angles = torch.tensor([position * frequency for frequency in expected], dtype=torch.float64)
+        angles = torch.cat((angles, angles))
+        torch.testing.assert_close(cos[-1], attention * angles.cos(), rtol=1e-5, atol=1e-5)
+        torch.testing.assert_close(sin[-1], attention * angles.sin(), rtol=1e-5, atol=1e-5)
+
+    # YaRN keeps the fast frequencies, divides the slow ones and moves those between
+    yarn = RotaryScaling("yarn", 4.0, original_max_position_embeddings=64)
+    expected = [_yarn_frequency(index, head_dim, base, yarn) for index in pairs]
+    check(yarn, [5], 0, expected, 0.1 * math.log(4.0) + 1)
+    ratios = [scaled / frequency for scaled, frequency in zip(expected, frequencies, strict=True)]
+    assert ratios[0] == 1.0 and ratios[-1] == pytest.approx(0.25) and any(0.25 < ratio < 1 for ratio in ratios[1:-1])
+    tuned = RotaryScaling(
+        "yarn",
+        4.0,
+        original_max_position_embeddings=64,
+        beta_fast=8.0,
+        beta_slow=2.0,
+        mscale=0.5,
+        mscale_all_dim=1.0,
+        truncate=False,
+    )
+    expected = [_yarn_frequency(index, head_dim, base, tuned) for index in pairs]
+    check(tuned, [5], 0, expected, (0.05 * math.log(4.0) + 1) / (0.1 * math.log(4.0) + 1))
+    check(replace(tuned, attention_factor=1.5), [5], 0, expected, 1.5)
+
+    # Dynamic scaling raises the base once a call's positions pass the original context, and the
+    # call's largest position counts for every sequence in it
+    dynamic = RotaryScaling("dynamic", 2.0, original_max_position_embeddings=8)
+    check(dynamic, list(range(8)), 0, frequencies)
+    scaled_base = base * (2.0 * 12 / 8 - 1) ** (head_dim / (head_dim - 2))
+    scaled = [scaled_base ** (-2 * index / head_dim) for index in pairs]
+    check(dynamic, list(range(12)), 0, scaled)
+    check(dynamic, [[0, 1, 2], [9, 10, 11]], 0, scaled)
+
+    # LongRoPE divides each frequency by a factor of its own, short or long
+    short = tuple(1.0 + index / 10 for index in pairs)
+    long = tuple(2.0 + index for index in pairs)
+    longrope = RotaryScaling("longrope", 4.0, original_max_position_embeddings=8, short_factor=short, long_factor=long)
+    attention = math.sqrt(1 + math.log(4.0) / math.log(8))
+    check(longrope, list(range(8)), 0, [f / s for f, s in zip(frequencies, short, strict=True)], attention)
+    check(longrope, list(range(9)), 0, [f / s for f, s in zip(frequencies, long, strict=True)], attention)
+    check(replace(longrope, factor=1.0), list(range(8)), 0, [f / s for f, s in zip(frequencies, short, strict=True)])
+
+
+def test_scalings_with_lists_of_factors_are_saved_as_lists(tmp_path: Path) -> None:
+    longrope = RotaryScaling(
+        "longrope", 2.0, original_max_position_embeddings=8, short_factor=[1.0, 1.5], long_factor=(2, 3.0)
+    )
+    assert longrope.short_factor == (1.0, 1.5) and longrope.long_factor == (2.0, 3.0)
+    config = longrope.to_config()
+    assert config["short_factor"] == [1.0, 1.5] and config["long_factor"] == [2.0, 3.0]
+    assert RotaryScaling.from_value(config) == longrope
+    node = _layer(CausalEncoderLayer, rotary=True, rotary_scaling=longrope)
+    save_node(node, parts_dir=tmp_path)
+    loaded = load_node(node.object_id, parts_dir=tmp_path)
+    assert isinstance(loaded, CausalEncoderLayer) and loaded.rotary_scaling == longrope
+    assert loaded.to_persisted_config() == node.to_persisted_config() and loaded.state_id == node.state_id
+
+
 def test_rotary_scaling_is_saved_as_its_fields_and_changes_only_scaled_layers() -> None:
     assert LLAMA3_SCALING.to_config() == OPTIONS["scaled_rotary"]["rotary_scaling"]
     assert RotaryScaling.from_value(LLAMA3_SCALING.to_config()) == LLAMA3_SCALING
@@ -459,7 +556,110 @@ def test_sliding_windows_hide_the_positions_before_them() -> None:
         ({"sliding_window": 0}, "sliding_window must be None or an integer >= 1"),
         ({"sliding_window": True}, "sliding_window must be None or an integer >= 1"),
         ({"rotary_scaling": {"kind": "linear", "factor": 2.0}}, "rotary_scaling needs rotary=True"),
-        ({"rotary": True, "rotary_scaling": {"kind": "yarn", "factor": 2.0}}, "rotary_scaling kind must be one of"),
+        (
+            {"rotary": True, "rotary_scaling": {"kind": "proportional", "factor": 2.0}},
+            "rotary_scaling kind must be one of",
+        ),
+        (
+            {"rotary": True, "rotary_scaling": {"kind": "yarn", "factor": 2.0}},
+            "yarn rotary_scaling needs original_max_position_embeddings",
+        ),
+        (
+            {"rotary": True, "rotary_scaling": {"kind": "dynamic", "factor": 2.0, "beta_fast": 4.0}},
+            "dynamic rotary_scaling takes no beta_fast",
+        ),
+        (
+            {
+                "rotary": True,
+                "rotary_scaling": {
+                    "kind": "yarn",
+                    "factor": 2.0,
+                    "original_max_position_embeddings": 8,
+                    "beta_slow": 0,
+                },
+            },
+            "beta_slow must be a finite number > 0",
+        ),
+        (
+            {
+                "rotary": True,
+                "rotary_scaling": {"kind": "yarn", "factor": 2.0, "original_max_position_embeddings": 8, "truncate": 1},
+            },
+            "truncate must be True or False",
+        ),
+        (
+            {
+                "rotary": True,
+                "rotary_scaling": {
+                    "kind": "longrope",
+                    "factor": 2.0,
+                    "original_max_position_embeddings": 8,
+                    "short_factor": [1.0, 1.0],
+                    "long_factor": [1.0],
+                },
+            },
+            "short_factor and long_factor must be equally long, got 2 and 1",
+        ),
+        (
+            {
+                "rotary": True,
+                "rotary_scaling": {
+                    "kind": "longrope",
+                    "factor": 2.0,
+                    "original_max_position_embeddings": 8,
+                    "short_factor": [],
+                    "long_factor": [],
+                },
+            },
+            "short_factor must be a non-empty list",
+        ),
+        (
+            {
+                "rotary": True,
+                "rotary_scaling": {
+                    "kind": "longrope",
+                    "factor": 2.0,
+                    "original_max_position_embeddings": 8,
+                    "short_factor": [1.0, -1.0],
+                    "long_factor": [1.0, 1.0],
+                },
+            },
+            "short_factor must be a finite number > 0",
+        ),
+        (
+            {
+                "rotary": True,
+                "rotary_scaling": {
+                    "kind": "longrope",
+                    "factor": 2.0,
+                    "original_max_position_embeddings": 8,
+                    "short_factor": [1.0],
+                    "long_factor": [1.0],
+                },
+            },
+            r"one short_factor and long_factor per pair of a head's features, head_dim // 2 = 2; got 1",
+        ),
+        (
+            {
+                "rotary": True,
+                "rotary_scaling": {
+                    "kind": "longrope",
+                    "factor": 2.0,
+                    "original_max_position_embeddings": 1,
+                    "short_factor": [1.0, 1.0],
+                    "long_factor": [1.0, 1.0],
+                },
+            },
+            "needs original_max_position_embeddings > 1 for its default attention_factor",
+        ),
+        (
+            {
+                "rotary": True,
+                "head_dim": 2,
+                "rotary_scaling": {"kind": "dynamic", "factor": 2.0, "original_max_position_embeddings": 8},
+            },
+            "dynamic rotary_scaling needs head_dim > 2, got 2",
+        ),
         ({"rotary": True, "rotary_scaling": {"kind": "linear", "factor": 0}}, "factor must be a finite number > 0"),
         ({"rotary": True, "rotary_scaling": {"kind": "linear"}}, "rotary_scaling needs a kind and a factor"),
         ({"rotary": True, "rotary_scaling": {"kind": "linear", "factor": 2.0, "beta": 1}}, "has no field 'beta'"),
@@ -754,6 +954,15 @@ def test_spec_fingerprints_stay_the_same_unless_an_option_is_set() -> None:
         (
             {"positional_encoding": "rotary", "rotary_scaling": {"kind": "linear", "factor": 2.0}},
             "rotary_scaling must be None or a RotaryScaling",
+        ),
+        (
+            {
+                "positional_encoding": "rotary",
+                "rotary_scaling": RotaryScaling(
+                    "longrope", 2.0, original_max_position_embeddings=8, short_factor=(1.0,), long_factor=(1.0,)
+                ),
+            },
+            "ModelFactorySpec: longrope rotary_scaling needs one short_factor and long_factor per pair",
         ),
         ({"sliding_window": 0}, "sliding_window must be an integer >= 1"),
         ({"sliding_window_layers": (0,)}, "sliding_window_layers needs sliding_window"),

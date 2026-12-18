@@ -188,21 +188,25 @@ version is below 1.0, minor versions may change the public API and the save form
   the "rotate half" convention of Transformers' Llama; `rotary_scaling`, a `RotaryScaling` or a
   mapping of its fields, which lowers the rotary frequencies as Transformers does for contexts
   longer than a model first trained on: `"llama3"`, Llama 3.1's scaling, with `factor`,
-  `low_freq_factor`, `high_freq_factor` and `original_max_position_embeddings`, or `"linear"`,
-  with `factor`; `attention_bias`, and `attention_out_bias`, which gives the output projection a
-  bias of its own, as Qwen2's query, key and value projections alone have biases; `norm`, `"layer"`
-  or `"rms"`, with `norm_eps` (default 1e-5); `gated_ffn`, a feed-forward layer
-  `down(act(gate(x)) * up(x))` with the dropout on the product, which is SwiGLU with the new
-  activation `"silu"`; and `ffn_bias`. Every option works in bidirectional and causal layers. Rotary
-  positions count from the start of the input, and with a key-value cache from each sequence's own
-  length; since rotary attention depends only on how far apart two positions are, left padding
-  changes no output at a token. The layers compute the angles in float32 in every call and keep no
-  buffer of them. A layer keeps `torch.nn.MultiheadAttention` whenever its options allow it, so
-  existing layers keep their modules, state-dict keys and outputs; otherwise its attention is the
-  new `GroupedQueryAttention`, with `MultiheadAttention`'s parameter names (`in_proj_weight`,
-  `in_proj_bias`, `out_proj`) and `q_norm` and `k_norm`, which attends in one
-  `scaled_dot_product_attention` call with `enable_gqa`. With `gated_ffn=True` the layer's `ffn` is
-  the new `GatedFeedForward`, whose fused `gate_up_proj` holds the gate's rows first. A `KVCache`
+  `low_freq_factor`, `high_freq_factor` and `original_max_position_embeddings`; `"linear"`, with
+  `factor`; `"dynamic"`, dynamic NTK scaling, which raises the base once a call's positions pass
+  `original_max_position_embeddings`; `"yarn"`, with YaRN's optional `beta_fast`, `beta_slow`,
+  `mscale`, `mscale_all_dim`, `truncate` and `attention_factor`, which multiplies the queries and
+  keys too; and `"longrope"`, with a `short_factor` and a `long_factor` for each frequency, chosen
+  by a call's largest position, and an `attention_factor`; `attention_bias`, and
+  `attention_out_bias`, which gives the output projection a bias of its own, as Qwen2's query, key
+  and value projections alone have biases; `norm`, `"layer"` or `"rms"`, with `norm_eps` (default
+  1e-5); `gated_ffn`, a feed-forward layer `down(act(gate(x)) * up(x))` with the dropout on the
+  product, which is SwiGLU with the new activation `"silu"`; and `ffn_bias`. Every option works in
+  bidirectional and causal layers. Rotary positions count from the start of the input, and with a
+  key-value cache from each sequence's own length; since rotary attention depends only on how far
+  apart two positions are, left padding changes no output at a token. The layers compute the angles
+  in float32 in every call and keep no buffer of them. A layer keeps `torch.nn.MultiheadAttention`
+  whenever its options allow it, so existing layers keep their modules, state-dict keys and outputs;
+  otherwise its attention is the new `GroupedQueryAttention`, with `MultiheadAttention`'s parameter
+  names (`in_proj_weight`, `in_proj_bias`, `out_proj`) and `q_norm` and `k_norm`, which attends in
+  one `scaled_dot_product_attention` call with `enable_gqa`. With `gated_ffn=True` the layer's `ffn`
+  is the new `GatedFeedForward`, whose fused `gate_up_proj` holds the gate's rows first. A `KVCache`
   holds the key and value heads only, `(batch, num_kv_heads, max_len, head_dim)`, and
   `KVCache.new_positions` gives the positions of new tokens. A layer saves an option only where it
   differs from its default, so layers saved before load unchanged and keep their state IDs. Language
@@ -233,19 +237,23 @@ version is below 1.0, minor versions may change the public API and the save form
   biases. `build_qwen2_lm` does the same for `Qwen2ForCausalLM`, whose query, key and value
   projections alone have biases, and `build_qwen3_lm` for `Qwen3ForCausalLM`, whose layers add
   QK-norm. Rotary positions scaled as in Llama 3.1 and later (`rope_type` `"llama3"` in
-  `rope_parameters` or `rope_scaling`) or linearly (`"linear"`) are scaled as Transformers scales
-  them. `llama_state_dict` returns a network's weights under these names, for `load_state_dict` of
-  the model with the matching configuration; its query, key and value projections, and its gate and
-  up projections, are slices of NEUBAU's fused ones. The state dict is checked before anything is
-  copied: missing, unexpected or mis-shaped tensors raise a `ValueError`, and so do a `hidden_act`
-  other than `"silu"`, `"swish"`, `"gelu"`, `"gelu_pytorch_tanh"` and `"relu"`, other scalings of
-  the rotary positions (such as `"yarn"` and `"dynamic"`), rotary positions on part of each head
-  (`partial_rotary_factor`) and `layer_types` other than `"full_attention"` and
+  `rope_parameters` or `rope_scaling`), linearly (`"linear"`), by dynamic NTK scaling (`"dynamic"`),
+  YaRN (`"yarn"`) or LongRoPE (`"longrope"`) are scaled as Transformers scales them, with its
+  defaults for `original_max_position_embeddings` and `factor`. `max_seq_len`, NEUBAU's own and by
+  default `max_position_embeddings`, is the longest input, so that a model can run past the context
+  its configuration names. `llama_state_dict` returns a network's weights under these names, for
+  `load_state_dict` of the model with the matching configuration; its query, key and value
+  projections, and its gate and up projections, are slices of NEUBAU's fused ones. The state dict is
+  checked before anything is copied: missing, unexpected or mis-shaped tensors raise a `ValueError`,
+  and so do a `hidden_act` other than `"silu"`, `"swish"`, `"gelu"`, `"gelu_pytorch_tanh"` and
+  `"relu"`, other scalings of the rotary positions (such as `"proportional"`), rotary positions on
+  part of each head (`partial_rotary_factor`) and `layer_types` other than `"full_attention"` and
   `"sliding_attention"`. The rotary frequencies that older checkpoints save (`rotary_emb.inv_freq`)
   are ignored. With random weights in small configurations, scaled rotary positions included, the
-  logits agree with Transformers' to 1e-5, with and without padding and with a cache, greedy
-  `generate` gives Transformers' tokens, compiled or not, and Transformers loads `llama_state_dict`
-  and computes NEUBAU's logits.
+  logits agree with Transformers' to 1e-5, with and without padding and with a cache (for dynamic
+  scaling and LongRoPE, whose frequencies change as a cache grows, step by step with Transformers'
+  cache), greedy `generate` gives Transformers' tokens, compiled or not, and Transformers loads
+  `llama_state_dict` and computes NEUBAU's logits.
 - `CausalEncoderLayer` takes `sliding_window`, attention within a sliding window: each position sees
   itself and the `sliding_window - 1` positions before it, as Transformers' `sliding_window` does,
   in both padding sides, cached steps and compiled one-token steps on CUDA devices, where flex

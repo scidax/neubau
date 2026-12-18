@@ -405,6 +405,11 @@ class ModelFactorySpec:
             raise ValueError(
                 f"{spec_name}: rotary positions need an even head size; got head_dim={self.effective_head_dim()}"
             )
+        if isinstance(self.rotary_scaling, RotaryScaling):
+            try:
+                self.rotary_scaling.check_head_dim(self.effective_head_dim())
+            except ValueError as error:
+                raise ValueError(f"{spec_name}: {error}") from None
         for field_name in ("qk_norm", "attention_bias", "gated_ffn", "ffn_bias", "tie_embeddings"):
             _validate_bool(spec_name, field_name, getattr(self, field_name))
         if self.attention_out_bias is not None:

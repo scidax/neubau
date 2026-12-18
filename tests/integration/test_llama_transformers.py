@@ -51,6 +51,46 @@ MODELS: dict[str, dict[str, Any]] = {
         "config": {**LLAMA, "use_sliding_window": True, "sliding_window": 4, "max_window_layers": 1},
         "rope_theta": 1000000.0,
     },
+    # YaRN with Transformers' defaults, and with its other values set
+    "llama_yarn": {
+        "config": LLAMA,
+        "rope_theta": 10000.0,
+        "rope_type": "yarn",
+        "scaling": {"factor": 4.0, "original_max_position_embeddings": 8},
+    },
+    "qwen3_yarn": {
+        "config": {**QWEN3, "tie_word_embeddings": True},
+        "rope_theta": 1000000.0,
+        "rope_type": "yarn",
+        "scaling": {
+            "factor": 4.0,
+            "original_max_position_embeddings": 8,
+            "beta_fast": 16.0,
+            "beta_slow": 2.0,
+            "mscale": 0.5,
+            "mscale_all_dim": 1.0,
+            "truncate": False,
+        },
+    },
+    # Scalings that choose their frequencies by the largest position of a call, here past the
+    # original context of 6 positions; NEUBAU's model takes longer inputs with max_seq_len
+    "llama_dynamic": {
+        "config": {**LLAMA, "max_position_embeddings": 6},
+        "rope_theta": 10000.0,
+        "rope_type": "dynamic",
+        "scaling": {"factor": 2.0},
+        "neubau": {"max_seq_len": 32},
+    },
+    "llama_longrope": {
+        "config": LLAMA,
+        "rope_theta": 10000.0,
+        "rope_type": "longrope",
+        "scaling": {
+            "short_factor": [1.0, 1.2, 1.5, 2.0],
+            "long_factor": [1.5, 3.0, 6.0, 12.0],
+            "original_max_position_embeddings": 6,
+        },
+    },
     "qwen3_windowed": {
         "config": {
             **QWEN3,
@@ -68,6 +108,8 @@ FAMILIES: dict[str, tuple[str, str, Any]] = {
     "qwen2": ("Qwen2Config", "Qwen2ForCausalLM", build_qwen2_lm),
     "qwen3": ("Qwen3Config", "Qwen3ForCausalLM", build_qwen3_lm),
 }
+# The models whose frequencies change with the largest position of a call
+CALL_DEPENDENT = ["llama_dynamic", "llama_longrope"]
 SEQ_LEN = 10
 
 
@@ -105,9 +147,10 @@ def _transformers_model(name: str, attn_implementation: str = "eager") -> Any:
 def _neubau_model(name: str, state_dict: dict[str, torch.Tensor] | None) -> Network:
     model = MODELS[name]
     build = _family(name)[2]
+    options = {**model["config"], **model.get("neubau", {})}
     if "rope_type" in model:
-        return build(state_dict, **model["config"], rope_parameters=_rope_parameters(name)).eval()
-    return build(state_dict, **model["config"], rope_theta=model["rope_theta"]).eval()
+        return build(state_dict, **options, rope_parameters=_rope_parameters(name)).eval()
+    return build(state_dict, **options, rope_theta=model["rope_theta"]).eval()
 
 
 def _attention_mask(padding: str) -> torch.Tensor:
@@ -152,7 +195,7 @@ def test_models_loaded_from_transformers_give_their_logits(name: str, attn_imple
     assert torch.isfinite(logits).all()
 
 
-@pytest.mark.parametrize("name", list(MODELS))
+@pytest.mark.parametrize("name", [name for name in MODELS if name not in CALL_DEPENDENT])
 def test_cached_logits_equal_transformers_full_forward(name: str) -> None:
     reference = _transformers_model(name)
     lm = _neubau_model(name, reference.state_dict())
@@ -179,15 +222,48 @@ def test_cached_logits_equal_transformers_full_forward(name: str) -> None:
     torch.testing.assert_close(torch.cat(logits, dim=1), expected, atol=1e-5, rtol=1e-5)
 
 
+@pytest.mark.parametrize("name", CALL_DEPENDENT)
+def test_cached_logits_follow_transformers_cache_as_the_frequencies_change(name: str) -> None:
+    reference = _transformers_model(name)
+    lm = _neubau_model(name, reference.state_dict())
+    input_ids = torch.randint(0, LLAMA["vocab_size"], (2, SEQ_LEN))
+
+    # A prompt of 4 tokens, within the original context, then one token per call past it
+    cache = KVCache(lm, batch_size=2, max_len=SEQ_LEN)
+    no_padding = torch.zeros(2, SEQ_LEN, dtype=torch.bool)
+    expected, logits = [], []
+    transformers_cache = None
+    with torch.no_grad():
+        for start, end in [(0, 4), *((position, position + 1) for position in range(4, SEQ_LEN))]:
+            outputs = reference(input_ids=input_ids[:, start:end], cache=transformers_cache, use_cache=True)
+            transformers_cache = outputs.cache
+            expected.append(outputs.logits)
+            logits.append(
+                cache.network(
+                    input_ids=input_ids[:, start:end],
+                    pad_mask=no_padding[:, start:end],
+                    causal_mask=make_causal_mask(end - start),
+                )["logits"]
+            )
+        whole = reference(input_ids=input_ids).logits
+
+    torch.testing.assert_close(torch.cat(logits, dim=1), torch.cat(expected, dim=1), atol=1e-5, rtol=1e-5)
+    # The cached keys keep the frequencies of their own calls, so the whole sequence at once
+    # differs, by more than the comparison allows
+    assert not torch.allclose(whole, torch.cat(expected, dim=1), atol=1e-5, rtol=1e-5)
+
+
 @pytest.mark.parametrize("compiled", [False, True], ids=["eager", "compiled"])
 @pytest.mark.parametrize("name", list(MODELS))
 def test_greedy_generation_gives_transformers_tokens(name: str, compiled: bool) -> None:
     reference = _transformers_model(name)
     lm = _neubau_model(name, reference.state_dict())
-    lengths = [7, 3, 5]
-    input_ids = torch.randint(1, LLAMA["vocab_size"], (3, 7))
-    pad_mask = torch.arange(7)[None, :] >= torch.tensor(lengths)[:, None]
-    cache = KVCache(lm, batch_size=3, max_len=7 + 8)
+    # The longest prompt decides the frequencies of a whole batch of the call-dependent models,
+    # as in Transformers, so one sequence grows past their original context instead
+    lengths = [4] if name in CALL_DEPENDENT else [7, 3, 5]
+    input_ids = torch.randint(1, LLAMA["vocab_size"], (len(lengths), max(lengths)))
+    pad_mask = torch.arange(max(lengths))[None, :] >= torch.tensor(lengths)[:, None]
+    cache = KVCache(lm, batch_size=len(lengths), max_len=max(lengths) + 8)
     if compiled:
         torch.compiler.reset()
         cache.compile(backend="aot_eager", fullgraph=True)

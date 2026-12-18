@@ -48,17 +48,22 @@ decoder layers and attention nodes as it is.
   grows. Blocks handed out as sequences grow would let sequences of different lengths share the
   memory.
 
-### Other rotary scalings, and caches of a window
+### Sliding windows
 
-- **YaRN, dynamic and LongRoPE scaling.** Some models scale their rotary positions in other ways
-  than Llama 3.1's and linear scaling, so `build_llama_lm` and the other builders of Llama's
-  layout refuse their checkpoints today.
 - **A cache that keeps only a sliding window's positions.** Layers with `sliding_window` attend
   within it, but a `KVCache` still holds every position, so the window saves no memory. A
   rolling buffer per windowed layer would hold `sliding_window` positions instead.
 - **A GPU test of windowed decoding.** The block mask that lets flex attention's decoding
   kernel read only a window's blocks is tested on the CPU against a dense mask; compiled steps
   on a CUDA device have not run it.
+
+### More open models
+
+- **Phi-3 and Phi-4-mini.** They scale their rotary positions with LongRoPE, which the layers
+  now compute, and fuse their query, key and value projections and their gate and up
+  projections in NEUBAU's order, but under names of their own (`qkv_proj`, `gate_up_proj`).
+  Phi-4-mini also turns only part of each head (`partial_rotary_factor`), which the layers do
+  not.
 
 ### Growing models from trained ones
 
@@ -137,9 +142,9 @@ the next release.
   threads at once with their own settings, and `torch.compile(network)` runs with its own.
 - **Layer types of open models, and their weights:** grouped-query attention, head sizes of their
   own, QK-norm, rotary positions, RMS norms and SwiGLU as layer options; GPT-2's, Llama's and
-  Qwen3's published weights; rotary positions scaled as in Llama 3.1 and linearly, and Qwen2's
-  biases on the query, key and value projections alone, with Qwen2's weights; sliding-window
-  attention, with Mistral's weights and Qwen's windowed layers.
+  Qwen3's published weights; rotary positions scaled as in Llama 3.1, linearly, dynamically, with
+  YaRN and with LongRoPE, and Qwen2's biases on the query, key and value projections alone, with
+  Qwen2's weights; sliding-window attention, with Mistral's weights and Qwen's windowed layers.
 - **Text generation:** `KVCache` and `generate`, with compiled steps and flex attention's decoding
   kernel on CUDA devices.
 - **Speed:** the device check worked out once rather than on every call, and a speed test per

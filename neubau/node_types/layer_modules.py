@@ -31,19 +31,42 @@ DEFAULT_ROTARY_BASE = 10000.0
 # The epsilon of the layers' norms unless a layer sets one (PyTorch's default for LayerNorm)
 DEFAULT_NORM_EPS = 1e-5
 # How rotary positions are scaled, named as Hugging Face Transformers' rope_type values
-RotaryScalingKind = Literal["linear", "llama3"]
+RotaryScalingKind = Literal["linear", "llama3", "dynamic", "yarn", "longrope"]
 ROTARY_SCALING_KINDS: tuple[RotaryScalingKind, ...] = get_args(RotaryScalingKind)
-# The fields that only "llama3" scaling takes
-_LLAMA3_FIELDS = ("low_freq_factor", "high_freq_factor", "original_max_position_embeddings")
+# The fields besides kind and factor that each kind needs, and those it may take
+_REQUIRED_FIELDS: dict[str, tuple[str, ...]] = {
+    "linear": (),
+    "llama3": ("low_freq_factor", "high_freq_factor", "original_max_position_embeddings"),
+    "dynamic": ("original_max_position_embeddings",),
+    "yarn": ("original_max_position_embeddings",),
+    "longrope": ("short_factor", "long_factor", "original_max_position_embeddings"),
+}
+_OPTIONAL_FIELDS: dict[str, tuple[str, ...]] = {
+    "yarn": ("beta_fast", "beta_slow", "mscale", "mscale_all_dim", "attention_factor", "truncate"),
+    "longrope": ("attention_factor",),
+}
+_POSITIVE_FIELDS = (
+    "low_freq_factor",
+    "high_freq_factor",
+    "beta_fast",
+    "beta_slow",
+    "mscale",
+    "mscale_all_dim",
+    "attention_factor",
+)
+# YaRN's bounds of the frequencies it keeps and divides, in turns over the original context,
+# unless the scaling gives them (Transformers' defaults)
+_YARN_BETA_FAST = 32.0
+_YARN_BETA_SLOW = 1.0
 
 
 @dataclass(frozen=True, slots=True)
 class RotaryScaling:
     """How a layer stretches its rotary positions over contexts longer than its model first trained on.
 
-    Both kinds lower the rotary frequencies, so that positions further apart turn by angles the
-    model has learned; they compute what Hugging Face Transformers computes for the ``rope_type``
-    of the same name:
+    Every kind lowers some rotary frequencies, so that positions further apart turn by angles
+    the model has learned; each computes what Hugging Face Transformers computes for the
+    ``rope_type`` of the same name, in its operations and order:
 
     - ``"linear"`` divides every frequency by ``factor`` (position interpolation).
     - ``"llama3"``, the scaling of Llama 3.1 and later, divides by ``factor`` only the low
@@ -51,10 +74,31 @@ class RotaryScaling:
       ``original_max_position_embeddings / low_freq_factor``. It keeps the high frequencies,
       whose wavelength is below ``original_max_position_embeddings / high_freq_factor``, and
       moves those in between smoothly from one to the other.
+    - ``"dynamic"`` (dynamic NTK scaling) leaves the frequencies alone while a call's positions
+      stay within ``original_max_position_embeddings``. Beyond it, it raises the base to
+      ``base * (factor * n / original - (factor - 1)) ** (head_dim / (head_dim - 2))``, where
+      ``n`` is one more than the call's largest position.
+    - ``"yarn"`` divides by ``factor`` the frequencies that turn fewer than ``beta_slow`` times
+      (default 1) over ``original_max_position_embeddings`` positions, keeps those that turn more
+      than ``beta_fast`` times (default 32), and moves those in between along a linear ramp,
+      whose ends are rounded outwards to whole frequencies unless ``truncate`` is False. The
+      queries and keys are multiplied by ``attention_factor``, by default
+      ``0.1 * log(factor) + 1``, or with ``mscale`` and ``mscale_all_dim`` the ratio of that
+      expression with ``mscale`` and with ``mscale_all_dim`` in front of the logarithm.
+    - ``"longrope"`` divides each frequency by its own factor: those of ``short_factor`` while a
+      call's positions stay within ``original_max_position_embeddings``, those of
+      ``long_factor`` beyond it, one per pair of features. The queries and keys are multiplied by
+      ``attention_factor``, by default ``sqrt(1 + log(factor) / log(original))``, or 1 for a
+      ``factor`` of 1 or less.
 
-    ``low_freq_factor``, ``high_freq_factor`` and ``original_max_position_embeddings`` belong to
-    ``"llama3"``, which needs all three; ``"linear"`` takes none of them. Raises ``ValueError``
-    for other kinds and invalid values.
+    ``"dynamic"`` and ``"longrope"`` thus choose their frequencies by the largest position of a
+    call, padding included, as Transformers does: a sequence's outputs can depend on the other
+    sequences of its batch, and the keys of a key-value cache keep the frequencies of the call
+    that computed them.
+
+    Each kind needs ``factor`` and the fields above that it names without a default; it takes no
+    field of another kind. Raises ``ValueError`` for other kinds, missing or foreign fields and
+    invalid values.
     """
 
     kind: RotaryScalingKind
@@ -62,31 +106,61 @@ class RotaryScaling:
     low_freq_factor: float | None = None
     high_freq_factor: float | None = None
     original_max_position_embeddings: int | None = None
+    beta_fast: float | None = None
+    beta_slow: float | None = None
+    mscale: float | None = None
+    mscale_all_dim: float | None = None
+    attention_factor: float | None = None
+    truncate: bool | None = None
+    short_factor: tuple[float, ...] | None = None
+    long_factor: tuple[float, ...] | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.kind, str) or self.kind not in ROTARY_SCALING_KINDS:
             raise ValueError(f"rotary_scaling kind must be one of {list(ROTARY_SCALING_KINDS)}, got {self.kind!r}")
         object.__setattr__(self, "factor", validate_positive_number("rotary_scaling factor", self.factor))
-        given = [name for name in _LLAMA3_FIELDS if getattr(self, name) is not None]
-        if self.kind == "linear":
-            if given:
-                raise ValueError(f"linear rotary_scaling takes no {', '.join(given)}")
-            return
-        if len(given) != len(_LLAMA3_FIELDS):
-            missing = [name for name in _LLAMA3_FIELDS if name not in given]
-            raise ValueError(f"llama3 rotary_scaling needs {', '.join(missing)}")
-        low = validate_positive_number("rotary_scaling low_freq_factor", self.low_freq_factor)
-        high = validate_positive_number("rotary_scaling high_freq_factor", self.high_freq_factor)
-        if high <= low:
-            raise ValueError(
-                f"rotary_scaling high_freq_factor must be greater than low_freq_factor, got {high} and {low}"
-            )
-        original = validate_optional_count(
-            "rotary_scaling original_max_position_embeddings", self.original_max_position_embeddings
+        required = _REQUIRED_FIELDS[self.kind]
+        allowed = (*required, *_OPTIONAL_FIELDS.get(self.kind, ()))
+        given = [name for name in _EXTRA_FIELDS if getattr(self, name) is not None]
+        foreign = [name for name in given if name not in allowed]
+        if foreign:
+            raise ValueError(f"{self.kind} rotary_scaling takes no {', '.join(foreign)}")
+        missing = [name for name in required if name not in given]
+        if missing:
+            raise ValueError(f"{self.kind} rotary_scaling needs {', '.join(missing)}")
+        for name in _POSITIVE_FIELDS:
+            if getattr(self, name) is not None:
+                object.__setattr__(self, name, validate_positive_number(f"rotary_scaling {name}", getattr(self, name)))
+        object.__setattr__(
+            self,
+            "original_max_position_embeddings",
+            validate_optional_count(
+                "rotary_scaling original_max_position_embeddings", self.original_max_position_embeddings
+            ),
         )
-        object.__setattr__(self, "low_freq_factor", low)
-        object.__setattr__(self, "high_freq_factor", high)
-        object.__setattr__(self, "original_max_position_embeddings", original)
+        if self.truncate is not None and not isinstance(self.truncate, bool):
+            raise ValueError(f"rotary_scaling truncate must be True or False, got {self.truncate!r}")
+        if self.kind == "llama3":
+            low, high = cast(float, self.low_freq_factor), cast(float, self.high_freq_factor)
+            if high <= low:
+                raise ValueError(
+                    f"rotary_scaling high_freq_factor must be greater than low_freq_factor, got {high} and {low}"
+                )
+        if self.kind == "longrope":
+            short = _positive_numbers("rotary_scaling short_factor", self.short_factor)
+            long = _positive_numbers("rotary_scaling long_factor", self.long_factor)
+            if len(short) != len(long):
+                raise ValueError(
+                    "rotary_scaling short_factor and long_factor must be equally long, "
+                    f"got {len(short)} and {len(long)}"
+                )
+            object.__setattr__(self, "short_factor", short)
+            object.__setattr__(self, "long_factor", long)
+            if self.attention_factor is None and self.factor > 1 and self.original_max_position_embeddings == 1:
+                raise ValueError(
+                    "longrope rotary_scaling needs original_max_position_embeddings > 1 for its default "
+                    "attention_factor"
+                )
 
     @classmethod
     def from_value(cls, value: RotaryScaling | Mapping[str, Any] | None) -> RotaryScaling | None:
@@ -104,20 +178,71 @@ class RotaryScaling:
         return cls(**value)
 
     def to_config(self) -> dict[str, Any]:
-        """Return the fields that are set, as a layer saves them."""
+        """Return the fields that are set, as a layer saves them; the factors of ``"longrope"`` as lists."""
 
-        config = {"kind": self.kind, "factor": self.factor}
-        config.update({name: getattr(self, name) for name in _LLAMA3_FIELDS if getattr(self, name) is not None})
+        config: dict[str, Any] = {"kind": self.kind, "factor": self.factor}
+        for name in _EXTRA_FIELDS:
+            value = getattr(self, name)
+            if value is not None:
+                config[name] = list(value) if isinstance(value, tuple) else value
         return config
 
-    def scale(self, inverse_frequencies: Tensor) -> Tensor:
-        """Return the scaled rotary frequencies, in the operations and order of Transformers."""
+    def check_head_dim(self, head_dim: int) -> None:
+        """Raise ``ValueError`` unless the scaling fits heads of ``head_dim`` features."""
 
+        if self.short_factor is not None and len(self.short_factor) != head_dim // 2:
+            raise ValueError(
+                f"longrope rotary_scaling needs one short_factor and long_factor per pair of a head's features, "
+                f"head_dim // 2 = {head_dim // 2}; got {len(self.short_factor)}"
+            )
+        if self.kind == "dynamic" and head_dim <= 2:
+            raise ValueError(f"dynamic rotary_scaling needs head_dim > 2, got {head_dim}")
+
+    @property
+    def attention_scaling(self) -> float:
+        """The factor of the rotary angles' cosine and sine, and so of the queries and keys: 1 except for YaRN and LongRoPE."""
+
+        if self.attention_factor is not None:
+            return self.attention_factor
+        if self.kind == "yarn":
+            if self.mscale and self.mscale_all_dim:
+                return _yarn_mscale(self.factor, self.mscale) / _yarn_mscale(self.factor, self.mscale_all_dim)
+            return _yarn_mscale(self.factor)
+        if self.kind == "longrope" and self.factor > 1.0:
+            original = cast(int, self.original_max_position_embeddings)
+            return math.sqrt(1 + math.log(self.factor) / math.log(original))
+        return 1.0
+
+    def inverse_frequencies(self, exponents: Tensor, *, base: float, positions: Tensor) -> Tensor:
+        """Return the scaled frequencies of a call at ``positions``, in the operations and order of Transformers.
+
+        ``exponents`` holds ``2 i / head_dim`` for each pair ``i`` of a head's features, as
+        float32; the frequencies before scaling are ``base ** -exponents``.
+        """
+
+        head_dim = 2 * int(exponents.shape[0])
+        original = self.original_max_position_embeddings
+        # One more than the call's largest position, as Transformers' torch.max(position_ids) + 1
+        if self.kind in ("dynamic", "longrope"):
+            seq_len = positions.max() + 1 if positions.numel() else torch.zeros((), dtype=torch.long)
+            seq_len = seq_len.to(exponents.device)
+        if self.kind == "longrope":
+            short = torch.tensor(self.short_factor, dtype=torch.float32, device=exponents.device)
+            long = torch.tensor(self.long_factor, dtype=torch.float32, device=exponents.device)
+            return 1.0 / (torch.where(seq_len > cast(int, original), long, short) * base**exponents)
+        if self.kind == "yarn":
+            return self._yarn_frequencies(exponents, base=base, head_dim=head_dim)
+        inverse_frequencies = 1.0 / (base**exponents)
+        if self.kind == "dynamic":
+            original = cast(int, original)
+            ratio = (self.factor * seq_len.clamp(min=original) / original) - (self.factor - 1)
+            scaled_base = base * ratio ** (head_dim / (head_dim - 2))
+            return torch.where(seq_len > original, 1.0 / (scaled_base**exponents), inverse_frequencies)
         if self.kind == "linear":
             return inverse_frequencies / self.factor
         low_freq_factor = cast(float, self.low_freq_factor)
         high_freq_factor = cast(float, self.high_freq_factor)
-        original = cast(int, self.original_max_position_embeddings)
+        original = cast(int, original)
         low_freq_wavelength = original / low_freq_factor
         high_freq_wavelength = original / high_freq_factor
         wavelengths = 2 * math.pi / inverse_frequencies
@@ -126,6 +251,49 @@ class RotaryScaling:
         smoothed = (1 - smooth) * scaled / self.factor + smooth * scaled
         medium = ~(wavelengths < high_freq_wavelength) & ~(wavelengths > low_freq_wavelength)
         return torch.where(medium, smoothed, scaled)
+
+    def _yarn_frequencies(self, exponents: Tensor, *, base: float, head_dim: int) -> Tensor:
+        """Return YaRN's frequencies: divided below the correction range, kept above it, ramped within it."""
+
+        original = cast(int, self.original_max_position_embeddings)
+
+        def correction_dim(rotations: float) -> float:
+            # The pair of features that turns ``rotations`` times over the original context
+            return (head_dim * math.log(original / (rotations * 2 * math.pi))) / (2 * math.log(base))
+
+        low = correction_dim(self.beta_fast or _YARN_BETA_FAST)
+        high = correction_dim(self.beta_slow or _YARN_BETA_SLOW)
+        if self.truncate is not False:
+            low, high = math.floor(low), math.ceil(high)
+        low, high = max(low, 0), min(high, head_dim - 1)
+        if low == high:
+            high += 0.001  # as Transformers does, against a division by zero
+        powers = base**exponents
+        extrapolation = 1.0 / powers
+        interpolation = 1.0 / (self.factor * powers)
+        ramp = torch.arange(head_dim // 2, dtype=torch.float32, device=exponents.device)
+        kept = 1 - torch.clamp((ramp - low) / (high - low), 0, 1)
+        return interpolation * (1 - kept) + extrapolation * kept
+
+
+# The fields of RotaryScaling besides kind and factor
+_EXTRA_FIELDS = tuple(spec_field.name for spec_field in fields(RotaryScaling))[2:]
+
+
+def _yarn_mscale(scale: float, mscale: float = 1.0) -> float:
+    """YaRN's factor of the attention logits' square root for a context ``scale`` times longer."""
+
+    if scale <= 1:
+        return 1.0
+    return 0.1 * mscale * math.log(scale) + 1.0
+
+
+def _positive_numbers(name: str, value: Any) -> tuple[float, ...]:
+    """Return ``value`` as a tuple of floats if it is a non-empty list or tuple of finite numbers > 0."""
+
+    if not isinstance(value, list | tuple) or not value:
+        raise ValueError(f"{name} must be a non-empty list of finite numbers > 0, got {value!r}")
+    return tuple(validate_positive_number(name, number) for number in value)
 
 
 class LayerOptions(TypedDict, total=False):
@@ -197,18 +365,24 @@ def rotary_angles(
     Position ``p`` turns the pair of features ``i`` and ``i + head_dim / 2`` by the angle
     ``p * base ** (-2 i / head_dim)``, the convention ("rotate half") of Llama, Mistral and Qwen
     in Hugging Face Transformers, with the frequencies ``base ** (-2 i / head_dim)`` scaled by
-    ``scaling`` if given. The angles are computed in float32 from the positions on every call,
-    as Transformers computes them, and then cast to ``dtype``; they live in no buffer, so casting
-    a network to another dtype cannot round the frequencies.
+    ``scaling`` if given, and the cosine and sine multiplied by its ``attention_scaling``. The
+    angles are computed in float32 from the positions on every call, as Transformers computes
+    them, and then cast to ``dtype``; they live in no buffer, so casting a network to another
+    dtype cannot round the frequencies.
     """
 
     exponents = torch.arange(0, head_dim, 2, dtype=torch.float32, device=positions.device) / head_dim
-    inverse_frequencies = 1.0 / (base**exponents)
-    if scaling is not None:
-        inverse_frequencies = scaling.scale(inverse_frequencies)
+    if scaling is None:
+        inverse_frequencies = 1.0 / (base**exponents)
+    else:
+        inverse_frequencies = scaling.inverse_frequencies(exponents, base=base, positions=positions)
     angles = positions[..., None].float() * inverse_frequencies
     angles = torch.cat((angles, angles), dim=-1)
-    return angles.cos().to(dtype), angles.sin().to(dtype)
+    cos, sin = angles.cos(), angles.sin()
+    attention_scaling = 1.0 if scaling is None else scaling.attention_scaling
+    if attention_scaling != 1.0:
+        cos, sin = cos * attention_scaling, sin * attention_scaling
+    return cos.to(dtype), sin.to(dtype)
 
 
 def apply_rotary(x: Tensor, cos: Tensor, sin: Tensor) -> Tensor:
@@ -279,6 +453,8 @@ class GroupedQueryAttention(torch.nn.Module):
             raise ValueError(f"rotary positions need an even head_dim, got {self.head_dim}")
         if rotary_scaling is not None and not rotary:
             raise ValueError("rotary_scaling needs rotary=True")
+        if rotary_scaling is not None:
+            rotary_scaling.check_head_dim(self.head_dim)
         self.dropout = float(dropout)
         self.rotary = bool(rotary)
         self.rotary_base = float(rotary_base)

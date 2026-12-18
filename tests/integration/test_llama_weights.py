@@ -118,14 +118,56 @@ def _linear(x: Tensor, weights: dict[str, Tensor], name: str) -> Tensor:
     return output if bias is None else output + bias
 
 
-def _scaled_frequencies(frequencies: Tensor, scaling: dict[str, Any] | None) -> Tensor:
-    """Scale rotary frequencies, one at a time, as Llama 3.1's or linear scaling does."""
+def _scaled_frequencies(
+    frequencies: Tensor, scaling: dict[str, Any] | None, config: dict[str, Any], seq_len: int
+) -> tuple[Tensor, float]:
+    """Scale rotary frequencies, one at a time, as the rotary parameters of ``config`` say, and give the attention factor.
 
-    if scaling is None or scaling["rope_type"] == "default":
-        return frequencies
-    factor = scaling["factor"]
-    if scaling["rope_type"] == "linear":
-        return frequencies / factor
+    Dynamic scaling and LongRoPE take the length of the whole sequence, ``seq_len``.
+    """
+
+    kind = None if scaling is None else scaling.get("rope_type", scaling.get("type", "default"))
+    if scaling is None or kind == "default":
+        return frequencies, 1.0
+    head_dim = 2 * len(frequencies)
+    base, factor = scaling.get("rope_theta", config["rope_theta"]), scaling.get("factor")
+    max_positions = config["max_position_embeddings"]
+    original = scaling.get("original_max_position_embeddings", max_positions)
+    if kind == "dynamic":
+        if seq_len <= max_positions:
+            return frequencies, 1.0
+        base = base * (factor * seq_len / max_positions - (factor - 1)) ** (head_dim / (head_dim - 2))
+        return torch.tensor([base ** (-2 * index / head_dim) for index in range(head_dim // 2)]), 1.0
+    if kind == "longrope":
+        factors = scaling["long_factor"] if seq_len > original else scaling["short_factor"]
+        factor = factor or max_positions / original
+        attention = math.sqrt(1 + math.log(factor) / math.log(original)) if factor > 1 else 1.0
+        return frequencies / torch.tensor(factors), scaling.get("attention_factor") or attention
+    if kind == "yarn":
+        factor = factor or max_positions / original
+
+        def pair_turning(rotations: float) -> float:
+            return head_dim * math.log(original / (rotations * 2 * math.pi)) / (2 * math.log(base))
+
+        low, high = pair_turning(scaling.get("beta_fast", 32)), pair_turning(scaling.get("beta_slow", 1))
+        if scaling.get("truncate", True):
+            low, high = math.floor(low), math.ceil(high)
+        low, high = max(low, 0), min(high, head_dim - 1)
+        high += 0.001 if low == high else 0
+        divided = [min(max((index - low) / (high - low), 0.0), 1.0) for index in range(head_dim // 2)]
+        scaled = [f / factor * d + f * (1 - d) for f, d in zip(frequencies.tolist(), divided, strict=True)]
+
+        def mscale(value: float) -> float:
+            return 0.1 * value * math.log(factor) + 1.0
+
+        attention = scaling.get("attention_factor") or (
+            mscale(scaling["mscale"]) / mscale(scaling["mscale_all_dim"])
+            if scaling.get("mscale") and scaling.get("mscale_all_dim")
+            else mscale(1.0)
+        )
+        return torch.tensor(scaled), attention
+    if kind == "linear":
+        return frequencies / factor, 1.0
     original, low, high = (
         scaling[name] for name in ("original_max_position_embeddings", "low_freq_factor", "high_freq_factor")
     )
@@ -139,7 +181,7 @@ def _scaled_frequencies(frequencies: Tensor, scaling: dict[str, Any] | None) -> 
         else:
             smooth = (original / wavelength - low) / (high - low)
             scaled.append((1 - smooth) * frequency / factor + smooth * frequency)
-    return torch.tensor(scaled)
+    return torch.tensor(scaled), 1.0
 
 
 def _sliding_window(config: dict[str, Any]) -> tuple[int | None, set[int]]:
@@ -163,12 +205,15 @@ def _reference_logits(weights: dict[str, Tensor], config: dict[str, Any], input_
     head_dim = config.get("head_dim") or hidden // heads
     kv_heads = config.get("num_key_value_heads") or heads
     eps = config["rms_norm_eps"]
-    inverse_frequencies = _scaled_frequencies(
+    inverse_frequencies, attention = _scaled_frequencies(
         1.0 / (config["rope_theta"] ** (torch.arange(0, head_dim, 2).float() / head_dim)),
         config.get("rope_scaling") or config.get("rope_parameters"),
+        config,
+        seq_len,
     )
     angles = torch.arange(seq_len).float()[:, None] * inverse_frequencies
-    cos, sin = torch.cat((angles, angles), dim=-1).cos(), torch.cat((angles, angles), dim=-1).sin()
+    angles = torch.cat((angles, angles), dim=-1)
+    cos, sin = angles.cos() * attention, angles.sin() * attention
 
     def rotate(x: Tensor) -> Tensor:
         half = head_dim // 2
@@ -220,6 +265,59 @@ MODELS: dict[str, tuple[Callable[..., Network], dict[str, Any], dict[str, Any]]]
     "llama_linear": (
         build_llama_lm,
         {**LLAMA, "rope_parameters": {"rope_type": "linear", "rope_theta": 500.0, "factor": 4.0}},
+        {},
+    ),
+    # The ramp of YaRN's frequencies spans the head's: kept, mixed and divided
+    "llama_yarn": (
+        build_llama_lm,
+        {
+            **LLAMA,
+            "max_position_embeddings": 256,
+            "rope_scaling": {"type": "yarn", "original_max_position_embeddings": 64},
+        },
+        {},
+    ),
+    "qwen3_yarn": (
+        build_qwen3_lm,
+        {
+            **QWEN3,
+            "rope_parameters": {
+                "rope_type": "yarn",
+                "rope_theta": 1e6,
+                "factor": 4.0,
+                "original_max_position_embeddings": 4,
+                "beta_fast": 16,
+                "beta_slow": 2,
+                "mscale": 0.5,
+                "mscale_all_dim": 1.0,
+                "truncate": False,
+            },
+        },
+        {"qk_norm": True},
+    ),
+    # The sequences pass the original context of the next two, which choose their frequencies by it
+    "llama_dynamic": (
+        build_llama_lm,
+        {
+            **LLAMA,
+            "max_position_embeddings": 6,
+            "max_seq_len": 16,
+            "rope_parameters": {"rope_type": "dynamic", "rope_theta": 500.0, "factor": 2.0},
+        },
+        {},
+    ),
+    "llama_longrope": (
+        build_llama_lm,
+        {
+            **LLAMA,
+            "rope_parameters": {
+                "rope_type": "longrope",
+                "rope_theta": 500.0,
+                "short_factor": [1.0, 1.2, 1.5, 2.0],
+                "long_factor": [1.5, 3.0, 6.0, 12.0],
+                "original_max_position_embeddings": 6,
+            },
+        },
         {},
     ),
     "mistral": (build_mistral_lm, {**LLAMA, "sliding_window": 3}, {}),
@@ -415,7 +513,13 @@ def test_llama_lm_names_the_configuration_a_state_dict_does_not_fit() -> None:
         (build_llama_lm, {"hidden_act": "tanh"}, "hidden_act must be one of"),
         (build_llama_lm, {"rope_scaling": {"rope_type": "llama3", "factor": 8.0}}, "llama3 rotary_scaling needs"),
         (build_llama_lm, {"rope_scaling": {"rope_type": "linear"}}, "factor must be a finite number > 0, got None"),
-        (build_llama_lm, {"rope_parameters": {"rope_type": "yarn"}}, "got 'yarn'"),
+        (build_llama_lm, {"rope_parameters": {"rope_type": "proportional"}}, "got 'proportional'"),
+        (build_llama_lm, {"rope_parameters": {"rope_type": "dynamic"}}, "factor must be a finite number > 0, got None"),
+        (
+            build_llama_lm,
+            {"rope_parameters": {"rope_type": "longrope", "short_factor": [1.0], "long_factor": [1.0]}},
+            "head_dim // 2 = 4; got 1",
+        ),
         (build_llama_lm, {"rope_parameters": {"partial_rotary_factor": 0.5}}, "got partial_rotary_factor=0.5"),
         (build_qwen2_lm, {"layer_types": ["full_attention", "chunked_attention"]}, "build_qwen2_lm: layer_types"),
         (build_qwen3_lm, {"layer_types": ["full_attention"]}, "for each of the 2 layers"),
@@ -451,6 +555,31 @@ def test_sliding_windows_reach_the_layers_that_attend_within_them() -> None:
     qwen2 = build_qwen2_lm(**{**LLAMA, "use_sliding_window": True, "sliding_window": 5, "max_window_layers": 1})
     assert windows(qwen2) == [None, 5]
     assert windows(build_qwen3_lm(**{**QWEN3, "use_sliding_window": True, "max_window_layers": 0})) == [4096, 4096]
+
+
+def test_rotary_scalings_take_transformers_defaults_and_inputs_may_outgrow_the_original_context() -> None:
+    def scaling(lm: Network) -> RotaryScaling | None:
+        layer = lm.nodes["text_encoder_0"]
+        assert isinstance(layer, CausalEncoderLayer)
+        return layer.rotary_scaling
+
+    # The original context defaults to max_position_embeddings, and YaRN's and LongRoPE's factor
+    # to the ratio of the two
+    yarn = build_llama_lm(**{**LLAMA, "rope_parameters": {"rope_type": "yarn", "original_max_position_embeddings": 4}})
+    assert scaling(yarn) == RotaryScaling("yarn", 4.0, original_max_position_embeddings=4)
+    assert scaling(build_llama_lm(**{**LLAMA, "rope_scaling": {"type": "yarn", "factor": 2.0}})) == RotaryScaling(
+        "yarn", 2.0, original_max_position_embeddings=16
+    )
+    # Dynamic scaling's original context is max_position_embeddings, whatever else is given
+    dynamic = {**LLAMA, "max_position_embeddings": 6}
+    rope_scaling = {"type": "dynamic", "factor": 2.0, "original_max_position_embeddings": 99}
+    lm = build_llama_lm(**dynamic, rope_scaling=rope_scaling)
+    assert scaling(lm) == RotaryScaling("dynamic", 2.0, original_max_position_embeddings=6)
+    # Inputs reach max_seq_len, by default max_position_embeddings
+    with pytest.raises(ValueError, match="encodes at most max_len=6 positions"):
+        _logits(lm, torch.zeros(1, 7, dtype=torch.long))
+    longer = build_llama_lm(**dynamic, rope_scaling=rope_scaling, max_seq_len=12)
+    assert _logits(longer, torch.zeros(1, 12, dtype=torch.long)).shape == (1, 12, LLAMA["vocab_size"])
 
 
 def test_llama_state_dict_and_gpt2_state_dict_refuse_each_others_networks() -> None:

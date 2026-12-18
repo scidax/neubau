@@ -47,8 +47,24 @@ _ACTIVATIONS: dict[str, ActivationName] = {
 }
 # The rotary frequencies of older checkpoints, which Transformers now computes instead of saving
 _IGNORED_NAMES = re.compile(r"model\.layers\.\d+\.self_attn\.rotary_emb\.inv_freq")
-# The values of rope_type "llama3" besides its factor
-_LLAMA3_SCALING_FIELDS = ("low_freq_factor", "high_freq_factor", "original_max_position_embeddings")
+# The rope_type values that NEUBAU scales by, and the values of each, under the names of
+# Transformers' rotary parameters and RotaryScaling's fields
+_SCALING_FIELDS: dict[str, tuple[str, ...]] = {
+    "linear": ("factor",),
+    "llama3": ("factor", "low_freq_factor", "high_freq_factor", "original_max_position_embeddings"),
+    "dynamic": ("factor",),
+    "yarn": (
+        "factor",
+        "original_max_position_embeddings",
+        "beta_fast",
+        "beta_slow",
+        "mscale",
+        "mscale_all_dim",
+        "attention_factor",
+        "truncate",
+    ),
+    "longrope": ("factor", "short_factor", "long_factor", "original_max_position_embeddings", "attention_factor"),
+}
 _HEAD_NAME = "lm_head.weight"
 _EMBEDDING_NAME = "model.embed_tokens.weight"
 
@@ -73,6 +89,7 @@ def build_llama_lm(
     mlp_bias: bool = False,
     hidden_act: str = "silu",
     attention_dropout: float = 0.0,
+    max_seq_len: int | None = None,
 ) -> Network:
     """Build a language model in Llama's layout and load Llama's weights into it.
 
@@ -88,13 +105,19 @@ def build_llama_lm(
     the attention projections and the feed-forward layers biases. ``rope_parameters`` (from
     Transformers 5) or ``rope_scaling`` (from earlier versions) may give ``rope_theta`` and the
     scaling of the rotary positions: ``rope_type`` ``"default"`` scales none, as in Llama 2,
-    Llama 3 8B, Mistral 7B v0.2 and TinyLlama; ``"llama3"``, as in Llama 3.1 and later, and
-    ``"linear"`` scale them as Transformers does (see
-    :class:`~neubau.node_types.layer_modules.RotaryScaling`), with the values of the same names.
-    There is no dropout except ``attention_dropout`` on the attention weights.
+    Llama 3 8B, Mistral 7B v0.2 and TinyLlama; ``"llama3"``, as in Llama 3.1 and later,
+    ``"linear"``, ``"dynamic"``, ``"yarn"`` and ``"longrope"`` scale them as Transformers does
+    (see :class:`~neubau.node_types.layer_modules.RotaryScaling`), with the values of the same
+    names. As in Transformers, ``original_max_position_embeddings`` defaults to
+    ``max_position_embeddings``, which is always the original context of ``"dynamic"`` scaling,
+    and the ``factor`` of ``"yarn"`` and ``"longrope"`` to the ratio of the two. There is no
+    dropout except ``attention_dropout`` on the attention weights.
 
     Its inputs ``input_ids``, ``pad_mask`` and ``causal_mask`` take sequences of any length up to
-    ``max_position_embeddings``, and it returns ``logits``. NEUBAU's ``pad_mask`` is True at
+    ``max_seq_len``, which is NEUBAU's own and defaults to ``max_position_embeddings``. A larger
+    ``max_seq_len`` lets scaled rotary positions reach the context they stretch to where
+    ``max_position_embeddings`` is the original one, as with ``"dynamic"`` scaling and Qwen2.5's
+    YaRN. The network returns ``logits``. NEUBAU's ``pad_mask`` is True at
     padding, where Transformers' ``attention_mask`` is 1 at tokens. Positions count from the
     start of the input, as in Transformers without ``position_ids``; since rotary attention
     depends only on how far apart two positions are, left padding changes no output at a
@@ -115,12 +138,11 @@ def build_llama_lm(
 
     Raises ``ValueError`` for missing, unexpected or mis-shaped tensors, for a ``hidden_act``
     other than ``"silu"``, ``"swish"``, ``"gelu"``, ``"gelu_pytorch_tanh"`` and ``"relu"``, and
-    for rotary positions that are scaled in another way (``rope_type`` ``"dynamic"``,
-    ``"yarn"``, ``"longrope"`` and others) or that turn only part of each head
-    (``partial_rotary_factor``).
+    for rotary positions that are scaled in another way (such as ``rope_type``
+    ``"proportional"``) or that turn only part of each head (``partial_rotary_factor``).
     """
 
-    rope_theta, rotary_scaling = _rope_settings(rope_theta, rope_parameters, rope_scaling)
+    rope_theta, rotary_scaling = _rope_settings(rope_theta, max_position_embeddings, rope_parameters, rope_scaling)
     return _build_llama_layout(
         state_dict,
         name="llama",
@@ -132,6 +154,7 @@ def build_llama_lm(
         num_key_value_heads=num_key_value_heads,
         head_dim=head_dim,
         max_position_embeddings=max_position_embeddings,
+        max_seq_len=max_seq_len,
         rms_norm_eps=rms_norm_eps,
         rope_theta=rope_theta,
         rotary_scaling=rotary_scaling,
@@ -163,6 +186,7 @@ def build_mistral_lm(
     sliding_window: int | None = 4096,
     hidden_act: str = "silu",
     attention_dropout: float = 0.0,
+    max_seq_len: int | None = None,
 ) -> Network:
     """Build a language model in Mistral's layout and load Mistral's weights into it.
 
@@ -170,15 +194,16 @@ def build_mistral_lm(
     attends within a sliding window: each position sees itself and the ``sliding_window - 1``
     positions before it, in every layer. Later versions set ``sliding_window`` to None and
     attend to every earlier position. The keyword arguments are the values of the same names in
-    Transformers' ``MistralConfig``, with its defaults, those of Mistral 7B v0.1, and
-    ``state_dict`` holds the weights of ``MistralForCausalLM``, whose names are Llama's.
+    Transformers' ``MistralConfig``, with its defaults, those of Mistral 7B v0.1, besides
+    ``max_seq_len`` as in :func:`build_llama_lm`, and ``state_dict`` holds the weights of
+    ``MistralForCausalLM``, whose names are Llama's.
     :func:`llama_state_dict` returns the weights of the network under these names. A key-value
     cache still holds every position, not only the window's.
 
     Raises ``ValueError`` as :func:`build_llama_lm` does.
     """
 
-    rope_theta, rotary_scaling = _rope_settings(rope_theta, rope_parameters, rope_scaling)
+    rope_theta, rotary_scaling = _rope_settings(rope_theta, max_position_embeddings, rope_parameters, rope_scaling)
     return _build_llama_layout(
         state_dict,
         name="mistral",
@@ -190,6 +215,7 @@ def build_mistral_lm(
         num_key_value_heads=num_key_value_heads,
         head_dim=head_dim,
         max_position_embeddings=max_position_embeddings,
+        max_seq_len=max_seq_len,
         rms_norm_eps=rms_norm_eps,
         rope_theta=rope_theta,
         rotary_scaling=rotary_scaling,
@@ -224,13 +250,15 @@ def build_qwen2_lm(
     sliding_window: int | None = 4096,
     max_window_layers: int = 28,
     layer_types: list[str] | None = None,
+    max_seq_len: int | None = None,
 ) -> Network:
     """Build a language model in Qwen2's layout and load Qwen2's weights into it.
 
     Qwen2 and Qwen2.5 have Llama's layout (see :func:`build_llama_lm`) with biases in the query,
     key and value projections of attention, but none in its output projection or in the
     feed-forward layers. The keyword arguments are the values of the same names in Transformers'
-    ``Qwen2Config``, with its defaults, and ``state_dict`` holds the weights of
+    ``Qwen2Config``, with its defaults, besides ``max_seq_len`` as in :func:`build_llama_lm`,
+    and ``state_dict`` holds the weights of
     ``Qwen2ForCausalLM`` under its names, which are Llama's with ``self_attn.q_proj.bias``,
     ``k_proj.bias`` and ``v_proj.bias`` in every layer. :func:`llama_state_dict` returns the
     weights of the network under these names.
@@ -247,7 +275,7 @@ def build_qwen2_lm(
     window, windowed_layers = _sliding_window_settings(
         "build_qwen2_lm", num_hidden_layers, use_sliding_window, sliding_window, max_window_layers, layer_types
     )
-    rope_theta, rotary_scaling = _rope_settings(rope_theta, rope_parameters, rope_scaling)
+    rope_theta, rotary_scaling = _rope_settings(rope_theta, max_position_embeddings, rope_parameters, rope_scaling)
     return _build_llama_layout(
         state_dict,
         name="qwen2",
@@ -259,6 +287,7 @@ def build_qwen2_lm(
         num_key_value_heads=num_key_value_heads,
         head_dim=None,
         max_position_embeddings=max_position_embeddings,
+        max_seq_len=max_seq_len,
         rms_norm_eps=rms_norm_eps,
         rope_theta=rope_theta,
         rotary_scaling=rotary_scaling,
@@ -297,14 +326,16 @@ def build_qwen3_lm(
     sliding_window: int | None = 4096,
     max_window_layers: int = 28,
     layer_types: list[str] | None = None,
+    max_seq_len: int | None = None,
 ) -> Network:
     """Build a language model in Qwen3's layout and load Qwen3's weights into it.
 
     Qwen3's dense models have Llama's layout (see :func:`build_llama_lm`) with QK-norm: each
     query and key head is normalised with RMSNorm over its ``head_dim`` features, with learned
     scales and epsilon ``rms_norm_eps``, before the rotary positions. The keyword arguments are
-    the values of the same names in Transformers' ``Qwen3Config``, with its defaults, and
-    ``state_dict`` holds the weights of ``Qwen3ForCausalLM`` under its names, which are Llama's
+    the values of the same names in Transformers' ``Qwen3Config``, with its defaults, besides
+    ``max_seq_len`` as in :func:`build_llama_lm`, and ``state_dict`` holds the weights of
+    ``Qwen3ForCausalLM`` under its names, which are Llama's
     and ``self_attn.q_norm.weight`` and ``self_attn.k_norm.weight`` in every layer. Its
     feed-forward layers have no biases. :func:`llama_state_dict` returns the weights of the
     network under these names.
@@ -317,7 +348,7 @@ def build_qwen3_lm(
     window, windowed_layers = _sliding_window_settings(
         "build_qwen3_lm", num_hidden_layers, use_sliding_window, sliding_window, max_window_layers, layer_types
     )
-    rope_theta, rotary_scaling = _rope_settings(rope_theta, rope_parameters, rope_scaling)
+    rope_theta, rotary_scaling = _rope_settings(rope_theta, max_position_embeddings, rope_parameters, rope_scaling)
     return _build_llama_layout(
         state_dict,
         name="qwen3",
@@ -329,6 +360,7 @@ def build_qwen3_lm(
         num_key_value_heads=num_key_value_heads,
         head_dim=head_dim,
         max_position_embeddings=max_position_embeddings,
+        max_seq_len=max_seq_len,
         rms_norm_eps=rms_norm_eps,
         rope_theta=rope_theta,
         rotary_scaling=rotary_scaling,
@@ -376,6 +408,7 @@ def _build_llama_layout(
     num_key_value_heads: int | None,
     head_dim: int | None,
     max_position_embeddings: int,
+    max_seq_len: int | None,
     rms_norm_eps: float,
     rope_theta: float,
     rotary_scaling: RotaryScaling | None,
@@ -404,7 +437,7 @@ def _build_llama_layout(
         num_heads=num_attention_heads,
         d_ff=intermediate_size,
         num_encoder_layers=num_hidden_layers,
-        max_seq_len=max_position_embeddings,
+        max_seq_len=max_position_embeddings if max_seq_len is None else max_seq_len,
         norm_first=True,
         activation=_ACTIVATIONS[hidden_act],
         positional_encoding="rotary",
@@ -462,8 +495,15 @@ def _sliding_window_settings(
     return window, None if len(windowed) == num_hidden_layers else windowed
 
 
-def _rope_settings(rope_theta: float, *parameters: Mapping[str, Any] | None) -> tuple[float, RotaryScaling | None]:
-    """Return the rotary base and scaling from ``rope_theta`` and the rotary parameters, refusing other scalings."""
+def _rope_settings(
+    rope_theta: float, max_position_embeddings: int, *parameters: Mapping[str, Any] | None
+) -> tuple[float, RotaryScaling | None]:
+    """Return the rotary base and scaling from ``rope_theta`` and the rotary parameters, refusing other scalings.
+
+    As Transformers does, ``original_max_position_embeddings`` defaults to
+    ``max_position_embeddings``, which is always the original context of ``"dynamic"``
+    scaling, and the ``factor`` of ``"yarn"`` and ``"longrope"`` to the ratio of the two.
+    """
 
     scaling: RotaryScaling | None = None
     for values in parameters:
@@ -475,14 +515,20 @@ def _rope_settings(rope_theta: float, *parameters: Mapping[str, Any] | None) -> 
             raise ValueError(
                 f"NEUBAU's rotary positions turn every feature of a head; got partial_rotary_factor={partial!r}"
             )
-        if rope_type in ("linear", "llama3"):
+        if rope_type in _SCALING_FIELDS:
             # RotaryScaling has the fields of Transformers, under their names
-            fields = ("factor",) if rope_type == "linear" else ("factor", *_LLAMA3_SCALING_FIELDS)
-            scaling = RotaryScaling.from_value({"kind": rope_type, **{name: values.get(name) for name in fields}})
+            settings: dict[str, Any] = {name: values.get(name) for name in _SCALING_FIELDS[rope_type]}
+            if rope_type == "dynamic" or (
+                rope_type != "linear" and settings.get("original_max_position_embeddings") is None
+            ):
+                settings["original_max_position_embeddings"] = max_position_embeddings
+            if rope_type in ("yarn", "longrope") and settings["factor"] is None:
+                settings["factor"] = max_position_embeddings / settings["original_max_position_embeddings"]
+            scaling = RotaryScaling.from_value({"kind": rope_type, **settings})
         elif rope_type != "default":
             raise ValueError(
-                "NEUBAU scales rotary positions with rope_type 'linear' or 'llama3' or not at all ('default'); "
-                f"got {rope_type!r}"
+                f"NEUBAU scales rotary positions with rope_type {', '.join(map(repr, _SCALING_FIELDS))} or not "
+                f"at all ('default'); got {rope_type!r}"
             )
         rope_theta = values.get("rope_theta", rope_theta)
     return float(rope_theta), scaling
