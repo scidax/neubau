@@ -418,6 +418,16 @@ version is below 1.0, minor versions may change the public API and the save form
   with their scaled weight instead. With the blocks' layers quantised, that form generated 1,051
   tokens per second for one sequence and 10,793 for 16, against 11,394 in bfloat16 and 11,982
   with 4-bit layers.
+- `quantize(..., outlier_features=k, calibration=inputs)` keeps the weights of the `k` input
+  features of each quantised layer with the largest magnitudes in its inputs unquantised: `quantize`
+  runs the network on the calibration batches in evaluation mode, through the quantised layers, and
+  quantises each layer it reaches again from its original weight, with zeros in place of those
+  columns, while the layer's `outlier_indices` and `outlier_weight` give back the difference to the
+  original columns in every form of its product. A layer that no batch reaches keeps all its
+  features quantised. The quantisation scheme saves them as `"outliers"`, which enters the state ID.
+  In a test with two input features of a small model's output head 50 times larger than the others,
+  keeping them cut the largest error of the logits with a 4-bit head from 4.3 to 0.19. GPT-2 and
+  Qwen3 have not been measured with it yet.
 - `KVCache.compile` compiles networks with 8-bit layers with Inductor's coordinate-descent tuning,
   which it turns on for the duration of the cache's calls and leaves as it was outside them;
   `cache.tunes_steps` tells whether it does. Other backends than Inductor, and Inductor options

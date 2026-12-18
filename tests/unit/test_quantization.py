@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import cast
 
 import pytest
@@ -490,3 +491,148 @@ def test_saved_quantization_lists_the_modules_and_schemes_that_restore_rebuilds(
         restore_quantization(build_default_lm(SPEC).nodes["text_encoder_0"], {"ffn.7": {"bits": 8}})
     with pytest.raises(ValueError, match="is a GELU, not a linear layer"):
         restore_quantization(build_default_lm(SPEC).nodes["text_encoder_0"], {"ffn.1": {"bits": 8}})
+
+
+OUTLIERS = [3, 17]
+
+
+@pytest.mark.parametrize(("bits", "group_size"), [(8, None), (4, 16)])
+def test_outlier_features_keep_their_original_columns(bits: int, group_size: int | None) -> None:
+    weight = _weight(8, 32, torch.float32)
+    original = weight.clone()
+    bias = torch.nn.Parameter(torch.randn(8))
+    layer = QuantizedLinear.from_weight(
+        weight, bias, bits=bits, group_size=group_size, outlier_indices=torch.tensor(OUTLIERS)
+    )
+    assert torch.equal(weight, original)
+    assert layer.outliers == 2
+    assert "outliers=2" in repr(layer)
+
+    dequantized = layer.dequantized_weight()
+    torch.testing.assert_close(dequantized[:, OUTLIERS], weight[:, OUTLIERS], rtol=0.0, atol=1e-6)
+    # The other columns are those of the weight with zeros in the outliers' place, quantised
+    zeroed = weight.clone()
+    zeroed[:, OUTLIERS] = 0
+    plain = QuantizedLinear.from_weight(zeroed, bits=bits, group_size=group_size).dequantized_weight()
+    others = [feature for feature in range(32) if feature not in OUTLIERS]
+    torch.testing.assert_close(dequantized[:, others], plain[:, others], rtol=0.0, atol=0.0)
+
+    # Every form of the product multiplies with the same weight, one row as several
+    for rows in (1, 5):
+        x = torch.randn(rows, 32)
+        expected = torch.nn.functional.linear(x, dequantized, bias)
+        torch.testing.assert_close(layer(x), expected, rtol=1e-5, atol=1e-5)
+
+
+def test_outlier_features_take_back_the_error_their_large_inputs_magnify() -> None:
+    torch.manual_seed(2)
+    weight = _weight(16, 32, torch.float32)
+    x = torch.randn(64, 32)
+    x[:, OUTLIERS] *= 300
+    expected = torch.nn.functional.linear(x, weight)
+    errors = {}
+    for outliers in (None, torch.tensor(OUTLIERS)):
+        layer = QuantizedLinear.from_weight(weight, bits=4, group_size=16, outlier_indices=outliers)
+        errors[outliers is not None] = float((layer(x) - expected).abs().max())
+    assert errors[True] < errors[False] / 20
+
+
+def test_outlier_indices_must_name_distinct_features_and_leave_some() -> None:
+    weight = _weight(8, 32, torch.float32)
+    for indices in ([], [3, 3], [32], [-1], list(range(32))):
+        with pytest.raises(ValueError, match="outlier_indices must name between 1 and 31 distinct input features"):
+            QuantizedLinear.from_weight(weight, outlier_indices=torch.tensor(indices, dtype=torch.long))
+    with pytest.raises(ValueError, match="32 outlier features leave none of its 32 to quantise"):
+        QuantizedLinear(32, 8, outliers=32)
+
+
+def _lm_with_outliers() -> tuple[Network, dict[str, torch.Tensor]]:
+    """Return the language model with two large features in the head's input, and inputs."""
+
+    lm = _lm()
+    final_norm = cast(torch.nn.LayerNorm, lm.nodes["text_encoder_ln"].model)
+    with torch.no_grad():
+        final_norm.weight[[2, 5]] *= 50
+    torch.manual_seed(3)
+    inputs = {
+        "input_ids": torch.randint(0, SPEC.vocab_size, (4, SPEC.max_seq_len)),
+        "pad_mask": torch.zeros(4, SPEC.max_seq_len, dtype=torch.bool),
+        "causal_mask": make_causal_mask(SPEC.max_seq_len),
+    }
+    return lm, inputs
+
+
+def test_quantize_keeps_the_features_calibration_finds_largest_unquantised() -> None:
+    lm, inputs = _lm_with_outliers()
+    with torch.no_grad():
+        expected = lm(**inputs)["logits"]
+    embedding = lm.nodes["text_embed"].model.weight.detach().clone()
+    errors = {}
+    for nodes, outlier_features in [(None, 0), (None, 2), ("lm_head", 0), ("lm_head", 2)]:
+        quantized = quantize(
+            lm,
+            bits=4,
+            group_size=8,
+            nodes=nodes,
+            tied_heads=True,
+            copy=True,
+            outlier_features=outlier_features,
+            calibration=[inputs] if outlier_features else None,
+        )
+        with torch.no_grad():
+            errors[nodes, outlier_features] = float((quantized(**inputs)["logits"] - expected).abs().max())
+        layers = [module for module in quantized.modules() if isinstance(module, QuantizedLinear)]
+        assert layers
+        assert all(layer.outliers == outlier_features for layer in layers)
+        if outlier_features:
+            head = quantized.nodes["lm_head"].model
+            assert cast(QuantizedLinear, head).outlier_indices.tolist() == [2, 5]
+            # The token embedding the head was copied from keeps its weights
+            torch.testing.assert_close(quantized.nodes["text_embed"].model.weight, embedding, rtol=0.0, atol=0.0)
+    # The large features magnify the rounding of the head, whose inputs they are; with every
+    # layer in 4 bits the rounding of the others remains
+    assert errors["lm_head", 2] < errors["lm_head", 0] / 10
+    assert errors[None, 2] < errors[None, 0]
+
+
+def test_quantize_restores_the_modes_and_saves_the_outlier_features(tmp_path: Path) -> None:
+    lm, inputs = _lm_with_outliers()
+    lm.train()
+    quantize(lm, nodes="lm_head", tied_heads=True, outlier_features=3, calibration=inputs)
+    assert all(module.training for module in lm.modules())
+    assert saved_quantization(lm.nodes["lm_head"]) == {"": {"bits": 8, "outliers": 3}}
+    lm.eval()
+    with torch.no_grad():
+        expected = lm(**inputs)["logits"]
+
+    lm.save(parts_dir=tmp_path)
+    loaded = Network.load(lm.object_id, parts_dir=tmp_path).eval()
+    head = cast(QuantizedLinear, loaded.nodes["lm_head"].model)
+    assert head.outliers == 3
+    with torch.no_grad():
+        torch.testing.assert_close(loaded(**inputs)["logits"], expected, rtol=0.0, atol=0.0)
+
+    torch.manual_seed(1)
+    rebuilt = build_default_lm(SPEC).nodes["text_encoder_0"]
+    with pytest.raises(ValueError, match="has outliers=0, which is saved as none"):
+        restore_quantization(rebuilt, {"ffn.0": {"bits": 8, "outliers": 0}})
+    with pytest.raises(ValueError, match="outliers must be an integer >= 0"):
+        restore_quantization(rebuilt, {"ffn.0": {"bits": 8, "outliers": -1}})
+
+
+def test_quantize_needs_calibration_for_outlier_features_and_no_more() -> None:
+    lm, inputs = _lm_with_outliers()
+    with pytest.raises(ValueError, match="outlier_features needs calibration"):
+        quantize(lm, outlier_features=2)
+    with pytest.raises(ValueError, match="calibration applies to outlier_features > 0 only"):
+        quantize(lm, calibration=inputs)
+    with pytest.raises(ValueError, match="outlier_features must be an integer >= 0"):
+        quantize(lm, outlier_features=-1, calibration=inputs)
+    with pytest.raises(ValueError, match="calibration must be a mapping"):
+        quantize(lm, outlier_features=2, calibration=[])
+    with pytest.raises(ValueError, match="calibration must be a mapping"):
+        quantize(lm, outlier_features=2, calibration=inputs["input_ids"])  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="16 outlier features leave none of its 16 to quantise"):
+        quantize(lm, outlier_features=16, calibration=inputs)
+    # Nothing changed
+    assert not [module for module in lm.modules() if isinstance(module, QuantizedLinear)]

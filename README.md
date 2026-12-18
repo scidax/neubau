@@ -412,7 +412,9 @@ multiply with their dequantised weight, a little slower than bfloat16. Sixteen s
 quantised as in bfloat16. In larger models, where reading the weights takes most of each step, the tuning matters more:
 one sequence of Qwen3 4B with 8-bit layers generated 72.7 tokens per second with it and 26.8 without it, against 54.4 in
 bfloat16, and with 4-bit layers, which PyTorch's int4 kernel multiplies without a dequantised copy, 139. Rounding to the
-nearest 4-bit step costs small models much of their accuracy; the roadmap has the numbers. Quantising a network:
+nearest 4-bit step costs small models much of their accuracy; the roadmap has the numbers. `outlier_features`, with
+calibration inputs, keeps the few input features with the largest values unquantised, such as those of GPT-2's final
+hidden states that magnify the rounding of its head. Quantising a network:
 
 ```python
 import torch

@@ -10,15 +10,17 @@ it. While the version is below 1.0, planned work may change the API and the save
 
 `quantize` rounds each weight to the nearest step of its scale.
 
-- **Calibrated scales, or outlier features kept in higher precision.** A few features of GPT-2's
-  final hidden states reach about 300, where the others stay below 2, and magnify the rounding of
-  the output head: with the head in 4 bits the model keeps bfloat16's most likely token at only
-  18 % of positions, and with it in 8 bits at 77.9 %, against 91.7 % with the head left as it
-  is. In a test on a CPU, keeping the five outlier input features of the head unquantised brought
-  a 4-bit head back to 78 %. Rounding hurts Qwen3's smaller models even with the head left as it
-  is: with 4-bit layers in groups of 128, Qwen3 0.6B and 1.7B keep float32's most likely token at
-  only 59 and 57 % of LAMBADA positions (8-bit layers: 94 and 95 %), and 4B keeps bfloat16's at
-  77 %.
+- **Measurements of outlier features, and calibrated scales.** `quantize` keeps the input features
+  with the largest values in calibration inputs unquantised (`outlier_features`), which no GPT-2 or
+  Qwen3 evaluation has measured yet; scales fitted to calibration inputs, rather than to the weights
+  alone, are not there. A few features of GPT-2's final hidden states reach about 300, where the
+  others stay below 2, and magnify the rounding of the output head: with the head in 4 bits the
+  model keeps bfloat16's most likely token at only 18 % of positions, and with it in 8 bits at 77.9
+  %, against 91.7 % with the head left as it is. In a test on a CPU, keeping the five outlier input
+  features of the head unquantised brought a 4-bit head back to 78 %. Rounding hurts Qwen3's smaller
+  models even with the head left as it is: with 4-bit layers in groups of 128, Qwen3 0.6B and 1.7B
+  keep float32's most likely token at only 59 and 57 % of LAMBADA positions (8-bit layers: 94 and 95
+  %), and 4B keeps bfloat16's at 77 %.
 - **Fast 8-bit generation of several sequences.** 8-bit layers multiply with their dequantised
   weight unless Inductor's coordinate-descent tuning fuses one row's product: for several rows
   always, and for one row compiled without the tuning. Each step then reads the 8-bit weight and
@@ -140,4 +142,4 @@ the next release.
 - **Weight-only quantisation** to 8 or 4 bits (`quantize`), which was not on this list, with
   Inductor's coordinate-descent tuning in compiled caches of 8-bit networks, of the attention of
   every layer and attention node and, with `tied_heads=True`, of tied output and multi-token
-  heads.
+  heads, and with outlier features kept unquantised (`outlier_features`).

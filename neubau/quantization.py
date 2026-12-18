@@ -10,7 +10,7 @@ embeddings, norms and biases keep their dtype.
 from __future__ import annotations
 
 from collections import OrderedDict
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping, Sequence
 from numbers import Integral
 from typing import Any, ClassVar, Literal, cast
 
@@ -69,6 +69,14 @@ def _validate_group_size(bits: QuantizationBits, value: Any) -> int | None:
     return int(value)
 
 
+def _validate_outliers(value: Any, name: str = "outlier_features") -> int:
+    """Return ``value`` if it is an integer >= 0; a bool is refused."""
+
+    if isinstance(value, bool) or not isinstance(value, Integral) or value < 0:
+        raise ValueError(f"{name} must be an integer >= 0, got {value!r}")
+    return int(value)
+
+
 def _size_problem(in_features: int, bits: QuantizationBits, group_size: int | None) -> str | None:
     """Return why a weight of ``in_features`` input features cannot be quantised so, or None if it can."""
 
@@ -114,6 +122,15 @@ class QuantizedLinear(torch.nn.Module):
     have the dtype of the weight they were made from and change dtype with the module, while the
     integer weights keep theirs. The module computes in the input's dtype and has no weight to
     train: it is for inference.
+
+    With ``outliers`` set, the weights of that many input features stay as they were:
+    ``outlier_indices`` names the features, ``(outliers,)``, and ``outlier_weight``,
+    ``(out_features, outliers)`` in the dtype of the scales, holds what the original weights of
+    their columns differ from the dequantised ones by, so the layer multiplies with the original
+    columns. The quantised weight has zeros in their place, which leave the other features'
+    scales alone. A few input features of models such as GPT-2 reach values a hundred times the
+    others', which magnify the rounding of their columns; :func:`quantize` finds them with
+    ``outlier_features`` from calibration inputs.
     """
 
     # Whether 4-bit layers on CUDA devices multiply in bfloat16 with PyTorch's int4 kernel
@@ -129,6 +146,8 @@ class QuantizedLinear(torch.nn.Module):
     bias: torch.nn.Parameter | None
     int4_packed: Tensor | None
     int4_scales_and_zeros: Tensor | None
+    outlier_indices: Tensor | None
+    outlier_weight: Tensor | None
 
     def __init__(
         self,
@@ -138,6 +157,7 @@ class QuantizedLinear(torch.nn.Module):
         bits: QuantizationBits = 8,
         group_size: int | None = None,
         bias: bool = True,
+        outliers: int = 0,
         device: torch.device | str | None = None,
         dtype: torch.dtype | None = None,
     ) -> None:
@@ -148,7 +168,7 @@ class QuantizedLinear(torch.nn.Module):
         self.out_features = int(out_features)
         bias_parameter = torch.nn.Parameter(torch.empty(self.out_features, device=device, dtype=dtype))
         self.register_parameter("bias", bias_parameter if bias else None)
-        self._set_storage(bits, group_size, device=device, dtype=dtype)
+        self._set_storage(bits, group_size, outliers=outliers, device=device, dtype=dtype)
 
     @classmethod
     def from_weight(
@@ -158,8 +178,12 @@ class QuantizedLinear(torch.nn.Module):
         *,
         bits: QuantizationBits = 8,
         group_size: int | None = None,
+        outlier_indices: Tensor | None = None,
     ) -> QuantizedLinear:
-        """Return a layer with ``weight``, ``(out_features, in_features)``, quantised, and ``bias`` itself."""
+        """Return a layer with ``weight``, ``(out_features, in_features)``, quantised, and ``bias`` itself.
+
+        The columns of the input features ``outlier_indices`` names stay as they are.
+        """
 
         out_features, in_features = (int(size) for size in weight.shape)
         layer = cls(
@@ -172,22 +196,32 @@ class QuantizedLinear(torch.nn.Module):
             dtype=weight.dtype,
         )
         layer.register_parameter("bias", bias)
-        layer._quantize_from(weight)
+        layer._quantize_from(weight, outlier_indices)
         return layer
+
+    @property
+    def outliers(self) -> int:
+        """The number of input features whose weights stay unquantised (see the class docstring)."""
+
+        return 0 if self.outlier_indices is None else int(self.outlier_indices.numel())
 
     def _set_storage(
         self,
         bits: QuantizationBits,
         group_size: int | None,
         *,
+        outliers: int = 0,
         device: torch.device | str | None = None,
         dtype: torch.dtype | None = None,
     ) -> None:
-        """Register empty buffers for a ``bits``-bit weight, with scales in ``dtype``."""
+        """Register empty buffers for a ``bits``-bit weight, with scales in ``dtype``, and ``outliers`` unquantised features."""
 
         bits = _validate_bits(bits)
         group_size = _validate_group_size(bits, group_size)
+        outliers = _validate_outliers(outliers, "outliers")
         problem = _size_problem(self.in_features, bits, group_size)
+        if problem is None and outliers >= self.in_features:
+            problem = f"{outliers} outlier features leave none of its {self.in_features} to quantise"
         if problem is not None:
             raise ValueError(f"QuantizedLinear cannot hold a {bits}-bit weight: {problem}")
         self.bits = bits
@@ -207,13 +241,23 @@ class QuantizedLinear(torch.nn.Module):
             self.register_buffer("zeros", torch.empty(self.out_features, groups, dtype=scale_dtype, device=device))
         self.register_buffer("int4_packed", None, persistent=False)
         self.register_buffer("int4_scales_and_zeros", None, persistent=False)
+        if outliers:
+            self.register_buffer("outlier_indices", torch.empty(outliers, dtype=torch.long, device=device))
+            self.register_buffer(
+                "outlier_weight", torch.empty(self.out_features, outliers, dtype=scale_dtype, device=device)
+            )
+        else:
+            self.register_buffer("outlier_indices", None)
+            self.register_buffer("outlier_weight", None)
 
     @torch.no_grad()
-    def _quantize_from(self, weight: Tensor) -> None:
+    def _quantize_from(self, weight: Tensor, outlier_indices: Tensor | None = None) -> None:
         """Set the buffers to ``weight``, ``(out_features, in_features)``, quantised, with scales in its dtype.
 
         Each scale and zero point is rounded to its dtype before the values are rounded to
-        integers, so dequantising gives the nearest value the stored scale allows.
+        integers, so dequantising gives the nearest value the stored scale allows. The columns of
+        the input features ``outlier_indices`` names, if given, stay as they are (see the class
+        docstring); ``weight`` itself is never changed.
         """
 
         # Validate inputs
@@ -222,10 +266,29 @@ class QuantizedLinear(torch.nn.Module):
                 f"QuantizedLinear expected a weight of shape {(self.out_features, self.in_features)}, "
                 f"got {tuple(weight.shape)}"
             )
+        if outlier_indices is not None:
+            outlier_indices = outlier_indices.detach().to(device=weight.device, dtype=torch.long).flatten()
+            count = int(outlier_indices.numel())
+            if (
+                count == 0
+                or count >= self.in_features
+                or int(outlier_indices.min()) < 0
+                or int(outlier_indices.max()) >= self.in_features
+                or int(outlier_indices.unique().numel()) != count
+            ):
+                raise ValueError(
+                    f"outlier_indices must name between 1 and {self.in_features - 1} distinct input features "
+                    f"of {self.in_features}, got {outlier_indices.tolist()}"
+                )
         scale_dtype = weight.dtype if weight.is_floating_point() else torch.get_default_dtype()
         compute_dtype = torch.promote_types(scale_dtype, torch.float32)
-        values = weight.detach().to(compute_dtype)
+        # A copy, since the outlier columns become zeros and the dtype may be the weight's
+        values = weight.detach().to(compute_dtype, copy=True)
+        if outlier_indices is not None:
+            values[:, outlier_indices] = 0
         smallest = torch.finfo(scale_dtype).tiny
+        self.outlier_indices = None
+        self.outlier_weight = None
 
         # Core computation
         if self.group_size is None:
@@ -243,6 +306,13 @@ class QuantizedLinear(torch.nn.Module):
             self.weight = (integers[:, 0::2] << 4) | integers[:, 1::2]
             self.scales = scales
             self.zeros = zeros
+        if outlier_indices is not None:
+            # What the original columns differ from the dequantised ones by
+            original = weight.detach().to(compute_dtype)[:, outlier_indices]
+            self.outlier_weight = (original - self.dequantized_weight(compute_dtype)[:, outlier_indices]).to(
+                scale_dtype
+            )
+            self.outlier_indices = outlier_indices
         self._prepare_int4_kernel()
 
     def dequantized_weight(self, dtype: torch.dtype | None = None) -> Tensor:
@@ -254,12 +324,27 @@ class QuantizedLinear(torch.nn.Module):
         dtype = self.scales.dtype if dtype is None else dtype
         scales = self.scales.to(dtype)
         if self.group_size is None:
-            return self.weight.to(dtype) * scales[:, None]
+            return self._with_outliers(self.weight.to(dtype) * scales[:, None])
         # The high four bits hold the even input features, the low four the odd ones
         values = torch.stack((self.weight >> 4, self.weight & 15), dim=-1)
         groups = values.reshape(self.out_features, -1, self.group_size).to(dtype)
         weight = (groups - 8) * scales[..., None] + cast(Tensor, self.zeros).to(dtype)[..., None]
-        return weight.reshape(self.out_features, self.in_features)
+        return self._with_outliers(weight.reshape(self.out_features, self.in_features))
+
+    def _with_outliers(self, weight: Tensor) -> Tensor:
+        """Return the dequantised ``weight`` with the original columns of the outlier features, if any."""
+
+        if self.outlier_indices is None or self.outlier_weight is None:
+            return weight
+        return weight.index_add(1, self.outlier_indices, self.outlier_weight.to(weight.dtype))
+
+    def _add_outliers(self, x: Tensor, output: Tensor) -> Tensor:
+        """Return ``output`` of a product with the quantised weight alone, plus what the outlier columns add."""
+
+        if self.outlier_indices is None or self.outlier_weight is None:
+            return output
+        outliers = x.index_select(-1, self.outlier_indices)
+        return output + torch.nn.functional.linear(outliers, self.outlier_weight.to(x.dtype))
 
     def forward(self, x: Tensor) -> Tensor:
         """Return ``x @ weight.T + bias`` for ``x`` of shape ``(..., in_features)``, with the dequantised weight."""
@@ -267,11 +352,12 @@ class QuantizedLinear(torch.nn.Module):
         if self.group_size is None:
             weight = self.weight.to(x.dtype)
             if not self._scales_output(x):
-                return torch.nn.functional.linear(x, weight * self.scales.to(x.dtype)[:, None], self.bias)
-            output = torch.nn.functional.linear(x, weight) * self.scales.to(x.dtype)
+                scaled = self._with_outliers(weight * self.scales.to(x.dtype)[:, None])
+                return torch.nn.functional.linear(x, scaled, self.bias)
+            output = self._add_outliers(x, torch.nn.functional.linear(x, weight) * self.scales.to(x.dtype))
             return output if self.bias is None else output + self.bias
         if self.int4_packed is not None and x.dtype == torch.bfloat16 and x.device.type == "cuda":
-            return self._int4_kernel_forward(x)
+            return self._add_outliers(x, self._int4_kernel_forward(x))
         return torch.nn.functional.linear(x, self.dequantized_weight(x.dtype), self.bias)
 
     def _scales_output(self, x: Tensor) -> bool:
@@ -358,14 +444,21 @@ class QuantizedLinear(torch.nn.Module):
 
     def extra_repr(self) -> str:
         group = "" if self.group_size is None else f", group_size={self.group_size}"
+        outliers = f", outliers={self.outliers}" if self.outliers else ""
         return (
             f"in_features={self.in_features}, out_features={self.out_features}, bias={self.bias is not None}, "
-            f"bits={self.bits}{group}"
+            f"bits={self.bits}{group}{outliers}"
         )
 
 
 def _quantize_in_place(
-    linear: torch.nn.Linear, bits: QuantizationBits, group_size: int | None, *, quantize_weight: bool
+    linear: torch.nn.Linear,
+    bits: QuantizationBits,
+    group_size: int | None,
+    *,
+    quantize_weight: bool,
+    outliers: int = 0,
+    originals: dict[QuantizedLinear, Tensor] | None = None,
 ) -> QuantizedLinear:
     """Turn ``linear`` into a :class:`QuantizedLinear` in place, with its weight quantised or empty buffers.
 
@@ -373,16 +466,19 @@ def _quantize_in_place(
     module in place, so the modules, nodes and networks that hold it, such as a network's
     registered modules or the aggregate module of a mixture or composite node, hold the quantised
     layer. Its bias stays as it is. Without ``quantize_weight`` the buffers are empty, for a saved
-    state to fill.
+    state to fill, with room for ``outliers`` unquantised input features. ``originals``, if given,
+    keeps the original weight of the quantised layer.
     """
 
     weight = linear.weight.detach()
     delattr(linear, "weight")
     setattr(linear, "__class__", QuantizedLinear)
     quantized = cast(QuantizedLinear, linear)
-    quantized._set_storage(bits, group_size, device=weight.device, dtype=weight.dtype)
+    quantized._set_storage(bits, group_size, outliers=outliers, device=weight.device, dtype=weight.dtype)
     if quantize_weight:
         quantized._quantize_from(weight)
+        if originals is not None:
+            originals[quantized] = weight
     return quantized
 
 
@@ -552,12 +648,20 @@ def _quantizable_paths(node: Node, *, tied_heads: bool) -> dict[str, int]:
 
 @torch.no_grad()
 def _quantize_module(
-    node: Node, path: str, bits: QuantizationBits, group_size: int | None, *, quantize_weight: bool
+    node: Node,
+    path: str,
+    bits: QuantizationBits,
+    group_size: int | None,
+    *,
+    quantize_weight: bool,
+    outliers: int = 0,
+    originals: dict[QuantizedLinear, Tensor] | None = None,
 ) -> None:
     """Replace the module at ``path`` in ``node.model`` with a quantised one (see :func:`_quantizable_paths`).
 
-    With ``quantize_weight`` the module's weight is quantised; otherwise its buffers are empty,
-    for a saved state to fill.
+    With ``quantize_weight`` the module's weight is quantised, and ``originals``, if given, keeps
+    its original weight; otherwise its buffers are empty, for a saved state to fill, with room for
+    ``outliers`` unquantised input features.
     """
 
     # A tied projection gets a quantised copy of the token embedding as its model, a multi-token
@@ -575,11 +679,14 @@ def _quantize_module(
             bits=bits,
             group_size=group_size,
             bias=False,
+            outliers=outliers,
             device=table.device,
             dtype=table.dtype,
         )
         if quantize_weight:
             head._quantize_from(table)
+            if originals is not None:
+                originals[head] = table.detach()
         if adapter is None:
             node.model = head
         else:
@@ -592,7 +699,14 @@ def _quantize_module(
     if isinstance(node, EncoderLayer) and path in _ATTENTION_PATHS:
         attention = _encoder_attention(node)
         if path == "self_attn.out_proj":
-            _quantize_in_place(attention.out_proj, bits, group_size, quantize_weight=quantize_weight)
+            _quantize_in_place(
+                attention.out_proj,
+                bits,
+                group_size,
+                quantize_weight=quantize_weight,
+                outliers=outliers,
+                originals=originals,
+            )
             return
         weight = attention.in_proj_weight
         in_proj = QuantizedLinear(
@@ -601,12 +715,15 @@ def _quantize_module(
             bits=bits,
             group_size=group_size,
             bias=False,
+            outliers=outliers,
             device=weight.device,
             dtype=weight.dtype,
         )
         in_proj.register_parameter("bias", attention.in_proj_bias)
         if quantize_weight:
             in_proj._quantize_from(weight)
+            if originals is not None:
+                originals[in_proj] = weight.detach()
         attention.in_proj = in_proj
         setattr(attention, "in_proj_weight", None)
         setattr(attention, "in_proj_bias", None)
@@ -620,7 +737,9 @@ def _quantize_module(
             raise ValueError(
                 f"Module {path!r} of node {node.name!r} is a {type(projection).__name__}, not a linear layer"
             )
-        _quantize_in_place(projection, bits, group_size, quantize_weight=quantize_weight)
+        _quantize_in_place(
+            projection, bits, group_size, quantize_weight=quantize_weight, outliers=outliers, originals=originals
+        )
         return
 
     # Any other linear module of the node
@@ -632,7 +751,9 @@ def _quantize_module(
         raise ValueError(f"Node {node.name!r} has no module {path!r} to quantise") from None
     if not isinstance(module, torch.nn.Linear):
         raise ValueError(f"Module {path!r} of node {node.name!r} is a {type(module).__name__}, not a linear layer")
-    _quantize_in_place(module, bits, group_size, quantize_weight=quantize_weight)
+    _quantize_in_place(
+        module, bits, group_size, quantize_weight=quantize_weight, outliers=outliers, originals=originals
+    )
 
 
 def quantize(
@@ -643,6 +764,8 @@ def quantize(
     nodes: str | Iterable[str] | None = None,
     tied_heads: bool = False,
     copy: bool = False,
+    outlier_features: int = 0,
+    calibration: Mapping[str, Any] | Sequence[Mapping[str, Any]] | None = None,
 ) -> Network:
     """Store the linear weights of a trained network in ``bits`` bits, for inference, and return the network.
 
@@ -678,6 +801,16 @@ def quantize(
     with their own modules, block by block, rather than with the grouped or batched matrix
     multiplications over stacked weights.
 
+    ``outlier_features`` keeps the weights of that many input features of every quantised layer
+    unquantised (see :class:`QuantizedLinear`): those with the largest magnitudes in the layer's
+    inputs when the network runs on ``calibration``, a mapping of input names to tensors, as the
+    network takes them, or a sequence of such batches. After quantising, ``quantize`` runs the
+    network on them in evaluation mode without gradients, through the quantised layers, records
+    each layer's largest input magnitude per feature, and quantises the layers again from their
+    original weights, which it holds until then. A layer that no calibration batch reaches, such
+    as an expert that gets no token, keeps all its features quantised. The modes of the network's
+    modules are restored afterwards.
+
     ``nodes``, one or more keys of ``network.nodes``, limits quantisation to those nodes and
     their child nodes. The modules change in place unless ``copy=True``, which quantises and
     returns a copy of the network (with new object IDs) and leaves ``network`` as it is. Already
@@ -698,6 +831,8 @@ def quantize(
     group_size = _validate_group_size(bits, group_size)
     tied_heads = validate_flag("tied_heads", tied_heads)
     copy = validate_flag("copy", copy)
+    outlier_features = _validate_outliers(outlier_features)
+    batches = _calibration_batches(calibration, outlier_features)
     node_keys = list(network.nodes) if nodes is None else [nodes] if isinstance(nodes, str) else list(nodes)
     missing = sorted(str(key) for key in node_keys if key not in network.nodes)
     if missing:
@@ -716,6 +851,10 @@ def quantize(
         for node, paths in plan
         for path, in_features in paths.items()
         if (problem := _size_problem(in_features, bits, group_size)) is not None
+        or (
+            outlier_features >= in_features
+            and (problem := f"{outlier_features} outlier features leave none of its {in_features} to quantise")
+        )
     ]
     if problems:
         listed = "; ".join(problems[:4]) + (f"; and {len(problems) - 4} more" if len(problems) > 4 else "")
@@ -725,22 +864,88 @@ def quantize(
         )
 
     # Core computation
+    originals: dict[QuantizedLinear, Tensor] | None = {} if outlier_features else None
     for node, paths in plan:
         for path in paths:
-            _quantize_module(node, path, bits, group_size, quantize_weight=True)
+            _quantize_module(node, path, bits, group_size, quantize_weight=True, originals=originals)
 
     # A tied head's new model joins the modules of every network that holds it
     network._refresh_modules()
     for visit in walk_child_nodes(network.nodes.values()):
         if isinstance(visit.node, CompositeNode):
             visit.node.network._refresh_modules()
+
+    # Quantise again, with the outlier features of each layer the calibration reaches unquantised
+    if originals:
+        magnitudes = _input_magnitudes(network, list(originals), batches)
+        for module, magnitude in magnitudes.items():
+            outliers = torch.topk(magnitude, outlier_features).indices.sort().values
+            module._quantize_from(originals[module], outliers)
     return network
+
+
+def _calibration_batches(calibration: Any, outlier_features: int) -> list[Mapping[str, Any]]:
+    """Return the batches of ``calibration`` (see :func:`quantize`), none without outlier features."""
+
+    if not outlier_features:
+        if calibration is not None:
+            raise ValueError("calibration applies to outlier_features > 0 only")
+        return []
+    if calibration is None:
+        raise ValueError("outlier_features needs calibration: inputs of the network to find the outlier features in")
+    batches = [calibration] if isinstance(calibration, Mapping) else calibration
+    if (
+        not isinstance(batches, Sequence)
+        or isinstance(batches, str)
+        or not batches
+        or not all(isinstance(batch, Mapping) for batch in batches)
+    ):
+        raise ValueError(
+            "calibration must be a mapping of the network's input names to tensors, or a non-empty sequence of them, "
+            f"got {type(calibration).__name__}"
+        )
+    return list(batches)
+
+
+def _input_magnitudes(
+    network: Network, modules: list[QuantizedLinear], batches: list[Mapping[str, Any]]
+) -> dict[QuantizedLinear, Tensor]:
+    """Return the largest magnitude of each input feature of ``modules`` while ``network`` runs on ``batches``.
+
+    The network runs in evaluation mode without gradients; the modules' modes are restored after.
+    Modules that no batch reaches are left out.
+    """
+
+    magnitudes: dict[QuantizedLinear, Tensor] = {}
+
+    def record(module: torch.nn.Module, args: tuple[Any, ...]) -> None:
+        inputs = args[0]
+        if inputs.numel() == 0:
+            return
+        largest = inputs.detach().abs().reshape(-1, inputs.shape[-1]).amax(dim=0).float()
+        layer = cast(QuantizedLinear, module)
+        magnitudes[layer] = largest if layer not in magnitudes else torch.maximum(magnitudes[layer], largest)
+
+    handles = [module.register_forward_pre_hook(record) for module in modules]
+    modes = {module: module.training for module in network.modules()}
+    try:
+        network.eval()
+        with torch.no_grad():
+            for batch in batches:
+                network(**batch)
+    finally:
+        for handle in handles:
+            handle.remove()
+        for module, training in modes.items():
+            module.training = training
+    return magnitudes
 
 
 def saved_quantization(node: Node) -> dict[str, dict[str, int]] | None:
     """Return the quantised modules of ``node.model`` that are not its child nodes', by path, with their schemes.
 
-    Each scheme is ``{"bits": 8}`` or ``{"bits": 4, "group_size": ...}``; None if there are none.
+    Each scheme is ``{"bits": 8}`` or ``{"bits": 4, "group_size": ...}``, with ``"outliers"`` for
+    a module with unquantised input features; None if there are none.
     Persistence saves this with the node's configuration, under ``"quantization"``, and rebuilds
     the modules with :func:`restore_quantization` before it loads the node's weights.
     """
@@ -760,6 +965,8 @@ def saved_quantization(node: Node) -> dict[str, dict[str, int]] | None:
             scheme = {"bits": int(module.bits)}
             if module.group_size is not None:
                 scheme["group_size"] = int(module.group_size)
+            if module.outliers:
+                scheme["outliers"] = module.outliers
             saved[path] = scheme
     return saved or None
 
@@ -774,13 +981,20 @@ def restore_quantization(node: Node, saved: Any) -> None:
     if not isinstance(saved, dict):
         raise ValueError(f"Node {node.name!r}: saved quantization must be an object, got {type(saved).__name__}")
     for path, scheme in saved.items():
-        if not isinstance(path, str) or not isinstance(scheme, dict) or set(scheme) - {"bits", "group_size"}:
+        if (
+            not isinstance(path, str)
+            or not isinstance(scheme, dict)
+            or set(scheme) - {"bits", "group_size", "outliers"}
+        ):
             raise ValueError(f"Node {node.name!r}: invalid saved quantization entry {path!r}: {scheme!r}")
         bits = _validate_bits(scheme.get("bits"))
         group_size = _validate_group_size(bits, scheme.get("group_size"))
         if bits == 4 and scheme.get("group_size") is None:
             raise ValueError(f"Node {node.name!r}: saved 4-bit module {path!r} has no group_size")
-        _quantize_module(node, path, bits, group_size, quantize_weight=False)
+        outliers = _validate_outliers(scheme.get("outliers", 0), "outliers")
+        if "outliers" in scheme and not outliers:
+            raise ValueError(f"Node {node.name!r}: saved module {path!r} has outliers=0, which is saved as none")
+        _quantize_module(node, path, bits, group_size, quantize_weight=False, outliers=outliers)
 
 
 __all__ = ["DEFAULT_GROUP_SIZE", "QUANTIZATION_BITS", "QuantizationBits", "QuantizedLinear", "quantize"]

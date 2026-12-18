@@ -671,6 +671,16 @@ copies included, before it loads the weights, and the record enters the state ID
 the integer weights and scales. Quantisation is deterministic, so the same weights quantised the
 same way give the same state ID, and nodes left as they were keep theirs.
 
+Outlier features (`outlier_features`) keep a few input columns of a layer's weight in the scales'
+dtype. Activations rather than weights are what is large there, so finding them takes inputs:
+`quantize` holds the original weights, runs the network on the calibration batches through the
+quantised layers, whose forward pre-hooks record the largest magnitude of each input feature,
+and quantises the layers again with zeros in the chosen columns, so that they widen no group's
+range. The layer keeps what the original columns differ from the dequantised zeros by, not the
+columns themselves, so that every form of its product, the dequantised weight, the scaled output
+of one 8-bit row and PyTorch's int4 kernel, adds them back exactly: `index_add` into the
+dequantised weight, or a product with the outlier inputs added to the output.
+
 The head costs the most accuracy. GPT-2's final hidden states have a few outlier features, at
 most about 300 where the others stay below 2, which magnify every rounding of the head's
 weights. On an RTX 4070, over 256 LAMBADA passages, GPT-2 with 8-bit layers kept the most likely
