@@ -510,7 +510,7 @@ from neubau.utils import make_causal_mask
 
 base = ModelFactorySpec(vocab_size=100, d_model=32, num_heads=4, d_ff=64, max_seq_len=16)
 lm = build_moe_lm(MoeFactorySpec(base=base, num_experts=4)).train()
-lm.enable_statistics()  # the mixtures count how they route tokens while they train
+lm.enable_statistics()  # the mixtures count how they route tokens, the layers their attention
 optimizer = torch.optim.AdamW(lm.parameters(), lr=1e-3)
 
 input_ids = torch.randint(0, 100, (8, 16))

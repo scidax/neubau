@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import functools
+import math
 import warnings
 import weakref
 from collections.abc import Callable, Mapping
@@ -33,6 +34,8 @@ from neubau.node_types.layer_modules import (
     GroupedQueryAttention,
     NormKind,
     RotaryScaling,
+    SplitProjectionAttention,
+    _additive_mask,
     make_norm,
     validate_norm,
     validate_optional_count,
@@ -71,6 +74,11 @@ def validate_right_padding_check(value: Any) -> RightPaddingCheck:
         raise ValueError(f"right_padding_check must be one of {list(RIGHT_PADDING_CHECKS)}, got {value!r}")
     return cast(RightPaddingCheck, value)
 
+
+# The statistics an encoder layer counts (see EncoderLayer)
+LAYER_STATISTICS: tuple[str, ...] = ("tokens", "attention_entropy", "attention_rms", "feed_forward_rms")
+# The most attention scores that counting their entropy holds at once
+_ENTROPY_CHUNK_SCORES = 1 << 24
 
 # With right_padding_check="first", the most batches without padding a layer checks per network and mode
 RIGHT_PADDING_BATCHES_WITHOUT_PADDING = 8
@@ -222,9 +230,23 @@ class EncoderLayer(Node):
     :class:`~neubau.node_types.layer_modules.GatedFeedForward`. The layer saves these options
     only where they differ from their defaults, so a layer that uses none of them keeps the
     saved configuration and state ID it had before they existed.
+
+    With ``statistics_enabled`` set, the layer counts statistics of the real tokens it encodes,
+    those its pad mask leaves, while it trains (see
+    :meth:`~neubau.node_types.base_node.Node.statistics`): ``tokens``, their number;
+    ``attention_entropy``, for each query head, the mean entropy in nats of a token's attention
+    weights before dropout, from 0 for a token whose weight is all on one key to ``log n`` for
+    one that spreads it evenly over ``n`` keys, and 0 for a token that sees no key; and
+    ``attention_rms`` and ``feed_forward_rms``, the root mean square of the features of the
+    attention and feed-forward sub-layers' outputs, the updates they add to the residual stream
+    before dropout. The entropy needs the attention weights, which the fused attention kernels
+    never hold, so counting computes them once more, without gradients, in chunks of at most
+    2**24 scores: about as much work again as the attention's scores, and memory for one chunk.
+    Calls with a key-value cache count nothing.
     """
 
     RUN_SETTINGS: ClassVar[dict[str, Any]] = {"activation_checkpointing": False}
+    STATISTICS: ClassVar[tuple[str, ...]] = LAYER_STATISTICS
     # Whether the layer attends causally, which a sliding window needs
     _causal_attention: ClassVar[bool] = False
     activation_checkpointing = run_setting(
@@ -614,10 +636,130 @@ class EncoderLayer(Node):
         """Apply the attention and FFN sub-layers with the configured norm placement."""
 
         if self.norm_first:
-            x = x + self.dropout(self._self_attention(self.norm1(x), pad_mask, attn_mask))
-            return x + self.dropout(self._feed_forward(self.norm2(x), pad_mask))
-        x = self.norm1(x + self.dropout(self._self_attention(x, pad_mask, attn_mask)))
-        return self.norm2(x + self.dropout(self._feed_forward(x, pad_mask)))
+            attention_input = self.norm1(x)
+            attended = self._self_attention(attention_input, pad_mask, attn_mask)
+            x = x + self.dropout(attended)
+            fed = self._feed_forward(self.norm2(x), pad_mask)
+            output = x + self.dropout(fed)
+        else:
+            attention_input = x
+            attended = self._self_attention(x, pad_mask, attn_mask)
+            x = self.norm1(x + self.dropout(attended))
+            fed = self._feed_forward(x, pad_mask)
+            output = self.norm2(x + self.dropout(fed))
+        if self._counts_statistics():
+            self._count_layer_statistics(attention_input, attended, fed, pad_mask, attn_mask)
+        return output
+
+    # Statistics
+    # ------------------------------------------------------------------
+
+    def _count_layer_statistics(
+        self,
+        attention_input: Tensor,
+        attended: Tensor,
+        fed: Tensor,
+        pad_mask: Tensor | None,
+        attn_mask: Tensor | None,
+    ) -> None:
+        """Add one call's statistics (see the class docstring) to the counters, in place on the device.
+
+        ``attention_input`` is the input of the attention sub-layer, ``attended`` its output and
+        ``fed`` the feed-forward sub-layer's output, each ``(B, T, d_model)``.
+        """
+
+        batch_size, seq_len = int(attention_input.shape[0]), int(attention_input.shape[1])
+        if getattr(self, "kv_cache", None) is not None or batch_size == 0 or seq_len == 0:
+            return
+        device = attention_input.device
+        with torch.no_grad():
+            real = torch.ones((batch_size, seq_len), dtype=torch.bool, device=device) if pad_mask is None else ~pad_mask
+            weight = real.to(torch.float32)
+            sums = torch.cat(
+                (
+                    self._attention_entropy(attention_input, pad_mask, attn_mask, weight),
+                    torch.stack([(update.float().square().mean(dim=-1) * weight).sum() for update in (attended, fed)]),
+                )
+            )
+            self._statistics_counter("tokens", (), device).add_(real.sum())
+            self._statistics_counter("sums", (self.num_heads + 2,), device, torch.float64).add_(sums)
+
+    def _attention_entropy(
+        self, x: Tensor, pad_mask: Tensor | None, attn_mask: Tensor | None, weight: Tensor
+    ) -> Tensor:
+        """Return each query head's summed entropy of the attention weights of the tokens ``weight`` marks with 1.
+
+        ``x`` is the attention's input, ``(B, T, d_model)``, and ``weight`` ``(B, T)``.
+        """
+
+        batch_size, seq_len = int(x.shape[0]), int(x.shape[1])
+        query, key = _attention_queries_and_keys(self.self_attn, x)
+        with torch.autocast(device_type=x.device.type, enabled=False):
+            query, key = query.float(), key.float()
+            if key.shape[1] != query.shape[1]:
+                # Grouped-query attention: consecutive query heads share a key head
+                key = key.repeat_interleave(query.shape[1] // key.shape[1], dim=1)
+            keys = key.transpose(-1, -2) * query.shape[-1] ** -0.5
+            mask = self._attention_score_mask(seq_len, pad_mask, attn_mask, x.device)
+            rows = max(1, _ENTROPY_CHUNK_SCORES // (batch_size * int(query.shape[1]) * seq_len))
+            totals = []
+            for start in range(0, seq_len, rows):
+                scores = torch.matmul(query[:, :, start : start + rows], keys)
+                if mask is not None:
+                    scores = scores + mask[..., start : start + rows, :]
+                # A row without a visible key is NaN: no weights, so no entropy
+                entropy = torch.special.entr(torch.softmax(scores, dim=-1)).sum(dim=-1).nan_to_num(nan=0.0)
+                totals.append((entropy * weight[:, None, start : start + rows]).sum(dim=(0, 2)))
+            return torch.stack(totals).sum(dim=0)
+
+    def _attention_score_mask(
+        self, seq_len: int, pad_mask: Tensor | None, attn_mask: Tensor | None, device: torch.device
+    ) -> Tensor | None:
+        """Return what self-attention adds to its scores, ``(B or 1, heads or 1, T, T)`` in float32, or None.
+
+        A boolean mask blocks a key with -inf where it is True; a float mask adds its values, as
+        ``MultiheadAttention`` does.
+        """
+
+        mask: Tensor | None = None
+        if attn_mask is not None:
+            additive = _additive_mask(attn_mask, torch.float32)
+            mask = (
+                additive.view(1, 1, seq_len, seq_len)
+                if additive.ndim == 2
+                else additive.view(-1, self.num_heads, seq_len, seq_len)
+            )
+        if pad_mask is not None:
+            padding = _additive_mask(pad_mask, torch.float32).view(-1, 1, 1, seq_len)
+            mask = padding if mask is None else mask + padding
+        return mask
+
+    def _statistics_counter_shapes(self) -> dict[str, tuple[int, ...]]:
+        """Return the counters: the tokens counted, and the sums of their entropies and mean squares."""
+
+        return {"tokens": (), "sums": (self.num_heads + 2,)}
+
+    def _statistics_counter_dtype(self, name: str) -> torch.dtype:
+        """Return the dtype of the counter ``name``: the sums are floating-point."""
+
+        return torch.float64 if name == "sums" else torch.long
+
+    def _describe_statistics(self, counts: dict[str, Any]) -> dict[str, Any]:
+        """Return the layer statistics (see the class docstring) from the counters' values."""
+
+        tokens = int(counts.get("tokens", 0))
+        sums = counts.get("sums", [0.0] * (self.num_heads + 2))
+
+        def mean(total: float) -> float:
+            # Sums since an earlier state may round below zero
+            return max(total / tokens, 0.0) if tokens else 0.0
+
+        return {
+            "tokens": tokens,
+            "attention_entropy": [mean(total) for total in sums[:-2]],
+            "attention_rms": math.sqrt(mean(sums[-2])),
+            "feed_forward_rms": math.sqrt(mean(sums[-1])),
+        }
 
     def _run_sublayers(self, sublayers: Callable[..., Any], *args: Tensor | None) -> Any:
         """Call ``sublayers(*args)``, checkpointed when activation checkpointing applies.
@@ -818,6 +960,24 @@ class CausalEncoderLayer(EncoderLayer):
         has_padding = validate_right_padded(pad_mask)
         records[training] = RIGHT_PADDING_BATCHES_WITHOUT_PADDING if has_padding else checked + 1
 
+    def _attention_score_mask(
+        self, seq_len: int, pad_mask: Tensor | None, attn_mask: Tensor | None, device: torch.device
+    ) -> Tensor | None:
+        """Return what self-attention adds to its scores, with the causal mask and the window (see EncoderLayer)."""
+
+        if self.sliding_window is not None or self.padding_side == "right":
+            positions = torch.arange(seq_len, device=device)
+            if self.sliding_window is None:
+                visible = positions[:, None] >= positions
+            else:
+                visible = _within_window(positions, positions, self.sliding_window)
+            # Right-padded, a real token sees no padding under the causal mask, which the
+            # layer validated as exact
+            if self.padding_side == "right":
+                return _additive_mask(~visible, torch.float32).view(1, 1, seq_len, seq_len)
+            attn_mask = ~visible if attn_mask is None else attn_mask.to(torch.bool) | ~visible
+        return super()._attention_score_mask(seq_len, pad_mask, attn_mask, device)
+
     def _causal_self_attention(self, x: Tensor) -> Tensor:
         """Attend with ``is_causal=True`` and no mask tensor, using the ``self_attn`` weights.
 
@@ -953,6 +1113,30 @@ class CausalEncoderLayer(EncoderLayer):
         exact = self.padding_side == "right" or self.kv_cache is not None
         validate_causal_mask(causal_mask, tgt_len=int(x.shape[1]), exact=exact)
         return (self._run_sublayers(self._encode, x, pad_mask, causal_mask),)
+
+
+def _attention_queries_and_keys(
+    attention: torch.nn.MultiheadAttention | SplitProjectionAttention | GroupedQueryAttention, x: Tensor
+) -> tuple[Tensor, Tensor]:
+    """Return the queries ``(B, heads, T, head_dim)`` and keys ``(B, kv_heads, T, head_dim)`` that ``attention`` makes of ``x``.
+
+    Rotary positions count from 0, as in the layers' calls without a key-value cache.
+    """
+
+    if isinstance(attention, GroupedQueryAttention):
+        query, key, _ = attention.project_qkv(x)
+        return query, key
+    batch_size, seq_len, _ = x.shape
+    heads = attention.num_heads
+    projected: tuple[Tensor, ...]
+    if isinstance(attention, SplitProjectionAttention):
+        projected = (attention.q_proj(x), attention.k_proj(x))
+    else:
+        weights = attention.in_proj_weight.chunk(3)
+        biases = (None, None) if attention.in_proj_bias is None else attention.in_proj_bias.chunk(3)
+        projected = tuple(torch.nn.functional.linear(x, weights[part], biases[part]) for part in range(2))
+    query, key = (part.view(batch_size, seq_len, heads, -1).transpose(1, 2) for part in projected)
+    return query, key
 
 
 def _within_window(query_positions: Tensor, key_positions: Tensor, window: int) -> Tensor:

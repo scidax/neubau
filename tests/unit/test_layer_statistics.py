@@ -1,0 +1,298 @@
+from __future__ import annotations
+
+import math
+from collections.abc import Callable, Iterator
+from typing import Any
+
+import pytest
+import torch
+from torch import Tensor
+
+import neubau.node_types.transformer_blocks as transformer_blocks
+from neubau import Network
+from neubau.factories import (
+    ModelFactorySpec,
+    MoeFactorySpec,
+    PopulationFactorySpec,
+    build_default_lm,
+    build_moe_lm,
+    build_population_lm,
+)
+from neubau.node_types import (
+    CausalEncoderLayer,
+    EncoderLayer,
+    FullyConnectedNode,
+    SparseTopKCausalEncoderPopulationLayerNode,
+    SparseTopKMoELayerNode,
+)
+from neubau.node_types.layer_modules import GroupedQueryAttention, SplitProjectionAttention
+from neubau.utils import make_causal_mask
+
+D_MODEL, BATCH, SEQ_LEN = 8, 3, 6
+
+
+@pytest.fixture(autouse=True)
+def _fresh_compiler_caches() -> Iterator[None]:
+    torch.compiler.reset()
+    yield
+    torch.compiler.reset()
+
+
+def _pad_mask(right_only: bool) -> Tensor:
+    mask = torch.zeros(BATCH, SEQ_LEN, dtype=torch.bool)
+    mask[1, 4:] = True
+    if not right_only:
+        mask[2, :2] = True
+    return mask
+
+
+def _window(size: int | None) -> Tensor:
+    """Return the ``(T, T)`` mask that blocks the keys a causal query outside a window of ``size`` does not see."""
+
+    distance = torch.arange(SEQ_LEN)[:, None] - torch.arange(SEQ_LEN)
+    return ~((distance >= 0) & (distance < (size or SEQ_LEN)))
+
+
+def _split(layer: EncoderLayer) -> EncoderLayer:
+    """Give ``layer`` the attention with a module per projection that holds its weights, as quantisation does."""
+
+    attention = SplitProjectionAttention.from_multihead_attention(layer.self_attn)
+    layer.self_attn = attention
+    layer.model["self_attn"] = attention  # type: ignore[index]
+    return layer
+
+
+# Each kind: the layer's options, whether it is causal, and whether its padding is on the right only
+KINDS: dict[str, tuple[dict[str, Any], bool, bool]] = {
+    "encoder_post_norm": ({}, False, False),
+    "encoder_pre_norm": ({"norm_first": True}, False, False),
+    "causal_any_padding": ({"norm_first": True}, True, False),
+    "causal_right_padding": ({"norm_first": True, "padding_side": "right"}, True, True),
+    "causal_window": ({"norm_first": True, "sliding_window": 3}, True, False),
+    "causal_right_padding_window": ({"norm_first": True, "padding_side": "right", "sliding_window": 2}, True, True),
+    "grouped_rotary_right_padding": (
+        {"norm_first": True, "num_kv_heads": 2, "rotary": True, "qk_norm": True, "padding_side": "right"},
+        True,
+        True,
+    ),
+    "grouped_rotary_window": (
+        {"norm_first": True, "num_kv_heads": 1, "rotary": True, "sliding_window": 3},
+        True,
+        False,
+    ),
+    "split_projections": ({"norm_first": True}, True, False),
+}
+
+
+def _layer(kind: str) -> EncoderLayer:
+    options, causal, _ = KINDS[kind]
+    torch.manual_seed(0)
+    layer_type = CausalEncoderLayer if causal else EncoderLayer
+    layer = layer_type(name="layer", d_model=D_MODEL, num_heads=4, d_ff=16, **options)
+    if kind == "split_projections":
+        _split(layer)
+    assert layer.model is not None
+    layer.model.train()
+    return layer
+
+
+def _call(layer: EncoderLayer, kind: str, x: Tensor) -> Tensor:
+    _, causal, right_only = KINDS[kind]
+    pad_mask = _pad_mask(right_only)
+    args = (x, pad_mask, make_causal_mask(SEQ_LEN)) if causal else (x, pad_mask)
+    return layer(*args)[0]
+
+
+def _attention_weights(layer: EncoderLayer, x: Tensor, pad_mask: Tensor, blocked: Tensor | None) -> Tensor:
+    """Return the attention weights of ``layer`` for its input ``x``, ``(B, heads, T, T)``, worked out apart from the layer."""
+
+    attention = layer.self_attn
+    if isinstance(attention, GroupedQueryAttention):
+        query, key, _ = attention.project_qkv(x)
+        key = key.repeat_interleave(query.shape[1] // key.shape[1], dim=1)
+        visible = ~pad_mask[:, None, None, :]
+        if blocked is not None:
+            visible = visible & ~blocked
+        # Attending to the rows of an identity matrix gives the weights themselves
+        values = torch.eye(SEQ_LEN).expand(query.shape[0], query.shape[1], SEQ_LEN, SEQ_LEN)
+        return torch.nn.functional.scaled_dot_product_attention(query, key, values, attn_mask=visible)
+    if isinstance(attention, SplitProjectionAttention):
+        attention = torch.nn.MultiheadAttention(D_MODEL, attention.num_heads, batch_first=True)
+        split = layer.self_attn
+        with torch.no_grad():
+            attention.in_proj_weight.copy_(torch.cat([split.q_proj.weight, split.k_proj.weight, split.v_proj.weight]))
+            attention.in_proj_bias.copy_(torch.cat([split.q_proj.bias, split.k_proj.bias, split.v_proj.bias]))
+    _, weights = attention(
+        x, x, x, key_padding_mask=pad_mask, attn_mask=blocked, need_weights=True, average_attn_weights=False
+    )
+    return weights
+
+
+def _expected(layer: EncoderLayer, kind: str, x: Tensor) -> dict[str, Any]:
+    """Return the statistics of one call of ``layer`` on ``x``, worked out apart from its counting."""
+
+    options, causal, right_only = KINDS[kind]
+    pad_mask = _pad_mask(right_only)
+    real = ~pad_mask
+    blocked = _window(options.get("sliding_window")) if causal else None
+    with torch.no_grad():
+        attention_input = layer.norm1(x) if layer.norm_first else x
+        weights = _attention_weights(layer, attention_input, pad_mask, blocked)
+        entropy = torch.special.entr(weights).sum(dim=-1)  # (B, heads, T)
+        mean_entropy = entropy.transpose(0, 1)[:, real].mean(dim=-1)
+        attended = layer._self_attention(attention_input, pad_mask, blocked)
+        if layer.norm_first:
+            fed = layer._feed_forward(layer.norm2(x + attended), pad_mask)
+        else:
+            fed = layer._feed_forward(layer.norm1(x + attended), pad_mask)
+    return {
+        "tokens": int(real.sum()),
+        "attention_entropy": mean_entropy.tolist(),
+        "attention_rms": float(attended[real].square().mean().sqrt()),
+        "feed_forward_rms": float(fed[real].square().mean().sqrt()),
+    }
+
+
+@pytest.mark.parametrize("kind", list(KINDS))
+def test_a_layer_counts_the_attention_entropy_and_the_updates_of_its_real_tokens(kind: str) -> None:
+    layer = _layer(kind)
+    layer.statistics_enabled = True
+    x = torch.randn(BATCH, SEQ_LEN, D_MODEL)
+    expected = _expected(layer, kind, x)
+    _call(layer, kind, x)
+    _call(layer, kind, x)
+
+    statistics = layer.statistics()
+    assert set(statistics) == {"tokens", "attention_entropy", "attention_rms", "feed_forward_rms"}
+    assert statistics["tokens"] == 2 * expected["tokens"]
+    assert statistics["attention_entropy"] == pytest.approx(expected["attention_entropy"], rel=1e-5, abs=1e-6)
+    assert statistics["attention_rms"] == pytest.approx(expected["attention_rms"], rel=1e-5)
+    assert statistics["feed_forward_rms"] == pytest.approx(expected["feed_forward_rms"], rel=1e-5)
+    # Real tokens see at most every position, and most of them more than one
+    assert all(0.0 < entropy < math.log(SEQ_LEN) for entropy in statistics["attention_entropy"])
+
+
+def test_the_entropy_is_the_same_in_chunks_of_any_size(monkeypatch: pytest.MonkeyPatch) -> None:
+    x = torch.randn(BATCH, SEQ_LEN, D_MODEL)
+    counted = []
+    for chunk_scores in (1 << 24, 4 * SEQ_LEN * BATCH, 1):
+        monkeypatch.setattr(transformer_blocks, "_ENTROPY_CHUNK_SCORES", chunk_scores)
+        layer = _layer("causal_window")
+        layer.statistics_enabled = True
+        _call(layer, "causal_window", x)
+        counted.append(layer.statistics())
+    for statistics in counted[1:]:
+        assert statistics["attention_entropy"] == pytest.approx(counted[0]["attention_entropy"], rel=1e-6)
+
+
+def test_a_layer_counts_in_training_mode_only_and_once_with_activation_checkpointing() -> None:
+    x = torch.randn(BATCH, SEQ_LEN, D_MODEL)
+    layer = _layer("causal_any_padding")
+    _call(layer, "causal_any_padding", x)
+    assert layer.statistics() == {
+        "tokens": 0,
+        "attention_entropy": [0.0] * 4,
+        "attention_rms": 0.0,
+        "feed_forward_rms": 0.0,
+    }
+    layer.statistics_enabled = True
+    assert layer.model is not None
+    layer.model.eval()
+    _call(layer, "causal_any_padding", x)
+    assert layer.statistics()["tokens"] == 0
+
+    # Recomputed in backward, the sub-layers count nothing more
+    checkpointed = _layer("causal_any_padding")
+    checkpointed.activation_checkpointing = True
+    checkpointed.statistics_enabled = True
+    _call(checkpointed, "causal_any_padding", x.clone().requires_grad_(True)).sum().backward()
+    layer.model.train()
+    layer.reset_statistics()
+    _call(layer, "causal_any_padding", x)
+    assert checkpointed.statistics() == pytest.approx(layer.statistics())
+    assert checkpointed.statistics()["tokens"] == int((~_pad_mask(False)).sum())
+
+
+def test_the_history_records_the_layer_statistics() -> None:
+    layer = _layer("encoder_pre_norm")
+    layer.statistics_enabled = True
+    _call(layer, "encoder_pre_norm", torch.randn(BATCH, SEQ_LEN, D_MODEL))
+    assert layer.history.statistics == pytest.approx(layer.statistics())
+    layer.reset_statistics()
+    assert layer.history.statistics["tokens"] == int((~_pad_mask(False)).sum())
+
+
+def _lm_inputs(spec: ModelFactorySpec) -> dict[str, Tensor]:
+    torch.manual_seed(1)
+    pad_mask = torch.zeros(2, spec.max_seq_len, dtype=torch.bool)
+    pad_mask[1, -3:] = True
+    return {
+        "input_ids": torch.randint(0, spec.vocab_size, (2, spec.max_seq_len)),
+        "pad_mask": pad_mask,
+        "causal_mask": make_causal_mask(spec.max_seq_len),
+    }
+
+
+def _lm(builder: Callable[[], Network]) -> Network:
+    torch.manual_seed(0)
+    return builder().train()
+
+
+@pytest.mark.parametrize("padding_side", ["any", "right"])
+def test_a_compiled_network_counts_the_layer_statistics_of_eager_mode(padding_side: Any) -> None:
+    # Without dropout, whose masks differ between eager and compiled code
+    spec = ModelFactorySpec(num_encoder_layers=2, attention_dropout_p=0.0, ffn_dropout_p=0.0, padding_side=padding_side)
+    eager_lm, compiled_lm = (_lm(lambda: build_default_lm(spec)) for _ in range(2))
+    for network in (eager_lm, compiled_lm):
+        network.enable_statistics()
+    inputs = _lm_inputs(spec)
+    compiled = torch.compile(compiled_lm, backend="aot_eager", fullgraph=True)
+    for _ in range(2):
+        eager_lm(**inputs)["logits"].sum().backward()
+        compiled(**inputs)["logits"].sum().backward()
+
+    statistics, expected = compiled_lm.statistics(), eager_lm.statistics()
+    assert len(statistics) == 2
+    assert statistics.keys() == expected.keys()
+    for name, entry in statistics.items():
+        assert entry == pytest.approx(expected[name], rel=1e-5), name
+    # Two calls of the 13 real tokens of the batch
+    assert all(entry["tokens"] == 26 for entry in statistics.values())
+
+
+def test_a_network_enables_the_statistics_of_the_types_it_is_given() -> None:
+    spec = ModelFactorySpec(num_encoder_layers=2)
+    lm = _lm(lambda: build_moe_lm(MoeFactorySpec(base=spec)))
+    lm.enable_statistics(types=SparseTopKMoELayerNode)
+    lm(**_lm_inputs(spec))
+    statistics = lm.statistics()
+    assert statistics
+    assert all(set(entry) == {"tokens", "expert_tokens", "dropped_tokens"} for entry in statistics.values())
+
+    lm.enable_statistics(types=(EncoderLayer,))
+    lm(**_lm_inputs(spec))
+    layers = {name: entry for name, entry in lm.statistics().items() if "attention_entropy" in entry}
+    assert len(layers) == sum(isinstance(node, EncoderLayer) for node in lm.nodes.values())
+    assert len(layers) >= 2
+    assert all(entry["tokens"] == 13 for entry in layers.values())
+
+    with pytest.raises(ValueError, match="FullyConnectedNode counts no statistics"):
+        lm.enable_statistics(types=FullyConnectedNode)
+    with pytest.raises(ValueError, match="types must be node types, got 'layer'"):
+        lm.enable_statistics(types=("layer",))  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="enabled must be True or False"):
+        lm.enable_statistics(1)  # type: ignore[arg-type]
+
+
+def test_a_causal_population_layer_counts_the_layer_statistics_and_its_mixture_the_routing() -> None:
+    spec = ModelFactorySpec(num_encoder_layers=1)
+    lm = _lm(lambda: build_population_lm(PopulationFactorySpec(base=spec)))
+    lm.enable_statistics()
+    lm(**_lm_inputs(spec))
+    population = next(
+        node for node in lm.nodes.values() if isinstance(node, SparseTopKCausalEncoderPopulationLayerNode)
+    )
+    statistics = lm.statistics()
+    assert statistics[population.name]["tokens"] == 13
+    assert statistics[population.name]["feed_forward_rms"] > 0.0
+    assert statistics[population.moe_node.name]["tokens"] == 13

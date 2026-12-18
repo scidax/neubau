@@ -100,9 +100,10 @@ models were unchanged.
 
 ### Statistics of more node types
 
-Mixtures count how they route their tokens. Attention and feed-forward layers could count
-statistics of their own, such as the entropy of the attention weights or the norms of their
-activations.
+Mixtures count how they route their tokens, and encoder layers the entropy of their attention
+weights and the size of their sub-layers' updates. Decoder layers, attention and feed-forward
+nodes of their own, and the hidden units of feed-forward layers, such as how often each is
+active, count nothing yet.
 
 ## Done since 0.2.0
 
@@ -128,7 +129,8 @@ the next release.
 - **Node transformations:** `neubau.transformations`.
 - **Gated experts:** SwiGLU experts in the MoE family and from `dense_to_moe`, and experts without
   biases.
-- **Per-node statistics and history.**
+- **Per-node statistics and history:** the routing of mixtures, and the attention entropy and
+  updates of encoder layers.
 - **Mixture-of-experts layers in one compiled graph:** `dispatch="fixed"`.
 - **Files that older versions would misread:** a node that needs something NEUBAU 0.2.0 does not
   have is saved as `neubau.node.v3` with a list of what it requires, which 0.2.0 refuses and

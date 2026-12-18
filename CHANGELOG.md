@@ -510,16 +510,32 @@ version is below 1.0, minor versions may change the public API and the save form
   `node.statistics_enabled` turns counting on (off by default; a `ValueError` for a type without
   statistics), and `node.statistics()` and `node.reset_statistics()` read and clear the counts.
   `Network.enable_statistics()`, `Network.statistics()`, by node name, and
-  `Network.reset_statistics()` do the same for every node of a network that counts statistics,
-  child nodes included. `SparseTopKMoELayerNode` counts the tokens it routes (`tokens`), and per
-  expert the tokens it kept (`expert_tokens`) and those it dropped over the capacity limit
-  (`dropped_tokens`), padding excluded; the three dispatches count alike. The population layers
-  count the same, a sequence-routed layer the tokens of the sequences routed to each expert.
-  Counting runs in training mode only and adds in place on the device, without a copy to the
-  host or a graph break, also with `fullgraph=True`; a forward pass recomputed by activation
-  checkpointing counts once. The counters are made on the node's device when statistics are
-  enabled, so enable them after moving the network. They are no part of the weights, the state
-  dict or the state ID; each saved history holds the statistics since its parent state.
+  `Network.reset_statistics()` do the same for every node of a network that counts statistics, child
+  nodes included; `enable_statistics(types=...)` only for the nodes of the given types, and
+  `statistics()` lists the nodes whose statistics are enabled or were since they were made or
+  loaded. `SparseTopKMoELayerNode` counts the tokens it routes (`tokens`), and per expert the tokens
+  it kept (`expert_tokens`) and those it dropped over the capacity limit (`dropped_tokens`), padding
+  excluded; the three dispatches count alike. The population layers count the same, a
+  sequence-routed layer the tokens of the sequences routed to each expert. Counting runs in training
+  mode only and adds in place on the device, without a copy to the host or a graph break, also with
+  `fullgraph=True`; a forward pass recomputed by activation checkpointing counts once. The counters
+  are made on the node's device when statistics are enabled, so enable them after moving the
+  network. They are no part of the weights, the state dict or the state ID; each saved history holds
+  the statistics since its parent state.
+- Encoder layers, causal ones and causal population layers included, count statistics of the real
+  tokens they encode: `tokens`; `attention_entropy`, each query head's mean entropy in nats of a
+  token's attention weights before dropout; and `attention_rms` and `feed_forward_rms`, the root
+  mean square of the features of the updates the attention and feed-forward sub-layers add to the
+  residual stream. The fused attention kernels never hold the weights, so counting computes them
+  once more, without gradients, in chunks of at most 2**24 scores, about as much work again as the
+  attention's scores: `network.enable_statistics(types=SparseTopKMoELayerNode)` counts the routing
+  of the mixtures alone. The counts are sums in double precision on the device, so counting still
+  copies nothing to the host and breaks no graph. They match attention weights worked out apart from
+  the layers, through `MultiheadAttention`'s own weights and, for grouped-query attention with
+  rotary positions, scaled dot-product attention of identity values, for every padding side, sliding
+  windows and the attention with a module per projection; a network compiled with `fullgraph=True`
+  counts what eager mode counts. Calls with a key-value cache count nothing, and the sequence-routed
+  population layer counts its routing only, its expert layers their own statistics.
 
 ### Fixed
 

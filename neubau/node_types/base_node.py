@@ -886,7 +886,7 @@ class Node:
             # Made here, outside compiled code, on the node's device
             device = self.device or torch.device("cpu")
             for name, shape in self._statistics_counter_shapes().items():
-                self._statistics_counter(name, shape, device)
+                self._statistics_counter(name, shape, device, self._statistics_counter_dtype(name))
         self._statistics_enabled = enabled
 
     def statistics(self) -> dict[str, Any]:
@@ -936,19 +936,24 @@ class Node:
             return False
         return torch.compiler.is_compiling() or torch._C._current_graph_task_id() == -1
 
-    def _statistics_counter(self, name: str, shape: tuple[int, ...], device: torch.device) -> torch.Tensor:
+    def _statistics_counter(
+        self, name: str, shape: tuple[int, ...], device: torch.device, dtype: torch.dtype = torch.long
+    ) -> torch.Tensor:
         """Return the counter ``name`` to add a call's counts to in place, zeros of ``shape`` at first.
 
-        A counter of another shape, after a change of the node's structure, starts again from zero; one
-        on another device moves there with its counts. Only a node with ``statistics_enabled`` set
-        counts, and setting it made the mapping of counters and the counters that
-        ``_statistics_counter_shapes`` names.
+        Counters hold whole counts (``torch.long``) or sums (``torch.float64``, or ``torch.float32``
+        on devices without double precision, such as Apple's MPS). A counter of another shape or
+        dtype, after a change of the node's structure, starts again from zero; one on another device
+        moves there with its counts. Only a node with ``statistics_enabled`` set counts, and setting
+        it made the mapping of counters and the counters that ``_statistics_counter_shapes`` names.
         """
 
+        if dtype == torch.float64 and device.type == "mps":
+            dtype = torch.float32
         counters = self._statistics_counters
         counter = counters.get(name)
-        if counter is None or tuple(counter.shape) != shape:
-            counter = counters[name] = torch.zeros(shape, dtype=torch.long, device=device)
+        if counter is None or tuple(counter.shape) != shape or counter.dtype != dtype:
+            counter = counters[name] = torch.zeros(shape, dtype=dtype, device=device)
         elif counter.device != device:
             counter = counters[name] = counter.to(device)
         return counter
@@ -993,6 +998,12 @@ class Node:
         """
 
         return {}
+
+    def _statistics_counter_dtype(self, name: str) -> torch.dtype:
+        """Return the dtype of the counter ``name``: ``torch.long`` for whole counts, unless overridden."""
+
+        _ = name
+        return torch.long
 
     def _describe_statistics(self, counts: dict[str, Any]) -> dict[str, Any]:
         """Return the statistics named in ``STATISTICS`` from the counters' values as Python numbers.

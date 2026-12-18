@@ -711,11 +711,13 @@ class SparseTopKCausalEncoderPopulationLayerNode(CausalEncoderLayer):
         """Apply the attention and routed FFN sub-layers; return output and router statistics."""
 
         # Shared dense causal self-attention (run once over all tokens)
+        attention_input = self.norm1(x) if self.norm_first else x
+        attended = self._self_attention(attention_input, src_pad_mask, causal_mask)
         if self.norm_first:
-            hidden = x + self.dropout(self._self_attention(self.norm1(x), src_pad_mask, causal_mask))
+            hidden = x + self.dropout(attended)
             ffn_input = self.norm2(hidden)
         else:
-            hidden = self.norm1(x + self.dropout(self._self_attention(x, src_pad_mask, causal_mask)))
+            hidden = self.norm1(x + self.dropout(attended))
             ffn_input = hidden
 
         # Token-sparse FFN mixture-of-experts with router auxiliary statistics
@@ -725,6 +727,8 @@ class SparseTopKCausalEncoderPopulationLayerNode(CausalEncoderLayer):
         output = hidden + self.dropout(moe_output)
         if not self.norm_first:
             output = self.norm2(output)
+        if self._counts_statistics():
+            self._count_layer_statistics(attention_input, attended, moe_output, src_pad_mask, causal_mask)
         # Zero padded positions so padding never contributes to downstream state
         output = output.masked_fill(src_pad_mask.unsqueeze(-1), 0.0)
         return output.to(dtype=x.dtype), importance, selected, z_loss, entropy

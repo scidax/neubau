@@ -1033,16 +1033,22 @@ records of every network that records training with it, so a batch is recorded o
 network that trained on it. Manifests without a history, such as those of NEUBAU 0.2.0, load
 with an empty one, and 0.2.0 ignores the history of newer files.
 
-Statistics are counters that a node type names in `STATISTICS`. They are tensors outside the
-module tree, so they never enter the state dict, made on the node's device when counting is
-enabled and added to in place, in training mode only, so counting reads nothing on the host and
-breaks no graph. A mixture counts in one `(2, experts)` tensor the pairs routed to each expert
-and those it kept, from which `statistics()` gives `tokens`, `expert_tokens` and
-`dropped_tokens`. A recomputation by activation checkpointing in backward does not count
-(`torch._C._current_graph_task_id()` is -1 only outside backward). Counting is a switch of the
-node rather than a run setting, since run settings belong to networks, which cache networks
-copy, while the counts belong to the node; a mixture that several layers share counts every
-call.
+Statistics are counters that a node type names in `STATISTICS`. They are tensors outside the module
+tree, so they never enter the state dict, made on the node's device when counting is enabled and
+added to in place, in training mode only, so counting reads nothing on the host and breaks no graph.
+A mixture counts in one `(2, experts)` tensor the pairs routed to each expert and those it kept,
+from which `statistics()` gives `tokens`, `expert_tokens` and `dropped_tokens`. An encoder layer
+counts the real tokens in a whole-count counter and, in a counter of sums in double precision, each
+query head's entropies and the mean squares of the two sub-layers' outputs, from which
+`statistics()` gives means and root mean squares. The entropy needs the attention weights, which
+`scaled_dot_product_attention` never returns, so the layer projects the queries and keys once more,
+without gradients and outside autocast, and takes the softmax of their scores under the layer's own
+masks, a few query rows at a time so that no more than 2**24 scores exist at once; the loop has a
+fixed length for a fixed shape, so it compiles into the graph. A recomputation by activation
+checkpointing in backward does not count (`torch._C._current_graph_task_id()` is -1 only outside
+backward). Counting is a switch of the node rather than a run setting, since run settings belong to
+networks, which cache networks copy, while the counts belong to the node; a mixture that several
+layers share counts every call.
 
 ### Network persistence
 

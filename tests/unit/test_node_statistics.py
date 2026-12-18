@@ -256,8 +256,9 @@ def _mixture_lm(family: str, dispatch: Any, activation_checkpointing: bool = Fal
 def test_a_network_counts_in_one_compiled_graph_as_in_eager_mode(family: str, activation_checkpointing: bool) -> None:
     eager_lm = _mixture_lm(family, "grouped", activation_checkpointing)
     compiled_lm = _mixture_lm(family, "fixed", activation_checkpointing)
+    # The mixtures' routing; the layers' statistics have tests of their own
     for network in (eager_lm, compiled_lm):
-        network.enable_statistics()
+        network.enable_statistics(types=SparseTopKMoELayerNode)
     inputs = _lm_inputs(ModelFactorySpec())
     compiled = torch.compile(compiled_lm, backend="aot_eager", fullgraph=True)
     for _ in range(2):
