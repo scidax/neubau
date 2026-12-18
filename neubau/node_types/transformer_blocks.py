@@ -10,6 +10,13 @@ import torch.utils.checkpoint
 from torch import Tensor
 
 from neubau.decode_attention import flex_decode_attention, use_flex_decoding
+from neubau.sequence_attention import (
+    cached_block_mask,
+    flex_sequence_attention,
+    sequence_block_mask,
+    use_flex_attention,
+    validate_attention_kernel,
+)
 from neubau.node_types.base_node import (
     Node,
     Schema,
@@ -895,12 +902,26 @@ class CausalEncoderLayer(EncoderLayer):
     each new token to the cached positions up to its own, whatever ``padding_side`` says. Padding
     must then be on the right, and the causal mask must block exactly the future positions, as
     with ``"right"``.
+
+    ``attention_kernel``, a run setting, chooses the kernel of calls of several tokens:
+    ``"sdpa"`` (default), scaled dot-product attention, or ``"flex"``, flex attention under a
+    block mask that skips the blocks of 128 queries and 128 keys that no query of a block sees
+    (see :mod:`neubau.sequence_attention`). Flex attention runs where it can: compiled, on a
+    CUDA device, without attention dropout and with heads of a power of two of at least 16
+    dimensions; elsewhere the layer attends as with ``"sdpa"``. It takes the place of the dense
+    masks of ``padding_side="any"``, which merge the padding into the causal mask, and of sliding
+    windows, and in calls with a key-value cache of the mask over the cache's whole buffers, so
+    prompts compute the positions they see only; ``padding_side="right"`` without a window
+    keeps ``is_causal=True``, whose kernels skip the blocks above the diagonal already. A
+    ``"flex"`` layer gives the outputs of ``"sdpa"`` up to rounding, a row with no visible key
+    zeros as well. One-token steps of a compiled cache take the cache's ``decode_attention``.
     """
 
     RUN_SETTINGS: ClassVar[dict[str, Any]] = {
         **EncoderLayer.RUN_SETTINGS,
         "padding_side": "any",
         "right_padding_check": "first",
+        "attention_kernel": "sdpa",
         "kv_cache": None,
     }
     _causal_attention: ClassVar[bool] = True
@@ -911,6 +932,11 @@ class CausalEncoderLayer(EncoderLayer):
         "right_padding_check",
         validate_right_padding_check,
         'Which batches the layer checks for right padding with ``padding_side="right"``.',
+    )
+    attention_kernel = run_setting(
+        "attention_kernel",
+        validate_attention_kernel,
+        'The attention kernel of calls of several tokens, ``"sdpa"`` or ``"flex"``; see above.',
     )
     kv_cache = run_setting(
         "kv_cache", validate_kv_cache, "The key-value cache the layer attends with, or None; see above."
@@ -977,6 +1003,8 @@ class CausalEncoderLayer(EncoderLayer):
         if self.kv_cache is not None:
             return self._cached_self_attention(x, pad_mask)
         if self.padding_side == "any":
+            if self._uses_flex_attention(x, attn_mask):
+                return self._flex_self_attention(x, pad_mask, attn_mask)
             if self.sliding_window is not None:
                 positions = torch.arange(int(x.shape[1]), device=x.device)
                 outside = ~_within_window(positions, positions, self.sliding_window)
@@ -994,6 +1022,57 @@ class CausalEncoderLayer(EncoderLayer):
         if empty is not None:
             return empty
         return self._causal_self_attention(x)
+
+    def _uses_flex_attention(self, x: Tensor, attn_mask: Tensor | None) -> bool:
+        """Return whether self-attention over ``x`` runs flex attention (see ``attention_kernel``).
+
+        Only for a boolean ``(T, T)`` causal mask or none, which the block mask reads as it is.
+        """
+
+        if self.attention_kernel != "flex" or (
+            attn_mask is not None and (attn_mask.dtype != torch.bool or attn_mask.ndim != 2)
+        ):
+            return False
+        attention = self.self_attn
+        dropout_p = float(attention.dropout) if attention.training else 0.0
+        return use_flex_attention(int(x.shape[1]), int(attention.head_dim), x.device, dropout_p=dropout_p)
+
+    def _flex_self_attention(self, x: Tensor, pad_mask: Tensor | None, attn_mask: Tensor | None) -> Tensor:
+        """Attend as ``padding_side="any"`` does, with flex attention under a block mask of the same masks.
+
+        A query row with no visible key gets a zero output, as in
+        :meth:`EncoderLayer._self_attention`.
+        """
+
+        if pad_mask is not None:
+            validate_batch_sequence_mask(
+                pad_mask,
+                name="pad_mask",
+                batch_size=int(x.shape[0]),
+                seq_len=int(x.shape[1]),
+            )
+        empty = _empty_attention_output(x, x)
+        if empty is not None:
+            return empty
+        batch_size, seq_len = int(x.shape[0]), int(x.shape[1])
+        query, key, value = self._project_qkv(x)
+        block_mask = sequence_block_mask(
+            batch_size, seq_len, x.device, pad_mask=pad_mask, attn_mask=attn_mask, window=self.sliding_window
+        )
+        output = self._project_output(flex_sequence_attention(query, key, value, block_mask))
+        if pad_mask is None and attn_mask is None:
+            # Every query sees itself
+            return output
+        # Rows with no visible key: flex attention gives them zeros, the output projection its bias
+        blocked = torch.zeros(1, seq_len, seq_len, dtype=torch.bool, device=x.device)
+        if attn_mask is not None:
+            blocked = blocked | attn_mask
+        if self.sliding_window is not None:
+            positions = torch.arange(seq_len, device=x.device)
+            blocked = blocked | ~_within_window(positions, positions, self.sliding_window)
+        if pad_mask is not None:
+            blocked = blocked | pad_mask[:, None, :]
+        return output * (~blocked.all(dim=-1)).unsqueeze(-1).to(output.dtype)
 
     def _check_right_padding(self, pad_mask: Tensor) -> None:
         """Check that ``pad_mask`` is right-padded, for the batches ``right_padding_check`` names."""
@@ -1044,7 +1123,10 @@ class CausalEncoderLayer(EncoderLayer):
 
         query, key, value = self._project_qkv(x)
         dropout_p = self.self_attn.dropout if self.self_attn.training else 0.0
-        if self.sliding_window is None:
+        if self.sliding_window is not None and self._uses_flex_attention(x, None):
+            block_mask = sequence_block_mask(int(x.shape[0]), int(x.shape[1]), x.device, window=self.sliding_window)
+            attended = flex_sequence_attention(query, key, value, block_mask)
+        elif self.sliding_window is None:
             attended = torch.nn.functional.scaled_dot_product_attention(
                 query, key, value, dropout_p=dropout_p, is_causal=True, enable_gqa=self._grouped_heads
             )
@@ -1084,8 +1166,11 @@ class CausalEncoderLayer(EncoderLayer):
         flex = (
             cache.decode_attention == "flex" and not cache.rolls(self) and use_flex_decoding(query, dropout_p=dropout_p)
         )
+        flex_prompt = not flex and not cache.rolls(self) and self._uses_flex_attention(x, None)
         # Flex attention reads the lengths, so the last layer counts the new tokens after it
-        keys, values, visible = cache.append(self, key, value, pad_mask, advance=not flex, window=self.sliding_window)
+        keys, values, visible = cache.append(
+            self, key, value, pad_mask, advance=not (flex or flex_prompt), window=self.sliding_window
+        )
         if flex:
             attended = flex_decode_attention(
                 query,
@@ -1093,6 +1178,12 @@ class CausalEncoderLayer(EncoderLayer):
                 values.to(dtype=query.dtype),
                 cache.lengths,
                 window=self.sliding_window,
+            )
+            cache.advance(self, int(x.shape[1]), pad_mask)
+        elif flex_prompt:
+            block_mask = cached_block_mask(cache.lengths, int(x.shape[1]), int(keys.shape[2]), self.sliding_window)
+            attended = flex_sequence_attention(
+                query, keys.to(dtype=query.dtype), values.to(dtype=query.dtype), block_mask
             )
             cache.advance(self, int(x.shape[1]), pad_mask)
         else:

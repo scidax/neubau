@@ -19,6 +19,7 @@ from typing import Any
 from neubau.node_types.base_node import validate_kv_cache
 from neubau.node_types.moe import validate_dispatch
 from neubau.node_types.transformer_blocks import validate_padding_side, validate_right_padding_check
+from neubau.sequence_attention import validate_attention_kernel
 from neubau.utils import validate_flag
 
 RUN_SETTING_NAMES: tuple[str, ...] = (
@@ -26,6 +27,7 @@ RUN_SETTING_NAMES: tuple[str, ...] = (
     "padding_side",
     "right_padding_check",
     "dispatch",
+    "attention_kernel",
     "kv_cache",
 )
 # Run settings that hold objects of one session, which a network never saves
@@ -43,6 +45,8 @@ def validate_run_setting(name: str, value: Any) -> Any:
         return validate_right_padding_check(value)
     if name == "dispatch":
         return validate_dispatch(value)
+    if name == "attention_kernel":
+        return validate_attention_kernel(value)
     if name == "kv_cache":
         return validate_kv_cache(value)
     raise ValueError(f"Unknown run setting {name!r}; the run settings are {list(RUN_SETTING_NAMES)}")

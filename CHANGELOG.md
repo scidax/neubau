@@ -181,6 +181,24 @@ version is below 1.0, minor versions may change the public API and the save form
   5,873 tokens per second, with the same tokens in every row; in bfloat16, 3 of the 16 rows parted
   from scaled dot-product attention's tokens from their third new token on, as rounding in
   another kernel can make them.
+- Causal layers take the run setting `attention_kernel`, `"sdpa"` (the default) or `"flex"`. With
+  `"flex"`, calls of several tokens that run compiled on a CUDA device, without attention dropout
+  and with heads of a power of two of at least 16 features, attend with flex attention under a block
+  mask (`neubau.sequence_attention`) in place of a dense boolean mask: batches with
+  `padding_side="any"`, whose mask merges each sequence's padding into the causal mask, sliding
+  windows, and prompts of a key-value cache, whose mask covers the cache's whole buffers. The block
+  mask reads the pad mask, the causal mask and the cache's lengths themselves and lists the blocks
+  of 128 queries and 128 keys that a query sees, so the blocks above the diagonal, those of a
+  left-padded sequence's padding, those outside a window and the cache's unused positions are
+  skipped. Right-padded batches without a window keep `is_causal=True`, layers with rolling buffers
+  and one-token steps their kernels, and everything else scaled dot-product attention. The outputs
+  equal those of `"sdpa"` up to rounding, rows that see no key zeros included, in compiled language
+  models with left and right padding, grouped-query attention, rotary positions and windows, and
+  generation with compiled prompts gives the same tokens; the tests run on the CPU with flex
+  attention let through there, without gradients, which flex attention does not compute on the CPU.
+  Neither the speed nor the gradients on a CUDA device have been measured yet. A cache takes the
+  setting, as every run setting, when it is made. NEUBAU 0.2.0 refuses networks saved with the
+  setting.
 - `EncoderLayer` and `CausalEncoderLayer` take the layer options of open models such as Llama,
   Mistral and Qwen, each off by default: `num_kv_heads`, grouped-query attention, in which each
   key and value head serves `num_heads // num_kv_heads` consecutive query heads; `head_dim`, a

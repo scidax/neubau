@@ -977,8 +977,8 @@ class Network(torch.nn.Module):
         """Set how this network runs its nodes.
 
         Run settings choose how a node computes, not what it computes:
-        ``activation_checkpointing``, ``padding_side``, ``right_padding_check``, ``dispatch``
-        and ``kv_cache`` (see :mod:`neubau.run_settings`). They are no part of a node's state
+        ``activation_checkpointing``, ``padding_side``, ``right_padding_check``, ``dispatch``,
+        ``attention_kernel`` and ``kv_cache`` (see :mod:`neubau.run_settings`). They are no part of a node's state
         ID. The network saves them in its own manifest, so changing one gives the network a new
         state ID and leaves its nodes' state IDs as they are; ``kv_cache``, which holds a
         :class:`~neubau.generation.KVCache`, is never saved.

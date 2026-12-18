@@ -42,10 +42,12 @@ it. While the version is below 1.0, planned work may change the API and the save
 
 ### Long-context attention
 
-- **Block masks for padded prompts and training.** Flex attention's decoding kernel made cached
-  steps faster than scaled dot-product attention by skipping the positions a sequence does not
-  hold, more so in longer caches. Prompts, padded batches with `padding_side="any"` and training
-  still attend through a dense boolean mask, which computes the masked blocks too.
+- **A GPU test of block masks for padded prompts and training.** With
+  `attention_kernel="flex"`, prompts, batches with `padding_side="any"` and sliding windows
+  attend with flex attention under a block mask that skips the blocks no query sees. Its
+  outputs match scaled dot-product attention's on the CPU; its speed on a GPU, and its
+  gradients, which flex attention computes only on GPUs, have not been measured, so it stays
+  opt-in.
 - **A paged cache.** A `KVCache` reserves `max_len` positions for every sequence, however long it
   grows. Blocks handed out as sequences grow would let sequences of different lengths share the
   memory.
@@ -130,6 +132,8 @@ the next release.
   and active hidden units of encoder and decoder layers; and the statistics of attention nodes
   and feed-forward blocks.
 - **Mixture-of-experts layers in one compiled graph:** `dispatch="fixed"`.
+- **Block masks for padded prompts and training:** flex attention for calls of several tokens
+  (`attention_kernel="flex"`).
 - **Files that older versions would misread:** a node that needs something NEUBAU 0.2.0 does not
   have is saved as `neubau.node.v3` with a list of what it requires, which 0.2.0 refuses and
   later versions check.

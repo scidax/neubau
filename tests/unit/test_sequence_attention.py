@@ -1,0 +1,259 @@
+"""Flex attention over whole sequences: block masks for padded batches, sliding windows and cached prompts."""
+
+from __future__ import annotations
+
+import dataclasses
+from collections.abc import Iterator
+from typing import Any
+
+import pytest
+import torch
+from torch import Tensor
+
+import neubau.node_types.transformer_blocks as transformer_blocks
+import neubau.sequence_attention as sequence_attention
+from neubau import KVCache, generate, load_network, save_network
+from neubau.factories import ModelFactorySpec, build_default_lm
+from neubau.node_types import CausalEncoderLayer
+from neubau.sequence_attention import (
+    cached_block_mask,
+    flex_sequence_attention,
+    sequence_block_mask,
+    use_flex_attention,
+    validate_attention_kernel,
+)
+from neubau.utils import make_causal_mask, walk_child_nodes
+
+# Heads of 16 dimensions, the smallest that flex attention's kernels take
+SPEC = ModelFactorySpec(
+    vocab_size=40,
+    d_model=32,
+    num_heads=2,
+    d_ff=32,
+    max_seq_len=12,
+    num_encoder_layers=2,
+    attention_dropout_p=0.0,
+    ffn_dropout_p=0.0,
+)
+LAYOUTS: dict[str, dict[str, Any]] = {
+    "left_padded": {},
+    "grouped_rotary_window": {"num_kv_heads": 1, "positional_encoding": "rotary", "sliding_window": 3},
+    "right_padded_window": {"padding_side": "right", "sliding_window": 3},
+}
+
+
+@pytest.fixture
+def flex_on_cpu(monkeypatch: pytest.MonkeyPatch) -> Iterator[list[int]]:
+    """Let flex attention run on the CPU too, and count the layers' calls of it while torch.compile traces them."""
+
+    calls: list[int] = []
+    original = transformer_blocks.flex_sequence_attention
+
+    def counted(*args: Any) -> Tensor:
+        calls.append(1)
+        return original(*args)
+
+    monkeypatch.setattr(sequence_attention, "FLEX_ATTENTION_DEVICE_TYPES", ("cuda", "cpu"))
+    monkeypatch.setattr(transformer_blocks, "flex_sequence_attention", counted)
+    torch._dynamo.reset()
+    yield calls
+    torch._dynamo.reset()
+
+
+def _dense_attention(query: Tensor, key: Tensor, value: Tensor, visible: Tensor) -> Tensor:
+    """Return scaled dot-product attention under the boolean mask ``visible``, with zeros for rows that see no key."""
+
+    attended = torch.nn.functional.scaled_dot_product_attention(query, key, value, attn_mask=visible)
+    return torch.where(visible.any(dim=-1, keepdim=True), attended, torch.zeros_like(attended))
+
+
+def _lm(layout: str, **options: Any) -> Any:
+    torch.manual_seed(0)
+    lm = build_default_lm(dataclasses.replace(SPEC, **LAYOUTS[layout], **options))
+    # New attention layers have zero biases, which would hide what a row that sees no key gets
+    with torch.no_grad():
+        for name, parameter in lm.named_parameters():
+            if name.endswith("bias"):
+                parameter.normal_(std=0.1)
+    return lm
+
+
+def _inputs(layout: str, seq_len: int = 12) -> dict[str, Tensor]:
+    generator = torch.Generator().manual_seed(1)
+    pad_mask = torch.zeros(3, seq_len, dtype=torch.bool)
+    if layout.startswith("right"):
+        pad_mask[1, -4:] = True
+    else:
+        pad_mask[1, :4] = True
+        pad_mask[2, :] = True
+    return {
+        "input_ids": torch.randint(0, SPEC.vocab_size, (3, seq_len), generator=generator),
+        "pad_mask": pad_mask,
+        "causal_mask": make_causal_mask(seq_len),
+    }
+
+
+# The masks are checked with flex attention's eager form, which computes every score
+@pytest.mark.filterwarnings("ignore:flex_attention called without torch.compile")
+@pytest.mark.parametrize("window", [None, 100])
+def test_a_sequence_block_mask_gives_the_dense_masks_attention_and_skips_the_blocks_no_query_sees(
+    window: int | None,
+) -> None:
+    torch.manual_seed(0)
+    batch, seq_len = 2, 384
+    query, key, value = (torch.randn(batch, 2, seq_len, 16) for _ in range(3))
+    pad_mask = torch.zeros(batch, seq_len, dtype=torch.bool)
+    pad_mask[1, :200] = True  # left padding over a whole block and part of the next
+    causal = make_causal_mask(seq_len)
+    positions = torch.arange(seq_len)
+    visible = ~causal & ~pad_mask[:, None, None, :]
+    if window is not None:
+        visible = visible & (positions[:, None] - positions < window)
+
+    block_mask = sequence_block_mask(batch, seq_len, query.device, pad_mask=pad_mask, attn_mask=causal, window=window)
+
+    torch.testing.assert_close(
+        flex_sequence_attention(query, key, value, block_mask), _dense_attention(query, key, value, visible)
+    )
+    # Per block of 128 queries: the key blocks read with the mask, and those read without it
+    read = (block_mask.kv_num_blocks + block_mask.full_kv_num_blocks)[:, 0]  # type: ignore[operator]
+    if window is None:
+        assert read.tolist() == [[1, 2, 3], [0, 1, 2]]  # the first sequence's padding is never read
+    else:
+        assert read.tolist() == [[1, 2, 2], [0, 1, 2]]  # the window leaves out the first key block
+    assert block_mask.full_kv_num_blocks is not None
+    assert block_mask.full_kv_num_blocks[0, 0].tolist() == ([0, 1, 2] if window is None else [0, 0, 0])
+
+
+@pytest.mark.filterwarnings("ignore:flex_attention called without torch.compile")
+def test_a_cached_block_mask_sees_the_positions_up_to_each_new_tokens_own() -> None:
+    torch.manual_seed(0)
+    lengths, seq_len, max_len = torch.tensor([0, 130]), 4, 400
+    query = torch.randn(2, 2, seq_len, 16)
+    keys, values = (torch.randn(2, 1, max_len, 16) for _ in range(2))
+    positions = lengths[:, None] + torch.arange(seq_len)  # (2, seq_len)
+    key_positions = torch.arange(max_len)
+    for window in (None, 3):
+        visible = key_positions <= positions[..., None]
+        if window is not None:
+            visible = visible & (key_positions > positions[..., None] - window)
+
+        block_mask = cached_block_mask(lengths, seq_len, max_len, window)
+
+        expected = _dense_attention(query, keys.expand(-1, 2, -1, -1), values.expand(-1, 2, -1, -1), visible[:, None])
+        torch.testing.assert_close(flex_sequence_attention(query, keys, values, block_mask), expected)
+        # Only the blocks that hold the sequences' positions are read, not the whole buffer
+        read = (block_mask.kv_num_blocks + block_mask.full_kv_num_blocks)[:, 0, 0]  # type: ignore[operator]
+        assert read.tolist() == ([1, 2] if window is None else [1, 1])
+
+
+@pytest.mark.parametrize("layout", sorted(LAYOUTS))
+@pytest.mark.parametrize("training", [False, True])
+def test_a_compiled_flex_layer_gives_the_outputs_of_scaled_dot_product_attention(
+    layout: str, training: bool, flex_on_cpu: list[int]
+) -> None:
+    # Flex attention computes no gradients on the CPU, so training mode runs without them
+    lm = _lm(layout).train(training)
+    inputs = _inputs(layout)
+    with torch.no_grad():
+        expected = lm(**inputs)["logits"]
+        lm.set_run_settings(attention_kernel="flex")
+        # Uncompiled, the layers attend as before
+        torch.testing.assert_close(lm(**inputs)["logits"], expected, rtol=0, atol=0)
+        assert not flex_on_cpu
+        logits = torch.compile(lm, backend="aot_eager", fullgraph=True)(**inputs)["logits"]
+
+    assert len(flex_on_cpu) == SPEC.num_encoder_layers
+    # Padded rows too: those that see no key get the same zeros
+    torch.testing.assert_close(logits, expected, rtol=1e-5, atol=1e-5)
+
+
+def test_flex_attention_runs_only_where_it_can(flex_on_cpu: list[int], monkeypatch: pytest.MonkeyPatch) -> None:
+    inputs = _inputs("left_padded")
+    compile_options: dict[str, Any] = {"backend": "aot_eager", "fullgraph": True}
+    cases = {
+        # Right padding without a window keeps is_causal=True, whose kernels skip blocks already
+        "right_padded": _lm("left_padded", padding_side="right"),
+        # Flex attention applies no dropout to the attention weights
+        "attention_dropout": _lm("left_padded", attention_dropout_p=0.1).train(),
+        # Heads of 8 dimensions are too small for the kernel's blocks
+        "small_heads": _lm("left_padded", num_heads=4),
+    }
+    for name, lm in cases.items():
+        lm.set_run_settings(attention_kernel="flex")
+        with torch.no_grad():
+            right_inputs = _inputs("right_padded_window") if name == "right_padded" else inputs
+            torch.compile(lm, **compile_options)(**right_inputs)
+        assert not flex_on_cpu, name
+    assert not use_flex_attention(12, 16, torch.device("cpu"), dropout_p=0.0)  # not compiling
+    monkeypatch.setattr(sequence_attention, "FLEX_ATTENTION_DEVICE_TYPES", ("cuda",))
+    lm = _lm("left_padded").eval()
+    lm.set_run_settings(attention_kernel="flex")
+    with torch.no_grad():
+        torch.compile(lm, **compile_options)(**inputs)
+    assert not flex_on_cpu
+
+
+@pytest.mark.parametrize("layout", ["left_padded", "grouped_rotary_window"])
+def test_cached_prompts_attend_with_flex_attention_and_generate_the_same_tokens(
+    layout: str, flex_on_cpu: list[int]
+) -> None:
+    lm = _lm(layout).eval()
+    batches = []
+    for length in (6, 4):
+        prompts = torch.randint(0, SPEC.vocab_size, (2, length))
+        pad_mask = torch.zeros(2, length, dtype=torch.bool)
+        pad_mask[1, -2:] = True
+        batches.append((prompts, pad_mask, generate(lm, prompts, pad_mask=pad_mask, max_new_tokens=5)))
+    # A cache takes the network's run settings when it is made
+    lm.set_run_settings(attention_kernel="flex")
+    cache = KVCache(lm, batch_size=2, max_len=SPEC.max_seq_len)
+    cache.compile(backend="aot_eager", prompts=True)
+    traced = []
+    for prompts, pad_mask, (expected, expected_pad_mask) in batches:
+        flex_on_cpu.clear()
+
+        tokens, new_pad_mask = generate(lm, prompts, pad_mask=pad_mask, max_new_tokens=5, cache=cache)
+
+        traced.append(len(flex_on_cpu))
+        assert torch.equal(tokens, expected) and torch.equal(new_pad_mask, expected_pad_mask)
+    # Traced once per layer for the prompts, whose dynamic shapes may serve the second length
+    # too; the one-token steps take the cache's own kernel
+    assert traced[0] == SPEC.num_encoder_layers and traced[1] in (0, SPEC.num_encoder_layers)
+
+
+def test_rolling_buffers_keep_scaled_dot_product_attention(flex_on_cpu: list[int]) -> None:
+    lm = _lm("right_padded_window").eval()
+    lm.set_run_settings(attention_kernel="flex")
+    prompts = torch.randint(0, SPEC.vocab_size, (2, 6))
+    cache = KVCache(lm, batch_size=2, max_len=SPEC.max_seq_len, rolling_windows=True)
+    cache.compile(backend="aot_eager", prompts=True)
+
+    tokens, _ = generate(lm, prompts, max_new_tokens=4, cache=cache)
+
+    assert not flex_on_cpu
+    lm.set_run_settings(attention_kernel="sdpa")
+    assert torch.equal(tokens, generate(lm, prompts, max_new_tokens=4)[0])
+
+
+def test_attention_kernel_is_a_run_setting_that_networks_save(tmp_path: Any) -> None:
+    lm = _lm("left_padded")
+    layers = [visit.node for visit in walk_child_nodes(lm.nodes.values()) if isinstance(visit.node, CausalEncoderLayer)]
+    assert layers and all(layer.attention_kernel == "sdpa" for layer in layers)
+    with pytest.raises(ValueError, match="attention_kernel must be 'sdpa' or 'flex', got 'fast'"):
+        lm.set_run_settings(attention_kernel="fast")
+    with pytest.raises(ValueError, match="attention_kernel must be 'sdpa' or 'flex'"):
+        validate_attention_kernel(None)
+    state_ids = [layer.state_id for layer in layers]
+
+    lm.set_run_settings(attention_kernel="flex")
+    save_network(lm, parts_dir=tmp_path)
+    loaded = load_network(lm.object_id, parts_dir=tmp_path)
+
+    # A run setting: the layers keep their state IDs, and the network saves it
+    assert [layer.state_id for layer in layers] == state_ids
+    assert all(
+        visit.node.attention_kernel == "flex"
+        for visit in walk_child_nodes(loaded.nodes.values())
+        if isinstance(visit.node, CausalEncoderLayer)
+    )

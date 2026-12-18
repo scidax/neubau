@@ -84,13 +84,19 @@ def test_run_setting_names() -> None:
         "padding_side",
         "right_padding_check",
         "dispatch",
+        "attention_kernel",
         "kv_cache",
     )
 
 
 @pytest.mark.parametrize(
     ("name", "value"),
-    [("activation_checkpointing", True), ("padding_side", "right"), ("right_padding_check", "off")],
+    [
+        ("activation_checkpointing", True),
+        ("padding_side", "right"),
+        ("right_padding_check", "off"),
+        ("attention_kernel", "flex"),
+    ],
 )
 @pytest.mark.parametrize("kind", ["causal_encoder_layer", "causal_population_layer"])
 def test_layer_run_settings_leave_the_node_state_id_unchanged(kind: str, name: str, value: Any) -> None:

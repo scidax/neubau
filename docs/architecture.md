@@ -575,6 +575,27 @@ per second, with the same tokens in every row. In bfloat16, 3 of the 16 rows par
 dot-product attention's tokens from their third new token on: the kernels round differently,
 and greedy decoding follows a different token as soon as two candidates swap places.
 
+Calls of several tokens have the same trouble wherever their mask is dense. A batch with
+`padding_side="any"` merges each sequence's padding into the causal mask, a sliding window
+masks all but a band, and a cached prompt attends over the cache's whole buffers, so the
+memory-efficient kernel computes the scores above the diagonal, those of padding, those
+outside the window and those of unused positions, only to discard them. With the run setting
+`attention_kernel="flex"`, causal layers attend in these calls with flex attention under a
+block mask (`neubau.sequence_attention`) made with `create_block_mask` from the same masks,
+which evaluates them once per call and keeps, per block of 128 queries, the key blocks to read
+with the mask and those to read without it. As for the decoding kernel, the mask reads inputs
+of the graph only: the pad mask and causal mask as the layer receives them, the cache's lengths,
+and positions computed from the indices. A cached prompt likewise appends with
+`advance=False`. Rows that see no key get zeros from flex attention and the output
+projection's bias after it, so the layer zeroes them as `padding_side="any"` does. Flex
+attention runs only compiled on a CUDA device (`use_flex_attention`): uncompiled it computes the
+whole score matrix, and on the CPU it has no backward and its compiled form serves inference
+only, which is why the tests let it run on the CPU without gradients
+(`FLEX_ATTENTION_DEVICE_TYPES`). It applies no dropout to the attention weights, so a layer with
+attention dropout attends as before in training. Right-padded batches without a window keep
+`is_causal=True`, whose flash and memory-efficient kernels skip the blocks above the diagonal
+already. The setting is opt-in until a measurement on a GPU shows what it gains.
+
 Padding is on the right, with a length per sequence. The new tokens of a sequence take the
 positions from its length on, and padding in a call follows its real tokens, as in a
 right-padded training batch, so the causal order keeps padding from every real token. After a
