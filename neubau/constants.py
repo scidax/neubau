@@ -5,7 +5,12 @@ from __future__ import annotations
 # norm_first, so 0.1.0 must refuse them rather than load a model that computes something else.
 # v1 files, written by 0.1.0, hold none of those options and still load.
 NODE_PART_FORMAT = "neubau.node.v2"
-READABLE_NODE_PART_FORMATS = ("neubau.node.v1", NODE_PART_FORMAT)
+# A node that requires something 0.2.0 does not have, such as rotary positions or 8-bit weights,
+# is saved as v3 with a list of what it requires (neubau.persistence.requirements). 0.2.0 refuses
+# v3, and later versions refuse a v3 file that requires something they do not know. Every other
+# node is still saved as v2, which 0.2.0 loads.
+NODE_PART_FORMAT_WITH_REQUIREMENTS = "neubau.node.v3"
+READABLE_NODE_PART_FORMATS = ("neubau.node.v1", NODE_PART_FORMAT, NODE_PART_FORMAT_WITH_REQUIREMENTS)
 # Network files are v2 since NEUBAU 0.2.0: a network may save run settings, which 0.1.0 would
 # ignore. v1 files, written by 0.1.0, hold none and still load.
 NETWORK_PART_FORMAT = "neubau.network.v2"

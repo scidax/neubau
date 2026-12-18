@@ -27,17 +27,17 @@ version is below 1.0, minor versions may change the public API and the save form
   and a pad mask therefore draws that noise for every row: the noise that reaches the tokens and
   the random state after the layer differ from 0.2.0's when padding comes before a token. The
   outputs, gradients and statistics are otherwise the same up to rounding.
-- Files keep the format markers `neubau.node.v2` and `neubau.network.v2`. NEUBAU 0.2.0 loads
-  node states that carry a history and ignores it: a mixture-of-experts language model saved with
-  histories loads there and gives the same logits. It refuses quantised nodes, with PyTorch's
-  `RuntimeError` about state-dict keys; layers whose options of open models change their
-  parameters (`num_kv_heads`, `head_dim`, `qk_norm`, `attention_bias=False`, `norm="rms"`,
-  `gated_ffn=True`, `ffn_bias=False`) or that use the activation `"silu"`; and factory networks
-  with rotary positions, whose `text_pos` has the encoding `"none"`. It loads layers whose only
-  such options are `rotary=True` or a `norm_eps` of their own, though, without these options, so
-  that they compute something else there: a rotary layer saved on its own or in a network built
-  by hand, and a factory network with a `norm_eps` other than 1e-5. Load files that use these
-  options with this version or a later one.
+- A node that uses something NEUBAU 0.2.0 does not have is saved with the format marker
+  `neubau.node.v3` and a list of what it requires (see "New"): a layer with an option of open
+  models, a layer or expert with the activation `"silu"`, a positional encoding `"none"` (the
+  token positions of factory networks with rotary positions) and a quantised node. NEUBAU 0.2.0
+  refuses these files with a format mismatch. It used to load a layer whose only such options were
+  `rotary=True` or a `norm_eps` of its own as a layer without them, which computes something
+  else there. Every other node keeps the marker `neubau.node.v2`, and networks keep
+  `neubau.network.v2`, so 0.2.0 loads them as before; it ignores the history that node states
+  now carry. Checked with 0.2.0 itself: a language model in GPT-2's layout saved with this
+  version loads there and gives the same logits, while a rotary layer, a layer with its own
+  `norm_eps`, a language model in Llama's layout and a quantised one are refused.
 
 ### New
 
@@ -382,6 +382,15 @@ version is below 1.0, minor versions may change the public API and the save form
   pruning, while the totals still cover the whole lineage. The history is no part of the state
   ID, so equal weights keep sharing one state, and states saved without one load with an empty
   history.
+- Node files name what they require of the version that loads them. A node whose configuration
+  holds an option or a value that NEUBAU 0.2.0 does not have is saved in the format
+  `neubau.node.v3`, with a sorted `requires` list such as `["activation:silu",
+  "layer_option:rotary"]` (`neubau.persistence.requirements.node_requirements`). Loading refuses
+  a `neubau.node.v3` file that requires something the version does not know, with a
+  `ValueError` that names it, so a version that adds an option makes the versions before it
+  refuse the nodes that use it rather than load them as something else. A node class that a
+  version lacks needs no requirement, since loading it there fails on the class. The list is no
+  part of the state ID, which the configuration already decides.
 - Nodes can count statistics while they train. A node type lists them in `STATISTICS`;
   `node.statistics_enabled` turns counting on (off by default; a `ValueError` for a type without
   statistics), and `node.statistics()` and `node.reset_statistics()` read and clear the counts.

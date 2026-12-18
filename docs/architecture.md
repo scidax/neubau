@@ -920,6 +920,22 @@ Load APIs accept a PyTorch `map_location` device and default to CPU. Reconstruct
 adopt persisted tensors rather than copying them into constructor-default tensors, so
 floating dtype and requested placement survive reload.
 
+### What a node file requires
+
+A node rebuilds from the configuration keys its class reads, and NEUBAU 0.2.0's classes pass
+over keys they do not know. A layer option added later would therefore load there as the layer
+without it, which computes something else. Options are saved only when they are set, so a
+configuration says what its node needs: `neubau.persistence.requirements` names it
+(`layer_option:<key>` for the options of open models, `activation:silu`,
+`positional_encoding:none`, `quantization`), and a node that requires something is saved in the
+format `neubau.node.v3` with that list. 0.2.0 reads only `neubau.node.v1` and `v2`, so it refuses
+these files with a format mismatch; later versions read `v3` and refuse a file whose list holds
+something they do not know. A node that requires nothing keeps `v2`, so files that 0.2.0
+computes correctly stay readable there. A version that adds an option, or a value of one, adds a
+requirement for it, and the layer's `_layer_options_config` and a test hold its options and the
+requirements together. New node classes need none: loading an unknown class fails on the import.
+The list is no part of the state ID, since the configuration already decides it.
+
 ### Training history and statistics
 
 A state ID covers a node's class, name, type, schemas, configuration, child state references,

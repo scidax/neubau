@@ -21,6 +21,7 @@ from neubau.persistence.backend import (
     validate_object_id,
     validate_state_id,
 )
+from neubau.persistence.requirements import check_node_requirements
 
 
 StateRef = tuple[str, str]
@@ -164,6 +165,7 @@ def validate_node_manifest(
         expected_state_id=expected_state_id,
         context=context,
     )
+    check_node_requirements(manifest, context=context)
     node_class = _require_str(manifest.get("node_class"), field="node_class", context=context)
     name = _require_str(manifest.get("name"), field="name", context=context)
     node_type = manifest.get("node_type")

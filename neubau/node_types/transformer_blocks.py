@@ -353,7 +353,9 @@ class EncoderLayer(Node):
         """Return the options of open models that differ from their defaults, as saved with the layer.
 
         Only those are saved, so a layer that uses none of them keeps the configuration, and
-        the state ID, it had before they existed.
+        the state ID, it had before they existed. Each key is listed in
+        :data:`neubau.persistence.requirements.LAYER_OPTIONS`, so that versions that do not know
+        it refuse the layer rather than load it without the option.
         """
 
         options: dict[str, Any] = {}

@@ -14,6 +14,7 @@ import torch
 from neubau.callables import callable_id_for, resolve_callable
 from neubau.constants import (
     NODE_PART_FORMAT,
+    NODE_PART_FORMAT_WITH_REQUIREMENTS,
     NODE_STATE_PAYLOAD_FORMAT,
     NODE_WEIGHTS_BACKEND_FORMAT,
 )
@@ -32,6 +33,7 @@ from neubau.persistence.backend import (
     write_current_pointer,
 )
 from neubau.persistence.gc import SaveContext
+from neubau.persistence.requirements import node_requirements
 from neubau.persistence.validation import (
     node_weights_identity,
     state_dict_digest,
@@ -313,8 +315,12 @@ def _build_node_spec(
     state_id = content_state_id(state_payload)
     parameter_count = sum(int(value.numel()) for value in weight_state.values())
     has_weights = weights_digest is not None
-    spec = {
-        "format": NODE_PART_FORMAT,
+    # What older versions would load as something else; no part of the state ID, which the
+    # configuration already decides (see neubau.persistence.requirements)
+    requires = node_requirements(config)
+    spec: dict[str, Any] = {
+        "format": NODE_PART_FORMAT_WITH_REQUIREMENTS if requires else NODE_PART_FORMAT,
+        **({"requires": requires} if requires else {}),
         "object_id": str(node.object_id),
         "state_id": state_id,
         "name": str(node.name),

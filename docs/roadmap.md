@@ -108,12 +108,9 @@ population's at 46.4 ms (50.7).
 
 ### Persistence
 
-- **Files that older versions misread.** NEUBAU 0.2.0 loads layers saved with `rotary=True` or a
-  `norm_eps` of their own as layers without these options, which compute something else. A
-  marker in node files of what a node needs would let an older version refuse them.
-- **The weight digest cache** goes by a tensor's shape, dtype and version, so a node whose tensors
-  are replaced by others with the same version can report a stale digest; `gathered_weights`
-  clears it for sharded networks.
+**The weight digest cache** goes by a tensor's shape, dtype and version, so a node whose tensors
+are replaced by others with the same version can report a stale digest; `gathered_weights`
+clears it for sharded networks.
 
 ### Statistics of more node types
 
@@ -140,4 +137,7 @@ the next release.
 - **Node transformations:** `neubau.transformations`.
 - **Per-node statistics and history.**
 - **Mixture-of-experts layers in one compiled graph:** `dispatch="fixed"`.
+- **Files that older versions would misread:** a node that needs something NEUBAU 0.2.0 does not
+  have is saved as `neubau.node.v3` with a list of what it requires, which 0.2.0 refuses and
+  later versions check.
 - **Weight-only quantisation** to 8 or 4 bits (`quantize`), which was not on this list.
