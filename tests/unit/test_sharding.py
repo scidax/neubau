@@ -131,8 +131,10 @@ def _shard_worker(rank: int, init_file: str, out_dir: str) -> None:
     try:
         mesh = init_device_mesh("cpu", (WORLD_SIZE,))
         for kind in _kinds():
-            # The default mesh for one network, which spans all processes
-            lm = shard_network(_build(kind), None if kind == "population" else mesh)
+            # The default mesh for one network, which spans all processes. FSDP builds it on the
+            # accelerator if there is one, while these processes train on the CPU.
+            default_mesh = kind == "population" and not torch.accelerator.is_available()
+            lm = shard_network(_build(kind), None if default_mesh else mesh)
             record: list[tuple[bool, int]] = []
             _record_full_weights(lm, record)
             _train(lm, rank)
