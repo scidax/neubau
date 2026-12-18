@@ -57,6 +57,7 @@ OPTION_VALUES: dict[str, Any] = {
     "norm_eps": 1e-6,
     "gated_ffn": True,
     "ffn_bias": False,
+    "sliding_window": 3,
 }
 # The options that an option needs set with it to make a difference
 OPTION_NEEDS: dict[str, dict[str, Any]] = {

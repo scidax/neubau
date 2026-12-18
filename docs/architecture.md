@@ -311,12 +311,12 @@ checks reuse their cached results there, so the repeat costs no host sync.
 `EncoderLayer` and `CausalEncoderLayer` take the options that open models such as Llama, Mistral
 and Qwen add to GPT-2's layer: `num_kv_heads`, `head_dim`, `qk_norm`, `rotary` with
 `rotary_base` and `rotary_scaling`, `attention_bias` with `attention_out_bias`, `norm` with
-`norm_eps`, `gated_ffn` and `ffn_bias`. They are
-options of the existing layers rather than layer types of their own, so the builders, the
-mixture wiring, the key-value cache and persistence serve them unchanged. Unlike the options
-above, they change what a layer computes and which weights it has, so the layer saves them with
-its configuration, each only where it differs from its default; layers that leave them alone
-save what they saved before and keep their state IDs.
+`norm_eps`, `gated_ffn`, `ffn_bias` and, for causal layers, `sliding_window`. They are options of
+the existing layers rather than layer types of their own, so the builders, the mixture wiring, the
+key-value cache and persistence serve them unchanged. Unlike the options above, they change what a
+layer computes and which weights it has, so the layer saves them with its configuration, each only
+where it differs from its default; layers that leave them alone save what they saved before and keep
+their state IDs.
 
 A layer keeps `torch.nn.MultiheadAttention` whenever its options allow it: as many key and value
 heads as query heads, heads that together are `d_model` wide, no QK-norm and no rotary positions,
@@ -342,6 +342,18 @@ count from the start of the input, or with a key-value cache from each sequence'
 are, left padding changes no output at a token. `GatedFeedForward` computes
 `down(act(gate(x)) * up(x))` with one fused `gate_up_proj`, whose rows hold the gate first, and
 drops out the product.
+
+A causal layer with `sliding_window` lets each position see itself and the
+`sliding_window - 1` positions before it, as Transformers' `sliding_window` does, with the
+positions counted as for rotary positions. The window is a mask on every path: with
+`padding_side="any"` it joins the causal mask, with `"right"` a `(T, T)` mask of the window takes
+the place of `is_causal=True`, which costs the flash kernel, and with a key-value cache
+`KVCache.append` leaves out the cached positions before the window. Compiled one-token steps on
+CUDA devices read only the window's blocks with flex attention's decoding kernel: those wholly
+inside it in full, the one or two it cuts with the mask. The cache still holds every position,
+so the window saves no memory. Bidirectional layers refuse the option. The factories give it to
+the text layers only: all of them, or in the default family those whose indices
+`sliding_window_layers` lists, as Qwen2's `max_window_layers` and `layer_types` do.
 
 The factories apply the options to every encoder layer of the default and MoE families, text and
 vision, and `norm` and `norm_eps` to the trailing norms of their bodies (`build_norm_node`). With
@@ -1100,14 +1112,16 @@ mean loss, 3.62579. In bfloat16 NEUBAU's model agreed with float32's most likely
 is thus as close to float32 as Transformers' own.
 
 `factories.llama` does the same for Llama's layout, which Mistral, TinyLlama, SmolLM, Qwen2
-and Qwen3 share. `build_llama_lm`, `build_qwen2_lm` and `build_qwen3_lm` turn the values of
-Transformers' `LlamaConfig`, `Qwen2Config` and `Qwen3Config` into a `ModelFactorySpec` with the
-layer options of these models (see "Layer options of open models"), build it with
-`build_default_lm`, and copy a state dict with their names into the nodes. Qwen2's query, key
-and value projections have biases and its output projection has none (`attention_bias=True`,
-`attention_out_bias=False`):
+and Qwen3 share. `build_llama_lm`, `build_mistral_lm`, `build_qwen2_lm` and `build_qwen3_lm` turn
+the values of Transformers' `LlamaConfig`, `MistralConfig`, `Qwen2Config` and `Qwen3Config` into a
+`ModelFactorySpec` with the layer options of these models (see "Layer options of open models"),
+build it with `build_default_lm`, and copy a state dict with their names into the nodes. Qwen2's
+query, key and value projections have biases and its output projection has none
+(`attention_bias=True`, `attention_out_bias=False`). Mistral 7B v0.1 attends within a sliding window
+of 4,096 positions in every layer; Qwen2 and Qwen3 with `use_sliding_window=True` in the layers from
+`max_window_layers` on, or in those `layer_types` names `"sliding_attention"`:
 
-| Llama, Qwen2 and Qwen3 | NEUBAU |
+| Llama, Mistral, Qwen2 and Qwen3 | NEUBAU |
 | --- | --- |
 | `model.embed_tokens` | `text_embed`, without `embedding_scale` |
 | `model.layers.N.self_attn.q_proj`, `k_proj`, `v_proj` | slices of `self_attn.in_proj_weight` and `in_proj_bias` of the `CausalEncoderLayer` `text_encoder_N`: queries, then keys, then values |
@@ -1125,13 +1139,13 @@ point, before anything is copied; the rotary frequencies that older checkpoints 
 (`rotary_emb.inv_freq`) are ignored. The rotary parameters (`rope_parameters`, or
 `rope_scaling` in configurations written before Transformers 5) give the base and, with
 `rope_type` `"llama3"` (Llama 3.1 and later) or `"linear"`, the `RotaryScaling`. Other scalings
-(`"dynamic"`, `"yarn"`, `"longrope"` and others), rotary positions on only part of each head
-(`partial_rotary_factor`) and the sliding-window attention of Qwen2 and Qwen3 are refused, since
-the layers compute none of them. `llama_state_dict` returns the parameters under these names,
-the slices as views of the fused tensors. Tests compare the networks with a Llama written in
-plain PyTorch and, where Transformers is installed, with `LlamaForCausalLM`,
-`Qwen2ForCausalLM` and `Qwen3ForCausalLM` of small random configurations, scaled rotary
-positions included, to 1e-5.
+(`"dynamic"`, `"yarn"`, `"longrope"` and others) and rotary positions on only part of each head
+(`partial_rotary_factor`) are refused, since the layers compute neither. `llama_state_dict`
+returns the parameters under these names, the slices as views of the fused tensors. Tests
+compare the networks with a Llama written in plain PyTorch and, where Transformers is
+installed, with `LlamaForCausalLM`, `MistralForCausalLM`, `Qwen2ForCausalLM` and
+`Qwen3ForCausalLM` of small random configurations, scaled rotary positions and sliding windows
+shorter than the sequences included, to 1e-5.
 
 ## Architectural invariants
 

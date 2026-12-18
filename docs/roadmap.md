@@ -48,12 +48,17 @@ decoder layers and attention nodes as it is.
   grows. Blocks handed out as sequences grow would let sequences of different lengths share the
   memory.
 
-### Sliding-window attention and other rotary scalings
+### Other rotary scalings, and caches of a window
 
-Mistral 7B v0.1 and some Qwen models attend within a sliding window, and some models scale their
-rotary positions in other ways than Llama 3.1's and linear scaling (YaRN, dynamic and LongRoPE
-scaling), so `build_llama_lm`, `build_qwen2_lm` and `build_qwen3_lm` refuse their checkpoints
-today.
+- **YaRN, dynamic and LongRoPE scaling.** Some models scale their rotary positions in other ways
+  than Llama 3.1's and linear scaling, so `build_llama_lm` and the other builders of Llama's
+  layout refuse their checkpoints today.
+- **A cache that keeps only a sliding window's positions.** Layers with `sliding_window` attend
+  within it, but a `KVCache` still holds every position, so the window saves no memory. A
+  rolling buffer per windowed layer would hold `sliding_window` positions instead.
+- **A GPU test of windowed decoding.** The block mask that lets flex attention's decoding
+  kernel read only a window's blocks is tested on the CPU against a dense mask; compiled steps
+  on a CUDA device have not run it.
 
 ### Growing models from trained ones
 
@@ -133,7 +138,8 @@ the next release.
 - **Layer types of open models, and their weights:** grouped-query attention, head sizes of their
   own, QK-norm, rotary positions, RMS norms and SwiGLU as layer options; GPT-2's, Llama's and
   Qwen3's published weights; rotary positions scaled as in Llama 3.1 and linearly, and Qwen2's
-  biases on the query, key and value projections alone, with Qwen2's weights.
+  biases on the query, key and value projections alone, with Qwen2's weights; sliding-window
+  attention, with Mistral's weights and Qwen's windowed layers.
 - **Text generation:** `KVCache` and `generate`, with compiled steps and flex attention's decoding
   kernel on CUDA devices.
 - **Speed:** the device check worked out once rather than on every call, and a speed test per

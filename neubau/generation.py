@@ -360,7 +360,14 @@ class KVCache:
         return self.lengths[:, None] + torch.arange(seq_len, device=self.lengths.device)
 
     def append(
-        self, layer: Node, key: Tensor, value: Tensor, pad_mask: Tensor | None, *, advance: bool = True
+        self,
+        layer: Node,
+        key: Tensor,
+        value: Tensor,
+        pad_mask: Tensor | None,
+        *,
+        advance: bool = True,
+        window: int | None = None,
     ) -> tuple[Tensor, Tensor, Tensor]:
         """Write a causal layer's keys and values of the new tokens; return what the layer attends to.
 
@@ -368,8 +375,9 @@ class KVCache:
         ``(batch, seq_len)``, True for padding, or None. Returns the layer's key and value
         buffers, ``(batch, kv_heads, max_len, head_dim)``, and a boolean ``(batch, 1, seq_len,
         max_len)`` mask of the positions each new token attends to: its own and the earlier
-        ones. The layers call this in the order of the network; the last one advances
-        ``lengths`` (see :meth:`advance`).
+        ones, and with ``window`` only those fewer than ``window`` positions before its own. The
+        layers call this in the order of the network; the last one advances ``lengths`` (see
+        :meth:`advance`).
         """
 
         slot = self._slots.get(str(layer.object_id))
@@ -407,6 +415,8 @@ class KVCache:
         keys.index_put_(index, key.to(dtype=keys.dtype))
         values.index_put_(index, value.to(dtype=values.dtype))
         visible = self._key_positions <= positions[:, None, :, None]
+        if window is not None:
+            visible = visible & (self._key_positions > positions[:, None, :, None] - window)
         if advance:
             self.advance(layer, seq_len, pad_mask)
         return keys, values, visible

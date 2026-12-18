@@ -94,6 +94,17 @@ OPTIONS: dict[str, dict[str, Any]] = {
         },
     },
     "no_output_bias": {"attention_out_bias": False},
+    "sliding_window": {"sliding_window": 3},
+    "mistral": {
+        "num_kv_heads": 2,
+        "rotary": True,
+        "attention_bias": False,
+        "norm": "rms",
+        "gated_ffn": True,
+        "activation": "silu",
+        "ffn_bias": False,
+        "sliding_window": 3,
+    },
     "qwen2": {
         "num_kv_heads": 2,
         "rotary": True,
@@ -136,7 +147,16 @@ LLAMA_SPEC = ModelFactorySpec(
 QWEN3_SPEC = replace(LLAMA_SPEC, num_kv_heads=1, head_dim=6, qk_norm=True, rotary_base=1e6, tie_embeddings=True)
 LLAMA31_SPEC = replace(LLAMA_SPEC, rotary_base=5e5, rotary_scaling=LLAMA3_SCALING)
 QWEN2_SPEC = replace(LLAMA_SPEC, attention_bias=True, attention_out_bias=False, rotary_base=1e6, tie_embeddings=True)
-SPECS = {"llama": LLAMA_SPEC, "qwen3": QWEN3_SPEC, "llama31": LLAMA31_SPEC, "qwen2": QWEN2_SPEC}
+MISTRAL_SPEC = replace(LLAMA_SPEC, sliding_window=3)
+QWEN2_WINDOWED_SPEC = replace(QWEN2_SPEC, sliding_window=3, sliding_window_layers=(1,))
+SPECS = {
+    "llama": LLAMA_SPEC,
+    "qwen3": QWEN3_SPEC,
+    "llama31": LLAMA31_SPEC,
+    "qwen2": QWEN2_SPEC,
+    "mistral": MISTRAL_SPEC,
+    "qwen2_windowed": QWEN2_WINDOWED_SPEC,
+}
 
 
 def _layer(layer_type: type[EncoderLayer], **options: Any) -> EncoderLayer:
@@ -368,7 +388,7 @@ def test_causal_layers_with_options_compute_the_same_on_both_padding_sides(name:
     assert torch.isfinite(any_side).all()
 
 
-@pytest.mark.parametrize("name", list(OPTIONS))
+@pytest.mark.parametrize("name", [name for name, options in OPTIONS.items() if "sliding_window" not in options])
 def test_encoder_layers_with_options_mask_padding_and_empty_rows(name: str) -> None:
     layer = _layer(EncoderLayer, **OPTIONS[name])
     x = torch.randn(3, 5, D_MODEL)
@@ -396,6 +416,29 @@ def test_rotary_attention_depends_only_on_distances_so_left_padding_changes_noth
     torch.testing.assert_close(shifted[:, 3:], unpadded, rtol=1e-5, atol=1e-6)
 
 
+def test_sliding_windows_hide_the_positions_before_them() -> None:
+    windowed = _layer(CausalEncoderLayer, **OPTIONS["mistral"])
+    full = _layer(
+        CausalEncoderLayer, **{key: value for key, value in OPTIONS["mistral"].items() if key != "sliding_window"}
+    )
+    x = torch.randn(2, 8, D_MODEL)
+    pad_mask = _right_padded([8, 6], 8)
+    distance = torch.arange(8)[:, None] - torch.arange(8)[None, :]
+
+    with torch.no_grad():
+        output = windowed(x, pad_mask, make_causal_mask(8))[0]
+        # The same layer without the window, given the window as its mask
+        expected = full(x, pad_mask, (distance < 0) | (distance >= 3))[0]
+        unwindowed = full(x, pad_mask, make_causal_mask(8))[0]
+
+    torch.testing.assert_close(output, expected)
+    # The first three positions see all they would without the window, later ones less
+    torch.testing.assert_close(output[:, :3], unwindowed[:, :3])
+    assert not torch.allclose(output[:, 3:], unwindowed[:, 3:])
+    with pytest.raises(ValueError, match="sliding_window needs causal attention"):
+        EncoderLayer(name="layer", d_model=D_MODEL, num_heads=HEADS, d_ff=D_FF, sliding_window=3)
+
+
 @pytest.mark.parametrize(
     ("options", "message"),
     [
@@ -413,6 +456,8 @@ def test_rotary_attention_depends_only_on_distances_so_left_padding_changes_noth
         ({"gated_ffn": True, "activation": "swish"}, "activation must be one of"),
         ({"ffn_bias": None}, "ffn_bias must be True or False"),
         ({"attention_out_bias": "no"}, "attention_out_bias must be True or False"),
+        ({"sliding_window": 0}, "sliding_window must be None or an integer >= 1"),
+        ({"sliding_window": True}, "sliding_window must be None or an integer >= 1"),
         ({"rotary_scaling": {"kind": "linear", "factor": 2.0}}, "rotary_scaling needs rotary=True"),
         ({"rotary": True, "rotary_scaling": {"kind": "yarn", "factor": 2.0}}, "rotary_scaling kind must be one of"),
         ({"rotary": True, "rotary_scaling": {"kind": "linear", "factor": 0}}, "factor must be a finite number > 0"),
@@ -488,6 +533,19 @@ def test_builders_pass_the_options_to_every_layer_and_the_trailing_norm() -> Non
 
     layer_norm = build_norm_node("norm", d_model=D_MODEL)
     assert isinstance(layer_norm, LayerNormNode) and layer_norm.eps == 1e-5
+
+
+def test_builders_give_the_sliding_window_to_the_layers_named() -> None:
+    sizes: dict[str, Any] = {"d_model": D_MODEL, "num_heads": HEADS, "d_ff": D_FF}
+    nodes = build_causal_encoder_nodes(**sizes, num_encoder_layers=3, sliding_window=4, windowed_layers=[0, 2])
+    windows = [node.sliding_window for node in nodes.values() if isinstance(node, CausalEncoderLayer)]
+    assert windows == [4, None, 4]
+    nodes = build_causal_encoder_nodes(**sizes, num_encoder_layers=2, sliding_window=4)
+    assert [node.sliding_window for node in nodes.values() if isinstance(node, CausalEncoderLayer)] == [4, 4]
+    with pytest.raises(ValueError, match="windowed_layers needs a sliding_window"):
+        build_causal_encoder_nodes(**sizes, num_encoder_layers=2, windowed_layers=[0])
+    with pytest.raises(ValueError, match=r"windowed_layers must hold layer indices in \[0, 2\); got \[2\]"):
+        build_causal_encoder_nodes(**sizes, num_encoder_layers=2, sliding_window=4, windowed_layers=[2])
 
 
 @pytest.mark.parametrize("spec_name", list(SPECS))
@@ -697,6 +755,14 @@ def test_spec_fingerprints_stay_the_same_unless_an_option_is_set() -> None:
             {"positional_encoding": "rotary", "rotary_scaling": {"kind": "linear", "factor": 2.0}},
             "rotary_scaling must be None or a RotaryScaling",
         ),
+        ({"sliding_window": 0}, "sliding_window must be an integer >= 1"),
+        ({"sliding_window_layers": (0,)}, "sliding_window_layers needs sliding_window"),
+        (
+            {"sliding_window": 4, "sliding_window_layers": (1,)},
+            r"distinct layer indices in \[0, num_encoder_layers=1\)",
+        ),
+        ({"sliding_window": 4, "sliding_window_layers": [0]}, "must be a tuple of distinct layer indices"),
+        ({"num_encoder_layers": 2, "sliding_window": 4, "sliding_window_layers": (0, 0)}, "distinct layer indices"),
     ],
 )
 def test_specs_refuse_invalid_layer_options(changes: dict[str, Any], message: str) -> None:
@@ -719,6 +785,18 @@ def test_specs_scale_the_rotary_positions_of_text_layers_and_give_output_biases_
 
     attention = _lm(QWEN2_SPEC).nodes["text_encoder_0"].self_attn  # type: ignore[attr-defined]
     assert attention.in_proj_bias is not None and attention.out_proj.bias is None
+
+
+def test_specs_give_the_sliding_window_to_the_text_layers_named() -> None:
+    fingerprints = {
+        spec_fingerprint(spec) for spec in (LLAMA_SPEC, MISTRAL_SPEC, replace(MISTRAL_SPEC, sliding_window_layers=(1,)))
+    }
+    assert len(fingerprints) == 3
+    networks = build_default_networks(replace(QWEN2_WINDOWED_SPEC, image_size=(8, 8), patch_size=4))
+    windows = [getattr(networks["lm"].nodes[f"text_encoder_{index}"], "sliding_window") for index in range(2)]
+    assert windows == [None, 3]
+    # Vision layers attend in both directions, without the window
+    assert getattr(networks["image_cls"].nodes["image_cls_encoder_0"], "sliding_window") is None
 
 
 def test_specs_with_a_head_size_of_their_own_need_not_divide_d_model() -> None:
@@ -762,6 +840,13 @@ def test_moe_family_takes_the_attention_and_norm_options() -> None:
         with pytest.raises(ValueError, match="experts of the MoE family are dense feed-forward layers"):
             MoeFactorySpec(base=replace(base, **changes))
 
+    # Every text layer of the MoE family takes the sliding window, or none
+    windowed = build_moe_lm(MoeFactorySpec(base=replace(base, sliding_window=3), num_experts=2, capacity_factor=0.0))
+    windowed_layers = [node for node in windowed.nodes.values() if isinstance(node, CausalEncoderLayer)]
+    assert windowed_layers and all(layer.sliding_window == 3 for layer in windowed_layers)
+    with pytest.raises(ValueError, match="base.sliding_window_layers must be None"):
+        MoeFactorySpec(base=replace(base, sliding_window=3, sliding_window_layers=(0,)))
+
 
 @pytest.mark.parametrize(
     ("changes", "named"),
@@ -771,6 +856,7 @@ def test_moe_family_takes_the_attention_and_norm_options() -> None:
         ({"norm": "rms", "norm_eps": 1e-6}, "norm, norm_eps"),
         ({"gated_ffn": True}, "gated_ffn"),
         ({"attention_out_bias": False}, "attention_out_bias"),
+        ({"sliding_window": 3}, "sliding_window"),
     ],
 )
 def test_population_family_refuses_the_layer_options(changes: dict[str, Any], named: str) -> None:

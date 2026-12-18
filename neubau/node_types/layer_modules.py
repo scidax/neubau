@@ -148,6 +148,7 @@ class LayerOptions(TypedDict, total=False):
     norm_eps: float
     gated_ffn: bool
     ffn_bias: bool
+    sliding_window: int | None
 
 
 def validate_norm(value: Any) -> NormKind:

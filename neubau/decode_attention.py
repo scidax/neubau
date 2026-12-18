@@ -41,16 +41,21 @@ def use_flex_decoding(query: Tensor, *, dropout_p: float) -> bool:
     )
 
 
-def decode_block_mask(lengths: Tensor, max_len: int) -> BlockMask:
+def decode_block_mask(lengths: Tensor, max_len: int, window: int | None = None) -> BlockMask:
     """Return the block mask under which the new token of each sequence sees its positions up to ``lengths[b]``.
 
     ``lengths`` is ``(batch,)``: how many positions each sequence held before the call, which
     is the position of its new token. The blocks wholly at or before that position are read
     without the mask; the block it falls in, if it is not whole, with the mask; the rest not at
-    all. The mask reads ``lengths`` itself: ``torch.compile`` lowers flex attention only for a
-    mask that reads an input of the graph, not a tensor computed in it (PyTorch 2.15).
+    all. With ``window``, a sliding window, the token sees only the positions fewer than
+    ``window`` before its own: the blocks wholly inside the window are read without the mask,
+    the one or two at its ends that are not whole with it. The mask reads ``lengths`` itself:
+    ``torch.compile`` lowers flex attention only for a mask that reads an input of the graph, not
+    a tensor computed in it (PyTorch 2.15).
     """
 
+    if window is not None:
+        return _window_block_mask(lengths, max_len, window)
     batch = int(lengths.shape[0])
     blocks = -(-max_len // BLOCK_SIZE)
     position = lengths
@@ -77,18 +82,53 @@ def decode_block_mask(lengths: Tensor, max_len: int) -> BlockMask:
     )
 
 
-def flex_decode_attention(query: Tensor, keys: Tensor, values: Tensor, lengths: Tensor) -> Tensor:
+def _window_block_mask(lengths: Tensor, max_len: int, window: int) -> BlockMask:
+    """Return :func:`decode_block_mask` for a sliding window of ``window`` positions."""
+
+    blocks = -(-max_len // BLOCK_SIZE)
+    order = torch.arange(blocks, device=lengths.device)
+    # The new token sees the positions from lowest to its own, lengths[b]
+    lowest = (lengths - (window - 1)).clamp(min=0)
+    full_first = torch.div(lowest + BLOCK_SIZE - 1, BLOCK_SIZE, rounding_mode="floor")
+    full_count = (torch.div(lengths + 1, BLOCK_SIZE, rounding_mode="floor") - full_first).clamp(min=0)
+    full_indices = (full_first[:, None] + order).clamp(max=blocks - 1)[:, None, None, :].to(torch.int32)
+    # A block that the window's start or the new token cuts is read with the mask, once
+    first_block = torch.div(lowest, BLOCK_SIZE, rounding_mode="floor")
+    last_block = torch.div(lengths, BLOCK_SIZE, rounding_mode="floor")
+    head = lowest % BLOCK_SIZE != 0
+    tail = ((lengths + 1) % BLOCK_SIZE != 0) & ~(head & (first_block == last_block))
+    partial_count = head.to(torch.int32) + tail.to(torch.int32)
+    partial_indices = torch.where(order == 0, torch.where(head, first_block, last_block)[:, None], last_block[:, None])
+
+    def visible(b: Tensor, h: Tensor, q: Tensor, kv: Tensor) -> Tensor:
+        return (kv <= lengths[b]) & (kv > lengths[b] - window)
+
+    return BlockMask.from_kv_blocks(
+        partial_count[:, None, None],
+        partial_indices[:, None, None, :].to(torch.int32),
+        full_count[:, None, None].to(torch.int32),
+        full_indices,
+        BLOCK_SIZE=BLOCK_SIZE,
+        mask_mod=visible,
+        seq_lengths=(1, max_len),
+        compute_q_blocks=False,
+    )
+
+
+def flex_decode_attention(
+    query: Tensor, keys: Tensor, values: Tensor, lengths: Tensor, *, window: int | None = None
+) -> Tensor:
     """Attend from one new token per sequence to the cached positions up to each one's own.
 
     ``query`` is ``(batch, heads, 1, head_dim)``; ``keys`` and ``values`` are the cache's
     buffers, ``(batch, kv_heads, max_len, head_dim)``, in the query's dtype, with ``kv_heads``
     dividing ``heads``; ``lengths`` is ``(batch,)``, the positions each sequence held before
     the call, so its new token's position. Returns ``(batch, heads, 1, head_dim)``, the same as
-    scaled dot-product attention with the mask ``positions_in_buffer <= lengths[b]``, up to
-    rounding.
+    scaled dot-product attention with the mask ``positions_in_buffer <= lengths[b]``, and
+    with ``window`` also ``positions_in_buffer > lengths[b] - window``, up to rounding.
     """
 
-    block_mask = decode_block_mask(lengths, int(keys.shape[2]))
+    block_mask = decode_block_mask(lengths, int(keys.shape[2]), window)
     attended = flex_attention(
         query, keys, values, block_mask=block_mask, enable_gqa=int(query.shape[1]) != int(keys.shape[1])
     )

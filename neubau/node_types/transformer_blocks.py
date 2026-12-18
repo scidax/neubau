@@ -204,6 +204,11 @@ class EncoderLayer(Node):
       which is SwiGLU with ``activation="silu"``, as in Llama, with ``ffn_dropout_p`` on the
       product; ``ffn_bias=False`` leaves out the biases of the feed-forward layers, dense or
       gated. An attached ``ffn_node`` replaces either.
+    - ``sliding_window``: attention within a sliding window, for causal layers only, as in
+      Mistral 7B v0.1 and the windowed layers of Qwen2 and Qwen3: each position sees itself and
+      the ``sliding_window - 1`` positions before it, which is Transformers' ``sliding_window``.
+      Positions count as for rotary positions, so the window spans left padding too. A
+      key-value cache still holds every position.
 
     With ``num_kv_heads``, ``head_dim``, ``qk_norm`` or ``rotary`` set, or an output bias other
     than the other projections', ``self_attn`` is a
@@ -215,6 +220,8 @@ class EncoderLayer(Node):
     """
 
     RUN_SETTINGS: ClassVar[dict[str, Any]] = {"activation_checkpointing": False}
+    # Whether the layer attends causally, which a sliding window needs
+    _causal_attention: ClassVar[bool] = False
     activation_checkpointing = run_setting(
         "activation_checkpointing",
         lambda value: validate_flag("activation_checkpointing", value),
@@ -247,6 +254,7 @@ class EncoderLayer(Node):
         norm_eps: float = DEFAULT_NORM_EPS,
         gated_ffn: bool = False,
         ffn_bias: bool = True,
+        sliding_window: int | None = None,
     ) -> None:
         """Create an encoder layer."""
 
@@ -285,6 +293,11 @@ class EncoderLayer(Node):
         self.norm_eps = validate_positive_number("norm_eps", norm_eps)
         self.gated_ffn = validate_flag("gated_ffn", gated_ffn)
         self.ffn_bias = validate_flag("ffn_bias", ffn_bias)
+        self.sliding_window = validate_optional_count("sliding_window", sliding_window)
+        if self.sliding_window is not None and not self._causal_attention:
+            raise ValueError(
+                f"{type(self).__name__} {self.name!r}: sliding_window needs causal attention, as in a CausalEncoderLayer"
+            )
         self.self_attn: torch.nn.MultiheadAttention | GroupedQueryAttention
         if self._uses_multihead_attention():
             self.self_attn = torch.nn.MultiheadAttention(
@@ -402,6 +415,8 @@ class EncoderLayer(Node):
             options["gated_ffn"] = True
         if not self.ffn_bias:
             options["ffn_bias"] = False
+        if self.sliding_window is not None:
+            options["sliding_window"] = self.sliding_window
         return options
 
     def _build_model(self) -> None:
@@ -501,6 +516,7 @@ class EncoderLayer(Node):
             "norm_eps": payload.get("norm_eps", DEFAULT_NORM_EPS),
             "gated_ffn": payload.get("gated_ffn", False),
             "ffn_bias": payload.get("ffn_bias", True),
+            "sliding_window": payload.get("sliding_window"),
         }
 
     @classmethod
@@ -671,6 +687,7 @@ class CausalEncoderLayer(EncoderLayer):
         "right_padding_check": "first",
         "kv_cache": None,
     }
+    _causal_attention: ClassVar[bool] = True
     padding_side = run_setting(
         "padding_side", validate_padding_side, 'Where sequences may be padded, ``"any"`` or ``"right"``.'
     )
@@ -738,11 +755,16 @@ class CausalEncoderLayer(EncoderLayer):
 
         For ``padding_side="right"`` and with a key-value cache the causal mask has already
         been validated to block exactly the future positions, so ``attn_mask`` is not used.
+        With ``sliding_window`` set, the positions outside the window are blocked as well.
         """
 
         if self.kv_cache is not None:
             return self._cached_self_attention(x, pad_mask)
         if self.padding_side == "any":
+            if self.sliding_window is not None:
+                positions = torch.arange(int(x.shape[1]), device=x.device)
+                outside = ~_within_window(positions, positions, self.sliding_window)
+                attn_mask = outside if attn_mask is None else attn_mask.to(torch.bool) | outside
             return super()._self_attention(x, pad_mask, attn_mask)
         if pad_mask is not None:
             validate_batch_sequence_mask(
@@ -781,18 +803,27 @@ class CausalEncoderLayer(EncoderLayer):
 
         Equivalent to ``self_attn`` with the causal mask (projection weights, head split,
         attention dropout in training mode, output projection), but calls
-        ``scaled_dot_product_attention`` directly, so no mask reaches the kernel.
+        ``scaled_dot_product_attention`` directly, so no mask reaches the kernel. With
+        ``sliding_window`` set, a ``(T, T)`` mask of the window takes the place of
+        ``is_causal``.
         """
 
         query, key, value = self._project_qkv(x)
-        attended = torch.nn.functional.scaled_dot_product_attention(
-            query,
-            key,
-            value,
-            dropout_p=self.self_attn.dropout if self.self_attn.training else 0.0,
-            is_causal=True,
-            enable_gqa=self._grouped_heads,
-        )
+        dropout_p = self.self_attn.dropout if self.self_attn.training else 0.0
+        if self.sliding_window is None:
+            attended = torch.nn.functional.scaled_dot_product_attention(
+                query, key, value, dropout_p=dropout_p, is_causal=True, enable_gqa=self._grouped_heads
+            )
+        else:
+            positions = torch.arange(int(x.shape[1]), device=x.device)
+            attended = torch.nn.functional.scaled_dot_product_attention(
+                query,
+                key,
+                value,
+                attn_mask=_within_window(positions, positions, self.sliding_window),
+                dropout_p=dropout_p,
+                enable_gqa=self._grouped_heads,
+            )
         return self._project_output(attended)
 
     def _cached_self_attention(self, x: Tensor, pad_mask: Tensor | None) -> Tensor:
@@ -800,7 +831,8 @@ class CausalEncoderLayer(EncoderLayer):
 
         Writes the keys and values of ``x`` into the layer's buffers of the key-value cache
         first (see :class:`~neubau.generation.KVCache`). Rotary positions are the tokens'
-        positions in the cache, which continue from each sequence's length.
+        positions in the cache, which continue from each sequence's length. With
+        ``sliding_window`` set, each new token sees the cached positions within the window.
         """
 
         if pad_mask is not None:
@@ -816,10 +848,14 @@ class CausalEncoderLayer(EncoderLayer):
         dropout_p = self.self_attn.dropout if self.self_attn.training else 0.0
         flex = cache.decode_attention == "flex" and use_flex_decoding(query, dropout_p=dropout_p)
         # Flex attention reads the lengths, so the last layer counts the new tokens after it
-        keys, values, visible = cache.append(self, key, value, pad_mask, advance=not flex)
+        keys, values, visible = cache.append(self, key, value, pad_mask, advance=not flex, window=self.sliding_window)
         if flex:
             attended = flex_decode_attention(
-                query, keys.to(dtype=query.dtype), values.to(dtype=query.dtype), cache.lengths
+                query,
+                keys.to(dtype=query.dtype),
+                values.to(dtype=query.dtype),
+                cache.lengths,
+                window=self.sliding_window,
             )
             cache.advance(self, int(x.shape[1]), pad_mask)
         else:
@@ -894,6 +930,17 @@ class CausalEncoderLayer(EncoderLayer):
         exact = self.padding_side == "right" or self.kv_cache is not None
         validate_causal_mask(causal_mask, tgt_len=int(x.shape[1]), exact=exact)
         return (self._run_sublayers(self._encode, x, pad_mask, causal_mask),)
+
+
+def _within_window(query_positions: Tensor, key_positions: Tensor, window: int) -> Tensor:
+    """Return where a key lies at or before its query, and fewer than ``window`` positions before it.
+
+    ``query_positions`` is ``(..., T)`` and ``key_positions`` ``(S,)``; the result is
+    ``(..., T, S)``, True where the query sees the key.
+    """
+
+    distance = query_positions[..., :, None] - key_positions
+    return (distance >= 0) & (distance < window)
 
 
 class DecoderLayer(Node):

@@ -1,4 +1,4 @@
-"""Llama, Qwen2 and Qwen3 from Hugging Face Transformers, loaded into NEUBAU's layers."""
+"""Llama, Mistral, Qwen2 and Qwen3 from Hugging Face Transformers, loaded into NEUBAU's layers."""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ import pytest
 import torch
 
 from neubau import KVCache, Network, generate
-from neubau.factories import build_llama_lm, build_qwen2_lm, build_qwen3_lm, llama_state_dict
+from neubau.factories import build_llama_lm, build_mistral_lm, build_qwen2_lm, build_qwen3_lm, llama_state_dict
 from neubau.utils import make_causal_mask
 
 # Hugging Face Transformers is no dependency of NEUBAU; CI installs it in a job of its own
@@ -45,10 +45,26 @@ MODELS: dict[str, dict[str, Any]] = {
     "llama_linear": {"config": LLAMA, "rope_theta": 10000.0, "rope_type": "linear", "scaling": {"factor": 4.0}},
     "qwen2": {"config": {**LLAMA, "tie_word_embeddings": True}, "rope_theta": 1000000.0},
     "qwen3": {"config": {**QWEN3, "tie_word_embeddings": True}, "rope_theta": 1000000.0},
+    # Windows shorter than the sequences, in every layer, from max_window_layers on, and as layer_types say
+    "mistral": {"config": {**LLAMA, "sliding_window": 4}, "rope_theta": 10000.0},
+    "qwen2_windowed": {
+        "config": {**LLAMA, "use_sliding_window": True, "sliding_window": 4, "max_window_layers": 1},
+        "rope_theta": 1000000.0,
+    },
+    "qwen3_windowed": {
+        "config": {
+            **QWEN3,
+            "use_sliding_window": True,
+            "sliding_window": 3,
+            "layer_types": ["sliding_attention", "full_attention"],
+        },
+        "rope_theta": 1000000.0,
+    },
 }
 # Transformers' configuration and model classes, and NEUBAU's builder, of each family
 FAMILIES: dict[str, tuple[str, str, Any]] = {
     "llama": ("LlamaConfig", "LlamaForCausalLM", build_llama_lm),
+    "mistral": ("MistralConfig", "MistralForCausalLM", build_mistral_lm),
     "qwen2": ("Qwen2Config", "Qwen2ForCausalLM", build_qwen2_lm),
     "qwen3": ("Qwen3Config", "Qwen3ForCausalLM", build_qwen3_lm),
 }

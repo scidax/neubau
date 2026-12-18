@@ -18,10 +18,10 @@ from neubau.node_types import transformer_blocks
 POSITIONS = [0, 1, 63, 126, 127, 128, 129, 200, 254, 255, 256, 299]
 
 
-def _visible_through_blocks(positions: torch.Tensor, max_len: int) -> torch.Tensor:
+def _visible_through_blocks(positions: torch.Tensor, max_len: int, window: int | None = None) -> torch.Tensor:
     """Return, ``(batch, max_len)``, the positions the block mask of ``positions`` lets each row see."""
 
-    block_mask = decode_block_mask(positions, max_len)
+    block_mask = decode_block_mask(positions, max_len, window)
     assert block_mask.full_kv_num_blocks is not None and block_mask.full_kv_indices is not None
     batch = int(positions.shape[0])
     kv = torch.arange(max_len)
@@ -51,9 +51,33 @@ def test_the_block_mask_shows_each_row_its_positions_up_to_its_own(max_len: int)
     assert int(block_mask.kv_num_blocks.max()) <= 1
 
 
+# Windows of one position, within a block, of a block, across a block boundary and wider than the buffer
+WINDOWS = [1, 5, 128, 129, 200, 400]
+
+
+@pytest.mark.parametrize("window", WINDOWS)
+@pytest.mark.parametrize("max_len", [100, 256, 300])
+def test_the_block_mask_of_a_sliding_window_shows_each_row_the_positions_within_it(max_len: int, window: int) -> None:
+    positions = torch.tensor([p for p in POSITIONS if p < max_len])
+    block_mask = decode_block_mask(positions, max_len, window)
+
+    kv = torch.arange(max_len)[None, :]
+    expected = (kv <= positions[:, None]) & (kv > positions[:, None] - window)
+    assert torch.equal(_visible_through_blocks(positions, max_len, window), expected)
+    assert block_mask.full_kv_num_blocks is not None
+    # The window's blocks are read in full where they lie wholly inside it, and at most two with the mask
+    lowest = (positions - window + 1).clamp(min=0)
+    whole = ((positions + 1) // BLOCK_SIZE - (lowest + BLOCK_SIZE - 1) // BLOCK_SIZE).clamp(min=0)
+    assert torch.equal(block_mask.full_kv_num_blocks[:, 0, 0], whole)
+    assert int(block_mask.kv_num_blocks.max()) <= 2
+
+
 @pytest.mark.filterwarnings("ignore:flex_attention called without torch.compile")
+@pytest.mark.parametrize("window", [None, 5, 129])
 @pytest.mark.parametrize("heads, kv_heads", [(4, 4), (4, 2)])
-def test_flex_decoding_attends_as_a_masked_scaled_dot_product_attention(heads: int, kv_heads: int) -> None:
+def test_flex_decoding_attends_as_a_masked_scaled_dot_product_attention(
+    heads: int, kv_heads: int, window: int | None
+) -> None:
     torch.manual_seed(0)
     max_len = 300
     positions = torch.tensor(POSITIONS)
@@ -61,9 +85,12 @@ def test_flex_decoding_attends_as_a_masked_scaled_dot_product_attention(heads: i
     query = torch.randn(batch, heads, 1, 16)
     keys = torch.randn(batch, kv_heads, max_len, 16)
     values = torch.randn(batch, kv_heads, max_len, 16)
-    visible = torch.arange(max_len)[None, None, None, :] <= positions[:, None, None, None]
+    kv = torch.arange(max_len)[None, None, None, :]
+    visible = kv <= positions[:, None, None, None]
+    if window is not None:
+        visible = visible & (kv > positions[:, None, None, None] - window)
 
-    attended = flex_decode_attention(query, keys, values, positions)
+    attended = flex_decode_attention(query, keys, values, positions, window=window)
 
     expected = torch.nn.functional.scaled_dot_product_attention(
         query, keys, values, attn_mask=visible, enable_gqa=heads != kv_heads

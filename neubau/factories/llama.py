@@ -1,13 +1,14 @@
-"""Language models in the layout of Llama, Qwen2 and Qwen3, and their published weights.
+"""Language models in the layout of Llama, Mistral, Qwen2 and Qwen3, and their published weights.
 
-Llama, and the many models that share its layout (Mistral, TinyLlama, SmolLM, Qwen2 with biases
-in its query, key and value projections, Qwen3 with QK-norm), are pre-norm Transformers with
-RMSNorm, rotary positions, grouped-query attention and SwiGLU feed-forward layers.
-:func:`build_llama_lm`, :func:`build_qwen2_lm` and :func:`build_qwen3_lm` build NEUBAU's default
-language model with these layer options (see :class:`~neubau.factories.ModelFactorySpec`) and
-load the weights of Hugging Face Transformers' ``LlamaForCausalLM``, ``Qwen2ForCausalLM`` and
-``Qwen3ForCausalLM`` into it; :func:`llama_state_dict` returns a network's weights under those
-names.
+Llama, and the many models that share its layout (Mistral with sliding-window attention,
+TinyLlama, SmolLM, Qwen2 with biases in its query, key and value projections, Qwen3 with
+QK-norm), are pre-norm Transformers with RMSNorm, rotary positions, grouped-query attention and
+SwiGLU feed-forward layers. :func:`build_llama_lm`, :func:`build_mistral_lm`,
+:func:`build_qwen2_lm` and :func:`build_qwen3_lm` build NEUBAU's default language model with
+these layer options (see :class:`~neubau.factories.ModelFactorySpec`) and load the weights of
+Hugging Face Transformers' ``LlamaForCausalLM``, ``MistralForCausalLM``, ``Qwen2ForCausalLM``
+and ``Qwen3ForCausalLM`` into it; :func:`llama_state_dict` returns a network's weights under
+those names.
 """
 
 from __future__ import annotations
@@ -143,6 +144,65 @@ def build_llama_lm(
     )
 
 
+def build_mistral_lm(
+    state_dict: Mapping[str, Tensor] | None = None,
+    *,
+    vocab_size: int = 32000,
+    hidden_size: int = 4096,
+    intermediate_size: int = 14336,
+    num_hidden_layers: int = 32,
+    num_attention_heads: int = 32,
+    num_key_value_heads: int | None = 8,
+    head_dim: int | None = None,
+    max_position_embeddings: int = 4096 * 32,
+    rms_norm_eps: float = 1e-6,
+    rope_theta: float = 10000.0,
+    rope_parameters: Mapping[str, Any] | None = None,
+    rope_scaling: Mapping[str, Any] | None = None,
+    tie_word_embeddings: bool = False,
+    sliding_window: int | None = 4096,
+    hidden_act: str = "silu",
+    attention_dropout: float = 0.0,
+) -> Network:
+    """Build a language model in Mistral's layout and load Mistral's weights into it.
+
+    Mistral 7B has Llama's layout (see :func:`build_llama_lm`) without biases, and v0.1
+    attends within a sliding window: each position sees itself and the ``sliding_window - 1``
+    positions before it, in every layer. Later versions set ``sliding_window`` to None and
+    attend to every earlier position. The keyword arguments are the values of the same names in
+    Transformers' ``MistralConfig``, with its defaults, those of Mistral 7B v0.1, and
+    ``state_dict`` holds the weights of ``MistralForCausalLM``, whose names are Llama's.
+    :func:`llama_state_dict` returns the weights of the network under these names. A key-value
+    cache still holds every position, not only the window's.
+
+    Raises ``ValueError`` as :func:`build_llama_lm` does.
+    """
+
+    rope_theta, rotary_scaling = _rope_settings(rope_theta, rope_parameters, rope_scaling)
+    return _build_llama_layout(
+        state_dict,
+        name="mistral",
+        vocab_size=vocab_size,
+        hidden_size=hidden_size,
+        intermediate_size=intermediate_size,
+        num_hidden_layers=num_hidden_layers,
+        num_attention_heads=num_attention_heads,
+        num_key_value_heads=num_key_value_heads,
+        head_dim=head_dim,
+        max_position_embeddings=max_position_embeddings,
+        rms_norm_eps=rms_norm_eps,
+        rope_theta=rope_theta,
+        rotary_scaling=rotary_scaling,
+        tie_word_embeddings=tie_word_embeddings,
+        attention_bias=False,
+        mlp_bias=False,
+        hidden_act=hidden_act,
+        attention_dropout=attention_dropout,
+        qk_norm=False,
+        sliding_window=sliding_window,
+    )
+
+
 def build_qwen2_lm(
     state_dict: Mapping[str, Tensor] | None = None,
     *,
@@ -161,6 +221,8 @@ def build_qwen2_lm(
     hidden_act: str = "silu",
     attention_dropout: float = 0.0,
     use_sliding_window: bool = False,
+    sliding_window: int | None = 4096,
+    max_window_layers: int = 28,
     layer_types: list[str] | None = None,
 ) -> Network:
     """Build a language model in Qwen2's layout and load Qwen2's weights into it.
@@ -173,12 +235,18 @@ def build_qwen2_lm(
     ``k_proj.bias`` and ``v_proj.bias`` in every layer. :func:`llama_state_dict` returns the
     weights of the network under these names.
 
-    Raises ``ValueError`` as :func:`build_llama_lm` does, and for sliding-window attention
-    (``use_sliding_window=True`` or a layer type ``"sliding_attention"``), which NEUBAU's layers
-    do not compute. Qwen2.5's published configurations leave it off.
+    With ``use_sliding_window=True`` the layers of type ``"sliding_attention"`` attend within a
+    window of ``sliding_window`` positions, as in Transformers: those from ``max_window_layers``
+    on, unless ``layer_types`` names the type of every layer. Qwen2.5's published
+    configurations leave the window off.
+
+    Raises ``ValueError`` as :func:`build_llama_lm` does, and for ``layer_types`` other than
+    ``"full_attention"`` and ``"sliding_attention"``.
     """
 
-    _refuse_sliding_windows("build_qwen2_lm", use_sliding_window, layer_types)
+    window, windowed_layers = _sliding_window_settings(
+        "build_qwen2_lm", num_hidden_layers, use_sliding_window, sliding_window, max_window_layers, layer_types
+    )
     rope_theta, rotary_scaling = _rope_settings(rope_theta, rope_parameters, rope_scaling)
     return _build_llama_layout(
         state_dict,
@@ -201,6 +269,8 @@ def build_qwen2_lm(
         hidden_act=hidden_act,
         attention_dropout=attention_dropout,
         qk_norm=False,
+        sliding_window=window,
+        sliding_window_layers=windowed_layers,
     )
 
 
@@ -224,6 +294,8 @@ def build_qwen3_lm(
     hidden_act: str = "silu",
     attention_dropout: float = 0.0,
     use_sliding_window: bool = False,
+    sliding_window: int | None = 4096,
+    max_window_layers: int = 28,
     layer_types: list[str] | None = None,
 ) -> Network:
     """Build a language model in Qwen3's layout and load Qwen3's weights into it.
@@ -237,12 +309,14 @@ def build_qwen3_lm(
     feed-forward layers have no biases. :func:`llama_state_dict` returns the weights of the
     network under these names.
 
-    Raises ``ValueError`` as :func:`build_llama_lm` does, and for sliding-window attention
-    (``use_sliding_window=True`` or a layer type ``"sliding_attention"``), which NEUBAU's layers
-    do not compute.
+    Sliding windows work as in :func:`build_qwen2_lm`.
+
+    Raises ``ValueError`` as :func:`build_qwen2_lm` does.
     """
 
-    _refuse_sliding_windows("build_qwen3_lm", use_sliding_window, layer_types)
+    window, windowed_layers = _sliding_window_settings(
+        "build_qwen3_lm", num_hidden_layers, use_sliding_window, sliding_window, max_window_layers, layer_types
+    )
     rope_theta, rotary_scaling = _rope_settings(rope_theta, rope_parameters, rope_scaling)
     return _build_llama_layout(
         state_dict,
@@ -264,18 +338,21 @@ def build_qwen3_lm(
         hidden_act=hidden_act,
         attention_dropout=attention_dropout,
         qk_norm=True,
+        sliding_window=window,
+        sliding_window_layers=windowed_layers,
     )
 
 
 def llama_state_dict(network: Network) -> dict[str, Tensor]:
-    """Return the weights of a language model in Llama's, Qwen2's or Qwen3's layout under their names.
+    """Return the weights of a language model in Llama's, Mistral's, Qwen2's or Qwen3's layout under their names.
 
     The names are those of ``LlamaForCausalLM.state_dict()`` in Hugging Face Transformers, which
-    ``Qwen2ForCausalLM`` shares, and for a network with QK-norm, such as one from
+    ``MistralForCausalLM`` and ``Qwen2ForCausalLM`` share, and for a network with QK-norm, such as one from
     :func:`build_qwen3_lm`, those of ``Qwen3ForCausalLM.state_dict()``, so the model with the
     matching configuration loads them with ``load_state_dict``. ``lm_head.weight`` is the tensor
     of ``model.embed_tokens.weight`` when the head is tied to the token embedding. ``network`` is
-    a network from :func:`build_llama_lm`, :func:`build_qwen2_lm` or :func:`build_qwen3_lm`, or
+    a network from :func:`build_llama_lm`, :func:`build_mistral_lm`, :func:`build_qwen2_lm` or
+    :func:`build_qwen3_lm`, or
     from :func:`~neubau.factories.build_default_lm` in Llama's layout. As in ``state_dict()``, the
     tensors are detached and share memory with the network: the query, key and value
     projections, and the gate and up projections, are slices of NEUBAU's fused ones. Raises
@@ -309,6 +386,8 @@ def _build_llama_layout(
     attention_dropout: float,
     qk_norm: bool,
     attention_out_bias: bool | None = None,
+    sliding_window: int | None = None,
+    sliding_window_layers: tuple[int, ...] | None = None,
 ) -> Network:
     """Build the default language model in Llama's layout, with QK-norm or without, and load ``state_dict``."""
 
@@ -346,6 +425,8 @@ def _build_llama_layout(
         gated_ffn=True,
         ffn_bias=mlp_bias,
         tie_embeddings=tie_word_embeddings,
+        sliding_window=sliding_window,
+        sliding_window_layers=sliding_window_layers,
     )
     network = _with_any_length_inputs(build_default_lm(spec), name=name)
     if state_dict is not None:
@@ -353,14 +434,32 @@ def _build_llama_layout(
     return network
 
 
-def _refuse_sliding_windows(builder: str, use_sliding_window: bool, layer_types: list[str] | None) -> None:
-    """Refuse a configuration whose layers attend within a sliding window."""
+def _sliding_window_settings(
+    builder: str,
+    num_hidden_layers: int,
+    use_sliding_window: bool,
+    sliding_window: int | None,
+    max_window_layers: int,
+    layer_types: list[str] | None,
+) -> tuple[int | None, tuple[int, ...] | None]:
+    """Return the sliding window and the layers that attend within it (None: all), as Qwen2Config works them out."""
 
-    if use_sliding_window or any(layer_type != "full_attention" for layer_type in layer_types or []):
+    window = sliding_window if use_sliding_window else None
+    if layer_types is None:
+        layer_types = [
+            "sliding_attention" if window is not None and index >= max_window_layers else "full_attention"
+            for index in range(num_hidden_layers)
+        ]
+    unknown = sorted(set(layer_types) - {"full_attention", "sliding_attention"})
+    if unknown or len(layer_types) != num_hidden_layers:
         raise ValueError(
-            f"{builder}: NEUBAU's layers attend to every earlier position, not to a sliding window; got "
-            f"use_sliding_window={use_sliding_window!r}, layer_types={layer_types!r}"
+            f"{builder}: layer_types must name 'full_attention' or 'sliding_attention' for each of the "
+            f"{num_hidden_layers} layers; got {layer_types!r}"
         )
+    windowed = tuple(index for index, layer_type in enumerate(layer_types) if layer_type == "sliding_attention")
+    if window is None or not windowed:
+        return None, None
+    return window, None if len(windowed) == num_hidden_layers else windowed
 
 
 def _rope_settings(rope_theta: float, *parameters: Mapping[str, Any] | None) -> tuple[float, RotaryScaling | None]:
@@ -533,4 +632,4 @@ def _load_llama_state_dict(network: Network, state_dict: Mapping[str, Tensor]) -
             target.copy_(tensors[name])
 
 
-__all__ = ["build_llama_lm", "build_qwen2_lm", "build_qwen3_lm", "llama_state_dict"]
+__all__ = ["build_llama_lm", "build_mistral_lm", "build_qwen2_lm", "build_qwen3_lm", "llama_state_dict"]

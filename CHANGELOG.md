@@ -240,11 +240,31 @@ version is below 1.0, minor versions may change the public API and the save form
   copied: missing, unexpected or mis-shaped tensors raise a `ValueError`, and so do a `hidden_act`
   other than `"silu"`, `"swish"`, `"gelu"`, `"gelu_pytorch_tanh"` and `"relu"`, other scalings of
   the rotary positions (such as `"yarn"` and `"dynamic"`), rotary positions on part of each head
-  (`partial_rotary_factor`) and the sliding-window attention of Qwen2 and Qwen3. The rotary
-  frequencies that older checkpoints save (`rotary_emb.inv_freq`) are ignored. With random weights
-  in small configurations, scaled rotary positions included, the logits agree with Transformers' to
-  1e-5, with and without padding and with a cache, greedy `generate` gives Transformers' tokens,
-  compiled or not, and Transformers loads `llama_state_dict` and computes NEUBAU's logits.
+  (`partial_rotary_factor`) and `layer_types` other than `"full_attention"` and
+  `"sliding_attention"`. The rotary frequencies that older checkpoints save (`rotary_emb.inv_freq`)
+  are ignored. With random weights in small configurations, scaled rotary positions included, the
+  logits agree with Transformers' to 1e-5, with and without padding and with a cache, greedy
+  `generate` gives Transformers' tokens, compiled or not, and Transformers loads `llama_state_dict`
+  and computes NEUBAU's logits.
+- `CausalEncoderLayer` takes `sliding_window`, attention within a sliding window: each position sees
+  itself and the `sliding_window - 1` positions before it, as Transformers' `sliding_window` does,
+  in both padding sides, cached steps and compiled one-token steps on CUDA devices, where flex
+  attention's decoding kernel reads only the window's blocks
+  (`neubau.decode_attention.decode_block_mask` and `flex_decode_attention` take `window`). The cache
+  still holds every position. `EncoderLayer` refuses the option, and saved layers record it as a
+  requirement. `ModelFactorySpec` takes `sliding_window` for its text layers and
+  `sliding_window_layers`, the indices of the layers that take it in the default family (default
+  all), which `build_causal_encoder_nodes` and `build_causal_body` take as `windowed_layers`; the
+  MoE family gives the window to every text layer and the population family refuses it.
+  `neubau.factories.build_mistral_lm` builds Mistral's models from the values of `MistralConfig`, by
+  default Mistral 7B v0.1's, whose layers attend within 4,096 positions, and `build_qwen2_lm` and
+  `build_qwen3_lm` take `use_sliding_window`, `sliding_window`, `max_window_layers` and
+  `layer_types` as their configurations do, where they refused windows before. With random weights
+  in small configurations and windows shorter than the sequences, the logits agree with a plain
+  PyTorch model and with Transformers' `MistralForCausalLM`, `Qwen2ForCausalLM` and
+  `Qwen3ForCausalLM` to 1e-5, with padding on either side and with a cache, and greedy `generate`
+  gives Transformers' tokens, compiled or not. The decoding kernel's windowed block mask is tested
+  on the CPU; it has not run on a GPU yet.
 - `gpt2_state_dict` refuses networks whose layers use the options of open models.
 - Networks that share nodes can run in several threads at once, each with its own run settings,
   and a network wrapped with `torch.compile(network)` runs with its own. The outermost network

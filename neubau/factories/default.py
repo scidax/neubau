@@ -54,6 +54,7 @@ def _shared_causal_body(spec: ModelFactorySpec, state: FactoryState) -> list[Nod
         prefix="text_",
         norm_first=spec.norm_first,
         residual_dropout_p=spec.residual_dropout_p,
+        windowed_layers=spec.sliding_window_layers,
         **spec.layer_options(text=True),
     )
     state.shared_nodes[cache_key] = body

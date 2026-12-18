@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Collection
 from typing import Unpack
 
 from neubau.node_types.layer_modules import DEFAULT_NORM_EPS, LayerOptions, NormKind, validate_norm
@@ -126,6 +127,7 @@ def build_causal_encoder_nodes(
     padding_side: PaddingSide = "any",
     right_padding_check: RightPaddingCheck = "first",
     activation_checkpointing: bool = False,
+    windowed_layers: Collection[int] | None = None,
     **layer_options: Unpack[LayerOptions],
 ) -> dict[str, Node]:
     """Create a causal Transformer encoder stack and optional trailing norm.
@@ -133,13 +135,16 @@ def build_causal_encoder_nodes(
     ``norm_first``, ``residual_dropout_p``, ``padding_side``, ``right_padding_check``,
     ``activation_checkpointing`` and the layer options of open models (see
     :class:`~neubau.node_types.layer_modules.LayerOptions`) are passed to every
-    :class:`CausalEncoderLayer`. A pre-norm stack needs the trailing norm unless the caller
-    appends its own; it is an RMS norm for ``norm="rms"``, with the layers' ``norm_eps``.
+    :class:`CausalEncoderLayer`, except that with ``windowed_layers`` only the layers of those
+    indices take ``sliding_window``, as in Qwen2's and Qwen3's configurations with
+    ``max_window_layers``. A pre-norm stack needs the trailing norm unless the caller appends
+    its own; it is an RMS norm for ``norm="rms"``, with the layers' ``norm_eps``.
     """
 
     # Validate inputs
     if num_encoder_layers <= 0:
         raise ValueError(f"num_encoder_layers must be > 0, got {num_encoder_layers}")
+    windowed = _windowed_layers(windowed_layers, int(num_encoder_layers), layer_options.get("sliding_window"))
     validate_activation_name(activation)
     if ffn_nodes is not None and len(ffn_nodes) != int(num_encoder_layers):
         raise ValueError(
@@ -158,6 +163,7 @@ def build_causal_encoder_nodes(
 
     for layer_index in range(int(num_encoder_layers)):
         layer_name = f"{prefix}encoder_{layer_index}"
+        options: LayerOptions = layer_options if layer_index in windowed else {**layer_options, "sliding_window": None}
         nodes[layer_name] = CausalEncoderLayer(
             name=layer_name,
             d_model=int(d_model),
@@ -172,7 +178,7 @@ def build_causal_encoder_nodes(
             padding_side=padding_side,
             right_padding_check=right_padding_check,
             activation_checkpointing=activation_checkpointing,
-            **layer_options,
+            **options,
         )
 
     # Assemble outputs
@@ -185,6 +191,21 @@ def build_causal_encoder_nodes(
             norm_eps=layer_options.get("norm_eps", DEFAULT_NORM_EPS),
         )
     return nodes
+
+
+def _windowed_layers(
+    windowed_layers: Collection[int] | None, num_layers: int, sliding_window: int | None
+) -> frozenset[int]:
+    """Return the indices of the layers that take ``sliding_window``: those of ``windowed_layers``, or all."""
+
+    if windowed_layers is None:
+        return frozenset(range(num_layers))
+    if sliding_window is None:
+        raise ValueError("windowed_layers needs a sliding_window in the layer options")
+    indices = list(windowed_layers)
+    if any(isinstance(index, bool) or not isinstance(index, int) or not 0 <= index < num_layers for index in indices):
+        raise ValueError(f"windowed_layers must hold layer indices in [0, {num_layers}); got {indices!r}")
+    return frozenset(indices)
 
 
 def build_sparse_top2_moe_ffn_node(
@@ -539,13 +560,14 @@ def build_causal_body(
     padding_side: PaddingSide = "any",
     right_padding_check: RightPaddingCheck = "first",
     activation_checkpointing: bool = False,
+    windowed_layers: Collection[int] | None = None,
     **layer_options: Unpack[LayerOptions],
 ) -> list[Node]:
     """Build an ordered list of causal-encoder body nodes with trailing norm.
 
     The trailing ``{prefix}encoder_ln`` is kept for both norm placements; with
-    ``norm_first=True`` it is the final norm a pre-norm stack needs. The layer options
-    are passed to :func:`build_causal_encoder_nodes`.
+    ``norm_first=True`` it is the final norm a pre-norm stack needs. ``windowed_layers`` and
+    the layer options are passed to :func:`build_causal_encoder_nodes`.
     """
 
     return list(
@@ -563,6 +585,7 @@ def build_causal_body(
             padding_side=padding_side,
             right_padding_check=right_padding_check,
             activation_checkpointing=activation_checkpointing,
+            windowed_layers=windowed_layers,
             **layer_options,
         ).values()
     )

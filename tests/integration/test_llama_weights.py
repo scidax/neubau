@@ -26,6 +26,7 @@ from neubau.factories import (
     build_default_lm,
     build_gpt2_lm,
     build_llama_lm,
+    build_mistral_lm,
     build_qwen2_lm,
     build_qwen3_lm,
     gpt2_state_dict,
@@ -141,8 +142,21 @@ def _scaled_frequencies(frequencies: Tensor, scaling: dict[str, Any] | None) -> 
     return torch.tensor(scaled)
 
 
+def _sliding_window(config: dict[str, Any]) -> tuple[int | None, set[int]]:
+    """Return the sliding window of ``config`` and the layers that attend within it, as Mistral and Qwen2 decide."""
+
+    layers = range(config["num_hidden_layers"])
+    if "use_sliding_window" not in config:
+        return config.get("sliding_window"), set(layers)
+    if not config["use_sliding_window"]:
+        return None, set()
+    if config.get("layer_types") is not None:
+        return config["sliding_window"], {i for i in layers if config["layer_types"][i] == "sliding_attention"}
+    return config["sliding_window"], {i for i in layers if i >= config["max_window_layers"]}
+
+
 def _reference_logits(weights: dict[str, Tensor], config: dict[str, Any], input_ids: Tensor) -> Tensor:
-    """Llama's forward pass in plain PyTorch: no padding, positions from 0, QK-norm and scaled rotary positions where given."""
+    """Llama's forward pass in plain PyTorch: no padding, positions from 0, QK-norm, scaled rotary positions and sliding windows where given."""
 
     batch_size, seq_len = input_ids.shape
     hidden, heads = config["hidden_size"], config["num_attention_heads"]
@@ -160,10 +174,12 @@ def _reference_logits(weights: dict[str, Tensor], config: dict[str, Any], input_
         half = head_dim // 2
         return x * cos + torch.cat((-x[..., half:], x[..., :half]), dim=-1) * sin
 
-    blocked = torch.ones(seq_len, seq_len, dtype=torch.bool).triu(1)
+    distance = torch.arange(seq_len)[:, None] - torch.arange(seq_len)[None, :]
+    window, windowed = _sliding_window(config)
     x = weights["model.embed_tokens.weight"][input_ids]
     for index in range(config["num_hidden_layers"]):
         prefix = f"model.layers.{index}."
+        blocked = (distance < 0) | (distance >= window) if window is not None and index in windowed else distance < 0
         h = _rms_norm(x, weights[f"{prefix}input_layernorm.weight"], eps)
         query = _linear(h, weights, f"{prefix}self_attn.q_proj").view(batch_size, seq_len, heads, head_dim)
         key = _linear(h, weights, f"{prefix}self_attn.k_proj").view(batch_size, seq_len, kv_heads, head_dim)
@@ -205,6 +221,22 @@ MODELS: dict[str, tuple[Callable[..., Network], dict[str, Any], dict[str, Any]]]
         build_llama_lm,
         {**LLAMA, "rope_parameters": {"rope_type": "linear", "rope_theta": 500.0, "factor": 4.0}},
         {},
+    ),
+    "mistral": (build_mistral_lm, {**LLAMA, "sliding_window": 3}, {}),
+    "qwen2_windowed": (
+        build_qwen2_lm,
+        {**LLAMA, "rope_theta": 1e6, "use_sliding_window": True, "sliding_window": 4, "max_window_layers": 1},
+        {"qkv_biases": True},
+    ),
+    "qwen3_layer_types": (
+        build_qwen3_lm,
+        {
+            **QWEN3,
+            "use_sliding_window": True,
+            "sliding_window": 3,
+            "layer_types": ["sliding_attention", "full_attention"],
+        },
+        {"qk_norm": True},
     ),
 }
 
@@ -385,9 +417,9 @@ def test_llama_lm_names_the_configuration_a_state_dict_does_not_fit() -> None:
         (build_llama_lm, {"rope_scaling": {"rope_type": "linear"}}, "factor must be a finite number > 0, got None"),
         (build_llama_lm, {"rope_parameters": {"rope_type": "yarn"}}, "got 'yarn'"),
         (build_llama_lm, {"rope_parameters": {"partial_rotary_factor": 0.5}}, "got partial_rotary_factor=0.5"),
-        (build_qwen2_lm, {"use_sliding_window": True}, "build_qwen2_lm: .*not to a sliding window"),
-        (build_qwen3_lm, {"use_sliding_window": True}, "not to a sliding window"),
-        (build_qwen3_lm, {"layer_types": ["full_attention", "sliding_attention"]}, "not to a sliding window"),
+        (build_qwen2_lm, {"layer_types": ["full_attention", "chunked_attention"]}, "build_qwen2_lm: layer_types"),
+        (build_qwen3_lm, {"layer_types": ["full_attention"]}, "for each of the 2 layers"),
+        (build_mistral_lm, {"sliding_window": 0}, "sliding_window must be an integer >= 1"),
         (build_llama_lm, {"num_key_value_heads": 3}, "num_kv_heads must divide num_heads"),
     ],
 )
@@ -406,6 +438,19 @@ def test_rotary_parameters_give_the_rotary_base_and_scaling() -> None:
     layer = lm.nodes["text_encoder_1"]
     assert isinstance(layer, CausalEncoderLayer) and layer.rotary_base == 7.0
     assert layer.rotary_scaling == RotaryScaling("linear", 2.0)
+
+
+def test_sliding_windows_reach_the_layers_that_attend_within_them() -> None:
+    def windows(lm: Network) -> list[int | None]:
+        return [getattr(lm.nodes[f"text_encoder_{index}"], "sliding_window") for index in range(2)]
+
+    assert windows(build_mistral_lm(**LLAMA)) == [4096, 4096]
+    assert windows(build_mistral_lm(**{**LLAMA, "sliding_window": None})) == [None, None]
+    # Qwen's window needs use_sliding_window, and then covers the layers from max_window_layers on
+    assert windows(build_qwen2_lm(**{**LLAMA, "sliding_window": 5, "max_window_layers": 1})) == [None, None]
+    qwen2 = build_qwen2_lm(**{**LLAMA, "use_sliding_window": True, "sliding_window": 5, "max_window_layers": 1})
+    assert windows(qwen2) == [None, 5]
+    assert windows(build_qwen3_lm(**{**QWEN3, "use_sliding_window": True, "max_window_layers": 0})) == [4096, 4096]
 
 
 def test_llama_state_dict_and_gpt2_state_dict_refuse_each_others_networks() -> None:

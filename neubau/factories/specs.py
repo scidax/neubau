@@ -218,7 +218,9 @@ class ModelFactorySpec:
     :class:`~neubau.node_types.EncoderLayer`): ``num_kv_heads`` (grouped-query attention),
     ``head_dim``, ``qk_norm``, ``attention_bias``, ``attention_out_bias`` (None: that of
     ``attention_bias``), ``norm`` (``"layer"`` or ``"rms"``) and
-    ``norm_eps``, which the trailing norms of the bodies take too, and ``gated_ffn`` and
+    ``norm_eps``, which the trailing norms of the bodies take too, ``sliding_window``, which
+    only the text layers take, all of them or, in the default family, those whose indices
+    ``sliding_window_layers`` lists, and ``gated_ffn`` and
     ``ffn_bias``, which the default family's layers take; the MoE family's experts are dense
     feed-forward layers with biases, so it refuses ``gated_ffn=True`` and ``ffn_bias=False``,
     and the population family refuses all of these options. ``activation="silu"`` with
@@ -249,6 +251,8 @@ class ModelFactorySpec:
             "gated_ffn",
             "ffn_bias",
             "tie_embeddings",
+            "sliding_window",
+            "sliding_window_layers",
         }
     )
 
@@ -291,6 +295,8 @@ class ModelFactorySpec:
     gated_ffn: bool = False
     ffn_bias: bool = True
     tie_embeddings: bool = True
+    sliding_window: int | None = None
+    sliding_window_layers: tuple[int, ...] | None = None
 
     def __post_init__(self) -> None:
         """Validate shared model dimensions and task configuration."""
@@ -405,6 +411,24 @@ class ModelFactorySpec:
             _validate_bool(spec_name, "attention_out_bias", self.attention_out_bias)
         _validate_choice(spec_name, "norm", self.norm, set(NORM_KINDS))
         _validate_positive_number(spec_name, "norm_eps", self.norm_eps)
+        if self.sliding_window is not None:
+            _validate_int_at_least(spec_name, "sliding_window", self.sliding_window, 1)
+        if self.sliding_window_layers is not None:
+            if self.sliding_window is None:
+                raise ValueError(f"{spec_name}.sliding_window_layers needs sliding_window")
+            layers = self.sliding_window_layers
+            if (
+                not isinstance(layers, tuple)
+                or not all(
+                    isinstance(index, Integral) and not isinstance(index, bool) and 0 <= index < self.num_encoder_layers
+                    for index in layers
+                )
+                or len(set(layers)) != len(layers)
+            ):
+                raise ValueError(
+                    f"{spec_name}.sliding_window_layers must be a tuple of distinct layer indices in "
+                    f"[0, num_encoder_layers={self.num_encoder_layers}); got {layers!r}"
+                )
 
     def effective_head_dim(self) -> int:
         """Return ``head_dim``, or ``d_model // num_heads`` when it is None."""
@@ -426,7 +450,8 @@ class ModelFactorySpec:
         """Return the layer options of open models for the encoder layers the factories build.
 
         ``text`` says whether the layers process the token inputs; only those take rotary
-        positions, and their scaling.
+        positions, their scaling and the sliding window, which ``sliding_window_layers`` may
+        limit to some of them (see :func:`~neubau.builders.build_causal_encoder_nodes`).
         """
 
         rotary = text and self.positional_encoding == "rotary"
@@ -443,6 +468,7 @@ class ModelFactorySpec:
             norm_eps=self.norm_eps,
             gated_ffn=self.gated_ffn,
             ffn_bias=self.ffn_bias,
+            sliding_window=self.sliding_window if text else None,
         )
 
     def set_layer_options(self) -> list[str]:
@@ -536,6 +562,11 @@ class MoeFactorySpec:
         _validate_layer_overrides(spec_name, "output_layers", self.output_layers)
         if self.residual_dropout_p is not None:
             _validate_probability(spec_name, "residual_dropout_p", self.residual_dropout_p)
+        if self.base.sliding_window_layers is not None:
+            raise ValueError(
+                f"{spec_name}: the MoE family gives the sliding window to every text layer, so "
+                f"base.sliding_window_layers must be None; got {self.base.sliding_window_layers!r}"
+            )
         if self.base.gated_ffn or not self.base.ffn_bias:
             raise ValueError(
                 f"{spec_name}: the experts of the MoE family are dense feed-forward layers with biases, so "
