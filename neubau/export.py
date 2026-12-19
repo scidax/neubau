@@ -10,6 +10,7 @@ It takes inputs of the example's shapes, or of any batch size and sequence lengt
 from __future__ import annotations
 
 import inspect
+import re
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
@@ -24,6 +25,10 @@ from neubau.network import Network
 from neubau.node_types.io import InputNode
 from neubau.node_types.moe import SparseTopKMoELayerNode
 from neubau.utils import validate_flag, walk_child_nodes
+
+# The oldest PyTorch whose torch.export takes a sequence length of any size through the
+# layers' attention: older releases cannot prove a guard on the merged attention masks.
+ANY_LENGTH_MIN_TORCH = (2, 13)
 
 
 def export_network(
@@ -52,9 +57,9 @@ def export_network(
     other input of that length, may then have any size in that range, and ``inputs`` may be
     shorter. That needs a network with causal layers, whose input gives the length. The
     example must then have at least 2 sequences, or positions, as ``torch.export`` fixes the
-    sizes of 1 it traces with, and the input names must be Python identifiers. A program that
-    takes several shapes checks its inputs' shapes when called and raises for one outside
-    them.
+    sizes of 1 it traces with, and the input names must be Python identifiers. ``any_length``
+    needs PyTorch 2.13 or newer. A program that takes several shapes checks its inputs'
+    shapes when called and raises for one outside them.
 
     The program holds no key-value cache, so each call computes whole sequences. Mixtures of
     experts need ``dispatch="fixed"`` (``network.set_run_settings(dispatch="fixed")``), the
@@ -110,6 +115,12 @@ def export_network(
             f"export_network needs example inputs with at least 2 sequences and positions where the program "
             f"takes any number, since torch.export fixes the sizes of 1 it traces with; {single} are 1"
         )
+    if any_length and _torch_release() < ANY_LENGTH_MIN_TORCH:
+        raise ValueError(
+            f"export_network with any_length needs PyTorch {'.'.join(map(str, ANY_LENGTH_MIN_TORCH))} or newer, "
+            f"whose torch.export takes sequences of any length through attention; this is PyTorch "
+            f"{torch.__version__}"
+        )
     modes = {module: module.training for module in network.modules()}
     try:
         # The copy shares the network's modules, so this puts it in evaluation mode too
@@ -130,6 +141,15 @@ def export_network(
     if path is not None:
         torch.export.save(program, Path(path))
     return program
+
+
+def _torch_release() -> tuple[int, int]:
+    """Return the major and minor release of the installed PyTorch, such as ``(2, 13)``, whatever its suffix."""
+
+    match = re.match(r"(\d+)\.(\d+)", str(torch.__version__))
+    if match is None:
+        raise ValueError(f"Cannot read the release of PyTorch {torch.__version__!r}, expected 'MAJOR.MINOR...'")
+    return int(match.group(1)), int(match.group(2))
 
 
 def _dynamic_shapes(

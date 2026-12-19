@@ -11,6 +11,7 @@ import pytest
 import torch
 
 from neubau import Network, export_network, quantize
+from neubau.export import ANY_LENGTH_MIN_TORCH, _torch_release
 from neubau.factories import (
     ModelFactorySpec,
     MoeFactorySpec,
@@ -22,6 +23,11 @@ from neubau.factories import (
 from neubau.generation import _any_length_network
 from neubau.node_types import FullyConnectedNode, InputNode, OutputNode
 from neubau.utils import make_causal_mask
+
+# Older PyTorch cannot export sequences of any length; export_network refuses them there
+ANY_LENGTH = pytest.mark.skipif(
+    _torch_release() < ANY_LENGTH_MIN_TORCH, reason="export with any_length needs PyTorch 2.13 or newer"
+)
 
 SPEC = ModelFactorySpec(vocab_size=40, d_model=16, num_heads=4, d_ff=32, max_seq_len=12, num_encoder_layers=2)
 
@@ -184,6 +190,7 @@ LAYOUTS = {
 }
 
 
+@ANY_LENGTH
 @pytest.mark.parametrize("layout", sorted(LAYOUTS))
 def test_a_program_for_any_batch_and_length_gives_the_networks_outputs_at_each(layout: str, tmp_path: Path) -> None:
     torch.manual_seed(0)
@@ -206,6 +213,7 @@ def test_a_program_for_any_batch_and_length_gives_the_networks_outputs_at_each(l
         program(**_shaped(2, SPEC.max_seq_len + 1))
 
 
+@ANY_LENGTH
 def test_a_program_for_any_length_gives_shorter_sequences_what_the_network_gives_them_padded() -> None:
     lm = _lm("dense").train()
     inputs = _shaped(2, 5)
@@ -269,6 +277,31 @@ def test_programs_for_several_shapes_refuse_what_torch_export_would_fix_or_canno
         torch.testing.assert_close(program(x=x)["y"], mlp(x=x)["y"])
 
 
+def test_programs_for_any_length_need_a_recent_pytorch(monkeypatch: pytest.MonkeyPatch) -> None:
+    lm = _lm("dense")
+    monkeypatch.setattr("neubau.export._torch_release", lambda: (2, 12))
+
+    with pytest.raises(ValueError, match=r"any_length needs PyTorch 2\.13 or newer"):
+        export_network(lm, _shaped(3, 7), any_length=True)
+    # Other programs do not need it
+    program = export_network(lm, _inputs(), any_batch=True).module()
+    inputs = _inputs(5)
+    with torch.no_grad():
+        torch.testing.assert_close(program(**inputs)["logits"], _logits(lm, inputs))
+
+
+@pytest.mark.parametrize(
+    ("version", "release"), [("2.10.0+cpu", (2, 10)), ("2.13.0a0+git1234", (2, 13)), ("3.0.1", (3, 0))]
+)
+def test_the_pytorch_release_is_read_whatever_its_suffix(
+    version: str, release: tuple[int, int], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(torch, "__version__", version)
+
+    assert _torch_release() == release
+
+
+@ANY_LENGTH
 @pytest.mark.parametrize(
     "device",
     ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA"))],
