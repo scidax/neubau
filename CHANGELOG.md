@@ -196,9 +196,14 @@ version is below 1.0, minor versions may change the public API and the save form
   models with left and right padding, grouped-query attention, rotary positions and windows, and
   generation with compiled prompts gives the same tokens; the tests run on the CPU with flex
   attention let through there, without gradients, which flex attention does not compute on the CPU.
-  Neither the speed nor the gradients on a CUDA device have been measured yet. A cache takes the
-  setting, as every run setting, when it is made. NEUBAU 0.2.0 refuses networks saved with the
-  setting.
+  On a CUDA device, compiled training steps with left padding, a grouped rotary window and right
+  padding with a window give `"sdpa"`'s logits and gradients, in float32 and bfloat16. On an RTX
+  4070, in training steps of GPT-2 small's shape at 1,024 positions in bfloat16, the gradients came
+  within 0.7 % of `"sdpa"`'s, but flex attention ran slower than scaled dot-product attention with a
+  dense mask: 22,200 tokens per second against 38,300 with left padding and 33,900 against 39,000
+  within windows of 256 positions, in up to 20 % more memory, so `"sdpa"` stays the default. A cache
+  takes the setting, as every run setting, when it is made. NEUBAU 0.2.0 refuses networks saved with
+  the setting.
 - `EncoderLayer` and `CausalEncoderLayer` take the layer options of open models such as Llama,
   Mistral and Qwen, each off by default: `num_kv_heads`, grouped-query attention, in which each
   key and value head serves `num_heads // num_kv_heads` consecutive query heads; `head_dim`, a
@@ -305,7 +310,9 @@ version is below 1.0, minor versions may change the public API and the save form
   logits agree with a plain PyTorch model and with Transformers' `MistralForCausalLM`,
   `Qwen2ForCausalLM` and `Qwen3ForCausalLM` to 1e-5, with padding on either side and with a cache,
   and greedy `generate` gives Transformers' tokens, compiled or not. The decoding kernel's windowed
-  block mask is tested on the CPU; it has not run on a GPU yet.
+  block mask is tested on the CPU against a dense mask, and on a CUDA device compiled cached steps
+  with windows narrower than the prompts generate an uncompiled cache's tokens, with and without
+  CUDA graphs.
 - `KVCache` takes `rolling_windows`: with `True`, a layer whose `sliding_window` is shorter than
   `max_len` keeps only the positions its window reaches, in a rolling buffer of `sliding_window + 1`
   positions instead of `max_len`, so that Mistral's layers, for example, hold 4,097 positions
@@ -318,7 +325,11 @@ version is below 1.0, minor versions may change the public API and the save form
   tells which layers roll. On the CPU, prompts longer and shorter than the window, calls of several
   tokens after the buffers have wrapped, single tokens, padding in each and a cache used again after
   `reset` compute what the whole sequence computes, and compiled steps generate the tokens of a
-  cache without rolling buffers. Rolling buffers have not run on a GPU yet.
+  cache without rolling buffers, on a CUDA device too, with and without CUDA graphs. On an RTX 4070,
+  for a 12-layer model of width 768 with 4 key-value heads and windows of 256 positions, in bfloat16
+  and compiled with CUDA graphs, with prompts of 1,024 tokens and 512 new ones, eight sequences
+  generated 6,470 tokens per second with rolling buffers against 5,740 with full ones, in 1.03 GB
+  instead of 1.19, and one sequence 1,010 against 1,040.
 - `KVCache` takes `block_size` and `num_blocks` for a paged cache, whose sequences share the memory
   of the keys and values. Every layer without a rolling buffer keeps a pool of `num_blocks` blocks
   of `block_size` positions, and `cache.block_table` says which block holds each sequence's
@@ -331,7 +342,11 @@ version is below 1.0, minor versions may change the public API and the save form
   the CPU, prompts with padding, single tokens, sliding windows, grouped heads and rolling buffers
   in other layers give an unpaged cache's logits, and mixtures and compiled steps its tokens. The
   gather copies all `max_len` positions of every sequence in every layer and step, which a decoding
-  kernel that reads the blocks through the table would save; paged caches have not run on a GPU yet.
+  kernel that reads the blocks through the table would save. On a CUDA device, compiled paged caches
+  generate an unpaged cache's tokens, with and without CUDA graphs. On an RTX 4070, in GPT-2 small's
+  shape in bfloat16 compiled with CUDA graphs, with prompts of 128 tokens and 256 new ones, paging
+  cost 3 % of the tokens per second for one sequence with blocks of 16 positions and 5 % with blocks
+  of 128, and 24 and 28 % for sixteen sequences.
 - `neubau.factories.build_phi3_lm` builds Phi-3's and Phi-4-mini's models from the values of
   Transformers' `Phi3Config`, by default Phi-3-mini's, and loads `Phi3ForCausalLM`'s weights into
   it: Llama's layout without biases, whose fused `qkv_proj` and `gate_up_proj` are NEUBAU's fused
@@ -500,8 +515,8 @@ version is below 1.0, minor versions may change the public API and the save form
   original columns in every form of its product. A layer that no batch reaches keeps all its
   features quantised. The quantisation scheme saves them as `"outliers"`, which enters the state ID.
   In a test with two input features of a small model's output head 50 times larger than the others,
-  keeping them cut the largest error of the logits with a 4-bit head from 4.3 to 0.19. GPT-2 and
-  Qwen3 have not been measured with it yet.
+  keeping them cut the largest error of the logits with a 4-bit head from 4.3 to 0.19. The next item
+  gives its measurement on GPT-2 and Qwen3.
 - `quantize(..., fit_scales=True, calibration=inputs)` fits the scales to calibration inputs rather
   than to the weights alone: each scale, of a row for 8 bits and of a group for 4, keeps the
   fraction of its weights' range, from 1 down to 0.5 in steps of 0.05 (`FIT_CLIP_RATIOS`), under
@@ -513,8 +528,16 @@ version is below 1.0, minor versions may change the public API and the save form
   the search gives every scale the least error among the fractions, and with a few loud weight
   columns whose inputs are quiet it cuts a layer's error by more than a quarter; on a small model
   with random weights it lowered the error of the feed-forward layers' outputs, and that of the
-  logits fell by 5 % with 4-bit layers but rose by 2 % with 8-bit ones. GPT-2 and Qwen3 have not
-  been measured with it yet.
+  logits fell by 5 % with 4-bit layers but rose by 2 % with 8-bit ones. On 32 LAMBADA passages,
+  calibrated on 16 others, with 16 outlier features per layer and 4-bit groups of 128, against the
+  unquantised model (in float32; Qwen3 4B in bfloat16), the two together cut the mean KL divergence
+  of 4-bit layers from 0.097 to 0.037 in GPT-2 small, from 0.58 to 0.12 in Qwen3 0.6B, from 0.84 to
+  0.11 in 1.7B and from 0.28 to 0.075 in 4B, and raised the share of positions with the reference's
+  most likely token from 80 to 88 %, 60 to 77 %, 58 to 83 % and 77 to 87 %; the mean loss of 4-bit
+  Qwen3 1.7B fell from 4.45 to 3.73, against 3.70 unquantised. Outlier features alone did more than
+  fitted scales alone in every model. With 8-bit layers the two brought Qwen3's divergence from
+  0.007 to 0.014 down to 0.002 to 0.004, near what computing in bfloat16 alone gives (0.0008 and
+  0.002 for 0.6B and 1.7B). The outlier features add 1 to 3 % to the size of 4-bit weights.
 - `export_network(network, inputs, path=None, any_batch=False, any_length=False)` exports a network,
   quantised or not, with `torch.export` for inputs shaped like the example `inputs`, in evaluation
   mode, and saves the program to `path` with `torch.export.save`. The program holds the weights,
@@ -691,7 +714,10 @@ version is below 1.0, minor versions may change the public API and the save form
   slower than `--threshold` (10 % by default) allows, relative to the plain models where both
   files have them, used more memory, broke the graph more often or failed to compile. With
   `--compile` it also times both implementations wrapped with `torch.compile`, Inductor by default
-  or the backend given, and records the seconds the first calls take to compile; this takes minutes
+  or the backend given, and records the seconds the first calls take to compile; on an RTX 4070, at
+  the `medium` size in bfloat16, compiled NEUBAU's dense model came within 1.4 % of compiled plain
+  PyTorch, the grouped mixture ran 20 % faster for a forward pass and 11 % for a training step than
+  the plain one compiled, and the fixed dispatch 42 % and 58 % slower. Compiling takes minutes
   per model on a CPU and is off by default. The first result, on one CPU thread in float32, is
   recorded: NEUBAU's dense model took 1.5 % longer for a forward pass and 0.6 % for a training step
   than plain PyTorch, the grouped mixture 3 % and 7 % with 9 graph breaks, and the fixed mixture

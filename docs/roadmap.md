@@ -6,23 +6,8 @@ it. While the version is below 1.0, planned work may change the API and the save
 
 ## Planned
 
-### Quantisation beyond rounding to nearest
+### Quantised generation and export
 
-`quantize` rounds each weight to the nearest step of its scale.
-
-- **Measurements of outlier features and fitted scales.** `quantize` keeps the input features with
-  the largest values in calibration inputs unquantised (`outlier_features`) and fits each scale's
-  range to them (`fit_scales`), which no GPT-2 or Qwen3 evaluation has measured yet. Each layer's
-  fit is local: on a small model with random weights it lowered the error of the feed-forward
-  layers' outputs, and that of the logits fell by 5 % with 4-bit layers but rose by 2 % with 8-bit
-  ones. A few features of GPT-2's final hidden states reach about 300, where the others stay below
-  2, and magnify the rounding of the output head: with the head in 4 bits the model keeps bfloat16's
-  most likely token at only 18 % of positions, and with it in 8 bits at 77.9 %, against 91.7 % with
-  the head left as it is. In a test on a CPU, keeping the five outlier input features of the head
-  unquantised brought a 4-bit head back to 78 %. Rounding hurts Qwen3's smaller models even with the
-  head left as it is: with 4-bit layers in groups of 128, Qwen3 0.6B and 1.7B keep float32's most
-  likely token at only 59 and 57 % of LAMBADA positions (8-bit layers: 94 and 95 %), and 4B keeps
-  bfloat16's at 77 %.
 - **Fast 8-bit generation of several sequences.** 8-bit layers multiply with their dequantised
   weight unless Inductor's coordinate-descent tuning fuses one row's product: for several rows
   always, and for one row compiled without the tuning. Each step then reads the 8-bit weight and
@@ -38,30 +23,27 @@ it. While the version is below 1.0, planned work may change the API and the save
   templates only on GPUs with at least 68 streaming multiprocessors, and the RTX 4070 has 46. The
   fused kernel needs a larger GPU or its own kernel.
 - **Export to other runtimes' formats.** `export_network` gives a `torch.export` program, which runs
-  where PyTorch runs, for inputs of one shape or of any batch size and length, without a key-value
-  cache. Formats such as GGUF for llama.cpp and the quantised checkpoints vLLM loads, programs that
-  keep a key-value cache, and exports on a CUDA device are not there.
+  where PyTorch runs, for inputs of one shape or of any batch size and length, on the CPU or a CUDA
+  device, without a key-value cache. Formats such as GGUF for llama.cpp and the quantised
+  checkpoints vLLM loads, and programs that keep a key-value cache, are not there.
 
 ### Long-context attention
 
-- **A GPU test of block masks for padded prompts and training.** With
-  `attention_kernel="flex"`, prompts, batches with `padding_side="any"` and sliding windows
-  attend with flex attention under a block mask that skips the blocks no query sees. Its
-  outputs match scaled dot-product attention's on the CPU; its speed on a GPU, and its
-  gradients, which flex attention computes only on GPUs, have not been measured, so it stays
-  opt-in.
+- **Block masks where they pay.** With `attention_kernel="flex"`, prompts, batches with
+  `padding_side="any"` and sliding windows attend with flex attention under a block mask that
+  skips the blocks no query sees. On an RTX 4070, in training steps of GPT-2 small's shape at 1,024
+  positions in bfloat16, its gradients came within 0.7 % of scaled dot-product attention's, but it
+  ran slower than scaled dot-product attention with a dense mask: 22,200 tokens per second against
+  38,300 with left padding, and 33,900 against 39,000 within windows of 256 positions, in up to 20 %
+  more memory, so it stays opt-in. Longer sequences and narrower windows, where it skips more
+  blocks, have not been measured.
 - **A paged decoding kernel.** A paged cache (`KVCache(..., block_size=...)`) gathers each
   layer's blocks into the layout of an unpaged buffer in every step, a copy of all `max_len`
   positions of every sequence. Flex attention could read the pools through the block table
   instead, with a block mask translated into the pools' blocks, which needs blocks of 128
-  positions; whether that pays, and what paging costs on a GPU, has not been measured.
-
-### Sliding windows
-
-- **A GPU test of windowed decoding.** The block mask that lets flex attention's decoding
-  kernel read only a window's blocks is tested on the CPU against a dense mask, and a cache's
-  rolling buffers (`rolling_windows=True`) only on the CPU; compiled steps on a CUDA device
-  have run neither.
+  positions. On an RTX 4070, in GPT-2 small's shape in bfloat16 compiled with CUDA graphs, paging
+  cost 3 to 5 % of the tokens per second for one sequence and 24 to 28 % for sixteen, which such a
+  kernel could win back.
 
 ### Growing models from trained ones
 
@@ -98,13 +80,15 @@ mixture's 10.4 and 35.8. On GPUs it does so only where PyTorch's grouped matrix
 multiplications read nothing on the host, compute capability 9.x and 10.x; it is not measured
 there. On others, such as the RTX 4070, A100 and RTX 3090, the blocks stay, 49 and 80 % slower
 than plain PyTorch on the RTX 4070 without a capacity limit; a grouped kernel of NEUBAU's own,
-in Triton, would serve them. The speed test now also times compiled models (`--compile`), which take
-minutes each on a CPU; no GPU has run it yet. A second CUDA run of the speed test, before these two
-changes, put the grouped mixture's training step at 47.0 ms (54.9 at 0.2.0), 4 % slower than plain
-PyTorch, and the population's at 46.4 ms (50.7). A third, after them, put it at 44.4 ms, 2 % faster
-than plain PyTorch, with a forward pass of 16.6 ms (18.6 in the second run), 13 % faster, and the
-population's training step at 43.9 ms, in 2 % less memory than the second run; the dense and fixed
-models were unchanged.
+in Triton, would serve them. A second CUDA run of the speed test, before these two changes, put
+the grouped mixture's training step at 47.0 ms (54.9 at 0.2.0), 4 % slower than plain PyTorch, and
+the population's at 46.4 ms (50.7). A third, after them, put it at 44.4 ms, 2 % faster than plain
+PyTorch, with a forward pass of 16.6 ms (18.6 in the second run), 13 % faster, and the population's
+training step at 43.9 ms, in 2 % less memory than the second run; the dense and fixed models were
+unchanged. The speed test now also times compiled models (`--compile`). Its first such run on a
+GPU, on the RTX 4070 with Inductor, put NEUBAU's compiled dense model within 1.4 % of compiled plain
+PyTorch, the grouped mixture 20 % faster for a forward pass and 11 % for a training step than the
+plain one compiled, and the fixed dispatch 42 % and 58 % slower.
 
 ## Done since 0.2.0
 

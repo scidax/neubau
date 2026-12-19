@@ -617,7 +617,10 @@ only, which is why the tests let it run on the CPU without gradients
 (`FLEX_ATTENTION_DEVICE_TYPES`). It applies no dropout to the attention weights, so a layer with
 attention dropout attends as before in training. Right-padded batches without a window keep
 `is_causal=True`, whose flash and memory-efficient kernels skip the blocks above the diagonal
-already. The setting is opt-in until a measurement on a GPU shows what it gains.
+already. The setting stays opt-in: on an RTX 4070, in training steps of GPT-2 small's shape at 1,024
+positions in bfloat16, flex attention ran slower than scaled dot-product attention with a dense
+mask, 22,200 tokens per second against 38,300 with left padding and 33,900 against 39,000 within
+windows of 256 positions, with gradients within 0.7 % of scaled dot-product attention's.
 
 Padding is on the right, with a length per sequence. The new tokens of a sequence take the
 positions from its length on, and padding in a call follows its real tokens, as in a
