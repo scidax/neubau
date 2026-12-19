@@ -40,10 +40,11 @@ with `twine check` and imports `neubau` from the installed wheel. Tests that nee
 one, so run them on a GPU machine when you change GPU code paths.
 
 A fourth job installs [Hugging Face Transformers](https://github.com/huggingface/transformers) and compares NEUBAU's
-GPT-2 with Transformers' `GPT2LMHeadModel` (`tests/integration/test_gpt2_transformers.py`). Transformers is no
-dependency of NEUBAU, not even a development one, so the other jobs skip that test. To run it locally, install
-Transformers into the Poetry environment, for example with `poetry run pip install transformers`. The test downloads
-nothing: it builds small models with random weights.
+GPT-2, Llama, Mistral, Qwen2, Qwen3 and Phi-3 with Transformers' models
+(`tests/integration/test_gpt2_transformers.py`, `tests/integration/test_llama_transformers.py`). Transformers is no
+dependency of NEUBAU, not even a development one, so the other jobs skip those tests. To run them locally, install
+Transformers into the Poetry environment, for example with `poetry run pip install transformers`. The tests download
+nothing: they build small models with random weights.
 
 Formatting-only commits are listed in `.git-blame-ignore-revs`. GitHub skips them in its blame view; to do the same
 locally, run `git config blame.ignoreRevsFile .git-blame-ignore-revs`.

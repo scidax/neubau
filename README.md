@@ -74,7 +74,9 @@ NEUBAU is pre-alpha: the API and the save format may still change between versio
 pip install neubau
 ```
 
-NEUBAU supports Python 3.12, 3.13 and 3.14 and needs PyTorch 2.10 or newer, below 3.0. pip installs PyTorch
+NEUBAU supports Python 3.12, 3.13 and 3.14 and needs PyTorch 2.10 or newer, below 3.0. Two features need
+PyTorch 2.13 or newer and raise a `ValueError` with older versions: exporting a network for sequences of any length
+(`export_network(..., any_length=True)`) and sharding a network with sparse mixtures of experts. pip installs PyTorch
 from PyPI if it is missing; for a CPU-only or a specific CUDA build, install PyTorch first with the command from
 [pytorch.org](https://pytorch.org/get-started/locally/). With Poetry or uv, run `poetry add neubau` or
 `uv add neubau`.
@@ -142,9 +144,9 @@ at zero output, turns a feed-forward layer into a mixture of experts, or those o
 that they share, splits an expert or converts post-norm layers to pre-norm and learned positions to rotary ones. Each
 operation returns a new node and says whether it computes exactly what the old one did; `replace_node` and `insert_node`
 put it into the network, `replace_ffn_node` gives every layer that shares a transformed pool the new one, and
-`output_drift` measures how far the outputs moved. `neubau.growing` applies them to whole stacks: `widen_network`, for
-more hidden units or attention heads, `widen_residual`, for a wider residual stream, and `deepen_network`, step by step
-with repairs by training in between (`grow`), and `merge_networks`, which turns trained branches of one model into the
+`output_drift` measures how far the outputs moved. `neubau.growing` applies them to whole stacks: `widen_network` adds
+hidden units or attention heads, `widen_residual` widens the residual stream, `deepen_network` adds layers, `grow` runs
+such steps with repairs by training in between, and `merge_networks` turns trained branches of one model into the
 experts of a larger one.
 
 ### Parts shared across networks and saved once
@@ -348,7 +350,7 @@ print(sorted(weights)[:3])
 
 prompts = torch.tensor([[1, 15, 27]])
 tokens, _ = generate(llama, prompts, pad_mask=torch.zeros_like(prompts, dtype=torch.bool), max_new_tokens=4)
-print(tokens.shape)  # the cache holds the 2 key and value heads per layer, not 4
+print(tokens.shape)  # 4 new tokens; the cache holds 2 key and value heads per layer, not 4
 ```
 
 ```text
@@ -418,7 +420,8 @@ multiply with their dequantised weight, a little slower than bfloat16. Sixteen s
 quantised as in bfloat16. In larger models, where reading the weights takes most of each step, the tuning matters more:
 one sequence of Qwen3 4B with 8-bit layers generated 72.7 tokens per second with it and 26.8 without it, against 54.4 in
 bfloat16, and with 4-bit layers, which PyTorch's int4 kernel multiplies without a dequantised copy, 139. Rounding to the
-nearest 4-bit step costs small models much of their accuracy; the roadmap has the numbers. `outlier_features`, with
+nearest 4-bit step costs small models much of their accuracy; the
+[architecture notes](https://github.com/scidax/neubau/blob/main/docs/architecture.md#weight-only-quantisation) give the numbers. `outlier_features`, with
 calibration inputs, keeps the few input features with the largest values unquantised, such as those of GPT-2's final
 hidden states that magnify the rounding of its head, and `fit_scales` clips each scale's range where that lowers the
 error of the layer's outputs on the calibration inputs. Quantising a network:
@@ -505,8 +508,9 @@ in_progress {'step': 100} ['regressor']
 ```
 
 Loading keeps the saved tensor dtypes. `neubau.visualization.list_saved_nodes` and `render_saved_nodes_table` list
-the saved node states in a directory. NEUBAU saves nodes, networks and checkpoints, not training state such as
-optimiser or scheduler state; save those with your training code. Load only parts you trust (see
+the saved node states in a directory. NEUBAU saves nodes, networks and checkpoints; `save_optimizer_state` keeps an
+optimiser's state in a directory of its own, and a learning-rate scheduler's state stays with your training code. Load
+only parts you trust (see
 [Key conventions](https://github.com/scidax/neubau/blob/main/README.md#key-conventions)).
 
 Each saved node state can also say what trained it. `record_training` adds the tokens, data sources and tasks of a

@@ -15,12 +15,12 @@ Conventions for code that uses NEUBAU, explained in the README's key conventions
 
 - [README](https://github.com/scidax/neubau/blob/main/README.md): overview and a complete example of two networks that share a node, saved in one checkpoint ([plain Markdown](https://raw.githubusercontent.com/scidax/neubau/main/README.md))
 - [Install](https://github.com/scidax/neubau/blob/main/README.md#install): supported Python and PyTorch versions
-- [Why NEUBAU](https://github.com/scidax/neubau/blob/main/README.md#why-neubau): inspectable graphs, shared parts saved once, plain PyTorch, each with code
+- [Why NEUBAU](https://github.com/scidax/neubau/blob/main/README.md#why-neubau): inspectable graphs, shared parts saved once, plain PyTorch, each with code; trained nodes transformed and networks grown wider, deeper or into mixtures
 - [When to use something else](https://github.com/scidax/neubau/blob/main/README.md#when-to-use-something-else): what NEUBAU does not do
 - [Key conventions](https://github.com/scidax/neubau/blob/main/README.md#key-conventions): schemas, inputs, outputs, ports, sharing, function nodes, devices, trusted loading
-- [Builders and factories](https://github.com/scidax/neubau/blob/main/README.md#builders-and-factories): ready-made node groups, complete dense, mixture-of-experts and population networks, and GPT-2, Llama and Qwen3 with their published weights
+- [Builders and factories](https://github.com/scidax/neubau/blob/main/README.md#builders-and-factories): ready-made node groups, complete dense, mixture-of-experts and population networks, and GPT-2, Llama, Mistral, Qwen2, Qwen3, Phi-3 and Phi-4-mini with their published weights
 - [Text generation](https://github.com/scidax/neubau/blob/main/README.md#text-generation): extending prompts with a causal language model through a key-value cache, with compiled steps and prompts, and weights quantised to 8 or 4 bits
-- [Persistence](https://github.com/scidax/neubau/blob/main/README.md#persistence): saving and loading nodes, networks and checkpoints, and the directory layout
+- [Persistence](https://github.com/scidax/neubau/blob/main/README.md#persistence): saving and loading nodes, networks and checkpoints, the directory layout, and the training history of saved node states
 - [Custom nodes](https://github.com/scidax/neubau/blob/main/README.md#custom-nodes): writing a node class or wrapping a function
 - [Architecture](https://github.com/scidax/neubau/blob/main/docs/architecture.md): design principles, and the internals and invariants of nodes, networks, persistence, builders and factories ([plain Markdown](https://raw.githubusercontent.com/scidax/neubau/main/docs/architecture.md))
 - [Changelog](https://github.com/scidax/neubau/blob/main/CHANGELOG.md): notable changes per version ([plain Markdown](https://raw.githubusercontent.com/scidax/neubau/main/CHANGELOG.md))
