@@ -599,6 +599,8 @@ class GroupedQueryAttention(torch.nn.Module):
         return output * (~empty_rows).unsqueeze(-1).to(output.dtype)
 
     def extra_repr(self) -> str:
+        """Return the sizes and options that ``repr`` shows; ``rotary_dim`` and ``rotary_scaling`` only where set."""
+
         return (
             f"d_model={self.embed_dim}, num_heads={self.num_heads}, num_kv_heads={self.num_kv_heads}, "
             f"head_dim={self.head_dim}, qk_norm={self.q_norm is not None}, rotary={self.rotary}, "
@@ -710,6 +712,8 @@ class SplitProjectionAttention(torch.nn.Module):
         return self.out_proj(merged), None
 
     def extra_repr(self) -> str:
+        """Return the sizes and the dropout that ``repr`` shows."""
+
         return f"embed_dim={self.embed_dim}, num_heads={self.num_heads}, dropout={self.dropout}"
 
 
@@ -752,6 +756,8 @@ class GatedFeedForward(torch.nn.Module):
         self.down_proj = torch.nn.Linear(self.d_ff, int(d_model), bias=bias)
 
     def forward(self, x: Tensor) -> Tensor:
+        """Return ``down(dropout(act(gate(x)) * up(x)))`` for ``x`` of ``d_model`` features in its last dimension."""
+
         gate, up = self.gate_up_proj(x).split(self.d_ff, dim=-1)
         return self.down_proj(self.dropout(self.activation(gate) * up))
 
