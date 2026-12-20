@@ -1014,11 +1014,13 @@ IDs and the original's name, so the original keeps working in every network that
 `output_drift` can compare the two; child nodes that the operation leaves alone stay shared.
 `exact` means the same outputs in evaluation mode, up to rounding, at every position that is not
 padding: a mixture gives padding zero output, where a dense layer computes one. Copies keep the
-original's history; nodes built new start without one. A new mixture places its experts as the
-original did (see `place_experts`), by index, and the new expert of a split runs with the router.
-Every operation but `post_norm_to_pre_norm`, which moves only norms, raises a `ValueError` for a
-node that has quantised layers or whose child nodes have, since it would have to resize or copy
-their integer weights and scales; a network is transformed before it is quantised.
+original's history; nodes built new start without one. Counts of units that change, such as the
+activity of hidden units, stay with the units that remain, and new units count from zero. A new
+mixture places its experts as the original did (see `place_experts`), by index, and the new expert
+of a split runs with the router. Every operation but `post_norm_to_pre_norm`, which moves only
+norms, raises a `ValueError` for a node that has quantised layers or whose child nodes have, since
+it would have to resize or copy their integer weights and scales; a network is transformed before
+it is quantised.
 
 Widening adds hidden units whose output weights are zero. A zero-output layer has zero weights
 and biases in the output projection of its attention and in the output layer of its

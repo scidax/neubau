@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any, cast
 
 import pytest
@@ -851,6 +852,41 @@ def test_a_new_mixture_keeps_counting_routing_statistics() -> None:
     cast(torch.nn.Module, split.model).train()
     split(_hidden())
     assert len(split.statistics()["expert_tokens"]) == 5
+
+
+def _count_statistics(node: Node, arguments: tuple[Any, ...]) -> dict[str, Any]:
+    # A node counts its statistics in training mode
+    cast(torch.nn.Module, node.model).train()
+    with torch.no_grad():
+        node(*arguments)
+    return node.statistics()
+
+
+@pytest.mark.parametrize("kind", ["feed_forward_block", "causal_encoder", "open_causal_encoder", "decoder"])
+def test_counted_unit_activity_stays_with_the_units_when_a_node_widens_and_prunes(kind: str, tmp_path: Path) -> None:
+    node = _node(kind)
+    node.statistics_enabled = True
+    arguments = _arguments(node)
+    activity = _count_statistics(node, arguments)["unit_activity"]
+    node.save(parts_dir=tmp_path)
+    _count_statistics(node, arguments)
+
+    # The same inputs activate the old units as often as before, and the new ones count from zero
+    widened = widen_feed_forward(node, d_ff=D_FF + 4).node
+    assert widened.statistics()["unit_activity"] == [*activity, 0.0, 0.0, 0.0, 0.0]
+    counted = _count_statistics(widened, arguments)
+    assert counted["unit_activity"][:D_FF] == activity and len(counted["unit_activity"]) == D_FF + 4
+    assert widened.history.statistics["unit_activity"][:D_FF] == activity
+
+    # The kept units keep their counts, also those that a reset set aside for the history
+    widened.reset_statistics()
+    pruned = prune_feed_forward(widened, units=[0, D_FF]).node
+    assert pruned.statistics()["unit_activity"] == [0.0] * (D_FF + 2)
+    counted = _count_statistics(pruned, arguments)
+    assert counted["unit_activity"][: D_FF - 1] == activity[1:] and len(counted["unit_activity"]) == D_FF + 2
+    assert pruned.history.statistics["unit_activity"][: D_FF - 1] == activity[1:]
+    # The original keeps its own counts
+    assert len(node.statistics()["unit_activity"]) == D_FF
 
 
 # Experts placed on devices of their own

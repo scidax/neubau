@@ -88,6 +88,9 @@ def widen_feed_forward(
     ``init_std``, by default that of the layer's trained input weights, using ``generator``.
     The output weights get gradients at once and the input weights after the first update;
     with ``init_std=0`` the new units output zero and get no gradients, so they never learn.
+    A node that counts statistics keeps its counts, each with its unit; the new units count from
+    zero, so their ``unit_activity`` is a share of every token counted, including those from
+    before they existed, until :meth:`~neubau.node_types.base_node.Node.reset_statistics`.
     """
 
     # Validate inputs
@@ -97,6 +100,8 @@ def widen_feed_forward(
     _refuse_quantized(node, "widen_feed_forward")
 
     def widen(stack: torch.nn.Module, owner: Node) -> bool:
+        """Give the feed-forward ``stack`` of ``owner`` the new hidden units, in place; it stays exact."""
+
         first, _, second = _feed_forward_layers(stack, owner)
         hidden = second.in_features
         extra = d_ff - hidden
@@ -106,6 +111,8 @@ def widen_feed_forward(
             std = float(first.weight.float().std()) if init_std is None else init_std
 
             def rows() -> Tensor:
+                """Return input weights for the new units, ``(extra, in_features)``, drawn with ``std``."""
+
                 drawn = torch.randn(
                     (extra, first.in_features), generator=generator, device=_generator_device(generator)
                 )
@@ -122,6 +129,7 @@ def widen_feed_forward(
             _set_linear(second, torch.cat([second.weight, second.weight.new_zeros(second.out_features, extra)], 1))
             if isinstance(stack, GatedFeedForward):
                 stack.d_ff = d_ff
+        _remap_counts(owner, "active", (hidden,), lambda counts: torch.cat([counts, counts.new_zeros(extra)]))
         return True
 
     widened, _ = _edit_feed_forward(node, widen, "widen_feed_forward")
@@ -266,7 +274,8 @@ def prune_feed_forward(
     its output weights are zero, or its input weights are zero and its activation is zero at its
     bias, as for units that :func:`widen_feed_forward` added with ``init_std=0``, or in a gated
     layer its up projection's weights and bias are zero. ``exact`` reports this check.
-    Otherwise the outputs move; :func:`output_drift` measures how far.
+    Otherwise the outputs move; :func:`output_drift` measures how far. A node that counts
+    statistics keeps the counts of its kept units, such as their ``unit_activity``.
     """
 
     # Validate inputs
@@ -284,6 +293,8 @@ def prune_feed_forward(
     _refuse_quantized(node, "prune_feed_forward")
 
     def prune(stack: torch.nn.Module, owner: Node) -> bool:
+        """Remove hidden units from the feed-forward ``stack`` of ``owner``, in place; return whether it stays exact."""
+
         first, activation, second = _feed_forward_layers(stack, owner)
         hidden = second.in_features
         gated = _is_gated(stack)
@@ -319,6 +330,7 @@ def prune_feed_forward(
             _set_linear(second, second.weight[:, kept])
             if isinstance(stack, GatedFeedForward):
                 stack.d_ff = int(kept.numel())
+        _remap_counts(owner, "active", (hidden,), lambda counts: counts[kept.to(counts.device)])
         return exact
 
     pruned, exact = _edit_feed_forward(node, prune, "prune_feed_forward")
@@ -1543,6 +1555,22 @@ def _adopt_settings(source: Node, target: Node) -> None:
             setattr(target, name, value)
     if source.statistics_enabled and type(target).STATISTICS:
         target.statistics_enabled = True
+
+
+def _remap_counts(node: Node, name: str, shape: tuple[int, ...], remap: Callable[[Tensor], Tensor]) -> None:
+    """Give the statistics counter ``name`` of ``node``, a copy whose units changed, the counts ``remap`` gives.
+
+    ``remap`` maps counts of ``shape``, one entry per unit of the original, such as a hidden unit,
+    to those of the copy's units: the counts of a kept unit move with it, and a new unit's are
+    zero. It applies to the counter and to the counts the node's history and resets set aside
+    for it, so that the statistics since the parent state stay consistent. Counts of another
+    shape are left as they are, and the next count starts them again.
+    """
+
+    for store in ("_statistics_counters", "_statistics_saved", "_statistics_reset"):
+        counts: dict[str, Tensor] = node.__dict__.get(store, {})
+        if name in counts and tuple(counts[name].shape) == shape:
+            counts[name] = remap(counts[name])
 
 
 def _generator_device(generator: torch.Generator | None) -> torch.device:

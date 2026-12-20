@@ -10,7 +10,7 @@ import pytest
 import torch
 from torch import Tensor
 
-from neubau import Network
+from neubau import Network, prune_feed_forward, replace_node
 from neubau.factories import (
     ModelFactorySpec,
     MoeFactorySpec,
@@ -224,6 +224,42 @@ def test_the_recipes_refuse_what_they_cannot_grow() -> None:
     population = build_population_lm(PopulationFactorySpec(base=SPEC))
     with pytest.raises(ValueError, match="needs a layer with feed-forward layers of its own"):
         merge_networks([population, deepcopy_network(population)])
+
+
+def test_unit_activity_stays_with_the_units_through_a_train_prune_train_loop() -> None:
+    lm, inputs = _lm(attention_dropout_p=0.0, ffn_dropout_p=0.0), _inputs()
+    lm.enable_statistics(types=CausalEncoderLayer)
+
+    def train(network: Network) -> None:
+        optimiser = torch.optim.SGD(network.parameters(), lr=0.1)
+        network.train()
+        for _ in range(2):
+            optimiser.zero_grad()
+            network(**inputs)["logits"].square().mean().backward()
+            optimiser.step()
+
+    def counts(statistics: dict[str, Any]) -> list[int]:
+        return [round(share * statistics["tokens"]) for share in statistics["unit_activity"]]
+
+    train(lm)
+    counted = lm.nodes["text_encoder_0"].statistics()
+    removed = [0, 5, 6]
+    replace_node(lm, "text_encoder_0", prune_feed_forward(lm.nodes["text_encoder_0"], units=removed).node)
+    kept = [unit for unit in range(SPEC.d_ff) if unit not in removed]
+    assert lm.nodes["text_encoder_0"].statistics()["unit_activity"] == [counted["unit_activity"][u] for u in kept]
+
+    # A copy that counts from zero counts what the further training adds
+    later = deepcopy_network(lm)
+    later.nodes["text_encoder_0"].reset_statistics()
+    train(lm)
+    train(later)
+    total, added = lm.nodes["text_encoder_0"].statistics(), later.nodes["text_encoder_0"].statistics()
+    assert total["tokens"] == counted["tokens"] + added["tokens"]
+    expected = [
+        (before + after) / total["tokens"]
+        for before, after in zip([counts(counted)[u] for u in kept], counts(added), strict=True)
+    ]
+    assert total["unit_activity"] == expected
 
 
 def test_growing_leaves_placed_experts_on_their_devices() -> None:
