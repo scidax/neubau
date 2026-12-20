@@ -241,9 +241,11 @@ version is below 1.0, minor versions may change the public API and the save form
     routed rows, more with padding, and without a limit (`capacity_factor=0`) as much as a dense
     mixture of all experts. Experts that form one class of the grouped dispatch in bfloat16, on a
     CPU or a CUDA GPU of compute capability 9.x or 10.x, compute no filler. An expert whose modules
-    have hooks runs its own module, and its hooks see the filler rows. The default stays
-    `"grouped"`; the builders, layers and factory specs that take `dispatch` take `"fixed"` too, and
-    since it is a run setting, saved nodes and their state IDs are unchanged.
+    have hooks runs its own module, and its hooks see the filler rows. No output of a filler row
+    reaches a token, but an expert that is not finite on a zero row gets non-finite gradients there,
+    and needs another dispatch. The default stays `"grouped"`; the builders, layers and factory
+    specs that take `dispatch` take `"fixed"` too, and since it is a run setting, saved nodes and
+    their state IDs are unchanged.
   - `FFNExpertNode` takes `gated_ffn` and `ffn_bias`, as `EncoderLayer` does, so experts can be
     SwiGLU (with `activation="silu"`) and bias-free. `build_sparse_top2_moe_ffn_node` and
     `build_sparse_top2_moe_ffn_nodes` pass them to every expert, the MoE family passes
@@ -254,16 +256,18 @@ version is below 1.0, minor versions may change the public API and the save form
   - `SparseTopKMoELayerNode.place_experts(devices)` places a mixture's experts on devices of their
     own, one per expert or `None` for one that stays; `place_experts(None)` brings them back, and
     `neubau.spread_experts(network, devices)` spreads every mixture's experts over `devices` in
-    contiguous shares. Routing, the capacity limit and the combination of the outputs stay on the
-    input's device, and an expert on a device of another type computes under the autocast settings
-    of the input's device. The transfers run eagerly, so the loop and fixed dispatches break the
-    graph around each placed expert or class, and `torch.compile(..., fullgraph=True)` refuses a
-    fixed mixture with placed experts. `Network.device` is now the device of everything but placed
-    experts. Moving the network or the mixture leaves placed experts on their devices, changing only
-    their dtype and memory format; an expert moved by itself raises a `ValueError` until it is
-    placed again. A network saves the placement with its state and state ID, as `neubau.network.v3`,
-    and `load_network`, `Network.load` and `load_checkpoint` place the experts again unless
-    `place_experts=False`, refusing devices the machine lacks before any expert moves.
+    contiguous shares; both raise a `ValueError` for a device the machine lacks before any expert
+    moves. Routing, the capacity limit and the combination of the outputs stay on the input's
+    device, and an expert on a device of another type computes under the autocast settings of the
+    input's device. The transfers run eagerly, so the loop and fixed dispatches break the graph
+    around each placed expert or class, and `torch.compile(..., fullgraph=True)` refuses a fixed
+    mixture with placed experts. `Network.device` is now the device of everything but placed
+    experts. Moving the network, the mixture or a module that holds the network, such as
+    `torch.compile(network)`, leaves placed experts on their devices, changing only their dtype (and
+    with `Network.to` their memory format); an expert moved by itself raises a `ValueError` until it
+    is placed again. A network saves the placement with its state and state ID, as
+    `neubau.network.v3`, and `load_network`, `Network.load` and `load_checkpoint` place the experts
+    again unless `place_experts=False`, refusing devices the machine lacks before any expert moves.
     `Node.placed_child_nodes()` lists a node's placed children. Placed experts are tested on one GPU
     with experts on the CPU, not across GPUs.
 - **Quantisation and export.**
@@ -330,23 +334,28 @@ version is below 1.0, minor versions may change the public API and the save form
 - **Transformations and growing.**
   - `neubau.transformations` changes trained nodes and says whether each change keeps the node's
     function. Each operation returns a `Transformation`: a new node built from a copy, with `exact`
-    and a `note`, while the original stays as it was; `exact` means the same outputs in evaluation
-    mode, up to rounding, at every position that is not padding. `widen_feed_forward` adds hidden
-    units whose output weights are zero (exact). `prune_feed_forward` removes given hidden units, or
-    keeps the `d_ff` units with the largest weight norms. `zero_output_layer` builds a layer that
-    starts at zero output, exact in a pre-norm stack. `dense_to_moe` turns a dense feed-forward
-    layer into a `SparseTopKMoELayerNode` of copies of it, exact without noise and without a
-    capacity limit, or where the limit drops no pair (`dropped_pairs`); its router starts from
-    random weights. `split_expert` splits an expert in two, each with half its router probability,
-    exact in a `MoELayerNode` without noise. `post_norm_to_pre_norm` and `learned_to_rotary` convert
-    stacks of layers approximately and need a short repair by training. The architecture notes
-    measure each operation on small trained models ("Transforming trained nodes").
+    and a `note`, while the original stays as it was. The new node keeps the original's description,
+    metadata, training history and frozen parameters, leaves placed experts on their devices and
+    carries the statistics it counted over to the units it keeps; `exact` means the same outputs in
+    evaluation mode, up to rounding, at every position that is not padding. `widen_feed_forward`
+    adds hidden units whose output weights are zero (exact). `prune_feed_forward` removes given
+    hidden units, or keeps the `d_ff` units with the largest weight norms. `zero_output_layer`
+    builds a layer that starts at zero output, exact in a pre-norm stack. `dense_to_moe` turns a
+    dense feed-forward layer into a `SparseTopKMoELayerNode` of copies of it, exact without noise
+    and without a capacity limit, or where the limit drops no pair (`dropped_pairs`); its router
+    starts from random weights. `split_expert` splits an expert in two, each with half its router
+    probability, exact in a `MoELayerNode` without noise. `post_norm_to_pre_norm` and
+    `learned_to_rotary` convert stacks of layers approximately and need a short repair by training.
+    The architecture notes measure each operation on small trained models ("Transforming trained
+    nodes").
   - `replace_node` and `insert_node` put nodes into a network in place: they keep its connections,
     carry the run settings set for the old node over to the new one, give it the network's training
-    mode, and leave the network unchanged when a node does not fit. `output_drift` gives the largest
-    difference between the outputs of two nodes or networks in evaluation mode. All operations but
-    `post_norm_to_pre_norm` raise a `ValueError` for a node with quantised layers, its child nodes'
-    included. Transformed nodes save, load and compile like any node of their type.
+    mode, and leave the network unchanged when a node does not fit. They refuse a sharded network,
+    whose FSDP units would keep running the old nodes, so transform before `shard_network`.
+    `output_drift` gives the largest difference between the outputs of two nodes or networks in
+    evaluation mode. All operations but `post_norm_to_pre_norm` raise a `ValueError` for a node with
+    quantised layers, its child nodes' included. Transformed nodes save, load and compile like any
+    node of their type.
   - `dense_to_shared_moe(layers, experts_per_layer=...)` turns several dense encoder layers into
     copies that share one expert pool, `experts_per_layer` copies of each layer's feed-forward
     layers under one new router; with two layers or more it is approximate and needs repair by
@@ -360,22 +369,23 @@ version is below 1.0, minor versions may change the public API and the save form
     that attended with `torch.nn.MultiheadAttention` attends with `GroupedQueryAttention`
     afterwards. Population layers are refused.
   - `neubau.growing` grows trained networks in place, applying the transformations to the encoder
-    layers among a network's top-level nodes (`stack_layers`).
-    `widen_network(network, d_ff=None, num_heads=None, num_kv_heads=None)` widens every layer's
-    feed-forward layers, a shared pool once, its attention, or both, exactly.
-    `widen_residual(network, factor=2, split_std=None)` widens `d_model` by a whole factor, exactly
-    too, by copying features and splitting the weights that read them with noise that sums to zero,
-    as in Net2Net; it refuses population layers, quantised nodes and node types it does not know
-    before anything changes. `deepen_network(network, after=None, init="zero")` inserts a layer
-    after each named layer, every layer by default, at zero output (exact in a pre-norm network) or
-    with `init="copy"` as a copy. `grow(network, steps, repair=None, inputs=None)` runs such steps,
-    each followed by the caller's `repair(network, record)`, and returns a `GrowthRecord` per step:
-    what changed, the parameter counts, whether it was exact and, given `inputs`, how far the
-    outputs moved. `merge_networks(networks, top_k=2)` turns trained networks of one structure, such
-    as branches of one base, into one whose layers have mixtures with expert `i` holding the
-    feed-forward weights of `networks[i]`, a new router and the mean of the other weights; merging
-    branches needs repair by training, merging equal networks keeps their function. A step replaces
-    parameters, so build the optimiser again after it.
+    layers among a network's top-level nodes (`stack_layers`). `widen_network(network, d_ff=None,
+    num_heads=None, num_kv_heads=None)` widens every layer's feed-forward layers, a shared pool
+    once, its attention, or both, exactly; it builds every new layer before it changes the network,
+    so a failure leaves the network as it was. `widen_residual(network, factor=2, split_std=None)`
+    widens `d_model` by a whole factor, exactly too, by copying features and splitting the weights
+    that read them with noise that sums to zero, as in Net2Net; it refuses population layers,
+    quantised nodes and node types it does not know before anything changes.
+    `deepen_network(network, after=None, init="zero")` inserts a layer after each named layer, every
+    layer by default, at zero output (exact in a pre-norm network) or with `init="copy"` as a copy.
+    `grow(network, steps, repair=None, inputs=None)` runs such steps, each followed by the caller's
+    `repair(network, record)`, and returns a `GrowthRecord` per step: what changed, the parameter
+    counts, whether it was exact and, given `inputs`, how far the outputs moved.
+    `merge_networks(networks, top_k=2)` turns trained networks of one structure, such as branches of
+    one base, into one whose layers have mixtures with expert `i` holding the feed-forward weights
+    of `networks[i]`, a new router and the mean of the other weights; merging branches needs repair
+    by training, merging equal networks keeps their function. A step replaces parameters, so build
+    the optimiser again after it.
 - **Sharding and optimiser state.**
   - `neubau.shard_network(network, mesh=None, *, reshard_after_forward=True, mp_policy=None)` shards
     a network's weights across processes with PyTorch's FSDP (`fully_shard`), node by node: each
@@ -421,9 +431,11 @@ version is below 1.0, minor versions may change the public API and the save form
     `Network.enable_statistics()`, `Network.statistics()` and `Network.reset_statistics()` do the
     same for every node of a network, or with `enable_statistics(types=...)` for the nodes of some
     types. Counting runs in training mode only and adds in place on the device, without a copy to
-    the host or a graph break, also with `fullgraph=True`; calls with a key-value cache count
-    nothing. The counters are made on the node's device when counting is enabled, so enable it after
-    moving the network. They are no part of the weights, the state dict or the state ID.
+    the host or a graph break, also with `fullgraph=True`, unless a feed-forward stack has hooks or
+    a replaced `forward`: such a stack is called as a module, so that its hooks run and the counts
+    follow what it computes, which breaks the graph; calls with a key-value cache count nothing. The
+    counters are made on the node's device when counting is enabled, so enable it after moving the
+    network. They are no part of the weights, the state dict or the state ID.
   - Mixtures count the tokens they route (`tokens`), and per expert the tokens kept
     (`expert_tokens`) and dropped over the capacity limit (`dropped_tokens`), padding excluded;
     population layers count the same. Encoder layers, causal and population ones included, count for
