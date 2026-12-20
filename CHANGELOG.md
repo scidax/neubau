@@ -3,7 +3,7 @@
 Notable changes to NEUBAU. Versions follow [semantic versioning](https://semver.org/); while the
 version is below 1.0, minor versions may change the public API and the save format.
 
-## Unreleased
+## 0.3.0 (2026-12-20)
 
 ### Upgrading from 0.2.0
 
@@ -513,11 +513,12 @@ version is below 1.0, minor versions may change the public API and the save form
   development one, so the other jobs skip these comparisons; they check the logits against GPT-2 and
   Llama written out in plain PyTorch in the tests.
 - A speed test to run before each release, `benchmarks/speed.py`, in the repository but not in the
-  package. `python -m benchmarks.speed run` builds a dense, two mixture-of-experts (grouped and
-  fixed dispatch) and a population language model in GPT-2's layout, and the first three again in
-  plain PyTorch with the same weights, whose logits it checks against NEUBAU's. It records the
-  median times of a forward pass and a training step, the peak memory and the graphs and graph
-  breaks of `torch.compile` in a JSON file under `benchmarks/results/`, and
+  package; running it is the first of the release steps in `CONTRIBUTING.md`.
+  `python -m benchmarks.speed run` builds a dense, two mixture-of-experts (grouped and fixed
+  dispatch) and a population language model in GPT-2's layout, and the first three again in plain
+  PyTorch with the same weights, whose logits it checks against NEUBAU's. It records the median
+  times of a forward pass and a training step, the peak memory and the graphs and graph breaks of
+  `torch.compile` in a JSON file under `benchmarks/results/`, and
   `python -m benchmarks.speed compare OLD NEW` exits with status 1 when NEUBAU got slower than
   `--threshold` (10 % by default) allows, relative to the plain models, used more memory, broke the
   graph more often or failed to compile. `--compile` also times both implementations compiled; it
@@ -528,8 +529,8 @@ version is below 1.0, minor versions may change the public API and the save form
   quantise a model for generation and record training history, and says how to export a network. The
   architecture notes describe the new parts, map GPT-2's and Llama's parameter names to NEUBAU's
   nodes, and give a measurement of GPT-2 in bfloat16 against float32 (see "Published weights"
-  there). The roadmap marks the work done since 0.2.0 and lists new items, and `llms.txt` names the
-  new models, transformations and training history.
+  there). `llms.txt` names the new models, transformations and training history, and
+  `docs/roadmap.md` lists the work planned after this release.
 
 ## 0.2.0 (2026-12-15)
 

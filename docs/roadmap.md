@@ -1,6 +1,6 @@
 # Roadmap
 
-Work planned for NEUBAU after 0.2.0. The roadmap says what is planned, not when. An item moves to
+Work planned for NEUBAU after 0.3.0. The roadmap says what is planned, not when. An item moves to
 the [changelog](https://github.com/scidax/neubau/blob/main/CHANGELOG.md) once a release contains
 it. While the version is below 1.0, planned work may change the API and the save format.
 
@@ -90,52 +90,3 @@ unchanged. The speed test now also times compiled models (`--compile`). Its firs
 GPU, on the RTX 4070 with Inductor, put NEUBAU's compiled dense model within 1.4 % of compiled plain
 PyTorch, the grouped mixture 20 % faster for a forward pass and 11 % for a training step than the
 plain one compiled, and the fixed dispatch 42 % and 58 % slower.
-
-## Done since 0.2.0
-
-These items are done and described under "Unreleased" in the changelog. They leave this list with
-the next release.
-
-- **Models on several devices:** experts of a mixture on devices of their own (`place_experts`,
-  `spread_experts`), which stay there when the network moves and which networks save, and
-  weights sharded node by node with FSDP (`shard_network`), with checkpoints of their optimiser
-  state (`save_optimizer_state`), and key-value caches and compiling that work on them.
-- **Run settings in threads and in compiled wrappers:** networks that share nodes run in several
-  threads at once with their own settings, and `torch.compile(network)` runs with its own.
-- **Layer types of open models, and their weights:** grouped-query attention, head sizes of their
-  own, QK-norm, rotary positions, RMS norms and SwiGLU as layer options; GPT-2's, Llama's and
-  Qwen3's published weights; rotary positions scaled as in Llama 3.1, linearly, dynamically, with
-  YaRN and with LongRoPE, and Qwen2's biases on the query, key and value projections alone, with
-  Qwen2's weights; sliding-window attention, with Mistral's weights and Qwen's windowed layers;
-  rotary positions on part of each head, with Phi-3's and Phi-4-mini's weights.
-- **Text generation:** `KVCache` and `generate`, with compiled steps and flex attention's decoding
-  kernel on CUDA devices, rolling buffers that keep only a sliding window's positions, and paged
-  caches whose sequences share blocks of memory.
-- **Speed:** the device check worked out once rather than on every call, and a speed test per
-  release (`benchmarks/speed.py`).
-- **Node transformations:** `neubau.transformations`, with expert pools that several layers
-  share: `dense_to_shared_moe` builds one from dense layers, and `replace_ffn_node` keeps one
-  shared when it is transformed.
-- **Gated experts:** SwiGLU experts in the MoE family and from `dense_to_moe`, and experts without
-  biases.
-- **Per-node statistics and history:** the routing of mixtures; the attention entropy, updates
-  and active hidden units of encoder and decoder layers; and the statistics of attention nodes
-  and feed-forward blocks.
-- **Mixture-of-experts layers in one compiled graph:** `dispatch="fixed"`.
-- **Block masks for padded prompts and training:** flex attention for calls of several tokens
-  (`attention_kernel="flex"`).
-- **Growing recipes:** `widen_network`, for more hidden units or attention heads
-  (`add_attention_heads`), `widen_residual`, for a wider residual stream (`d_model`),
-  `deepen_network` and `grow`, with repairs in between, and `merge_networks`, larger models from
-  trained branches.
-- **Files that older versions would misread:** a node that needs something NEUBAU 0.2.0 does not
-  have is saved as `neubau.node.v3` with a list of what it requires, which 0.2.0 refuses and
-  later versions check.
-- **Digests of replaced weights:** the cache of weight digests goes by each weight's storage as
-  well as its version, so a weight replaced by another tensor changes the node's state ID.
-- **Weight-only quantisation** to 8 or 4 bits (`quantize`), which was not on this list, with
-  Inductor's coordinate-descent tuning in compiled caches of 8-bit networks, of the attention of
-  every layer and attention node and, with `tied_heads=True`, of tied output and multi-token heads,
-  with outlier features kept unquantised (`outlier_features`), scales fitted to calibration inputs
-  (`fit_scales`), and export with `torch.export` (`export_network`), for inputs of one shape or of
-  any batch size and length.
