@@ -10,7 +10,7 @@ embeddings, norms and biases keep their dtype.
 from __future__ import annotations
 
 from collections import OrderedDict
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from numbers import Integral
 from typing import Any, ClassVar, Literal, cast
 
@@ -51,6 +51,8 @@ _ATTENTION_PATHS = ("self_attn.in_proj", "self_attn.out_proj")
 # attention and an attention node's model
 _SPLIT_PROJECTIONS = ("q_proj", "k_proj", "v_proj", "out_proj")
 _ATTENTION_NODE_TYPES = (MultiHeadAttentionNode, SelfAttentionNode, CrossAttentionNode)
+# The containers of a torch.nn.Module that quantising it changes in place
+_MODULE_CONTAINERS = ("_parameters", "_buffers", "_modules", "_non_persistent_buffers_set")
 
 
 def _validate_bits(value: Any) -> QuantizationBits:
@@ -904,6 +906,73 @@ def _quantize_module(
     )
 
 
+def _snapshot_modules(nodes: list[Node]) -> Callable[[], None]:
+    """Return a function that gives ``nodes`` and their modules back the modules and tensors they hold now.
+
+    Quantising changes modules in place, their class, parameters, buffers, submodules and other
+    attributes, and gives nodes new modules, such as split attention; the function undoes both.
+    The internal network of a composite node is left out: its nodes are child nodes of the
+    composite. The function holds the modules' original weights for as long as it exists.
+    """
+
+    held = [
+        (
+            node,
+            {
+                name: value
+                for name, value in vars(node).items()
+                if name == "model" or (isinstance(value, torch.nn.Module) and not isinstance(value, Network))
+            },
+        )
+        for node in nodes
+    ]
+    modules = {
+        id(module): module
+        for _, attributes in held
+        for value in attributes.values()
+        if value is not None
+        for module in value.modules()
+    }
+    states = [
+        (module, type(module), dict(vars(module)), {name: vars(module)[name].copy() for name in _MODULE_CONTAINERS})
+        for module in modules.values()
+    ]
+
+    def restore() -> None:
+        """Give the nodes and modules back what they held when the snapshot was taken."""
+
+        for node, attributes in held:
+            for name, value in attributes.items():
+                setattr(node, name, value)
+        for module, module_class, attributes, containers in states:
+            setattr(module, "__class__", module_class)
+            current = vars(module)
+            current.clear()
+            current.update(attributes)
+            # The containers are the same objects as before, with other contents
+            for name, contents in containers.items():
+                current[name].clear()
+                current[name].update(contents)
+
+    return restore
+
+
+def _hold_current_modules(network: Network) -> None:
+    """Make ``network`` and the composite nodes in it hold the current models of their nodes.
+
+    Quantising gives attention and tied heads new modules, and undoing it gives the old ones
+    back. The composites refresh innermost first. Other networks that hold these nodes keep
+    registering the modules they held until they refresh theirs (see :func:`quantize`).
+    """
+
+    composites = [
+        visit.node for visit in walk_child_nodes(network.nodes.values()) if isinstance(visit.node, CompositeNode)
+    ]
+    for composite in reversed(composites):
+        composite.refresh_model()
+    network._refresh_modules()
+
+
 def quantize(
     network: Network,
     *,
@@ -974,12 +1043,17 @@ def quantize(
     their child nodes. The modules change in place unless ``copy=True``, which quantises and
     returns a copy of the network (with new object IDs) and leaves ``network`` as it is. Already
     quantised modules stay as they are, so calls with different ``nodes`` can quantise parts of
-    a network differently. The call checks every module before it changes any.
+    a network differently. ``outlier_features`` and ``fit_scales`` apply to the modules that a
+    call quantises, so a call with either that finds none left to quantise raises a
+    ``ValueError``. The call checks every module before it changes any, and when calibration
+    fails, such as on inputs the network refuses, it gives the nodes back their modules as they
+    were before it raises, so that the network stays as it was.
 
     Attention and tied heads get new modules. ``network`` and the composite nodes in it hold
     them afterwards; another network that shares such a node keeps registering the old module,
     and so misses the new one in ``parameters()``, ``state_dict()`` and ``to()``, until
-    ``quantize`` is called on it too, which finds the node quantised and registers its modules.
+    ``quantize`` is called on it too, without ``outlier_features`` and ``fit_scales``, which
+    finds the node quantised and registers its modules.
 
     Quantised nodes save and load with the network. Their configuration records each quantised
     module and its scheme, so it enters their state IDs together with the integer weights; the
@@ -1027,41 +1101,55 @@ def quantize(
             f"Cannot quantise network '{network.name}' to {bits} bits with group_size={group_size}: {listed}. "
             "Choose a group size that divides these sizes, or leave the nodes out with nodes"
         )
-
-    # Core computation
-    originals: dict[QuantizedLinear, Tensor] | None = {} if outlier_features or fit_scales else None
-    for node, paths in plan:
-        for path in paths:
-            _quantize_module(node, path, bits, group_size, quantize_weight=True, originals=originals)
-
-    # Nodes given new models (split attention, tied heads) join the modules of this network and
-    # of the composites in it, innermost first. Other networks that hold these nodes keep
-    # registering the old modules until they refresh theirs (see the docstring).
-    composites = [
-        visit.node for visit in walk_child_nodes(network.nodes.values()) if isinstance(visit.node, CompositeNode)
-    ]
-    for composite in reversed(composites):
-        composite.refresh_model()
-    network._refresh_modules()
-
-    # Quantise again, with the outlier features of each layer the calibration reaches unquantised
-    # and the scales fitted to its inputs
-    if originals:
-        magnitudes, samples = _calibration_inputs(
-            network, list(originals), batches, rows=_FIT_ROWS if fit_scales else 0
+    if (outlier_features or fit_scales) and not any(paths for _, paths in plan):
+        asked = " and ".join(
+            option
+            for option, given in (
+                (f"outlier_features={outlier_features}", outlier_features),
+                ("fit_scales=True", fit_scales),
+            )
+            if given
         )
-        for module, magnitude in magnitudes.items():
-            outliers = torch.topk(magnitude, outlier_features).indices.sort().values if outlier_features else None
-            clip = None
-            if fit_scales:
-                clip = fit_clip(
-                    originals[module],
-                    samples[module],
-                    bits=module.bits,
-                    group_size=module.group_size,
-                    outlier_indices=outliers,
-                )
-            module._quantize_from(originals[module], outliers, clip=clip)
+        where = "" if nodes is None else f" in nodes {node_keys}"
+        raise ValueError(
+            f"Network '{network.name}' has no unquantised modules{where}, so {asked} would change none: "
+            "quantised modules stay as they are, and calibration applies to the call that quantises them"
+        )
+
+    # Core computation. With calibration, which the checks above cannot cover, a failure gives
+    # the nodes back the modules they hold now, so that the network stays as it was
+    calibrating = bool(outlier_features or fit_scales)
+    restore_modules = _snapshot_modules(selected) if calibrating else None
+    originals: dict[QuantizedLinear, Tensor] | None = {} if calibrating else None
+    try:
+        for node, paths in plan:
+            for path in paths:
+                _quantize_module(node, path, bits, group_size, quantize_weight=True, originals=originals)
+        _hold_current_modules(network)
+
+        # Quantise again, with the outlier features of each layer the calibration reaches
+        # unquantised and the scales fitted to its inputs
+        if originals:
+            magnitudes, samples = _calibration_inputs(
+                network, list(originals), batches, rows=_FIT_ROWS if fit_scales else 0
+            )
+            for module, magnitude in magnitudes.items():
+                outliers = torch.topk(magnitude, outlier_features).indices.sort().values if outlier_features else None
+                clip = None
+                if fit_scales:
+                    clip = fit_clip(
+                        originals[module],
+                        samples[module],
+                        bits=module.bits,
+                        group_size=module.group_size,
+                        outlier_indices=outliers,
+                    )
+                module._quantize_from(originals[module], outliers, clip=clip)
+    except BaseException:
+        if restore_modules is not None:
+            restore_modules()
+            _hold_current_modules(network)
+        raise
     return network
 
 

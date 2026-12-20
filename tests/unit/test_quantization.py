@@ -3,14 +3,21 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import cast
+from typing import Any, cast
 
 import pytest
 import torch
 
-from neubau import KVCache, Network, QuantizedLinear, generate, load_network, quantize, save_network
+from neubau import KVCache, Network, QuantizedLinear, generate, load_network, quantization, quantize, save_network
 from neubau.builders.seq2seq_model import build_seq2seq_transformer_network
-from neubau.factories import ModelFactorySpec, MoeFactorySpec, build_default_lm, build_moe_lm
+from neubau.factories import (
+    ModelFactorySpec,
+    MoeFactorySpec,
+    build_default_lm,
+    build_default_multi_token_lm,
+    build_llama_lm,
+    build_moe_lm,
+)
 from neubau.node_types import (
     CompositeNode,
     DecoderLayer,
@@ -712,3 +719,149 @@ def test_quantize_needs_calibration_for_outlier_features_and_no_more() -> None:
         quantize(lm, outlier_features=16, calibration=inputs)
     # Nothing changed
     assert not [module for module in lm.modules() if isinstance(module, QuantizedLinear)]
+
+
+def _composite_network() -> Network:
+    """Return a network whose composite node holds an attention node, which quantising gives a new model."""
+
+    inner = _attention_network("inner", SelfAttentionNode(name="attn", d_model=16, num_heads=4))
+    composite = CompositeNode(name="block", network=inner, input_node_names=["x", "mask"], output_node_names=["out"])
+    outer = Network(
+        name="outer",
+        nodes={
+            "x": InputNode(name="x", schema=[5, 16]),
+            "mask": InputNode(name="mask", schema=[5]),
+            "block": composite,
+            "out": OutputNode(name="out"),
+        },
+    )
+    outer.link("x", "block", input_index=0)
+    outer.link("mask", "block", input_index=1)
+    outer.link("block", "out")
+    return outer
+
+
+def _calibration_case(case: str) -> tuple[Network, dict[str, torch.Tensor], str]:
+    """Return a network whose quantisation replaces modules of each kind, inputs, and an input name to break."""
+
+    torch.manual_seed(0)
+    if case == "seq2seq":
+        network = build_seq2seq_transformer_network(
+            name="s2s", src_vocab_size=40, tgt_vocab_size=40, d_model=16, num_heads=4, d_ff=32, max_len=6
+        )
+        return network.eval(), _seq2seq_inputs(), "src_ids"
+    if case == "composite":
+        inputs = {"x": torch.randn(2, 5, 16), "mask": torch.zeros(2, 5, dtype=torch.bool)}
+        return _composite_network().eval(), inputs, "x"
+    builders = {
+        "lm": lambda: build_default_lm(SPEC),
+        "multi_token_lm": lambda: build_default_multi_token_lm(SPEC),
+        "moe_lm": lambda: build_moe_lm(MoeFactorySpec(base=SPEC, num_experts=4)),
+        "llama": lambda: build_llama_lm(
+            vocab_size=40,
+            hidden_size=16,
+            intermediate_size=32,
+            num_hidden_layers=2,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            max_seq_len=SPEC.max_seq_len,
+        ),
+    }
+    inputs = {
+        "input_ids": torch.randint(0, SPEC.vocab_size, (2, SPEC.max_seq_len)),
+        "pad_mask": torch.zeros(2, SPEC.max_seq_len, dtype=torch.bool),
+        "causal_mask": make_causal_mask(SPEC.max_seq_len),
+    }
+    return builders[case]().eval(), inputs, "input_ids"
+
+
+def _modules_and_weights(network: Network) -> tuple[list[tuple[str, torch.nn.Module, type]], list, dict, str]:
+    # The registration's own ModuleDict is built anew whenever the nodes change
+    modules = [(name, module, type(module)) for name, module in network.named_modules() if name != "_node_modules"]
+    weights = {key: value.clone() for key, value in network.state_dict().items()}
+    return modules, list(network.named_parameters()), weights, network.state_id
+
+
+def _assert_unchanged(network: Network, before: tuple[list, list, dict, str]) -> None:
+    modules, parameters, weights, state_id = _modules_and_weights(network)
+    assert modules == before[0]
+    assert parameters == before[1]
+    assert weights.keys() == before[2].keys()
+    assert all(torch.equal(weights[key], before[2][key]) for key in weights)
+    assert state_id == before[3]
+
+
+@pytest.mark.parametrize("case", ["lm", "multi_token_lm", "moe_lm", "llama", "seq2seq", "composite"])
+def test_a_failed_calibration_leaves_the_network_as_it_was(case: str) -> None:
+    network, inputs, broken = _calibration_case(case)
+    with torch.no_grad():
+        expected = network(**inputs)
+    before = _modules_and_weights(network)
+    options = {"bits": 4, "group_size": 8, "tied_heads": True, "outlier_features": 1}
+    reference = quantize(network, copy=True, calibration=inputs, **options)  # type: ignore[arg-type]
+    # The second batch fails in the network, after the first has run through the quantised layers
+    wrong = {**inputs, broken: inputs[broken][..., :-1]}
+
+    with pytest.raises(ValueError, match="shape"):
+        quantize(network, calibration=[inputs, wrong], **options)  # type: ignore[arg-type]
+
+    _assert_unchanged(network, before)
+    assert not _modules(network, QuantizedLinear)
+    with torch.no_grad():
+        outputs = network(**inputs)
+    assert all(torch.equal(outputs[key], value) for key, value in expected.items())
+    # A call with good calibration then quantises it as a copy of it was quantised
+    quantize(network, calibration=inputs, **options)  # type: ignore[arg-type]
+    quantized, copied = network.state_dict(), reference.state_dict()
+    assert quantized.keys() == copied.keys() and all(torch.equal(quantized[key], copied[key]) for key in quantized)
+    assert all(cast(QuantizedLinear, module).outliers == 1 for module in _modules(network, QuantizedLinear))
+
+
+def test_a_failure_while_quantising_again_leaves_the_network_as_it_was(monkeypatch: pytest.MonkeyPatch) -> None:
+    lm, inputs = _lm_with_outliers()
+    lm.train()
+    before = _modules_and_weights(lm)
+    fitted: list[torch.Tensor] = []
+    fit_clip = quantization.fit_clip
+
+    def fail_on_the_third_layer(*args: Any, **kwargs: Any) -> torch.Tensor:
+        if len(fitted) == 2:
+            raise RuntimeError("out of memory")
+        fitted.append(fit_clip(*args, **kwargs))
+        return fitted[-1]
+
+    monkeypatch.setattr(quantization, "fit_clip", fail_on_the_third_layer)
+
+    with pytest.raises(RuntimeError, match="out of memory"):
+        quantize(lm, bits=4, group_size=8, outlier_features=2, fit_scales=True, calibration=inputs)
+
+    # Two layers had been quantised again, with outlier features and fitted scales
+    assert len(fitted) == 2
+    _assert_unchanged(lm, before)
+    assert all(module.training for module in lm.modules())
+
+
+def test_outlier_features_and_fitted_scales_need_modules_left_to_quantise() -> None:
+    lm, inputs = _lm_with_outliers()
+    quantize(lm, bits=4, group_size=8, outlier_features=2, calibration=inputs)
+    layers = _modules(lm, QuantizedLinear)
+
+    with pytest.raises(
+        ValueError, match="has no unquantised modules, so outlier_features=2 would change none: quantised modules stay"
+    ):
+        quantize(lm, outlier_features=2, calibration=inputs)
+    with pytest.raises(ValueError, match="has no unquantised modules, so fit_scales=True would change none"):
+        quantize(lm, fit_scales=True, calibration=inputs)
+    with pytest.raises(
+        ValueError,
+        match=r"no unquantised modules in nodes \['text_encoder_1'\], so outlier_features=1 and fit_scales=True",
+    ):
+        quantize(lm, nodes="text_encoder_1", outlier_features=1, fit_scales=True, calibration=inputs)
+
+    assert _modules(lm, QuantizedLinear) == layers
+    assert all(cast(QuantizedLinear, layer).outliers == 2 for layer in layers)
+    # Without calibration a call that finds nothing to quantise registers the modules and returns,
+    # and a call that finds the tied head left quantises it with outlier features
+    assert quantize(lm) is lm
+    quantize(lm, tied_heads=True, outlier_features=2, calibration=inputs)
+    assert cast(QuantizedLinear, lm.nodes["lm_head"].model).outlier_indices.tolist() == [2, 5]

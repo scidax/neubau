@@ -743,6 +743,16 @@ inputs come through the layers quantised to nearest, as in the run that finds ou
 not through layers already fitted, so one run serves every layer. Each layer's fit is a local
 one: it need not lower the error of the network's outputs, which only a measurement shows.
 
+Calibration runs the network after its modules have changed, so it can fail where the checks made
+before any change cannot see, such as on a batch of the wrong shape. A call with calibration
+therefore first notes what it may change: the class, parameters, buffers, submodules and other
+attributes of each module of the selected nodes, and the modules the nodes hold. If anything
+raises before the call returns, it puts these back and registers the modules again, so the
+network is left as it was, with its original weights, which the call holds until then anyway, and
+a second call quantises it anew. Since quantised modules stay as they are, `outlier_features` and
+`fit_scales` apply only to the modules a call quantises, and a call with either that finds none
+left to quantise raises a `ValueError` rather than return as if it had applied them.
+
 The head costs the most accuracy. GPT-2's final hidden states have a few outlier features, at
 most about 300 where the others stay below 2, which magnify every rounding of the head's
 weights. On an RTX 4070, over 256 LAMBADA passages, GPT-2 with 8-bit layers kept the most likely
