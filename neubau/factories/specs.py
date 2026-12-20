@@ -20,6 +20,8 @@ from neubau.node_types.moe import DISPATCH_NAMES, DispatchName, RouterDType
 from neubau.node_types.transformer_blocks import PADDING_SIDES, RIGHT_PADDING_CHECKS, PaddingSide, RightPaddingCheck
 from neubau.utils import ACTIVATION_NAMES, ActivationName
 
+# The dropout rates of ModelFactorySpec, which NEUBAU 0.2.0 did not have
+_DROPOUT_FIELDS = frozenset({"embedding_dropout_p", "attention_dropout_p", "ffn_dropout_p", "residual_dropout_p"})
 # Positions of the token inputs: a table added to the token embeddings ("sinusoidal" or
 # "learned"), rotary positions in the attention of the text layers ("rotary"), or none
 TextPositions = Literal["sinusoidal", "learned", "rotary", "none"]
@@ -231,13 +233,18 @@ class ModelFactorySpec:
     ``norm_first=True``, ``norm="rms"``, ``activation="silu"``, ``gated_ffn=True``,
     ``attention_bias=False``, ``ffn_bias=False``, ``embedding_scale=False`` and no dropout, the
     default language model has Llama's layout; :func:`~neubau.factories.build_llama_lm` builds
-    it from Llama's configuration values and loads Llama's weights into it. These options count
-    in :func:`spec_fingerprint` only where they are set, so specs that leave them alone keep
-    their fingerprints.
+    it from Llama's configuration values and loads Llama's weights into it.
+
+    These options and the four dropout fields, which NEUBAU 0.2.0 did not have, count in
+    :func:`spec_fingerprint` only where they differ from their defaults, which build the networks
+    0.2.0 built. Specs that leave them alone thus keep the fingerprints they had in 0.2.0, and with
+    them the keys under which a :class:`FactoryState` shares nodes; the fingerprints enter no
+    saved state.
     """
 
-    # The fields added for open models, which count in the fingerprint only where they are set
-    FINGERPRINT_ONLY_WHEN_SET: ClassVar[frozenset[str]] = frozenset(
+    # The fields added since NEUBAU 0.2.0, the dropout rates and those for open models, which
+    # count in the fingerprint only where they are set
+    FINGERPRINT_ONLY_WHEN_SET: ClassVar[frozenset[str]] = _DROPOUT_FIELDS | frozenset(
         {
             "rotary_base",
             "rotary_scaling",
@@ -507,7 +514,7 @@ class ModelFactorySpec:
         rotary_fields = {"rotary_base", "rotary_scaling", "rotary_dim"}
         names = [
             name
-            for name in sorted(self.FINGERPRINT_ONLY_WHEN_SET - rotary_fields - {"tie_embeddings"})
+            for name in sorted(self.FINGERPRINT_ONLY_WHEN_SET - rotary_fields - _DROPOUT_FIELDS - {"tie_embeddings"})
             if getattr(self, name) != getattr(defaults, name)
         ]
         if self.positional_encoding == "rotary":

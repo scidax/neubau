@@ -1064,14 +1064,15 @@ def test_gpt2_export_refuses_networks_with_the_options_of_open_models() -> None:
 
 
 def test_spec_fingerprints_stay_the_same_unless_an_option_is_set() -> None:
-    # The fingerprints the specs had before the options existed
-    assert spec_fingerprint(ModelFactorySpec()) == "cf27f2b64a18f97d0970693032b40cd185468222f2cf83bc635e005614c00d3e"
-    assert spec_fingerprint(MoeFactorySpec()) == "4ffb5be747a8b74d016e9365240f9131cfb2e56606b93c9e70bc077d5ecb5064"
+    # The fingerprints the specs had in NEUBAU 0.2.0, before the options and the dropout fields existed
+    assert spec_fingerprint(ModelFactorySpec()) == "21308788cebffb30ee84b83a4c33a48c2b65c56af5a118d4dccc385bcbed7088"
+    assert spec_fingerprint(MoeFactorySpec()) == "47df2c5619101e209f717876cdd4a0f8cf8e354056781b3d78745e5a40115405"
     assert spec_fingerprint(PopulationFactorySpec()) == (
-        "29b7821b9b493021b214fb85d9ab715df8647c76a6bdc286bf5024d0e0f7370b"
+        "9c4aaddf13009da39a8d61afc5ac67205b7f584e829adba9f52dd31bee17d949"
     )
     fingerprints = {spec_fingerprint(ModelFactorySpec())}
     for changes in (
+        {"attention_dropout_p": 0.0},
         {"num_kv_heads": 1},
         {"norm": "rms"},
         {"tie_embeddings": False},
@@ -1080,7 +1081,7 @@ def test_spec_fingerprints_stay_the_same_unless_an_option_is_set() -> None:
     ):
         fingerprints.add(spec_fingerprint(ModelFactorySpec(**changes)))
         fingerprints.add(spec_fingerprint(MoeFactorySpec(base=ModelFactorySpec(**changes))))
-    assert len(fingerprints) == 11
+    assert len(fingerprints) == 13
 
 
 @pytest.mark.parametrize(
@@ -1234,5 +1235,5 @@ def test_moe_family_takes_the_attention_and_norm_options() -> None:
 def test_population_family_refuses_the_layer_options(changes: dict[str, Any], named: str) -> None:
     with pytest.raises(ValueError, match=f"population layers take none of the layer options .* sets {named}"):
         PopulationFactorySpec(base=ModelFactorySpec(**changes))
-    # An untied head alone changes no population layer
-    PopulationFactorySpec(base=ModelFactorySpec(tie_embeddings=False))
+    # An untied head and dropout change no population layer
+    PopulationFactorySpec(base=ModelFactorySpec(tie_embeddings=False, attention_dropout_p=0.0))

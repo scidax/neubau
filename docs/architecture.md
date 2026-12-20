@@ -388,9 +388,12 @@ vision, and `norm` and `norm_eps` to the trailing norms of their bodies (`build_
 `PositionalEncodingNode` keeps only its dropout and length check (`encoding="none"`); vision
 inputs keep their sinusoidal patch positions. The MoE family passes `gated_ffn` and `ffn_bias` to
 its experts, `FFNExpertNode`s, rather than to its layers, whose feed-forward layers the mixtures
-replace, and population layers take none of the options. The new spec fields count in
-`spec_fingerprint` only where they are set, so specs that leave them alone keep their fingerprints,
-and with them the keys under which a `FactoryState` shares nodes.
+replace, and population layers take none of the options. The new spec fields, these options and
+the dropout rates `embedding_dropout_p`, `attention_dropout_p`, `ffn_dropout_p` and
+`residual_dropout_p`, count in `spec_fingerprint` only where they differ from their defaults, which
+build the networks NEUBAU 0.2.0 built. Specs that leave them alone keep the fingerprints they had in
+0.2.0, and with them the keys under which a `FactoryState` shares nodes; the fingerprints key only
+these in-memory caches and enter no saved state.
 
 ### Run settings
 
