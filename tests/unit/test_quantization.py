@@ -8,10 +8,20 @@ from typing import cast
 import pytest
 import torch
 
-from neubau import KVCache, Network, QuantizedLinear, generate, quantize
+from neubau import KVCache, Network, QuantizedLinear, generate, load_network, quantize, save_network
 from neubau.builders.seq2seq_model import build_seq2seq_transformer_network
 from neubau.factories import ModelFactorySpec, MoeFactorySpec, build_default_lm, build_moe_lm
-from neubau.node_types import DecoderLayer, EncoderLayer, FFNExpertNode, SoftmaxGatingNode
+from neubau.node_types import (
+    CompositeNode,
+    DecoderLayer,
+    EncoderLayer,
+    FFNExpertNode,
+    FullyConnectedNode,
+    InputNode,
+    OutputNode,
+    SelfAttentionNode,
+    SoftmaxGatingNode,
+)
 from neubau.node_types.layer_modules import GroupedQueryAttention, SplitProjectionAttention
 from neubau.persistence.nodes import compute_node_state_id
 from neubau.quantization import _grouped_query_attention, restore_quantization, saved_quantization
@@ -441,6 +451,72 @@ def test_quantize_with_copy_leaves_the_network_and_its_state_ids_as_they_are() -
     assert quantized is not lm and quantized.object_id != lm.object_id
     assert len(_modules(quantized, QuantizedLinear)) == 9 and len(_modules(lm, torch.nn.Linear)) == 4
     assert {key: compute_node_state_id(node) for key, node in lm.nodes.items()} == state_ids
+
+
+def _attention_network(name: str, attention: SelfAttentionNode) -> Network:
+    network = Network(
+        name=name,
+        nodes={
+            "x": InputNode(name="x", schema=[5, 16]),
+            "mask": InputNode(name="mask", schema=[5]),
+            "attn": attention,
+            "fc": FullyConnectedNode(name="fc", in_features=16, out_features=16),
+            "out": OutputNode(name="out"),
+        },
+    )
+    network.link("x", "attn", input_index=0)
+    network.link("mask", "attn", input_index=1)
+    network.link("attn", "fc")
+    network.link("fc", "out")
+    return network
+
+
+def test_a_quantised_composite_saves_its_new_modules_and_keeps_its_state_ids(tmp_path: Path) -> None:
+    torch.manual_seed(0)
+    inner = _attention_network("inner", SelfAttentionNode(name="attn", d_model=16, num_heads=4))
+    composite = CompositeNode(name="block", network=inner, input_node_names=["x", "mask"], output_node_names=["out"])
+    outer = Network(
+        name="outer",
+        nodes={
+            "x": InputNode(name="x", schema=[5, 16]),
+            "mask": InputNode(name="mask", schema=[5]),
+            "block": composite,
+            "out": OutputNode(name="out"),
+        },
+    )
+    outer.link("x", "block", input_index=0)
+    outer.link("mask", "block", input_index=1)
+    outer.link("block", "out")
+    inputs = {"x": torch.randn(2, 5, 16), "mask": torch.zeros(2, 5, dtype=torch.bool)}
+
+    quantize(outer.eval(), bits=8)
+
+    # The composite holds the split attention, not the replaced MultiheadAttention
+    assert composite.model["attn"] is inner.nodes["attn"].model
+    assert not any(isinstance(module, torch.nn.MultiheadAttention) for module in outer.modules())
+    save_network(outer, parts_dir=tmp_path)
+    loaded = load_network(outer.object_id, parts_dir=tmp_path).eval()
+    assert compute_node_state_id(loaded.nodes["block"]) == compute_node_state_id(composite)
+    assert loaded.state_id == outer.state_id
+    with torch.no_grad():
+        assert torch.equal(loaded(**inputs)["out"], outer(**inputs)["out"])
+
+
+def test_another_network_that_shares_a_quantised_node_registers_it_when_quantised_too() -> None:
+    torch.manual_seed(0)
+    attention = SelfAttentionNode(name="attn", d_model=16, num_heads=4)
+    first, second = _attention_network("first", attention), _attention_network("second", attention)
+
+    quantize(first, bits=8)
+    quantize(second, bits=8)
+
+    for network in (first, second):
+        assert attention.model in list(network.modules())
+        assert not any(isinstance(module, torch.nn.MultiheadAttention) for module in network.modules())
+    second.to(torch.float64).eval()
+    inputs = {"x": torch.randn(2, 5, 16, dtype=torch.float64), "mask": torch.zeros(2, 5, dtype=torch.bool)}
+    with torch.no_grad():
+        assert second(**inputs)["out"].dtype == torch.float64
 
 
 def test_quantize_checks_every_module_before_it_changes_any() -> None:

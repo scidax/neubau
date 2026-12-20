@@ -35,14 +35,31 @@ class CompositeNode(Node):
         self.network = network
         self.input_node_names = list(input_node_names)
         self.output_node_names = list(output_node_names)
-        self.model = torch.nn.ModuleDict(
+        self.model = torch.nn.ModuleDict()
+        self.refresh_model()
+        self.trainable = any(parameter.requires_grad for parameter in self.model.parameters())
+
+    def refresh_model(self) -> None:
+        """Hold the current modules of the internal network's nodes again, after some of them were replaced.
+
+        Code that gives an internal node a new ``model``, such as quantising its attention,
+        calls this, or the composite would keep saving the replaced module as weights of its
+        own. The ``ModuleDict`` is refilled in place, so networks and composites that hold this
+        one keep holding it.
+        """
+
+        self.network._refresh_modules()
+        modules = self.model
+        if not isinstance(modules, torch.nn.ModuleDict):
+            raise TypeError(f"Composite node '{self.name}' holds no ModuleDict of internal modules")
+        modules.clear()
+        modules.update(
             {
                 str(key).replace(".", "_"): node.model
                 for key, node in self.network.nodes.items()
                 if node.model is not None
             }
         )
-        self.trainable = any(parameter.requires_grad for parameter in self.model.parameters())
 
     def to_persisted_config(self) -> dict[str, Any]:
         """Return persisted composite configuration."""

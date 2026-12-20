@@ -953,6 +953,11 @@ def quantize(
     quantised modules stay as they are, so calls with different ``nodes`` can quantise parts of
     a network differently. The call checks every module before it changes any.
 
+    Attention and tied heads get new modules. ``network`` and the composite nodes in it hold
+    them afterwards; another network that shares such a node keeps registering the old module,
+    and so misses the new one in ``parameters()``, ``state_dict()`` and ``to()``, until
+    ``quantize`` is called on it too, which finds the node quantised and registers its modules.
+
     Quantised nodes save and load with the network. Their configuration records each quantised
     module and its scheme, so it enters their state IDs together with the integer weights; the
     nodes that stay as they are keep their state IDs. Quantise after loading weights from other
@@ -1006,11 +1011,15 @@ def quantize(
         for path in paths:
             _quantize_module(node, path, bits, group_size, quantize_weight=True, originals=originals)
 
-    # A tied head's new model joins the modules of every network that holds it
+    # Nodes given new models (split attention, tied heads) join the modules of this network and
+    # of the composites in it, innermost first. Other networks that hold these nodes keep
+    # registering the old modules until they refresh theirs (see the docstring).
+    composites = [
+        visit.node for visit in walk_child_nodes(network.nodes.values()) if isinstance(visit.node, CompositeNode)
+    ]
+    for composite in reversed(composites):
+        composite.refresh_model()
     network._refresh_modules()
-    for visit in walk_child_nodes(network.nodes.values()):
-        if isinstance(visit.node, CompositeNode):
-            visit.node.network._refresh_modules()
 
     # Quantise again, with the outlier features of each layer the calibration reaches unquantised
     # and the scales fitted to its inputs
