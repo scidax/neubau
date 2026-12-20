@@ -176,6 +176,40 @@ def test_a_draft_batches_continuously_with_fewer_rows_than_prompts(layout: str, 
     assert set(rows_used) == {1, 2, 4}
 
 
+@pytest.mark.parametrize("compiled", [False, True])
+def test_a_draft_holds_prompts_back_until_the_free_blocks_hold_their_sequences(compiled: bool) -> None:
+    lm = _lm("sinusoidal")
+    draft = _drafts(lm)["near"]
+    prompts, pad_mask = _prompts()
+    stop_token = _stop_token(lm)
+    expected, expected_stopped = generate(
+        lm, prompts, pad_mask=pad_mask, max_new_tokens=MAX_NEW_TOKENS, stop_token=stop_token
+    )
+    max_len = max(PROMPT_LENGTHS) + MAX_NEW_TOKENS + 3 - 1
+    # 16 positions at most, 8 blocks of 2: 12 blocks hold one of the longest sequences, or two shorter ones
+    caches = [KVCache(network, batch_size=3, max_len=max_len, block_size=2, num_blocks=12) for network in (lm, draft)]
+    if compiled:
+        torch._dynamo.reset()
+        for cache in caches:
+            cache.compile(backend="aot_eager", fullgraph=True)
+
+    tokens, stopped = generate(
+        lm,
+        prompts,
+        pad_mask=pad_mask,
+        max_new_tokens=MAX_NEW_TOKENS,
+        stop_token=stop_token,
+        cache=caches[0],
+        draft=draft,
+        draft_tokens=3,
+        draft_cache=caches[1],
+    )
+    torch._dynamo.reset()
+
+    assert torch.equal(tokens, expected) and torch.equal(stopped, expected_stopped)
+    assert all(cache.free_blocks >= 0 for cache in caches)
+
+
 def test_a_draft_that_is_the_network_has_all_its_proposals_kept() -> None:
     lm = _lm("sinusoidal")
     prompts, pad_mask = _prompts()

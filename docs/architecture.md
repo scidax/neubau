@@ -754,6 +754,18 @@ step of another shape. Compiled with dynamic shapes, they take one graph for sev
 for a single row, since PyTorch specialises sizes of 1, and one-token prompts are padded to two
 tokens so that they share the graph of longer ones.
 
+A paged cache admits prompts by its blocks. Only real tokens take blocks, so a sequence holds at
+most the blocks of its prompt and `max_new_tokens - 1` positions more, and `draft_tokens` more
+with a draft, which the host works out from the prompt lengths without reading the cache. A row
+takes the next prompt only if those blocks, added to those of the sequences that run, each at
+its longest, fit into `num_blocks`; otherwise the prompt, and those after it, wait until a
+sequence stops and gives its blocks back. Every running sequence can then grow to its longest
+whatever the others do, so compiled steps, which hand out blocks unchecked, never run out, and an
+eager call never refuses. `generate` takes this path with a row for every prompt as well when the
+blocks cannot hold all sequences at their longest at once, and raises `ValueError` before any call
+for a prompt that does not fit alone. The bound is the longest a sequence can grow: one that
+stops early at its stop token gives its blocks back sooner, but its reserve is held until then.
+
 Each sequence is computed as it would be alone, with masks that keep padding and other rows out,
 so greedy tokens are those of one batch of all prompts, which the tests check for every layout,
 paged or not. Sampling draws from the generator for all rows in every round, idle ones included,

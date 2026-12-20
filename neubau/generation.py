@@ -155,11 +155,12 @@ class KVCache:
     blocks are free raises ``ValueError`` before any layer writes. A compiled call is not
     checked: one that runs out of blocks overwrites blocks of other sequences, which makes the
     outputs wrong without an error, and leaves ``free_blocks`` negative. The next eager call
-    then raises ``ValueError``, and so does :func:`generate` after its last step, so give a
-    compiled cache the blocks its calls need. Each layer attends to its sequences' blocks
-    gathered into the layout of an unpaged buffer, ``(batch_size, num_kv_heads, max_len,
-    head_dim)``, which exists for one layer at a time, so the outputs are those of an unpaged
-    cache, at the real tokens: padding attends to what other sequences' padding wrote.
+    then raises ``ValueError``, so give a compiled cache the blocks its calls need;
+    :func:`generate` starts a sequence only once the free blocks can hold it at its longest,
+    so it never runs out. Each layer attends to its sequences' blocks gathered into the layout
+    of an unpaged buffer, ``(batch_size, num_kv_heads, max_len, head_dim)``, which exists for
+    one layer at a time, so the outputs are those of an unpaged cache, at the real tokens:
+    padding attends to what other sequences' padding wrote.
 
     A cache of a sharded network (:func:`~neubau.distributed.shard_network`) runs the nodes
     through the network's FSDP units, which gather each node's weights around its call, as
@@ -1358,9 +1359,12 @@ def generate(
     ``max_batch_size`` of them. A cache made from ``network`` with that many positions is reset
     and reused instead, with its compiled network if :meth:`KVCache.compile` was called, so
     that later calls do not compile again. A paged cache also needs blocks for the positions
-    its sequences hold together: an eager call that needs more raises ``ValueError``, and
-    compiled steps that ran out of them, which gave wrong tokens, make ``generate`` raise
-    ``ValueError`` after its last step.
+    its sequences hold together. ``generate`` starts a sequence only once the free blocks can
+    hold it at its longest, its prompt and ``max_new_tokens - 1`` positions more (and
+    ``draft_tokens`` more with a draft), with every sequence that runs at its longest too, so
+    that compiled steps never run out of blocks. With too few blocks for all sequences at once,
+    it holds prompts back, batching continuously as below even with a row for every prompt, and
+    a prompt whose sequence needs more blocks than the cache has raises ``ValueError``.
 
     A cache with fewer rows than prompts, or a ``max_batch_size`` below their number, batches
     continuously: the rows take the first prompts, and as soon as a sequence stops, after its
@@ -1371,9 +1375,10 @@ def generate(
     then take their step in a call of all rows, so that compiled steps keep their shapes.
     Every sequence is extended as it would be alone, up to rounding: greedy tokens are those
     of one batch of all prompts, while sampled tokens come from ``generator`` in another order.
-    A paged cache gives the blocks of a sequence that stopped to the sequences after it. A cache
-    with more rows than prompts leaves the extra rows idle, so that a compiled cache of one
-    size serves any number of prompts.
+    A paged cache gives the blocks of a sequence that stopped to the sequences after it, and a
+    row waits for its next prompt until the free blocks can hold its sequence (see above). A
+    cache with more rows than prompts leaves the extra rows idle, so that a compiled cache of
+    one size serves any number of prompts.
 
     With a ``draft`` network, a smaller language model with the same inputs and vocabulary,
     ``generate`` decodes speculatively (Leviathan et al., 2023; Chen et al., 2023): in each round
@@ -1497,8 +1502,11 @@ def generate(
             stop_token=stop_token,
             output_name=output_name,
             statistics=draft_statistics,
+            budget=_BlockBudget((cache, draft_cache), pad_mask, max_new_tokens - 1 + draft_tokens),
         )
-    if cache.batch_size != batch_size:
+    budget = _BlockBudget((cache,), pad_mask, max_new_tokens - 1)
+    # A paged cache with too few blocks for every sequence at its longest holds prompts back
+    if cache.batch_size != batch_size or not budget.fits_all():
         return _generate_continuously(
             cache,
             input_ids,
@@ -1507,6 +1515,7 @@ def generate(
             sampling=(temperature, top_k, generator),
             stop_token=stop_token,
             output_name=output_name,
+            budget=budget,
         )
 
     device = cache.lengths.device
@@ -1543,6 +1552,71 @@ def generate(
     return torch.stack(tokens, dim=1), torch.stack(padding, dim=1)
 
 
+class _BlockBudget:
+    """Which prompts the rows of paged caches may take, so that no sequence runs out of blocks.
+
+    Only real tokens take blocks (see :meth:`KVCache.append`), so a sequence of a prompt of
+    ``length`` tokens holds at most the blocks of ``length + extra`` positions in a cache with
+    pools: its prompt and the tokens it writes after it. A prompt starts only if its blocks fit
+    into ``num_blocks`` with those of the sequences that run, at their longest too, so that
+    every sequence can grow to its longest whatever the others do. Worked out on the host,
+    without reading the caches.
+    """
+
+    def __init__(self, caches: Sequence[KVCache], pad_mask: Tensor, extra: int) -> None:
+        """Work out each prompt's blocks in each cache with pools; raise ``ValueError`` for one that never fits."""
+
+        self._caches = [cache for cache in caches if cache._has_pools]
+        prompt_lengths = (~pad_mask).sum(dim=1).tolist() if self._caches else []
+        self._needs = [
+            [-(-min(length + extra, cache.max_len) // cast(int, cache.block_size)) for length in prompt_lengths]
+            for cache in self._caches
+        ]
+        self._reserved = [0] * len(self._caches)
+        # The prompt of each row whose sequence runs
+        self._row_prompts: dict[int, int] = {}
+        for cache, needs in zip(self._caches, self._needs, strict=True):
+            longest = max(range(len(needs)), key=needs.__getitem__)
+            if needs[longest] > cache.num_blocks:
+                raise ValueError(
+                    f"generate needs a KVCache of at least {needs[longest]} blocks, as a sequence of a prompt of "
+                    f"{prompt_lengths[longest]} tokens and {extra} positions more takes as many blocks of "
+                    f"{cache.block_size}; got {cache!r}"
+                )
+
+    def fits_all(self) -> bool:
+        """Return whether every prompt's sequence fits at once, at its longest."""
+
+        return all(sum(needs) <= cache.num_blocks for cache, needs in zip(self._caches, self._needs, strict=True))
+
+    def admit(self, rows: list[int], first_prompt: int, num_prompts: int) -> list[int]:
+        """Give the rows, in turn, the prompts from ``first_prompt`` on that fit; return the rows that took one."""
+
+        taken: list[int] = []
+        for row in rows:
+            prompt = first_prompt + len(taken)
+            if prompt == num_prompts or any(
+                reserved + needs[prompt] > cache.num_blocks
+                for cache, needs, reserved in zip(self._caches, self._needs, self._reserved, strict=True)
+            ):
+                break
+            self._reserved = [
+                reserved + needs[prompt] for needs, reserved in zip(self._needs, self._reserved, strict=True)
+            ]
+            self._row_prompts[row] = prompt
+            taken.append(row)
+        return taken
+
+    def release(self, rows: list[int]) -> None:
+        """Give back the blocks the sequences in ``rows`` may have taken, once they stopped."""
+
+        for row in rows:
+            prompt = self._row_prompts.pop(row)
+            self._reserved = [
+                reserved - needs[prompt] for needs, reserved in zip(self._needs, self._reserved, strict=True)
+            ]
+
+
 def _generate_continuously(
     cache: KVCache,
     input_ids: Tensor,
@@ -1552,11 +1626,12 @@ def _generate_continuously(
     sampling: tuple[float, int | None, torch.Generator | None],
     stop_token: int | None,
     output_name: str,
+    budget: _BlockBudget,
 ) -> tuple[Tensor, Tensor]:
     """Extend the prompts in the rows of ``cache``, each row taking the next prompt once its sequence stops.
 
-    Returns what :func:`generate` returns, for checked arguments and an empty cache whose batch
-    size differs from the number of prompts.
+    A row takes the next prompt only once ``budget`` admits it. Returns what :func:`generate`
+    returns, for checked arguments and an empty cache.
     """
 
     temperature, top_k, generator = sampling
@@ -1582,8 +1657,9 @@ def _generate_continuously(
 
     with torch.no_grad():
         while True:
-            # Free rows take the next prompts, which give their first tokens' logits
-            refilled = free_rows[: num_prompts - queued]
+            # Free rows take the next prompts, as many as the blocks of a paged cache admit, which
+            # give their first tokens' logits
+            refilled = budget.admit(free_rows, queued, num_prompts)
             refill_logits = None
             if refilled:
                 prompts = list(range(queued, queued + len(refilled)))
@@ -1632,6 +1708,7 @@ def _generate_continuously(
                 # Emptied, the rows of stopped sequences take the next prompts, and in a paged
                 # cache their blocks go to whichever sequence needs them
                 cache.reset(rows=finished)
+                budget.release(finished)
                 row_prompt.index_fill_(0, torch.tensor(finished, dtype=torch.long, device=device), num_prompts)
                 free_rows = sorted(free_rows + finished)
 
@@ -1655,12 +1732,14 @@ def _generate_speculatively(
     stop_token: int | None,
     output_name: str,
     statistics: DraftStatistics | None,
+    budget: _BlockBudget,
 ) -> tuple[Tensor, Tensor]:
     """Extend the prompts with proposals of the draft that ``cache.source`` checks, ``draft_tokens`` at a time.
 
     The rows of the caches take the prompts as in :func:`_generate_continuously`: all at once
-    for as many rows as prompts, otherwise each row the next prompt once its sequence stops.
-    Returns what :func:`generate` returns, for checked arguments and empty caches of as many rows.
+    for as many rows as prompts, otherwise each row the next prompt once its sequence stops,
+    and in either case only once ``budget`` admits it. Returns what :func:`generate` returns,
+    for checked arguments and empty caches of as many rows.
     """
 
     temperature, top_k, generator = sampling
@@ -1698,6 +1777,7 @@ def _generate_speculatively(
         nonlocal free_rows
         cache.reset(rows=ended)
         draft_cache.reset(rows=ended)
+        budget.release(ended)
         row_prompt.index_fill_(0, torch.tensor(ended, dtype=torch.long, device=device), num_prompts)
         free_rows = sorted(free_rows + ended)
 
@@ -1705,10 +1785,13 @@ def _generate_speculatively(
     # of two, as steps of those lengths
     with torch.no_grad(), cache._steps_of(draft_tokens + 1), draft_cache._steps_of(2):
         while True:
-            # Free rows take the next prompts in both networks; the first new token is the
-            # network's, and a row whose sequence it ends takes the next prompt at once
+            # Free rows take the next prompts in both networks, as many as the blocks of paged
+            # caches admit; the first new token is the network's, and a row whose sequence it ends
+            # takes the next prompt at once
             while free_rows and queued < num_prompts:
-                refilled = free_rows[: num_prompts - queued]
+                refilled = budget.admit(free_rows, queued, num_prompts)
+                if not refilled:
+                    break
                 prompts = list(range(queued, queued + len(refilled)))
                 prompt_inputs = (input_ids[prompts], pad_mask[prompts], [prompt_lengths[i] for i in prompts])
                 logits = _run_prompts(cache, refilled, *prompt_inputs, output_name)

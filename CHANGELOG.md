@@ -13,6 +13,13 @@ version is below 1.0, minor versions may change the public API and the save form
   goes to the block that no sequence holds. A short prompt in a batch of longer ones, or a sequence
   that stopped and feeds padding, no longer takes blocks it does not fill, and the outputs at
   padding positions are no longer those of an unpaged cache; at real tokens they are.
+- With a paged cache, `generate` starts a sequence only once the free blocks can hold it at its
+  longest, its prompt and `max_new_tokens - 1` positions more (`draft_tokens` more with a draft),
+  together with the sequences that run. With too few blocks for all prompts at once it holds
+  prompts back and batches continuously, also with a row for every prompt, where it used to raise
+  a `ValueError` once the blocks ran out, or after compiled steps that had run out and given wrong
+  tokens. A prompt whose sequence needs more blocks than the cache has raises a `ValueError`
+  before any call, also when its sequence would have stopped early.
 
 ### New
 
