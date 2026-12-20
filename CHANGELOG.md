@@ -80,7 +80,9 @@ version is below 1.0, minor versions may change the public API and the save form
     apart from the steps and with dynamic shapes, so that prompts of every length share one graph
     (`cache.compiles_prompts`); a mapping gives their `torch.compile` options instead, and of the
     steps' options they take only `backend`. It is off by default, as the first prompt waits seconds
-    for the compilation.
+    for the compilation. Without it, a compiled cache runs calls of several tokens per sequence,
+    prompts and direct calls alike, eagerly through its own module call, so other compiled code, in
+    other threads too, stays compiled.
   - `cache.compile(decode_attention="flex")`, the default, has compiled one-token steps on a CUDA
     device attend with flex attention's decoding kernel (`neubau.decode_attention`), which reads
     only the blocks of 128 positions that each sequence holds; `"sdpa"` keeps scaled dot-product
@@ -100,11 +102,12 @@ version is below 1.0, minor versions may change the public API and the save form
     `batch_size` sequences of `max_len` positions need, which the sequences share. A call hands each
     sequence the free blocks it needs, on the device, so compiled steps keep their shapes, and
     `reset` takes them all back (`cache.block_table`, `cache.free_blocks`). In eager mode a call for
-    which too few blocks are free raises a `ValueError`; a compiled call is not checked, and one
-    that runs out of blocks overwrites blocks of other sequences. The outputs are those of an
-    unpaged cache, but each layer gathers its sequences' blocks into an unpaged buffer in every
-    step: on an RTX 4070 paging cost 3 to 5 % of the tokens per second for one sequence and 24 to
-    28 % for sixteen.
+    which too few blocks are free raises a `ValueError` before any layer writes. A compiled call is
+    not checked: one that runs out of blocks overwrites blocks of other sequences and leaves
+    `free_blocks` negative, after which `generate` raises a `ValueError` at its end, and so does the
+    next eager call until `reset`. The outputs are those of an unpaged cache, but each layer gathers
+    its sequences' blocks into an unpaged buffer in every step: on an RTX 4070 paging cost 3 to 5 %
+    of the tokens per second for one sequence and 24 to 28 % for sixteen.
   - Cached calls must run without gradients, and padding must be on the right. `cache.network`
     called inside another network's forward pass raises a `ValueError`, and
     `torch.compile(cache.network)` raises a `ValueError` that points to `cache.compile()` while
