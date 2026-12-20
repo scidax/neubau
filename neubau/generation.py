@@ -143,20 +143,23 @@ class KVCache:
     instead of ``max_len`` positions per sequence, and ``block_table``, ``(batch_size,
     ceil(max_len / block_size))``, says which block of the pools holds each sequence's
     positions from ``j * block_size`` on; all layers use the same table. A call hands each
-    sequence the free blocks that the positions it writes need, and :meth:`reset` takes them
-    back, all of them or those of some rows, so the pools need room for the positions the
-    sequences hold together rather than for ``batch_size * max_len``: ``num_blocks`` defaults
-    to the latter, in blocks, and a smaller one saves the difference. ``free_blocks`` counts
-    the blocks left. The blocks are handed out on the device, without reading anything on the
-    host, so compiled steps keep their shapes and can run as CUDA graphs. In eager mode a call
-    for which too few blocks are free raises ``ValueError`` before any layer writes. A
-    compiled call is not checked: one that runs out of blocks overwrites blocks of other
-    sequences, which makes the outputs
-    wrong without an error, and leaves ``free_blocks`` negative. The next eager call then
-    raises ``ValueError``, and so does :func:`generate` after its last step, so give a compiled
-    cache the blocks its calls need. Each layer attends to its sequences' blocks gathered
-    into the layout of an unpaged buffer, ``(batch_size, num_kv_heads, max_len, head_dim)``,
-    which exists for one layer at a time, so the outputs are those of an unpaged cache.
+    sequence the free blocks that the positions of its real tokens need, and :meth:`reset`
+    takes them back, all of them or those of some rows, so the pools need room for the
+    positions the sequences hold together rather than for ``batch_size * max_len``:
+    ``num_blocks`` defaults to the latter, in blocks, and a smaller one saves the difference.
+    Padding takes no blocks: a padded position that no block of its sequence holds goes to a
+    block that no sequence holds, so a sequence that stopped, or a short prompt in a batch of
+    longer ones, takes no blocks for its padding. ``free_blocks`` counts the blocks left. The
+    blocks are handed out on the device, without reading anything on the host, so compiled
+    steps keep their shapes and can run as CUDA graphs. In eager mode a call for which too few
+    blocks are free raises ``ValueError`` before any layer writes. A compiled call is not
+    checked: one that runs out of blocks overwrites blocks of other sequences, which makes the
+    outputs wrong without an error, and leaves ``free_blocks`` negative. The next eager call
+    then raises ``ValueError``, and so does :func:`generate` after its last step, so give a
+    compiled cache the blocks its calls need. Each layer attends to its sequences' blocks
+    gathered into the layout of an unpaged buffer, ``(batch_size, num_kv_heads, max_len,
+    head_dim)``, which exists for one layer at a time, so the outputs are those of an unpaged
+    cache, at the real tokens: padding attends to what other sequences' padding wrote.
 
     A cache of a sharded network (:func:`~neubau.distributed.shard_network`) runs the nodes
     through the network's FSDP units, which gather each node's weights around its call, as
@@ -715,7 +718,7 @@ class KVCache:
             if self._has_pools:
                 # Before any layer writes, so that a call refused for too few free blocks leaves
                 # the rolling buffers of earlier layers as they were too
-                self._hand_out_blocks(seq_len)
+                self._hand_out_blocks(seq_len, pad_mask)
 
         device = self.lengths.device
         positions = self.new_positions(seq_len)
@@ -749,18 +752,20 @@ class KVCache:
             self.advance(layer, seq_len, pad_mask)
         return keys, values, visible
 
-    def _hand_out_blocks(self, seq_len: int) -> None:
-        """Give each sequence the free blocks that the positions of a call of ``seq_len`` tokens need.
+    def _hand_out_blocks(self, seq_len: int, pad_mask: Tensor | None) -> None:
+        """Give each sequence the free blocks that the real tokens of a call of ``seq_len`` tokens need.
 
-        A call writes positions ``lengths[b]`` to ``lengths[b] + seq_len - 1``, padding included,
-        so each sequence needs blocks up to the one that holds the last of them. The sequences
-        take the highest free blocks in turn, worked out on the device.
+        A sequence's real tokens take positions ``lengths[b]`` on, so it needs blocks up to the
+        one that holds the last of them. Its padding, which follows them, needs none: a
+        position without a block goes to the block that no sequence holds, and no real token
+        reads it. The sequences take the highest free blocks in turn, worked out on the device.
         """
 
         block_size, blocks = cast(int, self.block_size), self._blocks_per_sequence
         rows = self._call_rows
         held = self._held_blocks if rows is None else self._held_blocks[rows]
-        needed = torch.div(self.call_lengths() + seq_len + block_size - 1, block_size, rounding_mode="floor")
+        real = seq_len if pad_mask is None else (~pad_mask).sum(dim=1)
+        needed = torch.div(self.call_lengths() + real + block_size - 1, block_size, rounding_mode="floor")
         new = (needed.clamp(max=blocks) - held).clamp(min=0)  # (batch,)
         total = new.sum()
         if not _is_traced():

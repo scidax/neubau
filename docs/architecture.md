@@ -547,29 +547,35 @@ of blocks, `(num_blocks + 1, num_kv_heads, block_size, head_dim)`, which all seq
 one block table for all layers, `(batch, ceil(max_len / block_size) + 1)`. The first layer of a
 call hands out the blocks, with the checks that the call fits, before any layer writes, so that a
 call refused for too few free blocks leaves rolling buffers as they were too: each sequence needs
-those up to the one that holds the last position the call writes, padding included. The free
-blocks are the first `free_count` entries of a stack, `(num_blocks + 1,)`, and the sequences take
-the top ones in turn, each below those of the sequences before it, by a cumulative sum on the
-device. `reset` puts every block back in order; `reset(rows=...)` pushes the blocks of those
-rows, the first entries of their rows of the table, onto the stack, also by a cumulative sum, so a
-sequence that starts in an emptied row takes the blocks that one which stopped gave back. Nothing
-is read on the host, so a compiled step keeps its shapes and its graph and can run as a CUDA
-graph; only the eager check that enough blocks are free reads the count. A compiled call that
-runs out of blocks hands out the block at the bottom of the stack for each block it lacks, so
-sequences write over each other's blocks and the outputs are wrong, and leaves the count
-negative: the next eager call and `generate`, after its last step, read it and raise `ValueError`.
-The extra block, which no sequence holds, fills the table's empty entries, and the table's extra
-column takes the writes of the entries that a call hands no block, since `index_put_` writes every
-entry of its index. A layer writes the new keys and values into the blocks that the table names,
-then gathers each sequence's blocks into the layout of an unpaged buffer, `(batch, num_kv_heads,
-max_len, head_dim)`, and attends to it as before, with the same masks and kernels. The gathered
-buffer is needed for one layer's attention only, so a paged cache holds its pools and about one
-layer's unpaged buffer at a time rather than one buffer per layer. The gather reads every position
-of every sequence in every step, where flex attention's decoding kernel reads only the blocks that
-each sequence holds. A kernel that reads the pools through the table, as vLLM's paged attention
-does, would save the copy: flex attention can do that with a block mask translated into the pools'
-blocks (PyTorch's experimental `PagedAttention`), which needs blocks of the mask's block size, 128
-positions, and a GPU to measure it.
+those up to the one that holds the last position of its real tokens in the call. Its padding
+needs none: a padded position beyond the sequence's blocks finds the extra block in the table,
+which no sequence holds, and no real token reads it, since padding follows the real tokens and a
+real token attends to the positions up to its own. So a sequence that stopped and feeds padding,
+an idle row, or a short prompt in a batch of longer ones takes no blocks it does not fill; only
+the outputs at padding positions differ from an unpaged cache's, since padding there attends to
+what other sequences' padding wrote. The free blocks are the first `free_count` entries of a
+stack, `(num_blocks + 1,)`, and the sequences take the top ones in turn, each below those of the
+sequences before it, by a cumulative sum on the device. `reset` puts every block back in order;
+`reset(rows=...)` pushes the blocks of those rows, the first entries of their rows of the table,
+onto the stack, also by a cumulative sum, so a sequence that starts in an emptied row takes the
+blocks that one which stopped gave back. Nothing is read on the host, so a compiled step keeps
+its shapes and its graph and can run as a CUDA graph; only the eager check that enough blocks are
+free reads the count. A compiled call that runs out of blocks hands out the block at the bottom
+of the stack for each block it lacks, so sequences write over each other's blocks and the outputs
+are wrong, and leaves the count negative: the next eager call and `generate`, after its last
+step, read it and raise `ValueError`. The extra block, which no sequence holds, fills the table's
+empty entries, and the table's extra column takes the writes of the entries that a call hands no
+block, since `index_put_` writes every entry of its index. A layer writes the new keys and values
+into the blocks that the table names, then gathers each sequence's blocks into the layout of an
+unpaged buffer, `(batch, num_kv_heads, max_len, head_dim)`, and attends to it as before, with the
+same masks and kernels. The gathered buffer is needed for one layer's attention only, so a paged
+cache holds its pools and about one layer's unpaged buffer at a time rather than one buffer per
+layer. The gather reads every position of every sequence in every step, where flex attention's
+decoding kernel reads only the blocks that each sequence holds. A kernel that reads the pools
+through the table, as vLLM's paged attention does, would save the copy: flex attention can do
+that with a block mask translated into the pools' blocks (PyTorch's experimental
+`PagedAttention`), which needs blocks of the mask's block size, 128 positions, and a GPU to
+measure it.
 
 The sizes of a cache enter its compiled step as constants: the checks read `batch_size` and
 `max_len` on the host, and the buffers have them as their shapes. Every cache network runs the

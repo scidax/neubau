@@ -9,6 +9,10 @@ version is below 1.0, minor versions may change the public API and the save form
 
 - `KVCache` refuses a `dtype` that is neither floating nor `torch.int8`. It used to accept one
   and wrote the keys and values into it, converted to integers.
+- A paged cache hands out blocks for the real tokens of a call only, not for its padding, which
+  goes to the block that no sequence holds. A short prompt in a batch of longer ones, or a sequence
+  that stopped and feeds padding, no longer takes blocks it does not fill, and the outputs at
+  padding positions are no longer those of an unpaged cache; at real tokens they are.
 
 ### New
 
