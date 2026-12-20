@@ -329,7 +329,7 @@ of Transformers' `LlamaForCausalLM`, `MistralForCausalLM`, `Qwen2ForCausalLM`, `
 from the values of their configurations: the default language model with the layer options of these models, RMS norms,
 rotary positions, grouped-query attention, SwiGLU feed-forward layers, for Mistral 7B v0.1 and windowed Qwen layers
 attention within a sliding window, for Qwen2 biases in the query, key and value projections, for Qwen3 QK-norm, and for
-Phi-3 fused projections under names of their own and, in Phi-4-mini, rotary positions on half of each head. Rotary
+Phi-3 fused projections under names of their own and, in Phi-4-mini, rotary positions on three quarters of each head. Rotary
 positions scaled as in Llama 3.1 and later (`rope_type` `"llama3"`), linearly, by dynamic NTK scaling, YaRN or LongRoPE
 are scaled as Transformers scales them; other scalings are refused. `max_seq_len`, NEUBAU's own keyword, lets inputs run
 past `max_position_embeddings`, as dynamic scaling and Qwen2.5's YaRN do. Read their weights as GPT-2's above; here a

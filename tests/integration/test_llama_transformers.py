@@ -111,14 +111,15 @@ MODELS: dict[str, dict[str, Any]] = {
         },
         "rope_theta": 1000000.0,
     },
-    # Phi-3 fuses its projections under names of its own; Phi-4-mini turns half of each head and
-    # ties its head; LongRoPE here with Phi-3's original context beside the rotary parameters
+    # Phi-3 fuses its projections under names of its own; Phi-4-mini turns three quarters of each
+    # head and ties its head; LongRoPE here with Phi-3's original context beside the rotary
+    # parameters, and half of each head turned
     "phi3": {"config": LLAMA, "rope_theta": 10000.0, "transformers": PHI3_TOKENS},
     "phi4_mini": {
         "config": {**LLAMA, "tie_word_embeddings": True},
         "rope_theta": 10000.0,
         "rope_type": "default",
-        "scaling": {"partial_rotary_factor": 0.5},
+        "scaling": {"partial_rotary_factor": 0.75},
         "transformers": PHI3_TOKENS,
     },
     "phi3_longrope": {

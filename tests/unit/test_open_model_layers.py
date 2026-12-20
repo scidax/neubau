@@ -156,7 +156,8 @@ LLAMA31_SPEC = replace(LLAMA_SPEC, rotary_base=5e5, rotary_scaling=LLAMA3_SCALIN
 QWEN2_SPEC = replace(LLAMA_SPEC, attention_bias=True, attention_out_bias=False, rotary_base=1e6, tie_embeddings=True)
 MISTRAL_SPEC = replace(LLAMA_SPEC, sliding_window=3)
 QWEN2_WINDOWED_SPEC = replace(QWEN2_SPEC, sliding_window=3, sliding_window_layers=(1,))
-# Phi-4-mini's layout: Llama's with a tied head and half of each head turned
+# Phi-4-mini's layout: Llama's with a tied head and part of each head turned (three quarters in
+# Phi-4-mini, half of these heads of 4 features)
 PHI4_MINI_SPEC = replace(LLAMA_SPEC, rotary_dim=2, tie_embeddings=True)
 SPECS = {
     "llama": LLAMA_SPEC,

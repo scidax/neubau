@@ -365,9 +365,9 @@ MODELS: dict[str, tuple[Callable[..., Network], dict[str, Any], dict[str, Any]]]
         },
         {"qk_norm": True},
     ),
-    # Phi-3 loads its weights under fused names, and Phi-4-mini turns half of each head and ties its head
+    # Phi-3 loads its weights under fused names, and Phi-4-mini turns three quarters of each head and ties its head
     "phi3": (build_phi3_lm, LLAMA, {}),
-    "phi4_mini": (build_phi3_lm, {**LLAMA, "partial_rotary_factor": 0.5, "tie_word_embeddings": True}, {}),
+    "phi4_mini": (build_phi3_lm, {**LLAMA, "partial_rotary_factor": 0.75, "tie_word_embeddings": True}, {}),
     "phi3_longrope": (
         build_phi3_lm,
         {
