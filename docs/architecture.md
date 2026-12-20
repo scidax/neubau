@@ -1206,12 +1206,21 @@ layers share counts every call.
 A network manifest persists graph configuration rather than absorbing node weights. It
 contains:
 
+- Its format: `neubau.network.v3` if it holds an expert placement, which NEUBAU 0.2.0
+  refuses, and `neubau.network.v2` otherwise. NEUBAU reads `v1`, written by 0.1.0, too.
 - Network name, object ID, and state ID.
 - Node keys mapped to exact node object/state references.
 - Directed edges and port indices.
 - User metadata.
-- Run settings: the network-wide values and, by node object ID, node values that differ from
-  them (see "Run settings" above).
+- Run settings, if there are any: the network-wide values and, by node object ID, node values
+  that differ from them (see "Run settings" above).
+- The expert placement, if a mixture placed experts on devices of their own: the device of
+  each of its experts, or null for one that stays with its router, by mixture object ID (see
+  "Devices and sharded weights" above).
+- The time of writing.
+
+The state ID is the hash of the name, the node references, the edges, the metadata, the run
+settings and the expert placement, so neither the object ID nor the time of writing enters it.
 
 Saving a network first saves its reachable nodes. Loading reconstructs referenced nodes,
 then rebuilds connections, execution order, schemas, and module registration.
