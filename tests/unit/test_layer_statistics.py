@@ -424,6 +424,115 @@ def test_a_decoder_layer_counts_both_attentions_its_updates_and_its_active_units
     assert statistics["attention_entropy"][0] < statistics["cross_attention_entropy"][0]
 
 
+FEED_FORWARD_KINDS = ["encoder", "gated_encoder", "decoder", "block"]
+
+
+def _with_feed_forward(
+    kind: str, dropout_p: float
+) -> tuple[EncoderLayer | DecoderLayer | FeedForwardBlock, Callable[[], Tensor], torch.nn.Module, Tensor]:
+    """Return a node with its own feed-forward stack in training mode, a call of it, the stack and the tokens it counts."""
+
+    torch.manual_seed(0)
+    x = torch.randn(BATCH, SEQ_LEN, D_MODEL)
+    node: EncoderLayer | DecoderLayer | FeedForwardBlock
+    if kind == "block":
+        node = FeedForwardBlock("ffn", d_model=D_MODEL, d_ff=16, dropout_p=dropout_p)
+        assert node.model is not None
+        node.model.train()
+        block = node
+        return node, lambda: block(x)[0], node.model, torch.ones(BATCH, SEQ_LEN, dtype=torch.bool)
+    if kind == "decoder":
+        node = _decoder(attention_dropout_p=dropout_p, ffn_dropout_p=dropout_p)
+        decoder, inputs = node, _decoder_inputs()
+        return node, lambda: decoder(*inputs)[0], node.ffn, ~inputs[1]
+    options: dict[str, Any] = {"gated_ffn": True, "activation": "silu"} if kind == "gated_encoder" else {}
+    node = EncoderLayer(
+        "layer",
+        d_model=D_MODEL,
+        num_heads=4,
+        d_ff=16,
+        attention_dropout_p=dropout_p,
+        ffn_dropout_p=dropout_p,
+        **options,
+    )
+    assert node.model is not None
+    node.model.train()
+    encoder, pad_mask = node, _pad_mask(False)
+    return node, lambda: encoder(x, pad_mask)[0], node.ffn, ~pad_mask
+
+
+def _activation(stack: torch.nn.Module) -> torch.nn.Module:
+    return stack.activation if isinstance(stack, GatedFeedForward) else cast(torch.nn.Module, stack[1])
+
+
+@pytest.mark.parametrize("hooked", [False, True])
+@pytest.mark.parametrize("kind", FEED_FORWARD_KINDS)
+def test_counting_leaves_the_output_and_the_random_state_as_they_are(kind: str, hooked: bool) -> None:
+    node, call, stack, _ = _with_feed_forward(kind, dropout_p=0.2)
+    calls: list[int] = []
+    if hooked:
+        stack.register_forward_hook(lambda module, args, output: calls.append(1) or output * 0.5)
+    results = []
+    for enabled in (False, True):
+        node.statistics_enabled = enabled
+        torch.manual_seed(1)
+        results.append((call(), torch.rand(4)))
+
+    assert torch.equal(results[0][0], results[1][0])
+    assert torch.equal(results[0][1], results[1][1])
+    assert len(calls) == (2 if hooked else 0)
+    assert node.statistics()["tokens"] > 0
+
+
+@pytest.mark.parametrize("change", ["forward_hook", "forward_pre_hook", "forward", "global_hook"])
+@pytest.mark.parametrize("kind", FEED_FORWARD_KINDS)
+def test_statistics_count_what_a_hooked_or_wrapped_feed_forward_stack_computes(kind: str, change: str) -> None:
+    node, call, stack, real = _with_feed_forward(kind, dropout_p=0.0)
+    seen: list[Tensor] = []
+    handles = [_activation(stack).register_forward_hook(lambda module, args, output: seen.append(output > 0))]
+    if change == "forward_hook":
+        handles.append(stack.register_forward_hook(lambda module, args, output: output * 0.0))
+    elif change == "forward_pre_hook":
+        handles.append(stack.register_forward_pre_hook(lambda module, args: (-args[0],)))
+    elif change == "forward":
+        original = stack.forward
+        stack.forward = lambda x: original(-x)  # type: ignore[method-assign]
+    else:
+        handles.append(
+            torch.nn.modules.module.register_module_forward_hook(
+                lambda module, args, output: output * 0.0 if module is stack else None
+            )
+        )
+    try:
+        expected = call()
+        handles.pop(0).remove()
+        node.statistics_enabled = True
+        output = call()
+    finally:
+        for handle in handles:
+            handle.remove()
+
+    assert torch.equal(output, expected)
+    statistics = node.statistics()
+    (active,) = seen
+    assert statistics["unit_activity"] == pytest.approx(active[real].float().mean(dim=0).tolist(), abs=1e-6)
+    rms = statistics["output_rms" if kind == "block" else "feed_forward_rms"]
+    assert (rms == 0.0) == (change in ("forward_hook", "global_hook"))
+
+
+def test_statistics_need_a_feed_forward_stack_whose_activation_runs_once() -> None:
+    x = torch.randn(BATCH, SEQ_LEN, D_MODEL)
+    with pytest.raises(ValueError, match="got a feed-forward stack of type Linear"):
+        layer_statistics.feed_forward_with_activity(torch.nn.Linear(D_MODEL, D_MODEL), x)
+    stack = torch.nn.Sequential(
+        torch.nn.Linear(D_MODEL, 16), torch.nn.ReLU(), torch.nn.Dropout(0.0), torch.nn.Linear(16, D_MODEL)
+    )
+    stack.forward = lambda x: stack[3](torch.relu(stack[0](x)))  # type: ignore[method-assign]
+    with pytest.raises(ValueError, match="runs its activation module once, but the Sequential ran its ReLU 0 times"):
+        layer_statistics.feed_forward_with_activity(stack, x)
+    assert not stack[1]._forward_hooks
+
+
 def test_a_quantised_decoder_layer_counts_as_one_with_split_projections() -> None:
     inputs = _decoder_inputs()
     plain, split = _decoder(), _decoder()

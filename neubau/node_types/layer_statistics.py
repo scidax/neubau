@@ -8,6 +8,7 @@ with the functions at the end.
 from __future__ import annotations
 
 import math
+import threading
 from collections.abc import Sequence
 from typing import Any, cast
 
@@ -20,6 +21,7 @@ from neubau.node_types.layer_modules import (
     SplitProjectionAttention,
     _additive_mask,
 )
+from neubau.node_types.moe import _global_module_hooks, _runs_class_forward
 
 # The most attention scores that counting their entropy holds at once
 ENTROPY_CHUNK_SCORES = 1 << 24
@@ -117,20 +119,73 @@ def mean_square_sums(updates: Sequence[Tensor], weight: Tensor) -> Tensor:
 
 
 def feed_forward_with_activity(stack: torch.nn.Module, x: Tensor) -> tuple[Tensor, Tensor]:
-    """Return the output of a feed-forward ``stack`` for ``x``, and where its hidden units are active.
+    """Return what calling a feed-forward ``stack`` on ``x`` gives, and where its hidden units are active.
 
-    The stack is dense, ``Linear, activation, Dropout, Linear``, or a :class:`GatedFeedForward`,
-    and runs as it does on its own. A unit is active where its activation, of the gate in a
-    gated stack, is above zero; the mask is ``(..., d_ff)``.
+    The stack is dense, ``Linear, activation, Dropout, Linear``, or a :class:`GatedFeedForward`. A
+    unit is active where its activation, of the gate in a gated stack, is above zero; the mask is
+    ``(..., d_ff)``. A stack that runs its class's ``forward`` without hooks, while no global
+    module hooks are registered, runs here module by module, the same operations in the same
+    order, which ``torch.compile`` traces into the graph. Any other, such as one with hooks or
+    another ``forward``, is called as a module (see :func:`_called_with_activity`).
     """
 
+    # The module whose output tells which units are active
+    activation: torch.nn.Module
     if isinstance(stack, GatedFeedForward):
-        gate, up = stack.gate_up_proj(x).split(stack.d_ff, dim=-1)
-        activated = stack.activation(gate)
-        return stack.down_proj(stack.dropout(activated * up)), activated > 0
-    first, activation, dropout, second = cast(torch.nn.Sequential, stack)
-    activated = activation(first(x))
-    return second(dropout(activated)), activated > 0
+        activation = stack.activation
+    elif isinstance(stack, torch.nn.Sequential) and len(stack) == 4:
+        activation = stack[1]
+    else:
+        raise ValueError(
+            "statistics count the active units of a Linear, activation, Dropout, Linear stack or of a "
+            f"GatedFeedForward, got a feed-forward stack of type {type(stack).__name__}"
+        )
+
+    # A plain stack: its modules one by one, as its own forward runs them
+    if not _global_module_hooks():
+        if _runs_class_forward(stack, GatedFeedForward):
+            gated = cast(GatedFeedForward, stack)
+            gate, up = gated.gate_up_proj(x).split(gated.d_ff, dim=-1)
+            activated = activation(gate)
+            return gated.down_proj(gated.dropout(activated * up)), activated > 0
+        if _runs_class_forward(stack, torch.nn.Sequential):
+            first, _, dropout, second = cast(torch.nn.Sequential, stack)
+            activated = activation(first(x))
+            return second(dropout(activated)), activated > 0
+
+    return _called_with_activity(stack, activation, x)
+
+
+@torch.compiler.disable
+def _called_with_activity(stack: torch.nn.Module, activation: torch.nn.Module, x: Tensor) -> tuple[Tensor, Tensor]:
+    """Call ``stack`` on ``x``, hooks and all, and return its output and where its ``activation`` is above zero.
+
+    A forward hook on ``activation`` sees its output for the length of the call. Since the hook is
+    made and removed in each call, this runs eagerly, also in compiled code, around which it
+    breaks the graph, so ``torch.compile(..., fullgraph=True)`` refuses it.
+    """
+
+    seen: list[Tensor] = []
+    thread = threading.get_ident()
+
+    def note_active(module: torch.nn.Module, args: tuple[Any, ...], output: Tensor) -> None:
+        """Keep where the activation's output is above zero, in this thread's call of the stack only."""
+
+        _ = module, args
+        if threading.get_ident() == thread:
+            seen.append(output > 0)
+
+    handle = activation.register_forward_hook(note_active)
+    try:
+        output = stack(x)
+    finally:
+        handle.remove()
+    if len(seen) != 1:
+        raise ValueError(
+            "statistics count the active units of a feed-forward stack that runs its activation module once, "
+            f"but the {type(stack).__name__} ran its {type(activation).__name__} {len(seen)} times"
+        )
+    return output, seen[0]
 
 
 def active_counts(active: Tensor, real: Tensor | None) -> Tensor:

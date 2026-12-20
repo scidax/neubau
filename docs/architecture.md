@@ -1220,9 +1220,13 @@ the functions of `neubau.node_types.layer_statistics`. The share of the tokens f
 unit is active needs the activations inside a feed-forward stack, which calling it as one module
 hides, so a counting call runs the stack's modules one by one instead, the same operations in the
 same order, and adds up where each unit's activation is above zero in a whole-count counter of
-`d_ff` entries. Counting is a switch of the node rather than a run setting, since run settings belong to
-networks, which cache networks copy, while the counts belong to the node; a mixture that several
-layers share counts every call.
+`d_ff` entries. A stack with hooks or another `forward`, and every stack while global module hooks
+are registered, would compute something else that way: such a stack is called as one module, with
+a forward hook on its activation for the length of the call, so that the statistics see what it
+computes. That call runs eagerly and breaks the graph of compiled code, which
+`torch.compile(..., fullgraph=True)` refuses. Counting is a switch of the node rather than a run
+setting, since run settings belong to networks, which cache networks copy, while the counts belong
+to the node; a mixture that several layers share counts every call.
 
 ### Network persistence
 
