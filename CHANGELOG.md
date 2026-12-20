@@ -9,6 +9,17 @@ version is below 1.0, minor versions may change the public API and the save form
 
 - `KVCache` refuses a `dtype` that is neither floating nor `torch.int8`. It used to accept one
   and wrote the keys and values into it, converted to integers.
+- A paged cache hands out blocks for the real tokens of a call only, not for its padding, which
+  goes to the block that no sequence holds. A short prompt in a batch of longer ones, or a sequence
+  that stopped and feeds padding, no longer takes blocks it does not fill, and the outputs at
+  padding positions are no longer those of an unpaged cache; at real tokens they are.
+- With a paged cache, `generate` starts a sequence only once the free blocks can hold it at its
+  longest, its prompt and `max_new_tokens - 1` positions more (`draft_tokens` more with a draft),
+  together with the sequences that run. With too few blocks for all prompts at once it holds
+  prompts back and batches continuously, also with a row for every prompt, where it used to raise
+  a `ValueError` once the blocks ran out, or after compiled steps that had run out and given wrong
+  tokens. A prompt whose sequence needs more blocks than the cache has raises a `ValueError`
+  before any call, also when its sequence would have stopped early.
 
 ### New
 
@@ -29,17 +40,24 @@ version is below 1.0, minor versions may change the public API and the save form
     one more graph for calls for several rows and one for a single row.
   - `KVCache.call_lengths()` gives the lengths of the rows a call runs for, which the causal
     layers' flex attention masks now read instead of `lengths`.
-- **Speculative decoding.** `generate(..., draft=small_lm, draft_tokens=4, draft_cache=None)`
-  lets a draft network with the same inputs and vocabulary propose `draft_tokens` tokens per
-  sequence, which the network checks in one call of `draft_tokens + 1` tokens (Leviathan et al.,
-  2023; Chen et al., 2023). Greedy tokens are those of `generate` without a draft; sampling keeps
-  a proposal with probability `min(1, p / q)` and draws the next token from `max(0, p - q)`, so
-  the tokens follow the network's distribution. Both caches need `draft_tokens` more positions
-  and no rolling buffers, and decoding with a draft runs one batch of all prompts. On a CPU, a
-  network of 4 layers with a copy of itself as draft generated 48 tokens for 16 prompts in 17,
-  11 and 7 of its calls instead of 48 with 2, 4 and 8 proposals per round; with noise of 2 % of
-  each weight's standard deviation on the draft in 19, 16 and 12, and with 5 % in 39, 37 and 37.
-  The architecture notes describe it ("Speculative decoding").
+- **Speculative decoding.** `generate(..., draft=small_lm, draft_tokens=4, draft_cache=None)` lets
+  a draft network with the same inputs and vocabulary propose `draft_tokens` tokens per sequence in
+  as many calls, which the network checks in one call of `draft_tokens + 1` tokens (Leviathan et
+  al., 2023; Chen et al., 2023). Greedy tokens are those of `generate` without a draft; sampling
+  keeps a proposal with probability `min(1, p / q)` and draws the next token from `max(0, p - q)`,
+  so the tokens follow the network's distribution. A compiled cache runs the checks as steps of
+  that length, in a graph of their own with the fixed dispatch, rather than as prompts. Both caches
+  need `draft_tokens` more positions and no rolling buffers. With fewer rows than prompts
+  (`max_batch_size`, or caches with fewer rows) it batches continuously, a row taking the next
+  prompt in both caches once its sequence stops. With `draft_statistics=DraftStatistics()`,
+  `generate` adds up the rounds, the proposals checked and those kept (`acceptance_rate`). On a
+  CPU, a network of 4 layers with a copy of itself as draft generated 48 tokens for 16 prompts in
+  17, 11 and 7 of its calls instead of 48 with 2, 4 and 8 proposals per round; with noise of 2 % of
+  each weight's standard deviation on the draft in 19, 16 and 12, and with 5 % in 39, 37 and 37. In
+  rows of 8, 64 prompts with replies of 1 to 32 tokens (16.7 on average) took 73 rounds instead of
+  165 in batches of 8, with 17.0 % of the row-rounds idle instead of 63.3 %, for a draft proposing
+  2 tokens of which the network kept 57.6 %. The architecture notes describe it ("Speculative
+  decoding").
   - `KVCache.truncate(lengths)` shortens the sequences to the given lengths, which drops the
     proposals the network does not keep; a paged cache keeps their blocks for the sequence.
 - **Keys and values in 8 bits.** `KVCache(..., dtype=torch.int8)` stores keys and values as

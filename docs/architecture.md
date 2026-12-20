@@ -582,29 +582,35 @@ of blocks, `(num_blocks + 1, num_kv_heads, block_size, head_dim)`, which all seq
 one block table for all layers, `(batch, ceil(max_len / block_size) + 1)`. The first layer of a
 call hands out the blocks, with the checks that the call fits, before any layer writes, so that a
 call refused for too few free blocks leaves rolling buffers as they were too: each sequence needs
-those up to the one that holds the last position the call writes, padding included. The free
-blocks are the first `free_count` entries of a stack, `(num_blocks + 1,)`, and the sequences take
-the top ones in turn, each below those of the sequences before it, by a cumulative sum on the
-device. `reset` puts every block back in order; `reset(rows=...)` pushes the blocks of those
-rows, the first entries of their rows of the table, onto the stack, also by a cumulative sum, so a
-sequence that starts in an emptied row takes the blocks that one which stopped gave back. Nothing
-is read on the host, so a compiled step keeps its shapes and its graph and can run as a CUDA
-graph; only the eager check that enough blocks are free reads the count. A compiled call that
-runs out of blocks hands out the block at the bottom of the stack for each block it lacks, so
-sequences write over each other's blocks and the outputs are wrong, and leaves the count
-negative: the next eager call and `generate`, after its last step, read it and raise `ValueError`.
-The extra block, which no sequence holds, fills the table's empty entries, and the table's extra
-column takes the writes of the entries that a call hands no block, since `index_put_` writes every
-entry of its index. A layer writes the new keys and values into the blocks that the table names,
-then gathers each sequence's blocks into the layout of an unpaged buffer, `(batch, num_kv_heads,
-max_len, head_dim)`, and attends to it as before, with the same masks and kernels. The gathered
-buffer is needed for one layer's attention only, so a paged cache holds its pools and about one
-layer's unpaged buffer at a time rather than one buffer per layer. The gather reads every position
-of every sequence in every step, where flex attention's decoding kernel reads only the blocks that
-each sequence holds. A kernel that reads the pools through the table, as vLLM's paged attention
-does, would save the copy: flex attention can do that with a block mask translated into the pools'
-blocks (PyTorch's experimental `PagedAttention`), which needs blocks of the mask's block size, 128
-positions, and a GPU to measure it.
+those up to the one that holds the last position of its real tokens in the call. Its padding
+needs none: a padded position beyond the sequence's blocks finds the extra block in the table,
+which no sequence holds, and no real token reads it, since padding follows the real tokens and a
+real token attends to the positions up to its own. So a sequence that stopped and feeds padding,
+an idle row, or a short prompt in a batch of longer ones takes no blocks it does not fill; only
+the outputs at padding positions differ from an unpaged cache's, since padding there attends to
+what other sequences' padding wrote. The free blocks are the first `free_count` entries of a
+stack, `(num_blocks + 1,)`, and the sequences take the top ones in turn, each below those of the
+sequences before it, by a cumulative sum on the device. `reset` puts every block back in order;
+`reset(rows=...)` pushes the blocks of those rows, the first entries of their rows of the table,
+onto the stack, also by a cumulative sum, so a sequence that starts in an emptied row takes the
+blocks that one which stopped gave back. Nothing is read on the host, so a compiled step keeps
+its shapes and its graph and can run as a CUDA graph; only the eager check that enough blocks are
+free reads the count. A compiled call that runs out of blocks hands out the block at the bottom
+of the stack for each block it lacks, so sequences write over each other's blocks and the outputs
+are wrong, and leaves the count negative: the next eager call and `generate`, after its last
+step, read it and raise `ValueError`. The extra block, which no sequence holds, fills the table's
+empty entries, and the table's extra column takes the writes of the entries that a call hands no
+block, since `index_put_` writes every entry of its index. A layer writes the new keys and values
+into the blocks that the table names, then gathers each sequence's blocks into the layout of an
+unpaged buffer, `(batch, num_kv_heads, max_len, head_dim)`, and attends to it as before, with the
+same masks and kernels. The gathered buffer is needed for one layer's attention only, so a paged
+cache holds its pools and about one layer's unpaged buffer at a time rather than one buffer per
+layer. The gather reads every position of every sequence in every step, where flex attention's
+decoding kernel reads only the blocks that each sequence holds. A kernel that reads the pools
+through the table, as vLLM's paged attention does, would save the copy: flex attention can do
+that with a block mask translated into the pools' blocks (PyTorch's experimental
+`PagedAttention`), which needs blocks of the mask's block size, 128 positions, and a GPU to
+measure it.
 
 The sizes of a cache enter its compiled step as constants: the checks read `batch_size` and
 `max_len` on the host, and the buffers have them as their shapes. Every cache network runs the
@@ -783,6 +789,18 @@ step of another shape. Compiled with dynamic shapes, they take one graph for sev
 for a single row, since PyTorch specialises sizes of 1, and one-token prompts are padded to two
 tokens so that they share the graph of longer ones.
 
+A paged cache admits prompts by its blocks. Only real tokens take blocks, so a sequence holds at
+most the blocks of its prompt and `max_new_tokens - 1` positions more, and `draft_tokens` more
+with a draft, which the host works out from the prompt lengths without reading the cache. A row
+takes the next prompt only if those blocks, added to those of the sequences that run, each at
+its longest, fit into `num_blocks`; otherwise the prompt, and those after it, wait until a
+sequence stops and gives its blocks back. Every running sequence can then grow to its longest
+whatever the others do, so compiled steps, which hand out blocks unchecked, never run out, and an
+eager call never refuses. `generate` takes this path with a row for every prompt as well when the
+blocks cannot hold all sequences at their longest at once, and raises `ValueError` before any call
+for a prompt that does not fit alone. The bound is the longest a sequence can grow: one that
+stops early at its stop token gives its blocks back sooner, but its reserve is held until then.
+
 Each sequence is computed as it would be alone, with masks that keep padding and other rows out,
 so greedy tokens are those of one batch of all prompts, which the tests check for every layout,
 paged or not. Sampling draws from the generator for all rows in every round, idle ones included,
@@ -797,45 +815,63 @@ speculatively (Leviathan et al., 2023; Chen et al., 2023): the draft proposes `d
 tokens per sequence in as many steps, and the network scores the last token it chose and all
 proposals in one call of `draft_tokens + 1` tokens. Each sequence keeps the proposals up to the
 first one the network rejects and adds the network's own token after them, so a round adds 1 to
-`draft_tokens + 1` tokens for one call of the network and `draft_tokens + 1` steps of the draft.
+`draft_tokens + 1` tokens for one call of the network and `draft_tokens` calls of the draft.
 
-Both networks take the prompts first, and the first new token is the network's. At the start of
-a round, each cache holds every token but the last one chosen, the pending token. The draft takes
-the pending token and proposes `d1`, takes `d1` and proposes `d2`, and so on; its last step only
-takes in `dk`, so that both caches hold the same positions after the round. The network's call
-takes `[pending, d1, ..., dk]` and gives the logits for `d1` to `dk` and for the token after
-`dk`. Greedily, a sequence keeps `d1` to `dj` while each is the network's most likely token, and
-adds the network's choice at `j + 1`; these are the tokens that greedy decoding without a draft
-chooses. Sampling, `di` stays if `u * q(di) < p(di)` for a uniform `u`, for the network's
-probability `p` and the draft's `q` after `temperature` and `top_k`, as long as all proposals
-before it stayed; the token after them is drawn from `max(0, p - q)`, normalised, at the first
-proposal not kept, or from `p` after the last one. Then each token follows the network's
-distribution, whatever the draft proposes. Rows stop at a stop token or `max_new_tokens` within
-a round, and a row that stopped feeds padding, as in a batch of one call.
+Both networks take the prompts first, and the first new token is the network's. At the start of a
+round, the network's cache holds every token but the last one chosen, the pending token. The
+draft takes the pending token and proposes `d1`, takes `d1` and proposes `d2`, and so on up to
+`dk`, which it does not take in: a step only for that would cost a call of the draft per round.
+The network's call takes `[pending, d1, ..., dk]` and gives the logits for `d1` to `dk` and for
+the token after `dk`. Greedily, a sequence keeps `d1` to `dj` while each is the network's most
+likely token, and adds the network's choice at `j + 1`; these are the tokens that greedy decoding
+without a draft chooses. Sampling, `di` stays if `u * q(di) < p(di)` for a uniform `u`, for the
+network's probability `p` and the draft's `q` after `temperature` and `top_k`, as long as all
+proposals before it stayed; the token after them is drawn from `max(0, p - q)`, normalised, at
+the first proposal not kept, or from `p` after the last one. Then each token follows the
+network's distribution, whatever the draft proposes. Rows stop at a stop token or
+`max_new_tokens` within a round, and a row that stopped feeds padding, as in a batch of one call.
 
-Both caches then drop the positions of the proposals not kept with `KVCache.truncate`, which
-sets the lengths of the sequences: the positions past them stay in the buffers until the next
-calls write over them, and no call reads them meanwhile, since a new token attends to the
-positions up to its own. A paged cache keeps the blocks of those positions for the sequence,
-which writes them again in the next round. A rolling buffer has written over positions a
-shorter sequence needs again, so decoding with a draft needs caches without rolling buffers, and
-room for `draft_tokens` positions past the last token kept, `prompt_len + max_new_tokens +
-draft_tokens - 1` in all. The draft's calls are one-token steps, compiled if its cache compiles;
-the network's calls of `draft_tokens + 1` tokens run as prompts do, eagerly or with compiled
-prompts, which keeps the network's step graph out of it.
+Both caches then drop the positions of the proposals not kept with `KVCache.truncate`, which sets
+the lengths of the sequences. Where the network kept every proposal, the draft's cache lacks
+`dk`, so the draft's first call of the next round takes `[dk, pending]` for those rows and
+`[pending]` followed by padding for the others, two tokens for all rows, and proposes from the
+last real token of each row; in a round where no row lags it takes `[pending]` alone. A compiled
+draft cache runs the calls of two tokens as steps of that length too. The positions past the
+lengths stay in the buffers until the next calls write over them, and no call reads them
+meanwhile, since a new token attends to the positions up to its own. A paged cache keeps the
+blocks of those positions for the sequence, which writes them again in the next round. A rolling
+buffer has written over positions a shorter sequence needs again, so decoding with a draft needs
+caches without rolling buffers, and room for `draft_tokens` positions past the last token kept,
+`prompt_len + max_new_tokens + draft_tokens - 1` in all. The draft's calls are steps of one or
+two tokens, compiled if its cache compiles. The network's calls of `draft_tokens + 1` tokens for
+all rows have a fixed shape too, so `generate` runs them as steps of that length
+(`KVCache._steps_of`): compiled, they take a graph of their own beside the one-token step, with
+the fixed dispatch, so that a mixture's check is one graph, rather than running eagerly as
+prompts do or breaking at every mixture as compiled prompts do.
 
-All rows of a batch take the same rounds, until the last of them stops, so the row that keeps
-fewest proposals sets the pace; decoding with a draft therefore runs one batch of all prompts and
-does not combine with continuous batching. The tests check greedy tokens against `generate`
-without a draft for several layouts, paged and compiled caches and rows that keep different
-numbers of proposals, and sampled tokens against the network's exact distribution over two
-tokens of a vocabulary of 5 with a chi-square test. On a CPU, a network of 4 layers of width 64
-with a copy of itself as draft generated 48 tokens for 16 prompts in 17 calls instead of 48 with
+All rows of a batch take the same rounds, so in one batch of all prompts the row that keeps
+fewest proposals sets the pace, and rows whose sequences stopped feed padding meanwhile. With
+fewer rows than prompts `generate` batches continuously, as without a draft (see "Continuous
+batching"): at the end of a round the rows of the sequences that stopped are emptied in both
+caches, and before the next round the next prompts run in calls for those rows, in the network
+and in the draft, while the rounds' calls of all rows keep their shapes. Whether a row's draft
+lags, and its last proposal, belong to the row and start afresh with its prompt; a sequence whose
+first token already ends it frees its row before any round. `DraftStatistics` counts the rounds,
+the proposals checked for the rows that were generating and those kept, on the device, read once
+after the last round. On a CPU, 64 prompts with replies of 1 to 32 tokens (16.7 on average) and a
+draft with noise of 2 % on the weights of a network of 4 layers of width 64, proposing 2 tokens
+of which the network kept 57.6 %, took 73 rounds in rows of 8 instead of 165 in batches of 8
+prompts, with 17.0 % of the row-rounds idle instead of 63.3 %; with 4 proposals, 64 instead of
+149 rounds. The tests check greedy tokens against `generate` without a draft for several layouts,
+paged and compiled caches, fewer rows than prompts and rows that keep different numbers of
+proposals, and sampled tokens against the network's exact distribution over two tokens of a
+vocabulary of 5 with a chi-square test. On a CPU, a network of 4 layers of width 64 with a copy
+of itself as draft generated 48 tokens for 16 prompts in 17 calls instead of 48 with
 `draft_tokens=2`, 11 with 4 and 7 with 8 (the prompt call included). With noise of 2 % of each
 weight's standard deviation added to the draft's weights it took 19, 16 and 12 calls, with 5 %
 39, 37 and 37, and with 10 % or more 47 or 48: the draft has to agree with the network for most
-tokens of every row. These counts do not depend on the hardware; the time saved does, and was
-not measured on a GPU here.
+tokens of every row. These counts do not depend on the hardware; the time saved does, and was not
+measured on a GPU here.
 
 ### Keys and values in 8 bits
 

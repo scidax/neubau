@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import dataclasses
 from typing import Any
+from unittest import mock
 
 import pytest
 import torch
@@ -106,7 +107,10 @@ def test_every_call_of_a_paged_cache_gives_the_outputs_of_an_unpaged_one(layout:
         KVCache(lm, batch_size=3, max_len=24, block_size=4, num_blocks=13, rolling_windows=rolling), steps=12
     )
 
-    for index, (actual, wanted) in enumerate(zip(logits, expected, strict=True)):
+    # The prompts' padding takes no blocks, so its outputs differ; those of the real tokens do not
+    real = ~_prompts()[1]
+    torch.testing.assert_close(logits[0][real], expected[0][real], msg="call 0")
+    for index, (actual, wanted) in enumerate(zip(logits[1:], expected[1:], strict=True), start=1):
         torch.testing.assert_close(actual, wanted, msg=f"call {index}")
 
 
@@ -120,24 +124,41 @@ def test_layers_with_rolling_buffers_keep_them_in_a_paged_cache() -> None:
     assert tuple(cache._keys[1].shape) == (3, 4, 4, 4)  # the window of 3 positions and one more
 
 
+def _steps(cache: KVCache, count: int) -> None:
+    """Run ``count`` one-token calls of real tokens for every sequence of ``cache``."""
+
+    with torch.no_grad():
+        for _ in range(count):
+            ids = torch.zeros(cache.batch_size, 1, dtype=torch.long)
+            cache.network(
+                input_ids=ids, pad_mask=torch.zeros_like(ids, dtype=torch.bool), causal_mask=make_causal_mask(1)
+            )
+
+
 def test_a_paged_cache_refuses_a_call_with_too_few_free_blocks_and_gets_them_back_on_reset() -> None:
     lm = _lm("sinusoidal")
     prompts, pad_mask = _prompts()
     cache = KVCache(lm, batch_size=3, max_len=24, block_size=4, num_blocks=8)
     assert cache.free_blocks == 8 and _held(cache) == [0, 0, 0]
 
-    # The prompts take 2 blocks each; at position 8 the first sequence takes a third, and at 12,
-    # when the second needs its third too, 1 block is left for the 2 the call needs
+    # The prompts of 7, 3 and 1 tokens take 2, 1 and 1 blocks, their padding none
+    with torch.no_grad():
+        cache.network(input_ids=prompts, pad_mask=pad_mask, causal_mask=make_causal_mask(7))
+    assert _held(cache) == [2, 1, 1] and cache.free_blocks == 4
+    # Growing to 12, 8 and 6 positions they take 1, 1 and 1 more, after which the next call would
+    # need 2: for positions 12 and 8
+    _steps(cache, 5)
+    assert cache.lengths.tolist() == [12, 8, 6] and _held(cache) == [3, 2, 2] and cache.free_blocks == 1
     with pytest.raises(ValueError, match="KVCache has 1 of 8 blocks free, too few for the 2 that the call needs"):
-        generate(lm, prompts, pad_mask=pad_mask, max_new_tokens=9, cache=cache)
+        _steps(cache, 1)
 
     assert cache.lengths.tolist() == [12, 8, 6] and _held(cache) == [3, 2, 2] and cache.free_blocks == 1
     cache.reset()
     assert cache.free_blocks == 8 and _held(cache) == [0, 0, 0] and cache.lengths.tolist() == [0, 0, 0]
-    # The blocks serve new sequences: 3, 2 and 2 of them for 4 new tokens each
+    # The blocks serve new sequences: 3, 2 and 1 of them for 4 new tokens each
     tokens, _ = generate(lm, prompts, pad_mask=pad_mask, max_new_tokens=4, cache=cache)
     assert torch.equal(tokens, generate(lm, prompts, pad_mask=pad_mask, max_new_tokens=4)[0])
-    assert _held(cache) == [3, 2, 2] and cache.free_blocks == 1
+    assert _held(cache) == [3, 2, 1] and cache.free_blocks == 2
     # Without a num_blocks, there are blocks for every position of every sequence
     full = KVCache(lm, batch_size=3, max_len=22, block_size=4)
     assert full.num_blocks == 18 and tuple(full.block_table.shape) == (3, 6)
@@ -146,28 +167,69 @@ def test_a_paged_cache_refuses_a_call_with_too_few_free_blocks_and_gets_them_bac
     assert torch.equal(tokens, generate(lm, prompts, pad_mask=pad_mask, max_new_tokens=9)[0])
 
 
-def test_generate_raises_when_compiled_steps_run_out_of_blocks() -> None:
+@pytest.mark.parametrize("compiled", [False, True])
+def test_generate_holds_prompts_back_until_their_sequences_fit_into_the_free_blocks(compiled: bool) -> None:
+    lm = _lm("sinusoidal")
+    prompts, pad_mask = _prompts()
+    expected, expected_pad_mask = generate(lm, prompts, pad_mask=pad_mask, max_new_tokens=9)
+    # At their longest, 15, 11 and 9 positions, the sequences take 4, 3 and 3 blocks, 10 in all
+    cache = KVCache(lm, batch_size=3, max_len=24, block_size=4, num_blocks=8)
+    if compiled:
+        torch._dynamo.reset()
+        cache.compile(backend="aot_eager", fullgraph=True)
+    calls: list[int] = []
+    call = type(cache.network).__call__
+
+    def recording(network: Network, **inputs: Tensor) -> object:
+        calls.append(int(inputs["input_ids"].shape[0]))
+        return call(network, **inputs)
+
+    with mock.patch.object(type(cache.network), "__call__", recording):
+        tokens, new_pad_mask = generate(lm, prompts, pad_mask=pad_mask, max_new_tokens=9, cache=cache)
+    torch._dynamo.reset()
+
+    assert torch.equal(tokens, expected) and torch.equal(new_pad_mask, expected_pad_mask)
+    # The first two prompts start, and the third once the first sequence stopped: never more than 8
+    # blocks, where three sequences at once would have needed more by the last steps
+    assert calls[0] == 2 and calls.count(1) == 1 and cache.free_blocks >= 0
+    assert len(calls) == 1 + 8 + 1 + 8
+
+
+def test_generate_refuses_a_prompt_whose_sequence_never_fits() -> None:
+    lm = _lm("sinusoidal")
+    prompts, pad_mask = _prompts()
+    cache = KVCache(lm, batch_size=3, max_len=24, block_size=4, num_blocks=3)
+    with pytest.raises(ValueError, match="needs a KVCache of at least 4 blocks, as a sequence of a prompt of 7 tokens"):
+        generate(lm, prompts, pad_mask=pad_mask, max_new_tokens=9, cache=cache)
+    assert cache.free_blocks == 3
+
+
+def test_compiled_calls_that_run_out_of_blocks_are_caught_by_the_next_eager_call() -> None:
     lm = _lm("sinusoidal")
     prompts, pad_mask = _prompts()
     cache = KVCache(lm, batch_size=3, max_len=24, block_size=4, num_blocks=8)
     torch._dynamo.reset()
     cache.compile(backend="aot_eager", fullgraph=True)
 
-    # The eager prompts take 6 blocks; the compiled steps hand out 4 more without a check, as
-    # the sequences reach 15, 11 and 9 positions, and so write over each other's blocks
-    with pytest.raises(ValueError, match="ran out of blocks in a compiled call: its sequences took 10 blocks of num"):
-        generate(lm, prompts, pad_mask=pad_mask, max_new_tokens=9, cache=cache)
+    # The eager prompts take 4 blocks; the compiled steps hand out 6 more without a check, as the
+    # sequences reach 15, 11 and 9 positions, and so write over each other's blocks
+    with torch.no_grad():
+        cache.network(input_ids=prompts, pad_mask=pad_mask, causal_mask=make_causal_mask(7))
+    _steps(cache, 8)
     assert cache.free_blocks == -2
     # The next eager call raises before any layer writes
-    with torch.no_grad(), pytest.raises(ValueError, match="KVCache ran out of blocks in a compiled call"):
+    with (
+        torch.no_grad(),
+        pytest.raises(ValueError, match="ran out of blocks in a compiled call: its sequences took 10"),
+    ):
         cache.network(input_ids=prompts, pad_mask=pad_mask, causal_mask=make_causal_mask(7))
     assert cache.lengths.tolist() == [15, 11, 9] and cache.free_blocks == -2
-    # Reset, the cache generates within its blocks
+    # generate resets the cache and holds prompts back, so that its compiled steps stay within the blocks
     tokens, _ = generate(lm, prompts, pad_mask=pad_mask, max_new_tokens=4, cache=cache)
     torch._dynamo.reset()
 
     assert torch.equal(tokens, generate(lm, prompts, pad_mask=pad_mask, max_new_tokens=4)[0])
-    assert cache.free_blocks == 1
+    assert cache.free_blocks == 2
 
 
 def test_a_call_refused_for_too_few_free_blocks_leaves_rolling_buffers_as_they_were() -> None:

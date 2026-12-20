@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable
 import dataclasses
 from typing import Any
+from unittest import mock
 
 import pytest
 import torch
@@ -213,6 +214,41 @@ def test_new_prompts_leave_the_compiled_step_as_it_is(layout: str, compile_promp
         assert graphs.count("prompt") == 3
 
 
+@pytest.mark.parametrize("compiled", [False, True])
+def test_rows_wait_for_prompts_until_the_free_blocks_hold_their_sequences(compiled: bool) -> None:
+    lm = _lm("sinusoidal")
+    prompts, pad_mask = _prompts()
+    stop_token = _stop_token(lm)
+    expected, expected_stopped = generate(
+        lm, prompts, pad_mask=pad_mask, max_new_tokens=MAX_NEW_TOKENS, stop_token=stop_token
+    )
+    steps: dict[int, int] = {}
+    for num_blocks in (21, 13):
+        # 21 blocks of 2 positions hold 3 sequences of 13 positions; 13 blocks hold 2 of 13 or 11
+        # positions, or 3 of the shorter ones
+        cache = _cache(lm, "sinusoidal", batch_size=3, block_size=2, num_blocks=num_blocks)
+        if compiled:
+            torch._dynamo.reset()
+            cache.compile(backend="aot_eager", fullgraph=True)
+        calls: list[int] = []
+        call = type(cache.network).__call__
+
+        def recording(network: Network, **inputs: Tensor) -> object:
+            calls.append(int(inputs["input_ids"].shape[0]))
+            return call(network, **inputs)
+
+        with mock.patch.object(type(cache.network), "__call__", recording):
+            tokens, stopped = generate(
+                lm, prompts, pad_mask=pad_mask, max_new_tokens=MAX_NEW_TOKENS, stop_token=stop_token, cache=cache
+            )
+        torch._dynamo.reset()
+        assert torch.equal(tokens, expected) and torch.equal(stopped, expected_stopped)
+        assert cache.free_blocks >= 0
+        steps[num_blocks] = calls.count(3)
+    # With fewer blocks rows wait for prompts, so it takes more steps of all rows
+    assert steps[13] > steps[21]
+
+
 def _logits(cache: KVCache, ids: Tensor, pad_mask: Tensor | None = None) -> Tensor:
     if pad_mask is None:
         pad_mask = torch.zeros_like(ids, dtype=torch.bool)
@@ -261,14 +297,14 @@ def test_reset_of_some_rows_gives_their_blocks_back() -> None:
     lm = _lm("sinusoidal")
     prompts, pad_mask = _prompts()
     cache = _cache(lm, "sinusoidal", batch_size=3, block_size=2, num_blocks=12)
-    # Each row takes the blocks of the call's 6 positions, its padding included
+    # Each row takes the blocks of its real tokens, 6, 2 and 4, and none for its padding
     _logits(cache, prompts[:3], pad_mask[:3])
-    assert (cache.block_table != cache.num_blocks).sum(dim=1).tolist() == [3, 3, 3] and cache.free_blocks == 3
+    assert (cache.block_table != cache.num_blocks).sum(dim=1).tolist() == [3, 1, 2] and cache.free_blocks == 6
     given_back = cache.block_table[0, :3].tolist()
 
     cache.reset(rows=torch.tensor([0]))
 
-    assert cache.free_blocks == 6 and cache.lengths.tolist() == [0, 2, 4]
+    assert cache.free_blocks == 9 and cache.lengths.tolist() == [0, 2, 4]
     assert (cache.block_table[0] == cache.num_blocks).all()
     # The next call takes the blocks given back first
     with cache.for_rows([0]):

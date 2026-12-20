@@ -12,7 +12,7 @@ import pytest
 import torch
 from torch import Tensor
 
-from neubau import KVCache, Network, generate
+from neubau import DraftStatistics, KVCache, Network, generate
 from neubau.factories import (
     ModelFactorySpec,
     MoeFactorySpec,
@@ -128,6 +128,88 @@ def test_greedy_tokens_with_a_draft_are_those_without(layout: str, stops: bool) 
     assert any(bool((round_kept == 3).any()) for round_kept in kept)
 
 
+@pytest.mark.parametrize("layout", ["sinusoidal", "grouped_rotary_window", "mixture"])
+@pytest.mark.parametrize("paged", [False, True], ids=["unpaged", "paged"])
+def test_a_draft_batches_continuously_with_fewer_rows_than_prompts(layout: str, paged: bool) -> None:
+    lm = _lm(layout)
+    prompts, pad_mask = _prompts()
+    stop_token = _stop_token(lm)
+    expected, expected_stopped = generate(
+        lm, prompts, pad_mask=pad_mask, max_new_tokens=MAX_NEW_TOKENS, stop_token=stop_token
+    )
+    max_len = max(PROMPT_LENGTHS) + MAX_NEW_TOKENS + 3 - 1
+    # Blocks of 2 positions: 8 for a sequence of 16, 16 for 2 rows of the network and of the draft
+    paging = {"block_size": 2, "num_blocks": 16} if paged else {}
+    rows_used: list[int] = []
+
+    def recording(*args: object, **kwargs: object) -> tuple[Tensor, Tensor]:
+        rows_used.append(int(args[0].shape[0]))  # type: ignore[attr-defined]
+        return _check_proposals(*args, **kwargs)  # type: ignore[arg-type]
+
+    for draft in _drafts(lm).values():
+        for rows in (1, 2):
+            with mock.patch("neubau.generation._check_proposals", recording):
+                tokens, stopped = generate(
+                    lm,
+                    prompts,
+                    pad_mask=pad_mask,
+                    max_new_tokens=MAX_NEW_TOKENS,
+                    stop_token=stop_token,
+                    cache=KVCache(lm, batch_size=rows, max_len=max_len, **paging),
+                    draft=draft,
+                    draft_tokens=3,
+                    draft_cache=KVCache(draft, batch_size=rows, max_len=max_len, **paging),
+                )
+            assert torch.equal(tokens, expected) and torch.equal(stopped, expected_stopped)
+        # max_batch_size makes both caches of that many rows
+        with mock.patch("neubau.generation._check_proposals", recording):
+            tokens, stopped = generate(
+                lm,
+                prompts,
+                pad_mask=pad_mask,
+                max_new_tokens=MAX_NEW_TOKENS,
+                stop_token=stop_token,
+                max_batch_size=4,
+                draft=draft,
+            )
+        assert torch.equal(tokens, expected) and torch.equal(stopped, expected_stopped)
+    assert set(rows_used) == {1, 2, 4}
+
+
+@pytest.mark.parametrize("compiled", [False, True])
+def test_a_draft_holds_prompts_back_until_the_free_blocks_hold_their_sequences(compiled: bool) -> None:
+    lm = _lm("sinusoidal")
+    draft = _drafts(lm)["near"]
+    prompts, pad_mask = _prompts()
+    stop_token = _stop_token(lm)
+    expected, expected_stopped = generate(
+        lm, prompts, pad_mask=pad_mask, max_new_tokens=MAX_NEW_TOKENS, stop_token=stop_token
+    )
+    max_len = max(PROMPT_LENGTHS) + MAX_NEW_TOKENS + 3 - 1
+    # 16 positions at most, 8 blocks of 2: 12 blocks hold one of the longest sequences, or two shorter ones
+    caches = [KVCache(network, batch_size=3, max_len=max_len, block_size=2, num_blocks=12) for network in (lm, draft)]
+    if compiled:
+        torch._dynamo.reset()
+        for cache in caches:
+            cache.compile(backend="aot_eager", fullgraph=True)
+
+    tokens, stopped = generate(
+        lm,
+        prompts,
+        pad_mask=pad_mask,
+        max_new_tokens=MAX_NEW_TOKENS,
+        stop_token=stop_token,
+        cache=caches[0],
+        draft=draft,
+        draft_tokens=3,
+        draft_cache=caches[1],
+    )
+    torch._dynamo.reset()
+
+    assert torch.equal(tokens, expected) and torch.equal(stopped, expected_stopped)
+    assert all(cache.free_blocks >= 0 for cache in caches)
+
+
 def test_a_draft_that_is_the_network_has_all_its_proposals_kept() -> None:
     lm = _lm("sinusoidal")
     prompts, pad_mask = _prompts()
@@ -146,6 +228,82 @@ def test_a_draft_that_is_the_network_has_all_its_proposals_kept() -> None:
     assert calls == [3, 3]
 
 
+def test_draft_statistics_count_the_proposals_checked_and_kept() -> None:
+    lm = _lm("sinusoidal")
+    prompts, pad_mask = _prompts()
+    batch = len(PROMPT_LENGTHS)
+
+    same = DraftStatistics()
+    generate(
+        lm, prompts, pad_mask=pad_mask, max_new_tokens=MAX_NEW_TOKENS, draft=lm, draft_tokens=3, draft_statistics=same
+    )
+    # Two rounds for all 6 sequences, each keeping all 3 proposals, as above
+    assert same == DraftStatistics(rounds=2, proposed=2 * 3 * batch, accepted=2 * 3 * batch)
+    assert same.acceptance_rate == 1.0 and DraftStatistics().acceptance_rate == 0.0
+
+    checks: list[int] = []
+
+    def counting(*args: object, **kwargs: object) -> tuple[Tensor, Tensor]:
+        checks.append(1)
+        return _check_proposals(*args, **kwargs)  # type: ignore[arg-type]
+
+    for rows in (batch, 2):
+        once, twice = DraftStatistics(), DraftStatistics()
+        checks.clear()
+        for statistics in (once, twice, twice):
+            with mock.patch("neubau.generation._check_proposals", counting):
+                generate(
+                    lm,
+                    prompts,
+                    pad_mask=pad_mask,
+                    max_new_tokens=MAX_NEW_TOKENS,
+                    max_batch_size=rows,
+                    draft=_drafts(lm)["near"],
+                    draft_tokens=2,
+                    draft_statistics=statistics,
+                )
+        # The counts add up over calls, and every call of the network after the prompts is a round
+        assert twice == DraftStatistics(rounds=2 * once.rounds, proposed=2 * once.proposed, accepted=2 * once.accepted)
+        assert len(checks) == 3 * once.rounds
+        # 2 proposals for each sequence in each of its rounds; a round adds the proposals kept and one
+        # token more, up to the 7 tokens after the first, so some proposals are kept, not all
+        sequence_rounds = once.proposed // 2
+        assert once.proposed % 2 == 0 and sequence_rounds >= once.rounds
+        assert once.accepted + sequence_rounds >= batch * (MAX_NEW_TOKENS - 1)
+        assert 0.0 < once.acceptance_rate < 1.0
+
+
+def test_the_draft_takes_one_call_per_proposal(monkeypatch: pytest.MonkeyPatch) -> None:
+    lm = _lm("sinusoidal")
+    prompts, pad_mask = _prompts()
+    expected, _ = generate(lm, prompts, pad_mask=pad_mask, max_new_tokens=MAX_NEW_TOKENS)
+    batch, max_len = len(PROMPT_LENGTHS), max(PROMPT_LENGTHS) + MAX_NEW_TOKENS + 2
+    draft_cache = KVCache(lm, batch_size=batch, max_len=max_len)
+    lengths: list[int] = []
+    call = type(draft_cache.network).__call__
+
+    def recording(network: Network, **inputs: Tensor) -> object:
+        if network is draft_cache.network:
+            lengths.append(int(inputs["input_ids"].shape[1]))
+        return call(network, **inputs)
+
+    monkeypatch.setattr(type(draft_cache.network), "__call__", recording)
+    tokens, _ = generate(
+        lm,
+        prompts,
+        pad_mask=pad_mask,
+        max_new_tokens=MAX_NEW_TOKENS,
+        draft=lm,
+        draft_tokens=3,
+        draft_cache=draft_cache,
+    )
+
+    assert torch.equal(tokens, expected)
+    # The prompts, then 3 calls per round: the network kept every proposal, so the second round's first call
+    # takes the first round's last proposal, which the draft has not taken in, with the pending token
+    assert lengths == [max(PROMPT_LENGTHS), 1, 1, 1, 2, 1, 1]
+
+
 def _counting_backend(graphs: list[str], name: str) -> Callable[..., object]:
     def backend(graph: torch.fx.GraphModule, example_inputs: list[Tensor]) -> Callable[..., object]:
         graphs.append(name)
@@ -155,7 +313,8 @@ def _counting_backend(graphs: list[str], name: str) -> Callable[..., object]:
 
 
 @pytest.mark.parametrize("compile_prompts", [False, True], ids=["eager_prompts", "compiled_prompts"])
-def test_compiled_and_paged_caches_give_the_same_tokens(compile_prompts: bool) -> None:
+@pytest.mark.parametrize("rows", [len(PROMPT_LENGTHS), 4], ids=["one_batch", "continuous"])
+def test_compiled_and_paged_caches_give_the_same_tokens(compile_prompts: bool, rows: int) -> None:
     lm = _lm("sinusoidal")
     draft = _drafts(lm)["near"]
     prompts, pad_mask = _prompts()
@@ -163,12 +322,12 @@ def test_compiled_and_paged_caches_give_the_same_tokens(compile_prompts: bool) -
     max_len = max(PROMPT_LENGTHS) + MAX_NEW_TOKENS + 3 - 1
     graphs: list[str] = []
     torch._dynamo.reset()
-    cache = KVCache(lm, batch_size=len(PROMPT_LENGTHS), max_len=max_len, block_size=4)
+    cache = KVCache(lm, batch_size=rows, max_len=max_len, block_size=4)
     cache.compile(
         backend=_counting_backend(graphs, "step"),
         prompts={"backend": _counting_backend(graphs, "prompt")} if compile_prompts else False,
     )
-    draft_cache = KVCache(draft, batch_size=len(PROMPT_LENGTHS), max_len=max_len, block_size=4)
+    draft_cache = KVCache(draft, batch_size=rows, max_len=max_len, block_size=4)
     draft_cache.compile(backend=_counting_backend(graphs, "draft step"))
 
     after_first_run: list[str] = []
@@ -187,11 +346,38 @@ def test_compiled_and_paged_caches_give_the_same_tokens(compile_prompts: bool) -
         after_first_run = after_first_run or list(graphs)
     torch._dynamo.reset()
 
-    # The draft steps compile once, and the network's checks of 4 tokens run as prompts do. A paged cache's
-    # prompt graph made for the first length is made again once for any other, as it is without a draft
+    # The draft's steps of one and two tokens compile once each, and so do the network's checks of 4 tokens, as
+    # steps of that length rather than as prompts, also while rows take new prompts; compiled prompts take one
+    # graph for the prompts of all rows, and with fewer rows than prompts more for those of some rows
     assert graphs == after_first_run
-    assert graphs.count("draft step") == 1
-    assert graphs.count("prompt") == (2 if compile_prompts else 0)
+    assert graphs.count("draft step") == 2 and graphs.count("step") == 1
+    if not compile_prompts:
+        assert graphs.count("prompt") == 0
+    elif rows == len(PROMPT_LENGTHS):
+        assert graphs.count("prompt") == 1
+
+
+@pytest.mark.parametrize("layout", ["mixture", "population"])
+def test_the_checks_of_a_compiled_cache_take_one_graph_with_the_fixed_dispatch(layout: str) -> None:
+    lm = _lm(layout)
+    draft = _drafts(lm)["near"]
+    prompts, pad_mask = _prompts()
+    expected, _ = generate(lm, prompts, pad_mask=pad_mask, max_new_tokens=MAX_NEW_TOKENS)
+    graphs: list[str] = []
+    torch._dynamo.reset()
+    cache = KVCache(lm, batch_size=len(PROMPT_LENGTHS), max_len=max(PROMPT_LENGTHS) + MAX_NEW_TOKENS + 2)
+    # The mixtures' own dispatch reads the number of tokens per expert on the host, which a whole graph cannot
+    cache.compile(backend=_counting_backend(graphs, "step"), fullgraph=True)
+
+    tokens, _ = generate(
+        lm, prompts, pad_mask=pad_mask, max_new_tokens=MAX_NEW_TOKENS, cache=cache, draft=draft, draft_tokens=3
+    )
+    torch._dynamo.reset()
+
+    assert torch.equal(tokens, expected)
+    assert graphs == ["step"]
+    # Outside generate, calls of 4 tokens are prompts again
+    assert cache._step_lengths == (1,)
 
 
 def _exact_distribution(
@@ -224,7 +410,10 @@ def _chi_square(counts: Tensor, probabilities: Tensor) -> tuple[float, int]:
 
 
 @pytest.mark.parametrize(("temperature", "top_k"), [(1.0, None), (0.7, 3)])
-def test_sampled_tokens_with_a_draft_follow_the_networks_distribution(temperature: float, top_k: int | None) -> None:
+@pytest.mark.parametrize("rows", [None, 3000], ids=["one_batch", "continuous"])
+def test_sampled_tokens_with_a_draft_follow_the_networks_distribution(
+    temperature: float, top_k: int | None, rows: int | None
+) -> None:
     spec = dataclasses.replace(SPEC, vocab_size=5, max_seq_len=16)
     torch.manual_seed(0)
     lm = _sharpened(build_default_lm(spec), 2.0)
@@ -246,6 +435,7 @@ def test_sampled_tokens_with_a_draft_follow_the_networks_distribution(temperatur
             temperature=temperature,
             top_k=top_k,
             generator=torch.Generator().manual_seed(0),
+            max_batch_size=rows,
             draft=draft,
             draft_tokens=2,
         )
@@ -349,12 +539,16 @@ def test_generate_checks_its_draft_arguments() -> None:
     # 6 prompt positions, 4 new tokens and 4 proposals past the last one kept: 13 positions
     with pytest.raises(ValueError, match="generate needs a KVCache of at least 13 positions"):
         run(draft=draft, cache=KVCache(lm, batch_size=batch, max_len=12))
-    with pytest.raises(ValueError, match="needs a draft_cache for 6 sequences of 13 positions"):
+    with pytest.raises(ValueError, match="needs a draft_cache of the cache's 6 rows and 13 positions"):
         run(draft=draft, draft_cache=KVCache(draft, batch_size=batch, max_len=12))
+    with pytest.raises(ValueError, match="needs a draft_cache of the cache's 2 rows and 13 positions"):
+        run(draft=draft, max_batch_size=2, draft_cache=KVCache(draft, batch_size=batch, max_len=13))
+    with pytest.raises(ValueError, match="got draft_statistics without a draft network"):
+        run(draft_statistics=DraftStatistics())
+    with pytest.raises(ValueError, match="needs draft_statistics as a DraftStatistics, got dict"):
+        run(draft=draft, draft_statistics={})
     with pytest.raises(ValueError, match="got a draft_cache made from another network than draft"):
         run(draft=draft, draft_cache=KVCache(lm, batch_size=batch, max_len=13))
-    with pytest.raises(ValueError, match="decodes with a draft in one batch of all 6 prompts"):
-        run(draft=draft, max_batch_size=2)
     with pytest.raises(ValueError, match="only with caches without rolling buffers"):
         windowed = build_default_lm(dataclasses.replace(SPEC, sliding_window=3)).eval()
         generate(

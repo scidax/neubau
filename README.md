@@ -447,10 +447,10 @@ one runs faster: GPT-2's 64-token prompts took 1.9 instead of 6.9 ms on an RTX 4
 window, as Mistral 7B v0.1's do, keep every position unless you pass `KVCache(..., rolling_windows=True)`, which gives
 each of them a rolling buffer of `sliding_window + 1` positions, attended to with scaled dot-product attention.
 `KVCache(..., block_size=16, num_blocks=...)` pages the cache: sequences of different lengths share pools of blocks,
-handed out as they grow, so the cache needs room for the positions they hold together rather than for `max_len` each.
-`KVCache(..., dtype=torch.int8)` keeps keys and values in 8 bits with a scale per position and head, which about halves
-the memory of a bfloat16 cache with heads of 64 dimensions or more, and moved the logits by less than 1 % of their range
-in the tests.
+handed out as they grow, so the cache needs room for the positions they hold together rather than for `max_len` each;
+`generate` starts a sequence only once the free blocks can hold it at its longest. `KVCache(..., dtype=torch.int8)`
+keeps keys and values in 8 bits with a scale per position and head, which about halves the memory of a bfloat16 cache
+with heads of 64 dimensions or more, and moved the logits by less than 1 % of their range in the tests.
 
 With more prompts than rows, `generate` batches continuously: `generate(lm, prompts, ..., max_batch_size=32)`, or a
 cache with fewer rows than prompts, extends 32 sequences at a time, and a row whose sequence stops takes the next prompt
@@ -458,10 +458,11 @@ at once instead of feeding padding until the longest sequence ends. Greedy token
 prompts, and a compiled cache of one size serves any number of prompts.
 
 With a smaller `draft` network of the same vocabulary, `generate(lm, prompts, ..., draft=small_lm, draft_tokens=4)`
-decodes speculatively: the draft proposes 4 tokens per sequence and the network checks them in one call, keeping those it
-would have chosen itself. Greedy tokens are those of `generate` without a draft, and sampled tokens follow the network's
-distribution, so only the number of the network's calls changes: from one per token to as few as one per 5 tokens when
-the draft agrees with it.
+decodes speculatively: the draft proposes 4 tokens per sequence and the network checks them in one call, keeping those
+it would have chosen itself. Greedy tokens are those of `generate` without a draft, and sampled tokens follow the
+network's distribution, so only the number of the network's calls changes: from one per token to as few as one per 5
+tokens when the draft agrees with it. It batches continuously with `max_batch_size` as well, and `generate(...,
+draft_statistics=DraftStatistics())` counts the proposals checked and kept.
 
 `quantize` stores the linear weights of a trained network in fewer bits, for inference: in 8 bits with a scale per
 output feature, or in 4 bits with a scale and zero point per group of input features (128 by default). The network then

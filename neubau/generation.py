@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterator, Mapping, Sequence
 import contextlib
+import dataclasses
 import math
 from numbers import Integral, Real
 from typing import Any, cast
@@ -142,20 +143,24 @@ class KVCache:
     instead of ``max_len`` positions per sequence, and ``block_table``, ``(batch_size,
     ceil(max_len / block_size))``, says which block of the pools holds each sequence's
     positions from ``j * block_size`` on; all layers use the same table. A call hands each
-    sequence the free blocks that the positions it writes need, and :meth:`reset` takes them
-    back, all of them or those of some rows, so the pools need room for the positions the
-    sequences hold together rather than for ``batch_size * max_len``: ``num_blocks`` defaults
-    to the latter, in blocks, and a smaller one saves the difference. ``free_blocks`` counts
-    the blocks left. The blocks are handed out on the device, without reading anything on the
-    host, so compiled steps keep their shapes and can run as CUDA graphs. In eager mode a call
-    for which too few blocks are free raises ``ValueError`` before any layer writes. A
-    compiled call is not checked: one that runs out of blocks overwrites blocks of other
-    sequences, which makes the outputs
-    wrong without an error, and leaves ``free_blocks`` negative. The next eager call then
-    raises ``ValueError``, and so does :func:`generate` after its last step, so give a compiled
-    cache the blocks its calls need. Each layer attends to its sequences' blocks gathered
-    into the layout of an unpaged buffer, ``(batch_size, num_kv_heads, max_len, head_dim)``,
-    which exists for one layer at a time, so the outputs are those of an unpaged cache.
+    sequence the free blocks that the positions of its real tokens need, and :meth:`reset`
+    takes them back, all of them or those of some rows, so the pools need room for the
+    positions the sequences hold together rather than for ``batch_size * max_len``:
+    ``num_blocks`` defaults to the latter, in blocks, and a smaller one saves the difference.
+    Padding takes no blocks: a padded position that no block of its sequence holds goes to a
+    block that no sequence holds, so a sequence that stopped, or a short prompt in a batch of
+    longer ones, takes no blocks for its padding. ``free_blocks`` counts the blocks left. The
+    blocks are handed out on the device, without reading anything on the host, so compiled
+    steps keep their shapes and can run as CUDA graphs. In eager mode a call for which too few
+    blocks are free raises ``ValueError`` before any layer writes. A compiled call is not
+    checked: one that runs out of blocks overwrites blocks of other sequences, which makes the
+    outputs wrong without an error, and leaves ``free_blocks`` negative. The next eager call
+    then raises ``ValueError``, so give a compiled cache the blocks its calls need;
+    :func:`generate` starts a sequence only once the free blocks can hold it at its longest,
+    so it never runs out. Each layer attends to its sequences' blocks gathered into the layout
+    of an unpaged buffer, ``(batch_size, num_kv_heads, max_len, head_dim)``, which exists for
+    one layer at a time, so the outputs are those of an unpaged cache, at the real tokens:
+    padding attends to what other sequences' padding wrote.
 
     A cache of a sharded network (:func:`~neubau.distributed.shard_network`) runs the nodes
     through the network's FSDP units, which gather each node's weights around its call, as
@@ -285,6 +290,9 @@ class KVCache:
         self.decode_attention = "flex"
         # Whether calls of more than one token per sequence, such as prompts, run compiled too (see compile)
         self.compiles_prompts = False
+        # The numbers of tokens per sequence of the calls of all rows that a compiled cache runs as
+        # steps: one, and within _steps_of those of generate's calls with a draft
+        self._step_lengths: tuple[int, ...] = (1,)
         # Whether the compiled calls run with Inductor's coordinate-descent tuning (see compile)
         self.tunes_steps = False
 
@@ -407,6 +415,22 @@ class KVCache:
             yield
         finally:
             self._call_rows = previous
+
+    @contextlib.contextmanager
+    def _steps_of(self, length: int) -> Iterator[None]:
+        """Run the calls of all rows with ``length`` tokens per sequence as steps inside, as one-token calls run.
+
+        Compiled, such a call takes a graph of its own fixed shape and the fixed dispatch, instead
+        of running as a prompt; :func:`generate` runs the calls of a fixed length that decoding
+        with a draft makes this way.
+        """
+
+        previous = self._step_lengths
+        self._step_lengths = tuple(sorted({*previous, length}))
+        try:
+            yield
+        finally:
+            self._step_lengths = previous
 
     def _validate_rows(self, rows: Tensor | Sequence[int], caller: str) -> Tensor:
         """Return ``rows`` as a ``(rows,)`` tensor of indices on the cache's device, after checking them."""
@@ -555,6 +579,12 @@ class KVCache:
         lengths, two more if calls run for some rows, one for a single row and one for several,
         and in a model with mixtures that many for each piece between the breaks.
 
+        :func:`generate` decoding with a draft runs the network's calls of ``draft_tokens + 1``
+        tokens per sequence, which check the draft's proposals, and the draft's calls of two
+        tokens as steps too: a compiled cache runs them in a graph of that fixed shape with the
+        fixed dispatch, a mixture's one graph, rather than as prompts. That is one more graph
+        towards the limit for each of the two caches.
+
         A network with 8-bit layers (:func:`~neubau.quantization.quantize` with ``bits=8``)
         compiles with Inductor's coordinate-descent tuning, and ``cache.tunes_steps`` then reads
         True. One sequence's step then multiplies each 8-bit layer in one kernel that reads its
@@ -689,7 +719,7 @@ class KVCache:
             if self._has_pools:
                 # Before any layer writes, so that a call refused for too few free blocks leaves
                 # the rolling buffers of earlier layers as they were too
-                self._hand_out_blocks(seq_len)
+                self._hand_out_blocks(seq_len, pad_mask)
 
         device = self.lengths.device
         positions = self.new_positions(seq_len)
@@ -723,18 +753,20 @@ class KVCache:
             self.advance(layer, seq_len, pad_mask)
         return keys, values, visible
 
-    def _hand_out_blocks(self, seq_len: int) -> None:
-        """Give each sequence the free blocks that the positions of a call of ``seq_len`` tokens need.
+    def _hand_out_blocks(self, seq_len: int, pad_mask: Tensor | None) -> None:
+        """Give each sequence the free blocks that the real tokens of a call of ``seq_len`` tokens need.
 
-        A call writes positions ``lengths[b]`` to ``lengths[b] + seq_len - 1``, padding included,
-        so each sequence needs blocks up to the one that holds the last of them. The sequences
-        take the highest free blocks in turn, worked out on the device.
+        A sequence's real tokens take positions ``lengths[b]`` on, so it needs blocks up to the
+        one that holds the last of them. Its padding, which follows them, needs none: a
+        position without a block goes to the block that no sequence holds, and no real token
+        reads it. The sequences take the highest free blocks in turn, worked out on the device.
         """
 
         block_size, blocks = cast(int, self.block_size), self._blocks_per_sequence
         rows = self._call_rows
         held = self._held_blocks if rows is None else self._held_blocks[rows]
-        needed = torch.div(self.call_lengths() + seq_len + block_size - 1, block_size, rounding_mode="floor")
+        real = seq_len if pad_mask is None else (~pad_mask).sum(dim=1)
+        needed = torch.div(self.call_lengths() + real + block_size - 1, block_size, rounding_mode="floor")
         new = (needed.clamp(max=blocks) - held).clamp(min=0)  # (batch,)
         total = new.sum()
         if not _is_traced():
@@ -973,7 +1005,8 @@ class _CachedNetwork(Network):
     sequence length (see ``_sequence_length``), or of every input where that is unknown.
     Once compiled, or on a CUDA device for at most 128 sequences, it runs calls of one token
     per sequence with the fixed dispatch, and once compiled, it runs calls of more tokens
-    eagerly unless the cache compiles prompts (see :meth:`KVCache.compile`).
+    eagerly unless the cache compiles prompts (see :meth:`KVCache.compile`), apart from the
+    calls of a fixed length that :func:`generate` runs as steps when decoding with a draft.
     """
 
     # Class defaults, as Network.__init__ already works out the run settings
@@ -1027,14 +1060,17 @@ class _CachedNetwork(Network):
         length = self._call_length(kwargs)
         # A call for some rows of the cache (see KVCache.for_rows) runs as a prompt does
         some_rows = self.kv_cache._call_rows is not None
+        # A compiled call of all rows with a step's number of tokens per sequence runs as a step,
+        # one token or, within KVCache._steps_of, the calls of fixed length of decoding with a draft
+        step = length in self.kv_cache._step_lengths and not some_rows
         # Known before the call, so the compiled step sees the same dispatch every time
-        fixed_steps = self._compiled or self.kv_cache._eager_fixed_dispatch
-        self._fixed_dispatch = fixed_steps and length == 1 and not some_rows
-        # Once compiled, calls of several tokens per sequence, such as prompts, run with the
+        eager_fixed = self.kv_cache._eager_fixed_dispatch and length == 1 and not some_rows
+        self._fixed_dispatch = (self._compiled and step) or eager_fixed
+        # Once compiled, other calls of several tokens per sequence, such as prompts, run with the
         # prompts' compiled module call or else eagerly, with the module call itself: that
         # bypasses the compiled call of this network alone, where a stance such as force_eager
         # would hold in every thread
-        prompts = self._compiled and length is not None and (length > 1 or some_rows)
+        prompts = self._compiled and length is not None and not step
         eager_prompt = prompts and self._prompt_call is None
         prompt_call = (self._call_impl if eager_prompt else self._prompt_call) if prompts else None
         # A compiled call that breaks its graph, as at a mixture's dispatch, may run some layers
@@ -1263,6 +1299,29 @@ def _nodes_in_run_order(node: Node) -> Iterator[Node]:
         yield visit.node
 
 
+@dataclasses.dataclass
+class DraftStatistics:
+    """How many proposals of a draft :func:`generate` checked and kept, given as ``draft_statistics``.
+
+    ``generate`` adds to the counts, so one instance can sum several calls. ``rounds`` counts
+    the network's calls that check proposals, ``proposed`` the proposals checked,
+    ``draft_tokens`` for each sequence that was generating in a round, and ``accepted`` those
+    the network kept, also ones after a stop token or past ``max_new_tokens``, which
+    ``generate`` then drops. A sequence kept ``draft_tokens * acceptance_rate`` proposals per
+    round on average, and added the network's own token after them.
+    """
+
+    rounds: int = 0
+    proposed: int = 0
+    accepted: int = 0
+
+    @property
+    def acceptance_rate(self) -> float:
+        """Return the share of the proposals that the network kept, ``accepted / proposed``, or 0.0 before any."""
+
+        return self.accepted / self.proposed if self.proposed else 0.0
+
+
 def generate(
     network: Network,
     input_ids: Tensor,
@@ -1278,6 +1337,7 @@ def generate(
     draft: Network | None = None,
     draft_tokens: int = 4,
     draft_cache: KVCache | None = None,
+    draft_statistics: DraftStatistics | None = None,
     output_name: str = "logits",
 ) -> tuple[Tensor, Tensor]:
     """Extend a batch of prompts by up to ``max_new_tokens`` tokens each, with a :class:`KVCache`.
@@ -1303,9 +1363,12 @@ def generate(
     ``max_batch_size`` of them. A cache made from ``network`` with that many positions is reset
     and reused instead, with its compiled network if :meth:`KVCache.compile` was called, so
     that later calls do not compile again. A paged cache also needs blocks for the positions
-    its sequences hold together: an eager call that needs more raises ``ValueError``, and
-    compiled steps that ran out of them, which gave wrong tokens, make ``generate`` raise
-    ``ValueError`` after its last step.
+    its sequences hold together. ``generate`` starts a sequence only once the free blocks can
+    hold it at its longest, its prompt and ``max_new_tokens - 1`` positions more (and
+    ``draft_tokens`` more with a draft), with every sequence that runs at its longest too, so
+    that compiled steps never run out of blocks. With too few blocks for all sequences at once,
+    it holds prompts back, batching continuously as below even with a row for every prompt, and
+    a prompt whose sequence needs more blocks than the cache has raises ``ValueError``.
 
     A cache with fewer rows than prompts, or a ``max_batch_size`` below their number, batches
     continuously: the rows take the first prompts, and as soon as a sequence stops, after its
@@ -1316,30 +1379,36 @@ def generate(
     then take their step in a call of all rows, so that compiled steps keep their shapes.
     Every sequence is extended as it would be alone, up to rounding: greedy tokens are those
     of one batch of all prompts, while sampled tokens come from ``generator`` in another order.
-    A paged cache gives the blocks of a sequence that stopped to the sequences after it. A cache
-    with more rows than prompts leaves the extra rows idle, so that a compiled cache of one
-    size serves any number of prompts.
+    A paged cache gives the blocks of a sequence that stopped to the sequences after it, and a
+    row waits for its next prompt until the free blocks can hold its sequence (see above). A
+    cache with more rows than prompts leaves the extra rows idle, so that a compiled cache of
+    one size serves any number of prompts.
 
     With a ``draft`` network, a smaller language model with the same inputs and vocabulary,
     ``generate`` decodes speculatively (Leviathan et al., 2023; Chen et al., 2023): in each round
-    the draft proposes ``draft_tokens`` tokens per sequence, one step at a time, and
-    ``network`` scores all of them in one call. Greedily, it keeps the proposals up to the first
-    one that is not its own most likely token, and adds that token, so the tokens are those of
-    greedy decoding without a draft, up to rounding. Sampling, it keeps each proposal with
-    probability ``min(1, p / q)``, for ``network``'s probability ``p`` and the draft's ``q``
-    after ``temperature`` and ``top_k``, and draws the token after the last one kept from
-    ``max(0, p - q)``, normalised, or from ``p`` once it kept them all, so the tokens follow
+    the draft proposes ``draft_tokens`` tokens per sequence in as many calls, and ``network``
+    scores all of them in one call. Where ``network`` kept all proposals of a round, the draft's
+    first call of the next takes the last of them, which it has not taken in, with the next token,
+    so that the draft makes no call only to take in its last proposal. Greedily, ``network`` keeps
+    the proposals up to the first one that is not its own most likely token, and adds that token,
+    so the tokens are those of greedy decoding without a draft, up to rounding. Sampling, it keeps
+    each proposal with probability ``min(1, p / q)``, for ``network``'s probability ``p`` and the
+    draft's ``q`` after ``temperature`` and ``top_k``, and draws the token after the last one kept
+    from ``max(0, p - q)``, normalised, or from ``p`` once it kept them all, so the tokens follow
     ``network``'s distribution. Each round therefore adds one to ``draft_tokens + 1`` tokens per
     sequence for one call of ``network``, whose steps take about as long for a few tokens as for
-    one where reading the weights takes most of a step. Both caches then drop the positions of
-    the proposals not kept (see :meth:`KVCache.truncate`), so they need
-    ``prompt_len + max_new_tokens + draft_tokens - 1`` positions and no rolling buffers.
-    ``draft_cache`` is the draft's cache, made as ``cache`` is otherwise. ``network``'s calls of
-    ``draft_tokens + 1`` tokens run as prompts do, eagerly unless its cache compiles prompts; the
-    draft's are steps. Decoding with a draft takes one batch of all prompts, not continuous
-    batching. How many rounds it takes depends on the proposals kept, so processes that share
-    the weights of a sharded network (see :class:`KVCache`) would call it unequally often:
-    decode without a draft there.
+    one where reading the weights takes most of a step. Both caches then drop the positions of the
+    proposals not kept (see :meth:`KVCache.truncate`), so they need ``prompt_len + max_new_tokens +
+    draft_tokens - 1`` positions and no rolling buffers. ``draft_cache`` is the draft's cache, made
+    as ``cache`` is otherwise. ``network``'s calls of ``draft_tokens + 1`` tokens run as steps of
+    that length: compiled, in a graph of their own with the fixed dispatch (see
+    :meth:`KVCache.compile`). The draft's, of one or two tokens, are steps too. With fewer rows
+    than prompts, decoding with a draft batches continuously as above, in both caches: the rows
+    of the sequences that stopped in a round take the next prompts before the next round.
+    ``draft_statistics``, a :class:`DraftStatistics`, adds up the rounds and the proposals that
+    ``network`` checked and kept. How many rounds it takes depends on the proposals kept, so
+    processes that share the weights of a sharded network (see :class:`KVCache`) would call it
+    unequally often: decode without a draft there.
     """
 
     if not isinstance(input_ids, Tensor) or input_ids.ndim != 2 or input_ids.dtype != torch.long:
@@ -1366,6 +1435,10 @@ def generate(
         max_batch_size = _validate_count("max_batch_size", max_batch_size, minimum=1)
     if draft is None and draft_cache is not None:
         raise ValueError("generate got a draft_cache without a draft network")
+    if draft is None and draft_statistics is not None:
+        raise ValueError("generate got draft_statistics without a draft network")
+    if draft_statistics is not None and not isinstance(draft_statistics, DraftStatistics):
+        raise ValueError(f"generate needs draft_statistics as a DraftStatistics, got {type(draft_statistics).__name__}")
     if draft is not None:
         if not isinstance(draft, Network):
             raise ValueError(f"generate needs draft as a Network, got {type(draft).__name__}")
@@ -1406,18 +1479,14 @@ def generate(
             raise ValueError(f"generate needs a KVCache of at least {needed} positions, got {cache!r}")
         cache.reset()
     if draft is not None:
-        if cache.batch_size != batch_size:
-            raise ValueError(
-                f"generate decodes with a draft in one batch of all {batch_size} prompts, so it needs a KVCache of "
-                f"batch_size={batch_size} and no smaller max_batch_size, got {cache!r}"
-            )
         if draft_cache is None:
-            draft_cache = KVCache(draft, batch_size=batch_size, max_len=needed)
+            draft_cache = KVCache(draft, batch_size=cache.batch_size, max_len=needed)
         elif draft_cache.source is not draft:
             raise ValueError("generate got a draft_cache made from another network than draft")
-        elif draft_cache.batch_size != batch_size or draft_cache.max_len < needed:
+        elif draft_cache.batch_size != cache.batch_size or draft_cache.max_len < needed:
             raise ValueError(
-                f"generate needs a draft_cache for {batch_size} sequences of {needed} positions, got {draft_cache!r}"
+                f"generate needs a draft_cache of the cache's {cache.batch_size} rows and {needed} positions, got "
+                f"{draft_cache!r}"
             )
         draft_cache.reset()
         for role, held in (("cache", cache), ("draft_cache", draft_cache)):
@@ -1436,8 +1505,12 @@ def generate(
             sampling=(temperature, top_k, generator),
             stop_token=stop_token,
             output_name=output_name,
+            statistics=draft_statistics,
+            budget=_BlockBudget((cache, draft_cache), pad_mask, max_new_tokens - 1 + draft_tokens),
         )
-    if cache.batch_size != batch_size:
+    budget = _BlockBudget((cache,), pad_mask, max_new_tokens - 1)
+    # A paged cache with too few blocks for every sequence at its longest holds prompts back
+    if cache.batch_size != batch_size or not budget.fits_all():
         return _generate_continuously(
             cache,
             input_ids,
@@ -1446,6 +1519,7 @@ def generate(
             sampling=(temperature, top_k, generator),
             stop_token=stop_token,
             output_name=output_name,
+            budget=budget,
         )
 
     device = cache.lengths.device
@@ -1482,6 +1556,71 @@ def generate(
     return torch.stack(tokens, dim=1), torch.stack(padding, dim=1)
 
 
+class _BlockBudget:
+    """Which prompts the rows of paged caches may take, so that no sequence runs out of blocks.
+
+    Only real tokens take blocks (see :meth:`KVCache.append`), so a sequence of a prompt of
+    ``length`` tokens holds at most the blocks of ``length + extra`` positions in a cache with
+    pools: its prompt and the tokens it writes after it. A prompt starts only if its blocks fit
+    into ``num_blocks`` with those of the sequences that run, at their longest too, so that
+    every sequence can grow to its longest whatever the others do. Worked out on the host,
+    without reading the caches.
+    """
+
+    def __init__(self, caches: Sequence[KVCache], pad_mask: Tensor, extra: int) -> None:
+        """Work out each prompt's blocks in each cache with pools; raise ``ValueError`` for one that never fits."""
+
+        self._caches = [cache for cache in caches if cache._has_pools]
+        prompt_lengths = (~pad_mask).sum(dim=1).tolist() if self._caches else []
+        self._needs = [
+            [-(-min(length + extra, cache.max_len) // cast(int, cache.block_size)) for length in prompt_lengths]
+            for cache in self._caches
+        ]
+        self._reserved = [0] * len(self._caches)
+        # The prompt of each row whose sequence runs
+        self._row_prompts: dict[int, int] = {}
+        for cache, needs in zip(self._caches, self._needs, strict=True):
+            longest = max(range(len(needs)), key=needs.__getitem__)
+            if needs[longest] > cache.num_blocks:
+                raise ValueError(
+                    f"generate needs a KVCache of at least {needs[longest]} blocks, as a sequence of a prompt of "
+                    f"{prompt_lengths[longest]} tokens and {extra} positions more takes as many blocks of "
+                    f"{cache.block_size}; got {cache!r}"
+                )
+
+    def fits_all(self) -> bool:
+        """Return whether every prompt's sequence fits at once, at its longest."""
+
+        return all(sum(needs) <= cache.num_blocks for cache, needs in zip(self._caches, self._needs, strict=True))
+
+    def admit(self, rows: list[int], first_prompt: int, num_prompts: int) -> list[int]:
+        """Give the rows, in turn, the prompts from ``first_prompt`` on that fit; return the rows that took one."""
+
+        taken: list[int] = []
+        for row in rows:
+            prompt = first_prompt + len(taken)
+            if prompt == num_prompts or any(
+                reserved + needs[prompt] > cache.num_blocks
+                for cache, needs, reserved in zip(self._caches, self._needs, self._reserved, strict=True)
+            ):
+                break
+            self._reserved = [
+                reserved + needs[prompt] for needs, reserved in zip(self._needs, self._reserved, strict=True)
+            ]
+            self._row_prompts[row] = prompt
+            taken.append(row)
+        return taken
+
+    def release(self, rows: list[int]) -> None:
+        """Give back the blocks the sequences in ``rows`` may have taken, once they stopped."""
+
+        for row in rows:
+            prompt = self._row_prompts.pop(row)
+            self._reserved = [
+                reserved - needs[prompt] for needs, reserved in zip(self._needs, self._reserved, strict=True)
+            ]
+
+
 def _generate_continuously(
     cache: KVCache,
     input_ids: Tensor,
@@ -1491,11 +1630,12 @@ def _generate_continuously(
     sampling: tuple[float, int | None, torch.Generator | None],
     stop_token: int | None,
     output_name: str,
+    budget: _BlockBudget,
 ) -> tuple[Tensor, Tensor]:
     """Extend the prompts in the rows of ``cache``, each row taking the next prompt once its sequence stops.
 
-    Returns what :func:`generate` returns, for checked arguments and an empty cache whose batch
-    size differs from the number of prompts.
+    A row takes the next prompt only once ``budget`` admits it. Returns what :func:`generate`
+    returns, for checked arguments and an empty cache.
     """
 
     temperature, top_k, generator = sampling
@@ -1521,8 +1661,9 @@ def _generate_continuously(
 
     with torch.no_grad():
         while True:
-            # Free rows take the next prompts, which give their first tokens' logits
-            refilled = free_rows[: num_prompts - queued]
+            # Free rows take the next prompts, as many as the blocks of a paged cache admit, which
+            # give their first tokens' logits
+            refilled = budget.admit(free_rows, queued, num_prompts)
             refill_logits = None
             if refilled:
                 prompts = list(range(queued, queued + len(refilled)))
@@ -1571,6 +1712,7 @@ def _generate_continuously(
                 # Emptied, the rows of stopped sequences take the next prompts, and in a paged
                 # cache their blocks go to whichever sequence needs them
                 cache.reset(rows=finished)
+                budget.release(finished)
                 row_prompt.index_fill_(0, torch.tensor(finished, dtype=torch.long, device=device), num_prompts)
                 free_rows = sorted(free_rows + finished)
 
@@ -1593,73 +1735,126 @@ def _generate_speculatively(
     sampling: tuple[float, int | None, torch.Generator | None],
     stop_token: int | None,
     output_name: str,
+    statistics: DraftStatistics | None,
+    budget: _BlockBudget,
 ) -> tuple[Tensor, Tensor]:
     """Extend the prompts with proposals of the draft that ``cache.source`` checks, ``draft_tokens`` at a time.
 
-    Returns what :func:`generate` returns, for checked arguments and empty caches of one row
-    per prompt.
+    The rows of the caches take the prompts as in :func:`_generate_continuously`: all at once
+    for as many rows as prompts, otherwise each row the next prompt once its sequence stops,
+    and in either case only once ``budget`` admits it. Returns what :func:`generate` returns,
+    for checked arguments and empty caches of as many rows.
     """
 
     temperature, top_k, generator = sampling
-    batch_size, prompt_len = (int(size) for size in input_ids.shape)
+    num_prompts, rows = int(input_ids.shape[0]), cache.batch_size
     device = cache.lengths.device
-    rows = torch.arange(batch_size, device=device)
-    # Room for the draft_tokens + 1 tokens a round may add; the last column takes what is not kept
+    prompt_lengths = (~pad_mask).sum(dim=1).tolist()
+    row_index = torch.arange(rows, device=device)
+    # The tokens of each prompt's sequence, with room for the draft_tokens + 1 tokens a round may
+    # add, and how many it has; the last column takes what is not kept, the last row what idle rows write
+    width = max_new_tokens + draft_tokens + 1
     tokens = torch.full(
-        (batch_size, max_new_tokens + draft_tokens + 1),
-        0 if stop_token is None else stop_token,
-        dtype=torch.long,
-        device=device,
+        (num_prompts + 1, width), 0 if stop_token is None else stop_token, dtype=torch.long, device=device
     )
+    counts = torch.zeros(num_prompts + 1, dtype=torch.long, device=device)
+    # Each row's prompt (num_prompts while idle), its tokens so far, whether it generates, and its
+    # pending token, the last chosen, which neither cache holds yet
+    row_prompt = torch.full((rows,), num_prompts, dtype=torch.long, device=device)
+    row_count = torch.zeros(rows, dtype=torch.long, device=device)
+    live = torch.zeros(rows, dtype=torch.bool, device=device)
+    pending = torch.zeros(rows, dtype=torch.long, device=device)
+    # The rows whose draft cache lacks the last proposal of the round before, which the network
+    # kept with all the others, and that proposal
+    lagging = torch.zeros(rows, dtype=torch.bool, device=device)
+    last_proposal = torch.zeros(rows, dtype=torch.long, device=device)
+    free_rows, queued = list(range(rows)), 0
     step_causal_mask = make_causal_mask(1, device=device)
+    catch_up_causal_mask = make_causal_mask(2, device=device)
     check_causal_mask = make_causal_mask(draft_tokens + 1, device=device)
     offsets = torch.arange(draft_tokens + 1, device=device)
+    rounds, proposed_total, accepted_total = 0, row_count.new_zeros(()), row_count.new_zeros(())
 
-    with torch.no_grad():
-        # Both networks take the prompts; the first new token is the network's own
-        prompts = {
-            "input_ids": input_ids,
-            "pad_mask": pad_mask,
-            "causal_mask": make_causal_mask(prompt_len, device=device),
-        }
-        logits = _output(cache.network(**prompts), output_name)
-        draft_logits = _output(draft_cache.network(**prompts), output_name)
-        if int(draft_logits.shape[-1]) != int(logits.shape[-1]):
-            raise ValueError(
-                f"generate needs a draft with the network's vocabulary of {int(logits.shape[-1])} tokens, got logits "
-                f"of {int(draft_logits.shape[-1])}"
-            )
-        pending = _choose_tokens(
-            logits[rows, cache.lengths - 1], temperature=temperature, top_k=top_k, generator=generator
-        )
-        tokens[:, 0] = pending
-        counts = torch.ones(batch_size, dtype=torch.long, device=device)
-        stopped = counts >= max_new_tokens
-        if stop_token is not None:
-            stopped = stopped | (pending == stop_token)
+    def empty(ended: list[int]) -> None:
+        """Empty the rows of sequences that stopped in both caches, for the next prompts."""
 
-        while not bool(stopped.all()):
-            # Each cache holds every token so far but the pending one, the last chosen
-            held, draft_held = cache.lengths.clone(), draft_cache.lengths.clone()
-            # The draft proposes draft_tokens tokens, and takes in the last one too, so that both
-            # caches hold the same positions at the end of the round
-            fed, proposals, proposal_logits = pending, [], []
-            for index in range(draft_tokens + 1):
-                outputs = draft_cache.network(
-                    input_ids=fed[:, None], pad_mask=stopped[:, None], causal_mask=step_causal_mask
-                )
-                if index == draft_tokens:
+        nonlocal free_rows
+        cache.reset(rows=ended)
+        draft_cache.reset(rows=ended)
+        budget.release(ended)
+        row_prompt.index_fill_(0, torch.tensor(ended, dtype=torch.long, device=device), num_prompts)
+        free_rows = sorted(free_rows + ended)
+
+    # Compiled caches run the network's checks of draft_tokens + 1 tokens, and the draft's calls
+    # of two, as steps of those lengths
+    with torch.no_grad(), cache._steps_of(draft_tokens + 1), draft_cache._steps_of(2):
+        while True:
+            # Free rows take the next prompts in both networks, as many as the blocks of paged
+            # caches admit; the first new token is the network's, and a row whose sequence it ends
+            # takes the next prompt at once
+            while free_rows and queued < num_prompts:
+                refilled = budget.admit(free_rows, queued, num_prompts)
+                if not refilled:
                     break
-                step_logits = _output(outputs, output_name)[:, -1]
+                prompts = list(range(queued, queued + len(refilled)))
+                prompt_inputs = (input_ids[prompts], pad_mask[prompts], [prompt_lengths[i] for i in prompts])
+                logits = _run_prompts(cache, refilled, *prompt_inputs, output_name)
+                draft_logits = _run_prompts(draft_cache, refilled, *prompt_inputs, output_name)
+                if int(draft_logits.shape[-1]) != int(logits.shape[-1]):
+                    raise ValueError(
+                        f"generate needs a draft with the network's vocabulary of {int(logits.shape[-1])} tokens, "
+                        f"got logits of {int(draft_logits.shape[-1])}"
+                    )
+                first = _choose_tokens(logits, temperature=temperature, top_k=top_k, generator=generator)
+                refilled_index = torch.tensor(refilled, dtype=torch.long, device=device)
+                prompt_index = torch.tensor(prompts, dtype=torch.long, device=device)
+                tokens[prompt_index, 0] = first
+                counts.index_fill_(0, prompt_index, 1)
+                row_prompt.index_copy_(0, refilled_index, prompt_index)
+                row_count.index_fill_(0, refilled_index, 1)
+                pending.index_copy_(0, refilled_index, first)
+                lagging.index_fill_(0, refilled_index, False)
+                ends = torch.full_like(first, max_new_tokens == 1, dtype=torch.bool)
+                if stop_token is not None:
+                    ends = ends | (first == stop_token)
+                live.index_copy_(0, refilled_index, ~ends)
+                queued += len(refilled)
+                free_rows = free_rows[len(refilled) :]
+                ended = [row for row, row_ends in zip(refilled, ends.tolist(), strict=True) if row_ends]
+                if ended:
+                    empty(ended)
+            if not bool(live.any()):
+                break
+
+            # The network's cache holds every token so far but the pending one, and so does the
+            # draft's, but for the last proposal kept where it lags. Idle rows feed padding
+            idle = ~live
+            held = cache.lengths.clone()
+            # The draft proposes draft_tokens tokens in as many calls: the first takes the pending
+            # token, after that proposal where the draft lags, and each later one the proposal before
+            fed, proposals, proposal_logits = pending, [], []
+            for index in range(draft_tokens):
+                if index == 0 and bool(lagging.any()):
+                    outputs = draft_cache.network(
+                        input_ids=torch.stack((torch.where(lagging, last_proposal, pending), pending), dim=1),
+                        pad_mask=torch.stack((idle, idle | ~lagging), dim=1),
+                        causal_mask=catch_up_causal_mask,
+                    )
+                    step_logits = _output(outputs, output_name)[row_index, lagging.long()]
+                else:
+                    outputs = draft_cache.network(
+                        input_ids=fed[:, None], pad_mask=idle[:, None], causal_mask=step_causal_mask
+                    )
+                    step_logits = _output(outputs, output_name)[:, -1]
                 fed = _choose_tokens(step_logits, temperature=temperature, top_k=top_k, generator=generator)
                 proposals.append(fed)
                 proposal_logits.append(step_logits)
-            proposed = torch.stack(proposals, dim=1)  # (batch, draft_tokens)
+            proposed = torch.stack(proposals, dim=1)  # (rows, draft_tokens)
 
             # The network scores the pending token and the proposals in one call
             outputs = cache.network(
                 input_ids=torch.cat((pending[:, None], proposed), dim=1),
-                pad_mask=stopped[:, None].repeat(1, draft_tokens + 1),
+                pad_mask=idle[:, None].repeat(1, draft_tokens + 1),
                 causal_mask=check_causal_mask,
             )
             kept, next_token = _check_proposals(
@@ -1670,35 +1865,52 @@ def _generate_speculatively(
                 top_k=top_k,
                 generator=generator,
             )
+            rounds += 1
+            proposed_total += draft_tokens * live.sum()
+            accepted_total += kept.masked_fill(idle, 0).sum()
 
             # New tokens: the proposals kept, then the network's own; up to a stop token and
-            # max_new_tokens, and none for sequences that had stopped
+            # max_new_tokens, and none for idle rows, whose writes go to the last row
             new = torch.cat((proposed, proposed[:, :1]), dim=1).scatter(1, kept[:, None], next_token[:, None])
-            added = torch.minimum(kept + 1, max_new_tokens - counts)
+            added = torch.minimum(kept + 1, max_new_tokens - row_count)
             if stop_token is not None:
                 stops = (new == stop_token) & (offsets < added[:, None])
                 added = torch.where(stops.any(dim=1), stops.long().argmax(dim=1) + 1, added)
-            added = added.masked_fill(stopped, 0)
+            added = added.masked_fill(idle, 0)
             written = offsets < added[:, None]
-            columns = torch.where(written, counts[:, None] + offsets, int(tokens.shape[1]) - 1)
-            tokens.index_put_((rows[:, None].expand_as(columns), columns), new)
-            finished = ~stopped & (counts + added >= max_new_tokens)
+            columns = torch.where(written, row_count[:, None] + offsets, width - 1)
+            tokens.index_put_((row_prompt[:, None].expand_as(columns), columns), new)
+            finished = live & (row_count + added >= max_new_tokens)
             if stop_token is not None:
                 finished = finished | ((new == stop_token) & written).any(dim=1)
-            counts = counts + added
+            row_count = row_count + added
+            counts.index_put_((row_prompt,), row_count)
 
-            # Both caches keep the pending token and the proposals kept, for the sequences that go on
-            stopped = stopped | finished
-            keep = (kept + 1).masked_fill(stopped, 0)
+            # Both caches keep the pending token and the proposals kept, for the sequences that go on.
+            # The draft took in all proposals but the last, so it lacks that one where all were kept
+            live = live & ~finished
+            keep = (kept + 1).masked_fill(~live, 0)
             cache.truncate(held + keep)
-            draft_cache.truncate(draft_held + keep)
+            lagging = live & (kept == draft_tokens)
+            draft_cache.truncate(torch.minimum(held + keep - lagging.long(), draft_cache.lengths))
+            last_proposal = proposed[:, -1]
             pending = next_token
+            ended = finished.nonzero().flatten().tolist()
+            if ended:
+                # Emptied, the rows of stopped sequences take the next prompts, and in paged caches
+                # their blocks go to whichever sequence needs them
+                empty(ended)
 
     for held_cache in (cache, draft_cache):
         if held_cache.block_size is not None:
             held_cache._check_blocks()
+    if statistics is not None:
+        statistics.rounds += rounds
+        statistics.proposed += int(proposed_total)
+        statistics.accepted += int(accepted_total)
+    counts = counts[:num_prompts]
     steps = int(counts.max())
-    return tokens[:, :steps], torch.arange(steps, device=device)[None, :] >= counts[:, None]
+    return tokens[:num_prompts, :steps], torch.arange(steps, device=device)[None, :] >= counts[:, None]
 
 
 def _check_proposals(
@@ -1808,4 +2020,4 @@ def _validate_count(name: str, value: Any, *, minimum: int) -> int:
     return int(value)
 
 
-__all__ = ["KVCache", "generate"]
+__all__ = ["DraftStatistics", "KVCache", "generate"]

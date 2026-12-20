@@ -6,7 +6,7 @@ from neubau.distributed import (
     shard_network,
     spread_experts,
 )
-from neubau.generation import KVCache, generate
+from neubau.generation import DraftStatistics, KVCache, generate
 from neubau.history import NodeHistory, StateRef, TrainingRecord
 from neubau.network import Connection, Network
 from neubau.node_types import (
@@ -141,6 +141,7 @@ __all__ = [
     "StateRef",
     "TiedTokenProjectionNode",
     "TrainingRecord",
+    "DraftStatistics",
     "KVCache",
     "LoadedCheckpoint",
     "Transformation",
