@@ -338,19 +338,19 @@ version is below 1.0, minor versions may change the public API and the save form
   - `neubau.transformations` changes trained nodes and says whether each change keeps the node's
     function. Each operation returns a `Transformation`: a new node built from a copy, with `exact`
     and a `note`, while the original stays as it was. The new node keeps the original's description,
-    metadata, training history and frozen parameters, leaves placed experts on their devices and
-    carries the statistics it counted over to the units it keeps; `exact` means the same outputs in
-    evaluation mode, up to rounding, at every position that is not padding. `widen_feed_forward`
-    adds hidden units whose output weights are zero (exact). `prune_feed_forward` removes given
-    hidden units, or keeps the `d_ff` units with the largest weight norms. `zero_output_layer`
-    builds a layer that starts at zero output, exact in a pre-norm stack. `dense_to_moe` turns a
-    dense feed-forward layer into a `SparseTopKMoELayerNode` of copies of it, exact without noise
-    and without a capacity limit, or where the limit drops no pair (`dropped_pairs`); its router
-    starts from random weights. `split_expert` splits an expert in two, each with half its router
-    probability, exact in a `MoELayerNode` without noise. `post_norm_to_pre_norm` and
-    `learned_to_rotary` convert stacks of layers approximately and need a short repair by training.
-    The architecture notes measure each operation on small trained models ("Transforming trained
-    nodes").
+    metadata, training history, training mode and frozen parameters, leaves placed experts on their
+    devices and carries the statistics it counted over to the units it keeps; `exact` means the same
+    outputs in evaluation mode, up to rounding, at every position that is not padding.
+    `widen_feed_forward` adds hidden units whose output weights are zero (exact).
+    `prune_feed_forward` removes given hidden units, or keeps the `d_ff` units with the largest
+    weight norms. `zero_output_layer` builds a layer that starts at zero output, exact in a pre-norm
+    stack. `dense_to_moe` turns a dense feed-forward layer into a `SparseTopKMoELayerNode` of copies
+    of it, exact without noise and without a capacity limit, or where the limit drops no pair
+    (`dropped_pairs`); its router starts from random weights. `split_expert` splits an expert in
+    two, each with half its router probability, exact in a `MoELayerNode` without noise.
+    `post_norm_to_pre_norm` and `learned_to_rotary` convert stacks of layers approximately and need
+    a short repair by training. The architecture notes measure each operation on small trained
+    models ("Transforming trained nodes").
   - `replace_node` and `insert_node` put nodes into a network in place: they keep its connections,
     carry the run settings set for the old node over to the new one, give it the network's training
     mode, and leave the network unchanged when a node does not fit. They refuse a sharded network,
@@ -387,8 +387,10 @@ version is below 1.0, minor versions may change the public API and the save form
     `merge_networks(networks, top_k=2)` turns trained networks of one structure, such as branches of
     one base, into one whose layers have mixtures with expert `i` holding the feed-forward weights
     of `networks[i]`, a new router and the mean of the other weights; merging branches needs repair
-    by training, merging equal networks keeps their function. A step replaces parameters, so build
-    the optimiser again after it.
+    by training, merging equal networks keeps their function. Networks that differ in more than
+    their weights, such as in node types, saved options like `norm_first`, connections or parameter
+    shapes, raise a `ValueError` that names the first difference. A step replaces parameters, so
+    build the optimiser again after it.
 - **Sharding and optimiser state.**
   - `neubau.shard_network(network, mesh=None, *, reshard_after_forward=True, mp_policy=None)` shards
     a network's weights across processes with PyTorch's FSDP (`fully_shard`), node by node: each
