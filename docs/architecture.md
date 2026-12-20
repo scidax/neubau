@@ -720,8 +720,12 @@ which lookups still need in full; `tied_heads=True` gives it a quantised copy of
 weight, which does not follow later changes of the embedding. An output head holds its copy as
 its model; a multi-token head keeps its adapter as its model, as an `AdapterWithTiedHead` that
 holds the copy as `head` beside the adapter layers, under their old names, and runs those layers
-alone when called, so that the head projects after the residual connection. Quantised weights cannot be
-trained, and the node transformations other than `post_norm_to_pre_norm` refuse quantised
+alone when called, so that the head projects after the residual connection. These new modules
+are registered by the network passed to `quantize` and by the composite nodes in it
+(`CompositeNode.refresh_model`); another network that shares such a node keeps registering the
+old module, and so misses the new one in `parameters()`, `state_dict()` and `to()`, until
+`quantize` is called on it too, which finds the node quantised and registers its modules.
+Quantised weights cannot be trained, and the node transformations other than `post_norm_to_pre_norm` refuse quantised
 nodes, so a network is trained and transformed first and quantised last.
 
 A quantised node's configuration records each quantised module and its scheme under
