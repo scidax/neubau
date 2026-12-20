@@ -9,6 +9,7 @@ import pytest
 import torch
 
 from neubau.node_types import FFNExpertNode, SoftmaxGatingNode, SparseTopKMoELayerNode
+from neubau.node_types import moe as moe_module
 from neubau.node_types.moe import DISPATCH_NAMES
 
 Grads = dict[str, torch.Tensor | None]
@@ -134,6 +135,30 @@ def test_fixed_dispatch_keeps_the_pairs_of_the_other_dispatches(
         for actual, expected in zip(results["fixed"], results[reference], strict=True):
             torch.testing.assert_close(actual, expected)
         _assert_same_gradients(fixed_grads, _gradients(layers[reference], x, pad_mask, upstream))
+
+
+@pytest.mark.parametrize("float64", [True, False], ids=["on-device", "on-host"])
+def test_the_capacity_limit_of_the_tokens_is_the_one_the_host_computes(
+    monkeypatch: pytest.MonkeyPatch, float64: bool
+) -> None:
+    if not float64:
+        # As on a device without float64, such as MPS
+        monkeypatch.setattr(moe_module, "_DEVICE_TYPES_WITHOUT_FLOAT64", ("cpu", "mps"))
+    layer = _layers(_experts())["fixed"]
+    rows = 64
+    # With 0.7, 2 and 7 the limit for 45 tokens in float32 would be one less
+    for capacity_factor, k, num_experts in ((1.25, 2, 4), (0.7, 2, 7), (1.1, 1, 3), (0.5, 3, 8)):
+        layer.capacity_factor = capacity_factor
+        for tokens in range(rows + 1):
+            limit = layer._token_capacity(torch.arange(rows) < tokens, k, num_experts)
+            assert limit.dtype == torch.long and limit.shape == ()
+            assert int(limit) == layer._capacity(tokens, k, num_experts), (capacity_factor, k, num_experts, tokens)
+
+    # The fixed dispatch keeps the pairs of the loop with padding at capacity
+    torch.manual_seed(0)
+    layers = _layers(_experts(), capacity_factor=0.5)
+    x, pad_mask = _inputs(3, 14, 16)
+    torch.testing.assert_close(layers["fixed"](x, pad_mask)[0], layers["loop"](x, pad_mask)[0])
 
 
 def test_input_jitter_without_padding_draws_the_same_noise() -> None:

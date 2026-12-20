@@ -318,6 +318,8 @@ DispatchName = Literal["grouped", "loop", "fixed"]
 # copies the offsets to the host and loops over the blocks, which the fixed dispatch, compiled
 # into one graph and captured in CUDA graphs, must not do.
 _SYNC_FREE_GROUPED_MM_MAJORS = (9, 10)
+# The device types without float64, on which the host works out capacity limits for the device
+_DEVICE_TYPES_WITHOUT_FLOAT64 = ("mps",)
 DISPATCH_NAMES: tuple[DispatchName, ...] = ("grouped", "loop", "fixed")
 # The statistics of token-routed mixtures (see SparseTopKMoELayerNode)
 ROUTING_STATISTICS: tuple[str, ...] = ("tokens", "expert_tokens", "dropped_tokens")
@@ -1163,11 +1165,21 @@ class SparseTopKMoELayerNode(MoELayerNode):
         """Return the capacity limit for the rows that ``valid`` marks, as a tensor on their device.
 
         It is the limit the other dispatches compute on the host from the number of tokens, in
-        the same float64 operations, so it keeps the same pairs.
+        the same float64 operations, so it keeps the same pairs. On a device without float64,
+        such as Apple's MPS, the host works out the limit for every number of tokens up to the
+        number of rows, and the device picks the one for its tokens, so nothing is read on the
+        host there either.
         """
 
-        num_tokens = valid.sum(dtype=torch.float64)
-        return torch.div(self.capacity_factor * num_tokens * k, max(num_experts, 1), rounding_mode="floor").long() + 1
+        on_host = valid.device.type in _DEVICE_TYPES_WITHOUT_FLOAT64
+        if on_host:
+            num_tokens = torch.arange(valid.numel() + 1, dtype=torch.float64)
+        else:
+            num_tokens = valid.sum(dtype=torch.float64)
+        limits = torch.div(self.capacity_factor * num_tokens * k, max(num_experts, 1), rounding_mode="floor").long() + 1
+        if not on_host:
+            return limits
+        return limits.to(valid.device).index_select(0, valid.sum().reshape(1)).squeeze(0)
 
     def _run_fixed_blocks(self, expert_input: Tensor) -> Tensor:
         """Run every expert on its block of ``expert_input``, ``(num_experts, block_size, d_model)``.
