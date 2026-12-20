@@ -458,7 +458,11 @@ code. `torch.compiler.is_compiling()` would not do: it reads a process-wide flag
 trace in any thread, so eager calls in every other thread would skip their checks too, and a
 key-value cache's call would refuse to run. Eager code run under a `FakeTensorMode` of the
 caller's own counts as traced as well, so it skips the checks that read values its fake tensors
-do not hold, as a traced call does.
+do not hold, as a traced call does. Only `torch.compiler.is_exporting()`, which mixtures read
+while traced to choose forms that `torch.export` can save, stays process-wide: a graph that
+`torch.compile` traces while another thread exports may take those forms, which compute the
+same but for the rounding of an expert's capacity where the exact quotient lies just below a
+whole number.
 
 Outside forward passes a node runs with, and its properties return, the values it holds. A
 network sets them when its settings are set, when nodes are added, on loading and when it runs

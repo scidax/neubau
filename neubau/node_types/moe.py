@@ -700,7 +700,8 @@ class SparseTopKMoELayerNode(MoELayerNode):
 
         if self.capacity_factor <= 0 or self.kv_cache is not None:
             return None
-        if torch.compiler.is_exporting():
+        # is_exporting() reads a process-wide flag, which an export in another thread sets too
+        if _is_traced() and torch.compiler.is_exporting():
             # int() would fix a symbolic token count, and a floor division of floats leaves math.floor in the
             # graph, which torch.export cannot save; truncating the quotient gives the same for these positive
             # values, but where rounding puts the exact quotient just below a whole number
@@ -1084,7 +1085,8 @@ class SparseTopKMoELayerNode(MoELayerNode):
         slot_weights = torch.where(slot_used, pair_weights.index_select(0, slot_pairs), 0).to(expert_output.dtype)
         # Merging the blocks' dimensions branches on whether a block holds one row, which would fix
         # that under torch.export; there the blocks are concatenated instead, at the cost of a copy
-        if torch.compiler.is_exporting():
+        # (is_exporting() reads a process-wide flag, which an export in another thread sets too)
+        if _is_traced() and torch.compiler.is_exporting():
             flat_output = torch.cat(expert_output.unbind(0))
         else:
             flat_output = expert_output.reshape(num_experts * block_size, -1)

@@ -197,6 +197,21 @@ def test_capacity_keeps_the_higher_router_probability_and_then_the_earlier_token
     assert _capacity_order(combine, probs).tolist() == [1, 4, 0, 2, 3]
 
 
+def test_capacity_takes_the_form_for_torch_export_only_in_a_traced_thread() -> None:
+    # torch.compiler.is_exporting() reads a process-wide flag, so it is True in eager code too while
+    # another thread exports
+    grouped, _ = _pair(capacity_factor=1.25)
+    with (
+        mock.patch.object(torch.compiler, "is_exporting", return_value=True),
+        mock.patch.object(torch, "sym_int", wraps=torch.sym_int) as sym_int,
+    ):
+        assert grouped._capacity(10, 2, 4) == 7
+        assert not sym_int.called
+        with mock.patch.object(torch.compiler, "is_dynamo_compiling", return_value=True):
+            assert grouped._capacity(10, 2, 4) == 7
+        assert sym_int.called
+
+
 @pytest.mark.parametrize("context", [contextlib.nullcontext, _bf16_autocast], ids=["float32", "bf16-autocast"])
 def test_experts_without_tokens_get_no_gradient(context: Callable[[], Any]) -> None:
     torch.manual_seed(3)
