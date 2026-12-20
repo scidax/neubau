@@ -231,7 +231,12 @@ one that is not a plain `FFNExpertNode`, one whose modules have hooks or run ano
 and every expert while global module hooks are registered. Such an expert's hooks fire once per
 call and see the filler rows after the expert's own ones; a hook that works on each row alone,
 such as one that casts the output to another dtype, works as with the other dispatches, while
-one that counts or summarises rows counts the filler too.
+one that counts or summarises rows counts the filler too. The combination selects the outputs
+of the kept pairs rather than weighting the filler's with 0, so the expert's outputs for the
+filler reach no token even where they are not finite. Its gradients come from its whole block,
+though: an expert whose output for a row of zeros is not finite, such as one that scales its
+input rows to unit length without a floor, gets gradients that are not finite, and needs another
+dispatch.
 
 When all the experts form one class of the grouped dispatch, plain `FFNExpertNode` experts with
 the same settings whose computation runs in bfloat16, none placed on another device, on a CPU

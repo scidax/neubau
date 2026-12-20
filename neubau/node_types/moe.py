@@ -368,13 +368,14 @@ class SparseTopKMoELayerNode(MoELayerNode):
       experts with the same settings, parameter dtype and device form a class, as in
       ``"grouped"`` but in any dtype and size, and run in two batched matrix multiplications
       over their weights, stacked in each call; every other expert, such as one whose modules
-      have hooks, runs its own module on its whole block, filler included. When all the experts
-      form one class of ``"grouped"`` on the input's device, on a CPU or a CUDA GPU of compute
-      capability 9.x or 10.x, they compute only the pairs they keep instead, without filler: in
-      two grouped matrix multiplications over one row per token-expert pair, in which the
-      dropped and padded pairs run on zero weights. (On other GPUs PyTorch's grouped matrix
-      multiplications read their offsets on the host.) Every expert gets a gradient, zero for an
-      expert without tokens.
+      have hooks, runs its own module on its whole block, filler included. Its outputs for the
+      filler reach no token, but one whose output for a row of zeros is not finite gets
+      gradients that are not finite. When all the experts form one class of ``"grouped"`` on
+      the input's device, on a CPU or a CUDA GPU of compute capability 9.x or 10.x, they
+      compute only the pairs they keep instead, without filler: in two grouped matrix
+      multiplications over one row per token-expert pair, in which the dropped and padded pairs
+      run on zero weights. (On other GPUs PyTorch's grouped matrix multiplications read their
+      offsets on the host.) Every expert gets a gradient, zero for an expert without tokens.
 
     All three select the same pairs, also at capacity, and give the same outputs and gradients
     up to rounding; experts that receive no tokens get no gradient in ``"grouped"`` and
@@ -1065,7 +1066,8 @@ class SparseTopKMoELayerNode(MoELayerNode):
         # Core computation
         expert_output = self._run_fixed_blocks(expert_input.view(num_experts, block_size, -1))
 
-        # Combine the weighted expert outputs per token; filler adds zeros
+        # Combine the weighted expert outputs per token; filler adds zeros, also where an expert's
+        # output for it is not finite, which a combine weight of 0 would turn into NaN
         slot_weights = torch.where(slot_used, pair_weights.index_select(0, slot_pairs), 0).to(expert_output.dtype)
         # Merging the blocks' dimensions branches on whether a block holds one row, which would fix
         # that under torch.export; there the blocks are concatenated instead, at the cost of a copy
@@ -1073,7 +1075,7 @@ class SparseTopKMoELayerNode(MoELayerNode):
             flat_output = torch.cat(expert_output.unbind(0))
         else:
             flat_output = expert_output.reshape(num_experts * block_size, -1)
-        weighted = flat_output * slot_weights.unsqueeze(-1)
+        weighted = torch.where(slot_used.unsqueeze(-1), flat_output * slot_weights.unsqueeze(-1), 0)
         routed_output = torch.zeros_like(routed_x)
         routed_output.index_add_(0, slot_tokens, weighted.to(routed_output.dtype))
         return routed_output

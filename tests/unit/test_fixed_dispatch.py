@@ -235,6 +235,41 @@ def test_experts_with_hooks_run_their_own_modules_on_their_blocks() -> None:
         handle.remove()
 
 
+class _NormalisingExpert(FFNExpertNode):
+    """An expert that scales its input rows to unit length first, whose output for a zero row is NaN."""
+
+    def __call__(self, x: torch.Tensor) -> tuple[torch.Tensor, ...]:  # type: ignore[override]
+        assert self.model is not None
+        return (self.model(x / x.norm(dim=-1, keepdim=True)),)
+
+
+@pytest.mark.parametrize("padded", [False, True])
+def test_filler_on_which_an_expert_is_not_finite_reaches_no_token(padded: bool) -> None:
+    torch.manual_seed(8)
+    experts = [_NormalisingExpert(name=f"expert_{index}", d_model=16, d_ff=32) for index in range(4)]
+    layers = _layers(experts, capacity_factor=2.0)
+    x, pad_mask = _inputs(2, 12, 16)
+    mask = pad_mask if padded else None
+    blocks: list[torch.Tensor] = []
+    expert_model = experts[0].model
+    assert expert_model is not None
+    handle = expert_model.register_forward_hook(lambda module, args, output: blocks.append(output))
+
+    with torch.no_grad():
+        output = layers["fixed"](x, mask)[0]
+    handle.remove()
+
+    # The expert's output for its filler rows of zeros is NaN, which reaches no token
+    assert torch.isnan(blocks[0]).any()
+    assert bool(torch.isfinite(output).all())
+    torch.testing.assert_close(output, layers["loop"](x, mask)[0])
+    upstream = torch.randn(2, 12, 16)
+    fixed_grads = _gradients(layers["fixed"], x, mask, upstream)
+    loop_grads = _gradients(layers["loop"], x, mask, upstream)
+    assert fixed_grads["input"] is not None and bool(torch.isfinite(fixed_grads["input"]).all())
+    torch.testing.assert_close(fixed_grads["input"], loop_grads["input"])
+
+
 def test_experts_without_tokens_get_a_zero_gradient() -> None:
     torch.manual_seed(6)
     layers = _layers(_experts())
