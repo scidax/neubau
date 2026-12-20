@@ -10,7 +10,7 @@ import pytest
 import torch
 from torch import Tensor
 
-from neubau import Network, prune_feed_forward, replace_node
+from neubau import Network, prune_feed_forward, replace_node, widen_feed_forward
 from neubau.factories import (
     ModelFactorySpec,
     MoeFactorySpec,
@@ -224,6 +224,21 @@ def test_the_recipes_refuse_what_they_cannot_grow() -> None:
     population = build_population_lm(PopulationFactorySpec(base=SPEC))
     with pytest.raises(ValueError, match="needs a layer with feed-forward layers of its own"):
         merge_networks([population, deepcopy_network(population)])
+
+
+def test_widening_that_a_layer_cannot_take_leaves_the_network_unchanged() -> None:
+    lm, inputs = _lm(), _inputs()
+    replace_node(lm, "text_encoder_1", widen_feed_forward(lm.nodes["text_encoder_1"], d_ff=64).node)
+    nodes = dict(lm.nodes)
+    expected = _logits(lm, inputs)
+
+    # The first layer could take 48 hidden units, the second has 64 already
+    with pytest.raises(ValueError, match="d_ff must be larger than the 64 hidden units of 'text_encoder_1', got 48"):
+        widen_network(lm, d_ff=48, num_heads=8)
+
+    assert lm.nodes == nodes
+    assert [lm.nodes[key].d_ff for key in stack_layers(lm)] == [32, 64]
+    torch.testing.assert_close(_logits(lm, inputs), expected, rtol=0.0, atol=0.0)
 
 
 def test_unit_activity_stays_with_the_units_through_a_train_prune_train_loop() -> None:

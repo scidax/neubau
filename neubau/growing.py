@@ -54,10 +54,10 @@ from neubau.transformations import (
     _validate_non_negative,
     _mixture_of_copies,
     _own_feed_forward_layer,
+    _with_ffn_node,
     add_attention_heads,
     insert_node,
     output_drift,
-    replace_ffn_node,
     replace_node,
     widen_feed_forward,
     zero_output_layer,
@@ -109,12 +109,17 @@ def widen_network(
     function exactly. ``init_std`` and ``generator`` are those functions'. A feed-forward node that
     several layers share, such as the expert pool of a population model, widens once and stays
     shared (:func:`~neubau.transformations.replace_ffn_node`). Heads go into encoder and causal
-    encoder layers only, so a stack of other layers, such as a population model's, is refused
-    before anything changes.
+    encoder layers only, so a stack of other layers, such as a population model's, is refused.
+    Every wider layer is built before the network changes, and they replace the old ones at once
+    (see :func:`~neubau.transformations.replace_node`): a layer that cannot widen, such as one
+    with ``d_ff`` hidden units already, raises ``ValueError`` and leaves the network unchanged.
     """
 
+    # Validate inputs
     if d_ff is None and num_heads is None:
         raise ValueError("widen_network needs d_ff, num_heads or both")
+    if num_kv_heads is not None and num_heads is None:
+        raise ValueError(f"widen_network takes num_kv_heads only with num_heads, got num_kv_heads={num_kv_heads!r}")
     before = _parameter_count(network)
     layers = stack_layers(network)
     if not layers:
@@ -122,15 +127,17 @@ def widen_network(
     if num_heads is not None:
         for key in layers:
             _check_head_growth(network.nodes[key], num_heads, num_kv_heads)
-    changed = set(_widen_feed_forward_layers(network, layers, d_ff, init_std, generator)) if d_ff is not None else set()
+
+    # Build every wider layer, then put them in at once
+    replacements = _widened_feed_forward_layers(network, layers, d_ff, init_std, generator) if d_ff is not None else {}
     if num_heads is not None:
         for key in layers:
-            layer = cast(EncoderLayer, network.nodes[key])
+            layer = cast(EncoderLayer, replacements.get(key, network.nodes[key]))
             grown = add_attention_heads(
                 layer, num_heads=num_heads, num_kv_heads=num_kv_heads, init_std=init_std, generator=generator
             )
-            replace_node(network, key, grown.node)
-            changed.add(key)
+            replacements[key] = grown.node
+    _replace_nodes(network, replacements)
     sizes = ", ".join(
         f"{name}={value}"
         for name, value in (("d_ff", d_ff), ("num_heads", num_heads), ("num_kv_heads", num_kv_heads))
@@ -138,22 +145,26 @@ def widen_network(
     )
     return GrowthRecord(
         f"widen_network({sizes})",
-        tuple(key for key in layers if key in changed),
+        tuple(key for key in layers if key in replacements),
         (before, _parameter_count(network)),
         True,
     )
 
 
-def _widen_feed_forward_layers(
+def _widened_feed_forward_layers(
     network: Network,
     layers: list[str],
     d_ff: int,
     init_std: float | None,
     generator: torch.Generator | None,
-) -> list[str]:
-    """Give the feed-forward layers of ``layers`` ``d_ff`` hidden units; return the keys of the layers that changed."""
+) -> dict[str, Node]:
+    """Return copies of the layers under the keys ``layers`` whose feed-forward layers have ``d_ff`` hidden units, by key.
 
-    # Plan before changing anything: once a shared node is replaced, its layers hold the new one
+    A feed-forward node that several of the layers share widens once, and the copies of those
+    layers hold the wider node, as :func:`~neubau.transformations.replace_ffn_node` gives it them.
+    """
+
+    # Plan: a shared node widens once
     plan: list[tuple[str, Node]] = []
     for key in layers:
         layer = cast(EncoderLayer, network.nodes[key])
@@ -163,15 +174,18 @@ def _widen_feed_forward_layers(
             plan.append((key, layer))
         elif all(node is not pool for _, node in plan):
             plan.append(("", pool))
-    changed: list[str] = []
+
+    # Widen each planned node, and give a widened shared node to the copies of its layers
+    replacements: dict[str, Node] = {}
     for key, node in plan:
         widened = widen_feed_forward(node, d_ff=d_ff, init_std=init_std, generator=generator).node
         if key:
-            replace_node(network, key, widened)
-            changed.append(key)
-        else:
-            changed.extend(replace_ffn_node(network, node, widened))
-    return changed
+            replacements[key] = widened
+            continue
+        for holder, other in network.nodes.items():
+            if isinstance(other, EncoderLayer) and other.ffn_node is node:
+                replacements[holder] = _with_ffn_node(other, widened)
+    return replacements
 
 
 def widen_residual(

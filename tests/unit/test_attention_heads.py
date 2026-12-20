@@ -180,6 +180,8 @@ def test_heads_that_cannot_be_added_are_refused_before_anything_changes() -> Non
     assert set(after) == set(before) and all(torch.equal(after[name], before[name]) for name in before)
     with pytest.raises(ValueError, match="widen_network needs d_ff, num_heads or both"):
         widen_network(lm)
+    with pytest.raises(ValueError, match="widen_network takes num_kv_heads only with num_heads, got num_kv_heads=4"):
+        widen_network(lm, d_ff=40, num_kv_heads=4)
 
     quantized = quantize(_lm(), copy=True)
     with pytest.raises(ValueError, match="add_attention_heads"):

@@ -1086,10 +1086,10 @@ steps on the task:
 place, since growing is a sequence of changes to one model: `grow` copies the network before a step
 only to measure the drift, and calls a repair the caller supplies, which owns the training, the data
 and the optimiser; a step replaces parameters, so an optimiser from before it would hold parameters
-the network no longer has. `widen_network` plans its edits before making them: once
-`replace_ffn_node` has replaced the layers that share a pool, they hold the new pool, which a second
-visit would widen again, and it checks that every layer can take the new heads before it changes
-any. `add_attention_heads` keeps the head size and widens the attention: the heads no longer fill
+the network no longer has. `widen_network` builds every wider layer before it changes the network,
+then puts them in at once, so a layer that cannot widen, such as one that has more hidden units
+already, leaves the network unchanged; a pool that layers share widens once, and their copies hold
+it. `add_attention_heads` keeps the head size and widens the attention: the heads no longer fill
 `d_model`, so the layer moves from `torch.nn.MultiheadAttention`, which ties the two, to
 `GroupedQueryAttention`. In a layer with grouped key and value heads, query head `h` reads key and
 value head `h // group`, so the old query heads must keep their places within the groups: the new
