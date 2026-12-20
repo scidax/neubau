@@ -401,8 +401,8 @@ torch.Size([1, 4])
 
 `generate` extends a batch of prompts with a causal language model, such as one from `build_default_lm`,
 `build_moe_lm` or `build_population_lm`. Prompts of different lengths are right-padded, with a pad mask that marks
-the padding. It picks the most likely token, or samples with `temperature` and `top_k`, and ends a sequence at an
-optional `stop_token`:
+the padding. It picks the most likely token, or samples with `temperature`, `top_k` and `top_p`, and ends a sequence at
+an optional `stop_token`:
 
 ```python
 import torch
@@ -455,13 +455,63 @@ with heads of 64 dimensions or more, and moved the logits by less than 1 % of th
 With more prompts than rows, `generate` batches continuously: `generate(lm, prompts, ..., max_batch_size=32)`, or a
 cache with fewer rows than prompts, extends 32 sequences at a time, and a row whose sequence stops takes the next prompt
 at once instead of feeding padding until the longest sequence ends. Greedy tokens are those of one batch of all
-prompts, and a compiled cache of one size serves any number of prompts.
+prompts, and a compiled cache of one size serves any number of prompts. With a generator per prompt,
+`generator=[torch.Generator().manual_seed(seed) for seed in seeds]`, sampled tokens are too: each sequence draws from
+its own generator, so its tokens depend on its prompt and its generator alone, whatever the batch and the rows.
+
+`max_new_tokens` may give each prompt its own number of tokens, and two callbacks let the caller end sequences and carry
+them on, as the turns of an agent with an environment need. `stop(index, segment)` sees the tokens a sequence generated
+since its prompt, or since it last went on, and ends it by returning True. `continuation(index, segment)`, called
+whenever a sequence stops, returns None to end it, or tokens to feed it, such as an environment's answer: the sequence
+takes them in, in its own row of the cache, and goes on generating without the other rows waiting for it and without
+computing its context again. The returned tokens are those that follow each prompt, generated and fed:
+
+```python
+import torch
+
+from neubau import KVCache, generate
+from neubau.factories import ModelFactorySpec, build_default_lm
+
+lm = build_default_lm(ModelFactorySpec(vocab_size=100, d_model=32, num_heads=4, d_ff=64, max_seq_len=16)).eval()
+prompts = torch.tensor([[5, 8, 13, 21], [3, 4, 0, 0]])
+pad_mask = torch.tensor([[False, False, False, False], [False, False, True, True]])
+turns = [0, 0]
+
+
+def turn_ends(index: int, segment: list[int]) -> bool:
+    return len(segment) == 3  # or a test of the decoded text
+
+
+def answer(index: int, segment: list[int]) -> list[int] | None:
+    turns[index] += 1
+    return [1, 2] if turns[index] == 1 else None  # an answer after the first turn, then the end
+
+
+tokens, stopped = generate(
+    lm,
+    prompts,
+    pad_mask=pad_mask,
+    max_new_tokens=[6, 4],  # tokens generated, not those fed
+    temperature=0.8,
+    top_p=0.9,
+    generator=[torch.Generator().manual_seed(seed) for seed in (0, 1)],
+    stop=turn_ends,
+    continuation=answer,
+    cache=KVCache(lm, batch_size=2, max_len=16),  # max_len bounds each sequence, prompt and all
+)
+print(tokens[:, 3:5].tolist(), (~stopped).sum(dim=1).tolist())  # the answer fed after 3 tokens; 3 + 2 + 3 and 3 + 2 + 1
+```
+
+```text
+[[1, 2], [1, 2]] [8, 6]
+```
 
 With a smaller `draft` network of the same vocabulary, `generate(lm, prompts, ..., draft=small_lm, draft_tokens=4)`
 decodes speculatively: the draft proposes 4 tokens per sequence and the network checks them in one call, keeping those
 it would have chosen itself. Greedy tokens are those of `generate` without a draft, and sampled tokens follow the
 network's distribution, so only the number of the network's calls changes: from one per token to as few as one per 5
-tokens when the draft agrees with it. It batches continuously with `max_batch_size` as well, and `generate(...,
+tokens when the draft agrees with it. It batches continuously with `max_batch_size` as well, takes a generator and a
+number of tokens per prompt, but neither `stop` nor `continuation`, and `generate(...,
 draft_statistics=DraftStatistics())` counts the proposals checked and kept.
 
 `quantize` stores the linear weights of a trained network in fewer bits, for inference: in 8 bits with a scale per

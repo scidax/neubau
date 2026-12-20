@@ -381,7 +381,13 @@ def test_the_checks_of_a_compiled_cache_take_one_graph_with_the_fixed_dispatch(l
 
 
 def _exact_distribution(
-    network: Network, prompt: Tensor, new_tokens: int, temperature: float, top_k: int | None, vocab: int = 5
+    network: Network,
+    prompt: Tensor,
+    new_tokens: int,
+    temperature: float,
+    top_k: int | None,
+    top_p: float | None = None,
+    vocab: int = 5,
 ) -> Tensor:
     """Return the probability of every continuation of ``prompt`` by ``new_tokens`` tokens, in lexicographic order."""
 
@@ -395,7 +401,9 @@ def _exact_distribution(
             causal_mask=make_causal_mask(int(sequences.shape[1])),
         )["logits"]
     start = int(prompt.shape[1]) - 1
-    probabilities = _probabilities(logits[:, start : start + new_tokens], temperature=temperature, top_k=top_k)
+    probabilities = _probabilities(
+        logits[:, start : start + new_tokens], temperature=temperature, top_k=top_k, top_p=top_p
+    )
     return probabilities.gather(-1, continuations[..., None]).squeeze(-1).prod(dim=-1)
 
 
@@ -406,13 +414,18 @@ def _chi_square(counts: Tensor, probabilities: Tensor) -> tuple[float, int]:
     large = expected >= 5
     observed = torch.cat((counts[large], counts[~large].sum()[None]))
     pooled = torch.cat((expected[large], expected[~large].sum()[None]))
+    if float(pooled[-1]) == 0.0:
+        # No pooled cell where top_p leaves the small probabilities out, unless something was drawn there
+        if float(observed[-1]) > 0:
+            return float("inf"), int(large.sum())
+        observed, pooled = observed[:-1], pooled[:-1]
     return float(((observed - pooled) ** 2 / pooled).sum()), int(large.sum())
 
 
-@pytest.mark.parametrize(("temperature", "top_k"), [(1.0, None), (0.7, 3)])
+@pytest.mark.parametrize(("temperature", "top_k", "top_p"), [(1.0, None, None), (0.7, 3, None), (1.2, None, 0.8)])
 @pytest.mark.parametrize("rows", [None, 3000], ids=["one_batch", "continuous"])
 def test_sampled_tokens_with_a_draft_follow_the_networks_distribution(
-    temperature: float, top_k: int | None, rows: int | None
+    temperature: float, top_k: int | None, top_p: float | None, rows: int | None
 ) -> None:
     spec = dataclasses.replace(SPEC, vocab_size=5, max_seq_len=16)
     torch.manual_seed(0)
@@ -424,7 +437,9 @@ def test_sampled_tokens_with_a_draft_follow_the_networks_distribution(
         for parameter in near.parameters():
             parameter.add_(0.2 * parameter.std() * torch.randn_like(parameter))
     prompt, new_tokens, samples = torch.tensor([[1, 3, 0, 2]]), 3, 20000
-    wanted = _exact_distribution(lm, prompt, new_tokens, temperature, top_k)
+    wanted = _exact_distribution(lm, prompt, new_tokens, temperature, top_k, top_p)
+    if top_p is not None:
+        assert int((wanted == 0).sum()) > 10  # the nucleus leaves continuations out
     place = torch.tensor([25, 5, 1])
 
     for draft in (near, far):
@@ -434,6 +449,7 @@ def test_sampled_tokens_with_a_draft_follow_the_networks_distribution(
             max_new_tokens=new_tokens,
             temperature=temperature,
             top_k=top_k,
+            top_p=top_p,
             generator=torch.Generator().manual_seed(0),
             max_batch_size=rows,
             draft=draft,
@@ -444,7 +460,7 @@ def test_sampled_tokens_with_a_draft_follow_the_networks_distribution(
         # Five standard deviations above the mean of the chi-square distribution
         assert statistic < freedom + 5 * (2 * freedom) ** 0.5
         # The draft's own distribution is far from what was drawn
-        drafted = _exact_distribution(draft, prompt, new_tokens, temperature, top_k)
+        drafted = _exact_distribution(draft, prompt, new_tokens, temperature, top_k, top_p)
         assert _chi_square(counts, drafted)[0] > 10 * freedom
 
 
@@ -466,6 +482,68 @@ def test_sampling_with_a_draft_is_reproducible_with_a_generator() -> None:
         return tokens
 
     assert torch.equal(sample(0), sample(0)) and not torch.equal(sample(0), sample(1))
+
+
+def test_a_draft_samples_with_a_generator_per_prompt_alike_for_any_rows() -> None:
+    lm = _lm("sinusoidal")
+    prompts, pad_mask = _prompts()
+    draft = _drafts(lm)["near"]
+    budgets = [8, 3, 6, 1, 8, 5]
+
+    def generators(indices: range | list[int] = range(len(PROMPT_LENGTHS))) -> list[torch.Generator]:
+        return [torch.Generator().manual_seed(50 + index) for index in indices]
+
+    options = {"temperature": 1.5, "top_k": 30, "top_p": 0.9, "draft": draft, "draft_tokens": 3}
+    expected, expected_stopped = generate(
+        lm, prompts, pad_mask=pad_mask, max_new_tokens=budgets, generator=generators(), **options
+    )
+    assert (~expected_stopped).sum(dim=1).tolist() == budgets
+    for rows in (4, 1):
+        tokens, stopped = generate(
+            lm,
+            prompts,
+            pad_mask=pad_mask,
+            max_new_tokens=budgets,
+            generator=generators(),
+            max_batch_size=rows,
+            **options,
+        )
+        assert torch.equal(tokens, expected) and torch.equal(stopped, expected_stopped)
+    for index, length in enumerate(PROMPT_LENGTHS):
+        alone, _ = generate(
+            lm,
+            prompts[index : index + 1, :length],
+            max_new_tokens=budgets[index],
+            generator=generators([index]),
+            **options,
+        )
+        assert torch.equal(alone[0], expected[index, : budgets[index]])
+    other, _ = generate(
+        lm, prompts, pad_mask=pad_mask, max_new_tokens=budgets, generator=generators(range(6, 12)), **options
+    )
+    assert not torch.equal(other, expected)
+
+
+@pytest.mark.parametrize("rows", [None, 2], ids=["one_batch", "continuous"])
+def test_a_draft_keeps_the_max_new_tokens_of_each_prompt(rows: int | None) -> None:
+    lm = _lm("sinusoidal")
+    prompts, pad_mask = _prompts()
+    stop_token = _stop_token(lm)
+    budgets = [1, 8, 2, 5, 3, 7]
+    for stops in (None, stop_token):
+        expected, expected_stopped = generate(lm, prompts, pad_mask=pad_mask, max_new_tokens=budgets, stop_token=stops)
+        for draft in _drafts(lm).values():
+            tokens, stopped = generate(
+                lm,
+                prompts,
+                pad_mask=pad_mask,
+                max_new_tokens=budgets,
+                stop_token=stops,
+                max_batch_size=rows,
+                draft=draft,
+                draft_tokens=3,
+            )
+            assert torch.equal(tokens, expected) and torch.equal(stopped, expected_stopped)
 
 
 def _calls(cache: KVCache, calls: list[Tensor]) -> list[Tensor]:

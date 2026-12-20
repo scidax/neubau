@@ -750,11 +750,12 @@ cannot run: without a causal layer, with another node that combines positions (a
 encoder layer, a decoder layer, an attention or pooling node), with a causal layer that runs
 twice, or with a `PositionalEncodingNode` shorter than the cache.
 
-`generate` is the small loop on top: one eager call for the prompts, then greedy or sampled
-steps with temperature and top-k, a stop token and a token limit. NEUBAU leaves training loops to
-its users, but a cache must be driven in a particular way, which this loop shows and tests from
-end to end; callers who need other sampling, such as top-p, per-sequence generators or beam
-search, drive `cache.network` the same way.
+`generate` is the loop on top: one eager call for the prompts, then greedy or sampled steps
+with temperature, top-k and top-p, a stop token and a token limit, and the per-sequence control
+that reinforcement learning with environments needs (see "Sequences that stop and go on"). NEUBAU
+leaves training loops to its users, but a cache must be driven in a particular way, which this
+loop shows and tests from end to end; callers who need other decoding, such as beam search, drive
+`cache.network` the same way.
 
 ### Continuous batching
 
@@ -775,13 +776,14 @@ lengths: `new_positions`, `positions`, `append`, `advance` and `call_lengths`, t
 the flex attention masks read. Calls outside the context run for all rows exactly as before, so a
 compiled step's graph does not change.
 
-Each round of the loop chooses a token for every live row, writes it into the output at that
-row's prompt and count, and finds the rows whose sequence stopped, the one read on the host per
-step. Those rows are reset, the next prompts run together in one call for the free rows, sliced
-to the longest of them, and the rows that went on take their step in a call of all rows, in which
-the new and the idle rows feed padding at their own positions, as stopped sequences do in a batch
-of one call. Since a row that stopped is emptied before that step, its padding lands at position
-0, and a sequence never needs more than its prompt and `max_new_tokens - 1` positions, as alone.
+Each round of the loop chooses a token for every live row and reads the tokens on the host, the
+one read per step, where it keeps each sequence and the positions each row holds, and finds the
+rows whose sequence stopped. Those rows are reset, the rows that went on take their step in a call
+of all rows, in which the new and the idle rows feed padding at their own positions, as stopped
+sequences do in a batch of one call, and then the next prompts run together in one call for the
+free rows, sliced to the longest of them. Since a row that stopped is emptied before that step,
+its padding lands at position 0, and a sequence never needs more than its prompt and
+`max_new_tokens - 1` positions, as alone.
 The step is the same one-token call of all rows as in `generate`'s batch, so a compiled step serves
 it without recompiling. The calls for some rows run as prompts do, eagerly or with the compiled
 prompts, whatever their length: a one-token call for one row compiled as a step would compile a
@@ -803,8 +805,62 @@ stops early at its stop token gives its blocks back sooner, but its reserve is h
 
 Each sequence is computed as it would be alone, with masks that keep padding and other rows out,
 so greedy tokens are those of one batch of all prompts, which the tests check for every layout,
-paged or not. Sampling draws from the generator for all rows in every round, idle ones included,
-so it is reproducible with a generator but draws other tokens than a batch of all prompts.
+paged or not. Sampling with one generator draws for all rows in every round, idle ones included,
+so it is reproducible with a generator but draws other tokens than a batch of all prompts. With a
+generator per prompt, each sequence draws its tokens from its own, so sampled tokens are those of
+one batch of all prompts too (see below).
+
+### Sequences that stop and go on
+
+Reinforcement learning samples many replies at once, each from a generator of its own so that a
+run can be repeated whatever the batch, and an agent's episode alternates between the model's turn
+and an environment's answer. `generate` takes options for each sequence that serve both:
+
+- `generator` may be a sequence of generators, one per prompt. Each sequence then draws every
+  token from its prompt's generator: the logits move to the generators' device, and each row
+  draws from its own distribution with `torch.multinomial` on that row alone, in decoding with a
+  draft as well. A sequence's tokens then depend only on its prompt and its generator, whatever
+  the other prompts, the rows and the order in which rows take prompts, up to rounding of the
+  logits, which the tests check for batches, rows from one to more than prompts, paged and
+  compiled caches, each prompt alone and the prompts in another order.
+- `top_p` samples from the nucleus (Holtzman et al., 2020) after `top_k`: the most likely tokens up
+  to and with the first at which their probabilities, after the temperature, add up to `top_p`.
+- `max_new_tokens` may be one number per prompt.
+- `stop(index, segment)` sees the tokens a sequence generated since its prompt, or since it last
+  went on, after each new token, and ends the sequence there if it returns True: a turn can end
+  where its text says so.
+- `continuation(index, segment)` is called whenever a sequence stops: at the stop token, after its
+  `max_new_tokens`, by `stop`, or once its row is full. It returns None to end the sequence, or
+  tokens to feed after its last one, such as an environment's answer. The row keeps its
+  positions, and in the next step the sequence's last token and those tokens run in a call for
+  the rows that take tokens in (`KVCache.for_rows`), the logits of the last of them giving the
+  next token, while the other rows take their step as before. A sequence never waits for the
+  others' turns, and its context is never computed again.
+
+The callbacks need the tokens on the host, so with any of these options, or with fewer rows than
+prompts, `generate` takes the loop of continuous batching, which reads them once per step; the
+one batch without them reads nothing on the host but whether every sequence has stopped at a stop
+token. `max_new_tokens` counts the tokens a sequence generates, not those fed to it, and
+`continuation` may not carry on a sequence that has none left, so that the caller decides what
+happens at the budget, as at any other stop. The output holds the tokens that follow each
+prompt, generated and fed, in order; the caller, who returned the fed ones, knows where they are.
+Fed tokens make the positions a sequence needs depend on the callbacks, so `continuation` needs a
+given cache, whose `max_len` bounds each sequence: a sequence stops once its row holds `max_len`
+positions, which leaves no room for its last token, and tokens that would not fit raise
+`ValueError`. The step of all rows runs before the calls for rows that take tokens in, so that a
+row filled by its tokens never makes the step overflow, and these calls run together where the
+longest fits after the fullest of their rows, and otherwise one per row. A paged cache admits a
+sequence only while the free blocks can hold all `max_len` of its positions, the most it can
+take, so that compiled steps never run out. A draft takes neither callback: a round adds several
+tokens at once, after which a stop could not take back the positions that the draft and the
+network wrote for the tokens after it, and the rounds of all rows run together.
+
+On a CPU, 32 episodes of 4 turns, with prompts of 8 to 24 tokens, turns of 4 to 16 tokens and
+answers of 4 to 12, in 8 rows of a network of 4 layers, computed 2,456 positions in one call
+with `continuation` instead of 6,436 with a call per turn that runs each context again, and took
+0.42 instead of 0.45 s at width 64 and 1.00 instead of 1.23 s at width 256, with the same tokens:
+small networks spend most of a step outside their layers, and the positions saved count for more
+in wider ones.
 
 ### Speculative decoding
 
@@ -825,11 +881,13 @@ The network's call takes `[pending, d1, ..., dk]` and gives the logits for `d1` 
 the token after `dk`. Greedily, a sequence keeps `d1` to `dj` while each is the network's most
 likely token, and adds the network's choice at `j + 1`; these are the tokens that greedy decoding
 without a draft chooses. Sampling, `di` stays if `u * q(di) < p(di)` for a uniform `u`, for the
-network's probability `p` and the draft's `q` after `temperature` and `top_k`, as long as all
+network's probability `p` and the draft's `q` after `temperature`, `top_k` and `top_p`, as long as all
 proposals before it stayed; the token after them is drawn from `max(0, p - q)`, normalised, at
 the first proposal not kept, or from `p` after the last one. Then each token follows the
-network's distribution, whatever the draft proposes. Rows stop at a stop token or
+network's distribution, whatever the draft proposes. Rows stop at a stop token or their
 `max_new_tokens` within a round, and a row that stopped feeds padding, as in a batch of one call.
+With a generator per prompt, each row draws its proposals, its uniform numbers and its next token
+from its own, and idle rows draw nothing, so that sampled tokens do not depend on the rows.
 
 Both caches then drop the positions of the proposals not kept with `KVCache.truncate`, which sets
 the lengths of the sequences. Where the network kept every proposal, the draft's cache lacks
@@ -864,8 +922,8 @@ of which the network kept 57.6 %, took 73 rounds in rows of 8 instead of 165 in 
 prompts, with 17.0 % of the row-rounds idle instead of 63.3 %; with 4 proposals, 64 instead of
 149 rounds. The tests check greedy tokens against `generate` without a draft for several layouts,
 paged and compiled caches, fewer rows than prompts and rows that keep different numbers of
-proposals, and sampled tokens against the network's exact distribution over two tokens of a
-vocabulary of 5 with a chi-square test. On a CPU, a network of 4 layers of width 64 with a copy
+proposals, and sampled tokens against the network's exact distribution over three tokens of a
+vocabulary of 5 with a chi-square test, with top-k and top-p. On a CPU, a network of 4 layers of width 64 with a copy
 of itself as draft generated 48 tokens for 16 prompts in 17 calls instead of 48 with
 `draft_tokens=2`, 11 with 4 and 7 with 8 (the prompt call included). With noise of 2 % of each
 weight's standard deviation added to the draft's weights it took 19, 16 and 12 calls, with 5 %

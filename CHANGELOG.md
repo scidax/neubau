@@ -60,6 +60,30 @@ version is below 1.0, minor versions may change the public API and the save form
   decoding").
   - `KVCache.truncate(lengths)` shortens the sequences to the given lengths, which drops the
     proposals the network does not keep; a paged cache keeps their blocks for the sequence.
+- **Control over each sequence.** `generate` takes options for each sequence that reinforcement
+  learning with environments needs. The architecture notes describe them ("Sequences that stop and
+  go on").
+  - `generator` may be a sequence of generators, one per prompt: each sequence draws its tokens
+    from its own, so that they depend only on its prompt and its generator, whatever the batch, the
+    rows and continuous batching, with a draft too.
+  - `top_p` samples from the nucleus, the most likely tokens whose probabilities add up to it,
+    after `top_k`, with a draft too.
+  - `max_new_tokens` may be one number per prompt. A cache then needs as many positions as the
+    longest sequence, its prompt and `max_new_tokens - 1` positions more, and at least as many as
+    the padded prompts, which `generate` now asks for whatever the numbers of tokens: for prompts
+    of different lengths that is fewer than `prompt_len + max_new_tokens - 1` where the longest
+    prompts take fewer tokens.
+  - `stop(index, segment)` sees the tokens a sequence generated since its prompt, or since it last
+    went on, and ends the sequence where it returns True, such as where its text ends a turn.
+  - `continuation(index, segment)`, called whenever a sequence stops, may return tokens to feed
+    it, such as an environment's answer: the sequence takes them in, in its own row, and goes on
+    generating, without the other rows waiting for it and without its context computed again. The
+    returned tokens are those that follow each prompt, generated and fed; `max_new_tokens` counts
+    the generated ones. It needs a given cache, whose `max_len` bounds each sequence, and a paged
+    cache then admits a sequence only while its blocks can hold `max_len` positions. On a CPU, 32
+    episodes of 4 turns in 8 rows computed 2,456 positions instead of 6,436 with a call per turn
+    that runs each context again, and took 1.00 instead of 1.23 s with a network of 4 layers of
+    width 256. A draft takes neither `stop` nor `continuation`.
 - **Keys and values in 8 bits.** `KVCache(..., dtype=torch.int8)` stores keys and values as
   `int8` with a symmetric scale per position and head in the weights' dtype, for paged, rolling
   and unpaged buffers, compiled or not. A vector of `head_dim` values takes `head_dim + 2` bytes
