@@ -490,6 +490,14 @@ version is below 1.0, minor versions may change the public API and the save form
   digest of the old weight until a weight changed in place, since the cache of weight digests went
   by shape, dtype and version alone. The cache now also goes by each weight's storage, through a
   weak reference that keeps no data alive.
+- Eager calls skipped their checks while another thread traced. NEUBAU told traced code from eager
+  code by `torch.compiler.is_compiling()`, which reads a process-wide flag that `torch.export`, and
+  `torch.compile` from PyTorch 2.13 on, set while any thread traces; meanwhile eager calls in every
+  other thread skipped their checks of masks and devices and took the forms meant for traced code.
+  NEUBAU now reads the calling thread's own state, Dynamo's `torch.compiler.is_dynamo_compiling()`
+  and the fake and proxy dispatch modes, and mixtures take their forms for `torch.export` only in
+  the exporting thread. Eager code run under a `FakeTensorMode` of the caller's own counts as traced
+  as well, so its forward passes skip the checks that read values, where they failed before.
 
 ### Packaging, CI and documentation
 
