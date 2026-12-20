@@ -532,23 +532,26 @@ of blocks, `(num_blocks + 1, num_kv_heads, block_size, head_dim)`, which all seq
 one block table for all layers, `(batch, ceil(max_len / block_size) + 1)`. The first layer of a
 call hands out the blocks, with the checks that the call fits, before any layer writes, so that a
 call refused for too few free blocks leaves rolling buffers as they were too: each sequence needs
-those up to the one that holds the last position the call writes, padding included. Blocks come back only all at once, on `reset`, so the free
-blocks are always blocks 0 to `free_count - 1`, and the sequences take the highest of them in turn,
-each below those of the sequences before it, by a cumulative sum on the device. Nothing is read on
-the host, so a compiled step keeps its shapes and its graph and can run as a CUDA graph; only the
-eager check that enough blocks are free reads the count. The extra block, which no sequence holds,
-fills the table's empty entries, and the table's extra column takes the writes of the entries
-that a call hands no block, since `index_put_` writes every entry of its index. A layer writes the
-new keys and values into the blocks that the table names, then gathers each sequence's blocks into
-the layout of an unpaged buffer, `(batch, num_kv_heads, max_len, head_dim)`, and attends to it as
-before, with the same masks and kernels. The gathered buffer is needed for one layer's attention
-only, so a paged cache holds its pools and about one layer's unpaged buffer at a time rather than
-one buffer per layer. The gather reads every position of every sequence in every step, where flex
-attention's decoding kernel reads only the blocks that each sequence holds. A kernel that reads
-the pools through the table, as vLLM's paged attention does, would save the copy: flex attention
-can do that with a block mask translated into the pools' blocks (PyTorch's experimental
-`PagedAttention`), which needs blocks of the mask's block size, 128 positions, and a GPU to
-measure it.
+those up to the one that holds the last position the call writes, padding included. Blocks come
+back only all at once, on `reset`, so the free blocks are always blocks 0 to `free_count - 1`,
+and the sequences take the highest of them in turn, each below those of the sequences before it,
+by a cumulative sum on the device. Nothing is read on the host, so a compiled step keeps its
+shapes and its graph and can run as a CUDA graph; only the eager check that enough blocks are
+free reads the count. A compiled call that runs out of blocks hands out block 0 for each block it
+lacks, so sequences write over each other's blocks and the outputs are wrong, and leaves the count
+negative: the next eager call and `generate`, after its last step, read it and raise `ValueError`.
+The extra block, which no sequence holds, fills the table's empty entries, and the table's extra
+column takes the writes of the entries that a call hands no block, since `index_put_` writes every
+entry of its index. A layer writes the new keys and values into the blocks that the table names,
+then gathers each sequence's blocks into the layout of an unpaged buffer, `(batch, num_kv_heads,
+max_len, head_dim)`, and attends to it as before, with the same masks and kernels. The gathered
+buffer is needed for one layer's attention only, so a paged cache holds its pools and about one
+layer's unpaged buffer at a time rather than one buffer per layer. The gather reads every position
+of every sequence in every step, where flex attention's decoding kernel reads only the blocks that
+each sequence holds. A kernel that reads the pools through the table, as vLLM's paged attention
+does, would save the copy: flex attention can do that with a block mask translated into the pools'
+blocks (PyTorch's experimental `PagedAttention`), which needs blocks of the mask's block size, 128
+positions, and a GPU to measure it.
 
 The sizes of a cache enter its compiled step as constants: the checks read `batch_size` and
 `max_len` on the host, and the buffers have them as their shapes. Every cache network runs the

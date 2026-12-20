@@ -146,6 +146,30 @@ def test_a_paged_cache_refuses_a_call_with_too_few_free_blocks_and_gets_them_bac
     assert torch.equal(tokens, generate(lm, prompts, pad_mask=pad_mask, max_new_tokens=9)[0])
 
 
+def test_generate_raises_when_compiled_steps_run_out_of_blocks() -> None:
+    lm = _lm("sinusoidal")
+    prompts, pad_mask = _prompts()
+    cache = KVCache(lm, batch_size=3, max_len=24, block_size=4, num_blocks=8)
+    torch._dynamo.reset()
+    cache.compile(backend="aot_eager", fullgraph=True)
+
+    # The eager prompts take 6 blocks; the compiled steps hand out 4 more without a check, as
+    # the sequences reach 15, 11 and 9 positions, and so write over each other's blocks
+    with pytest.raises(ValueError, match="ran out of blocks in a compiled call: its sequences took 10 blocks of num"):
+        generate(lm, prompts, pad_mask=pad_mask, max_new_tokens=9, cache=cache)
+    assert cache.free_blocks == -2
+    # The next eager call raises before any layer writes
+    with torch.no_grad(), pytest.raises(ValueError, match="KVCache ran out of blocks in a compiled call"):
+        cache.network(input_ids=prompts, pad_mask=pad_mask, causal_mask=make_causal_mask(7))
+    assert cache.lengths.tolist() == [15, 11, 9] and cache.free_blocks == -2
+    # Reset, the cache generates within its blocks
+    tokens, _ = generate(lm, prompts, pad_mask=pad_mask, max_new_tokens=4, cache=cache)
+    torch._dynamo.reset()
+
+    assert torch.equal(tokens, generate(lm, prompts, pad_mask=pad_mask, max_new_tokens=4)[0])
+    assert cache.free_blocks == 1
+
+
 def test_a_call_refused_for_too_few_free_blocks_leaves_rolling_buffers_as_they_were() -> None:
     # The first layer keeps a rolling buffer and runs before the second, which takes blocks
     torch.manual_seed(0)

@@ -92,7 +92,8 @@ class KVCache:
     call that does not fit into ``max_len`` raises ``ValueError``, and so does a prompt with a
     real token after padding. Both checks read tensors on the host, so they are skipped while
     ``torch.compile`` traces the network, as NEUBAU's other content checks are: a compiled
-    call is not checked. :func:`generate` sizes its cache so that every call fits.
+    call is not checked. :func:`generate` sizes its cache so that every call fits into
+    ``max_len``.
 
     Cached calls must not compute gradients: run them under ``torch.no_grad()``, otherwise a
     layer raises ``ValueError``. Dropout acts in training mode, so call ``network.eval()``
@@ -136,8 +137,11 @@ class KVCache:
     smaller one saves the difference. ``free_blocks`` counts the blocks left. The blocks are
     handed out on the device, without reading anything on the host, so compiled steps keep
     their shapes and can run as CUDA graphs. In eager mode a call for which too few blocks are
-    free raises ``ValueError``; a compiled call is not checked, and one that runs out of blocks
-    overwrites blocks of other sequences. Each layer attends to its sequences' blocks gathered
+    free raises ``ValueError`` before any layer writes. A compiled call is not checked: one
+    that runs out of blocks overwrites blocks of other sequences, which makes the outputs
+    wrong without an error, and leaves ``free_blocks`` negative. The next eager call then
+    raises ``ValueError``, and so does :func:`generate` after its last step, so give a compiled
+    cache the blocks its calls need. Each layer attends to its sequences' blocks gathered
     into the layout of an unpaged buffer, ``(batch_size, num_kv_heads, max_len, head_dim)``,
     which exists for one layer at a time, so the outputs are those of an unpaged cache.
 
@@ -290,7 +294,10 @@ class KVCache:
 
     @property
     def free_blocks(self) -> int:
-        """Return how many blocks of a paged cache are free, which reads a tensor on the host."""
+        """Return how many blocks of a paged cache are free, which reads a tensor on the host.
+
+        Negative after a compiled call ran out of blocks, until :meth:`reset`.
+        """
 
         return int(self._free_count)
 
@@ -554,11 +561,13 @@ class KVCache:
         needed = torch.div(self.lengths + seq_len + block_size - 1, block_size, rounding_mode="floor")
         new = (needed.clamp(max=blocks) - self._held_blocks).clamp(min=0)  # (batch,)
         total = new.sum()
-        if not torch.compiler.is_compiling() and int(total) > int(self._free_count):
-            raise ValueError(
-                f"KVCache has {int(self._free_count)} of {self.num_blocks} blocks free, too few for the "
-                f"{int(total)} that the call needs; make a cache with more num_blocks, or reset it"
-            )
+        if not torch.compiler.is_compiling():
+            self._check_blocks()
+            if int(total) > int(self._free_count):
+                raise ValueError(
+                    f"KVCache has {int(self._free_count)} of {self.num_blocks} blocks free, too few for the "
+                    f"{int(total)} that the call needs; make a cache with more num_blocks, or reset it"
+                )
         # New block j of sequence b is the free block below those of the earlier sequences
         order = torch.arange(-(-seq_len // block_size) + 1, device=new.device)  # (most new blocks,)
         taken = new[:, None] > order  # (batch, most new blocks)
@@ -569,6 +578,20 @@ class KVCache:
         self._block_table.index_put_((rows, logical), torch.where(taken, block, self.num_blocks))
         self._held_blocks.add_(new)
         self._free_count.sub_(total)
+
+    def _check_blocks(self) -> None:
+        """Raise ``ValueError`` if a compiled call ran out of blocks, which left the free count negative.
+
+        Reads the count on the host.
+        """
+
+        free = int(self._free_count)
+        if free < 0:
+            raise ValueError(
+                f"KVCache ran out of blocks in a compiled call: its sequences took {self.num_blocks - free} "
+                f"blocks of num_blocks={self.num_blocks}, so they wrote over each other's blocks and gave wrong "
+                "outputs; make a cache with more num_blocks, and reset this one"
+            )
 
     def _write_paged(
         self, slot: int, key: Tensor, value: Tensor, positions: Tensor, window: int | None
@@ -1014,7 +1037,10 @@ def generate(
     ``network.eval()`` first unless dropout is wanted. Without ``cache`` it makes one of
     ``prompt_len + max_new_tokens - 1`` positions. A cache made from ``network`` for this batch
     size and large enough is reset and reused instead, with its compiled network if
-    :meth:`KVCache.compile` was called, so that later calls do not compile again.
+    :meth:`KVCache.compile` was called, so that later calls do not compile again. A paged
+    cache also needs blocks for the positions its sequences hold together: an eager call that
+    needs more raises ``ValueError``, and compiled steps that ran out of them, which gave wrong
+    tokens, make ``generate`` raise ``ValueError`` after its last step.
     """
 
     if not isinstance(input_ids, Tensor) or input_ids.ndim != 2 or input_ids.dtype != torch.long:
@@ -1083,6 +1109,9 @@ def generate(
             # A sequence that has stopped feeds padding, which its length does not count
             outputs = cache.network(input_ids=token[:, None], pad_mask=stopped[:, None], causal_mask=step_causal_mask)
             next_logits = _output(outputs, output_name)[:, -1]
+    if cache.block_size is not None:
+        # Compiled steps hand out blocks unchecked, so that they read nothing on the host
+        cache._check_blocks()
     return torch.stack(tokens, dim=1), torch.stack(padding, dim=1)
 
 
