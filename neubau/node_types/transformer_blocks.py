@@ -59,6 +59,7 @@ from neubau.node_types.layer_statistics import (
 )
 from neubau.utils import (
     ActivationName,
+    _is_traced,
     ensure_int_list,
     get_activation_module,
     validate_activation_name,
@@ -834,7 +835,7 @@ class EncoderLayer(Node):
         """
 
         if self.activation_checkpointing and self.self_attn.training and torch.is_grad_enabled():
-            if torch.compiler.is_compiling():
+            if _is_traced():
                 return torch.utils.checkpoint.checkpoint(sublayers, *args, use_reentrant=False)
             # Recompute with the run settings of the forward pass, which backward runs outside
             # of, possibly in another thread
@@ -1080,7 +1081,7 @@ class CausalEncoderLayer(EncoderLayer):
     def _check_right_padding(self, pad_mask: Tensor) -> None:
         """Check that ``pad_mask`` is right-padded, for the batches ``right_padding_check`` names."""
 
-        if self.right_padding_check == "off" or torch.compiler.is_compiling():
+        if self.right_padding_check == "off" or _is_traced():
             return
         if self.right_padding_check == "always":
             validate_right_padded(pad_mask)

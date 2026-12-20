@@ -16,6 +16,8 @@ import torch
 from torch import Tensor
 from torch.nn.attention.flex_attention import BlockMask, flex_attention
 
+from neubau.utils import _is_traced
+
 # Flex attention's default block size: the mask says, per sequence, which blocks of this many
 # positions to read in full, which to read with the mask applied, and which to skip
 BLOCK_SIZE = 128
@@ -32,7 +34,7 @@ def use_flex_decoding(query: Tensor, *, dropout_p: float) -> bool:
 
     head_dim = int(query.shape[3])
     return (
-        torch.compiler.is_compiling()
+        _is_traced()
         and query.is_cuda
         and int(query.shape[2]) == 1
         and dropout_p == 0.0

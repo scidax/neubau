@@ -6,6 +6,7 @@ from unittest import mock
 
 import pytest
 import torch
+from torch._subclasses.fake_tensor import FakeTensor, FakeTensorMode
 
 from neubau import KVCache, Network, generate
 from neubau.factories import (
@@ -163,7 +164,7 @@ def test_mask_content_checks_are_skipped_while_compiling() -> None:
     blocks_past[2, 0] = True
     allows_future = torch.zeros(3, 3, dtype=torch.bool)
 
-    with mock.patch.object(torch.compiler, "is_compiling", return_value=True):
+    with mock.patch.object(torch.compiler, "is_dynamo_compiling", return_value=True):
         validate_right_padded(left_padded)
         validate_causal_mask(blocks_past, tgt_len=3, exact=True)
         validate_causal_mask(allows_future, tgt_len=3)
@@ -182,13 +183,29 @@ def test_mask_content_checks_are_skipped_while_compiling() -> None:
         validate_causal_mask(allows_future, tgt_len=3)
 
 
+def test_a_network_runs_under_a_fake_tensor_mode_of_its_callers_own() -> None:
+    # As while torch.compile traces it, the content checks of its masks, which read values on the
+    # host that fake tensors do not hold, are skipped
+    lm = build_default_lm(SPEC).eval()
+    inputs = _inputs((0, 3))
+    with FakeTensorMode(allow_non_fake_inputs=True) as mode, torch.no_grad():
+        fake_outputs = lm(**{name: mode.from_tensor(value) for name, value in inputs.items()})
+    with torch.no_grad():
+        outputs = lm(**inputs)
+
+    assert all(isinstance(value, FakeTensor) for value in fake_outputs.values())
+    assert {name: value.shape for name, value in fake_outputs.items()} == {
+        name: value.shape for name, value in outputs.items()
+    }
+
+
 @pytest.mark.parametrize("compiling", [False, True])
 def test_network_checks_input_devices_only_in_eager_mode(compiling: bool) -> None:
     lm = build_default_lm(SPEC)
     lm.eval()
     with (
         mock.patch.object(Network, "device", new_callable=mock.PropertyMock, return_value=None) as device,
-        mock.patch.object(torch.compiler, "is_compiling", return_value=compiling),
+        mock.patch.object(torch.compiler, "is_dynamo_compiling", return_value=compiling),
         torch.no_grad(),
     ):
         lm(**_inputs((0, 3)))

@@ -103,7 +103,7 @@ def test_flex_decoding_is_only_for_compiled_one_token_steps_on_cuda() -> None:
 
     # Neither eagerly nor on the CPU
     assert not use_flex_decoding(query, dropout_p=0.0)
-    with mock.patch.object(torch.compiler, "is_compiling", return_value=True):
+    with mock.patch.object(torch.compiler, "is_dynamo_compiling", return_value=True):
         assert not use_flex_decoding(query, dropout_p=0.0)
 
 

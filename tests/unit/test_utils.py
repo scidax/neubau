@@ -1,7 +1,11 @@
 from __future__ import annotations
 
+import threading
+
 import pytest
 import torch
+from torch._subclasses.fake_tensor import FakeTensorMode
+from torch.fx.experimental.proxy_tensor import make_fx
 
 from neubau import Network
 from neubau.builders import (
@@ -30,6 +34,7 @@ from neubau.node_types import (
 )
 from neubau.node_types.embeddings import EmbeddingNode
 from neubau.utils import (
+    _is_traced,
     collect_parameter_sources,
     collect_unique_nodes,
     collect_unique_parameters,
@@ -361,3 +366,59 @@ def test_builders_accept_gelu_tanh() -> None:
         activations.extend(expert.model[1] for expert in layer.expert_nodes if expert.model is not None)
     assert len(activations) == 6
     assert all(_is_tanh_gelu(activation) for activation in activations)
+
+
+def test_is_traced_holds_under_each_tracer_in_the_tracing_thread_only() -> None:
+    seen: dict[str, bool] = {}
+
+    def read_elsewhere(name: str) -> None:
+        thread = threading.Thread(target=lambda: seen.__setitem__(name, _is_traced()))
+        thread.start()
+        thread.join()
+
+    class Probe(torch.nn.Module):
+        def __init__(self, name: str) -> None:
+            super().__init__()
+            self.name = name
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            seen[self.name] = _is_traced()
+            read_elsewhere(f"{self.name}, elsewhere")
+            return x + 1
+
+    class Branch(torch.nn.Module):
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return x + 1 if _is_traced() else x - 1
+
+    def backend(graph: torch.fx.GraphModule, example_inputs: list[torch.Tensor]) -> object:
+        read_elsewhere("compile, elsewhere")
+        return graph.forward
+
+    x = torch.randn(3)
+    Probe("eager")(x)
+    torch.export.export(Probe("export"), (x,), strict=False)
+    make_fx(Probe("make_fx"))(x)
+    make_fx(Probe("make_fx fake"), tracing_mode="fake")(x)
+    with FakeTensorMode() as mode:
+        Probe("fake mode")(mode.from_tensor(x))
+    torch._dynamo.reset()
+    compiled = torch.compile(Branch(), backend=backend, fullgraph=True)(x)
+    exported = torch.export.export(Branch(), (x,), strict=True).module()(x)
+    torch._dynamo.reset()
+
+    assert seen == {
+        "eager": False,
+        "eager, elsewhere": False,
+        "export": True,
+        "export, elsewhere": False,
+        "make_fx": True,
+        "make_fx, elsewhere": False,
+        "make_fx fake": True,
+        "make_fx fake, elsewhere": False,
+        "fake mode": True,
+        "fake mode, elsewhere": False,
+        "compile, elsewhere": False,
+    }
+    assert torch.equal(compiled, x + 1)
+    assert torch.equal(exported, x + 1)
+    assert torch.equal(Branch()(x), x - 1)

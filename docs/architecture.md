@@ -449,6 +449,17 @@ breaks the graph at every read, and values kept by node object ID make the guard
 node's ID, so that each network compiles graphs of its own, all within the recompile limit that
 they share.
 
+What NEUBAU does in eager mode only, such as its content checks, it skips while the running
+thread is traced, which it reads from that thread's own state (`utils._is_traced`): Dynamo's
+`torch.compiler.is_dynamo_compiling()`, true in the frames it traces, and the fake and proxy
+dispatch modes, under which non-strict `torch.export`, AOTAutograd and `make_fx` run Python
+code. `torch.compiler.is_compiling()` would not do: it reads a process-wide flag, which
+`torch.export` and newer releases of `torch.compile` (PyTorch 2.13, not 2.10) set while they
+trace in any thread, so eager calls in every other thread would skip their checks too, and a
+key-value cache's call would refuse to run. Eager code run under a `FakeTensorMode` of the
+caller's own counts as traced as well, so it skips the checks that read values its fake tensors
+do not hold, as a traced call does.
+
 Outside forward passes a node runs with, and its properties return, the values it holds. A
 network sets them when its settings are set, when nodes are added, on loading and when it runs
 in eager mode, unless the nodes hold its values already; `apply_run_settings()` sets them by

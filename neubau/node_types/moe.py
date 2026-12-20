@@ -20,6 +20,7 @@ from neubau.node_types.base_node import (
 from neubau.node_types.layer_modules import GatedFeedForward
 from neubau.utils import (
     ActivationName,
+    _is_traced,
     ensure_int_list,
     get_activation_module,
     resolve_router_dtype,
@@ -917,7 +918,7 @@ class SparseTopKMoELayerNode(MoELayerNode):
 
         if not hasattr(torch.nn.functional, "grouped_mm") or _global_module_hooks():
             return None
-        if not torch.compiler.is_compiling() and _function_transforms_active():
+        if not _is_traced() and _function_transforms_active():
             return None
         kernel_device = x.device if device is None else device
         if kernel_device.type == "cuda":

@@ -16,7 +16,7 @@ import weakref
 import torch
 
 from neubau.history import NodeHistory, StateRef, _HistoryState, record_training
-from neubau.utils import clone_node_mapping, ensure_int_list, validate_flag, walk_child_nodes
+from neubau.utils import _is_traced, clone_node_mapping, ensure_int_list, validate_flag, walk_child_nodes
 
 if TYPE_CHECKING:
     from neubau.node_types.layer_modules import SplitProjectionAttention
@@ -254,7 +254,7 @@ def validate_causal_mask(causal_mask: torch.Tensor, *, tgt_len: int, exact: bool
         raise ValueError(f"causal_mask must be dtype=bool, got {causal_mask.dtype}")
     if causal_mask.shape[0] != tgt_len or causal_mask.shape[1] != tgt_len:
         raise ValueError(f"causal_mask must have shape ({tgt_len}, {tgt_len}), got {tuple(causal_mask.shape)}")
-    if torch.compiler.is_compiling() or causal_mask.is_meta:
+    if _is_traced() or causal_mask.is_meta:
         return
 
     # Skip the expensive triangle-content check (triu + gather + host sync)
@@ -373,7 +373,7 @@ def validate_right_padded(pad_mask: torch.Tensor) -> bool:
         raise ValueError(f"pad_mask must have shape (batch, seq_len), got {tuple(pad_mask.shape)}")
     if pad_mask.dtype != torch.bool:
         raise ValueError(f"pad_mask must be dtype=bool, got {pad_mask.dtype}")
-    if torch.compiler.is_compiling() or pad_mask.is_meta:
+    if _is_traced() or pad_mask.is_meta:
         return False
 
     cache_key = _mask_cache_key(pad_mask)
@@ -959,7 +959,7 @@ class Node:
 
         if not (self._statistics_enabled and self.model is not None and self.model.training):
             return False
-        return torch.compiler.is_compiling() or torch._C._current_graph_task_id() == -1
+        return _is_traced() or torch._C._current_graph_task_id() == -1
 
     def _statistics_counter(
         self, name: str, shape: tuple[int, ...], device: torch.device, dtype: torch.dtype = torch.long

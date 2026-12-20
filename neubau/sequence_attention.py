@@ -24,6 +24,7 @@ from torch import Tensor
 from torch.nn.attention.flex_attention import BlockMask, create_block_mask, flex_attention
 
 from neubau.decode_attention import BLOCK_SIZE
+from neubau.utils import _is_traced
 
 AttentionKernel = Literal["sdpa", "flex"]
 ATTENTION_KERNELS: tuple[AttentionKernel, ...] = ("sdpa", "flex")
@@ -49,7 +50,7 @@ def use_flex_attention(seq_len: int, head_dim: int, device: torch.device, *, dro
     """
 
     return (
-        torch.compiler.is_compiling()
+        _is_traced()
         and seq_len > 1
         and device.type in FLEX_ATTENTION_DEVICE_TYPES
         and dropout_p == 0.0

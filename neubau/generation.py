@@ -34,7 +34,7 @@ from neubau.node_types.io import InputNode
 from neubau.node_types.pooling import MaskedTokenMeanPoolNode
 from neubau.node_types.transformer_blocks import CausalEncoderLayer, DecoderLayer, EncoderLayer
 from neubau.quantization import QuantizedLinear
-from neubau.utils import make_causal_mask, walk_child_nodes
+from neubau.utils import _is_traced, make_causal_mask, walk_child_nodes
 
 # Node types that combine positions without a cache; a network with one cannot run with a cache.
 # Causal encoder layers, population layers included, are encoder layers that take the cache.
@@ -503,7 +503,7 @@ class KVCache:
                 f"KVCache: layer {layer.name!r} computes gradients; run cached calls under torch.no_grad()"
             )
         batch_size, _, seq_len, _ = key.shape
-        if not torch.compiler.is_compiling() and self._checks_turns:
+        if not _is_traced() and self._checks_turns:
             if slot != self._next_slot:
                 raise ValueError(
                     f"KVCache: layer {layer.name!r} ran out of turn; each call must run every cached layer once, "
@@ -563,7 +563,7 @@ class KVCache:
         needed = torch.div(self.lengths + seq_len + block_size - 1, block_size, rounding_mode="floor")
         new = (needed.clamp(max=blocks) - self._held_blocks).clamp(min=0)  # (batch,)
         total = new.sum()
-        if not torch.compiler.is_compiling():
+        if not _is_traced():
             self._check_blocks()
             if int(total) > int(self._free_count):
                 raise ValueError(
@@ -684,7 +684,7 @@ class KVCache:
 
         if batch_size != self.batch_size:
             raise ValueError(f"KVCache holds batch_size={self.batch_size} sequences, got a batch of {batch_size}")
-        if torch.compiler.is_compiling():
+        if _is_traced():
             return
         held = int(self.lengths.max())
         if held + seq_len > self.max_len:
@@ -760,7 +760,7 @@ class _CachedNetwork(Network):
     def __call__(self, *args: Any, **kwargs: Any) -> Any:
         """Run with the cache; the nodes keep holding the run-setting values they held before."""
 
-        if torch.compiler.is_compiling():
+        if _is_traced():
             if _RUN_STATE.settings is None:
                 raise ValueError(
                     f"KVCache: network {self.name!r} is traced by torch.compile as the outermost network, which "

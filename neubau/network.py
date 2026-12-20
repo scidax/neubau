@@ -27,6 +27,7 @@ from neubau.node_types.base_node import (
     _RunKey,
 )
 from neubau.utils import (
+    _is_traced,
     reset_node_graph_state,
     set_modules_training_mode,
     validate_flag,
@@ -875,7 +876,7 @@ class Network(torch.nn.Module):
         a change of them compiles the network again.
         """
 
-        compiling = torch.compiler.is_compiling()
+        compiling = _is_traced()
         if not compiling and self._leaves_run_settings:
             if self._run_settings_plan is None or _HELD_RUN_SETTINGS_PLAN[0] is not self._run_settings_plan:
                 self.apply_run_settings()
@@ -923,7 +924,7 @@ class Network(torch.nn.Module):
         if missing:
             raise ValueError(f"Network '{self.name}': missing required inputs {missing}; provided={sorted(kwargs)}")
 
-        if not torch.compiler.is_compiling():
+        if not _is_traced():
             self._check_input_devices(kwargs)
 
         # Count remaining consumers per source so activations can be freed

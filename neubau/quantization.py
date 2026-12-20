@@ -31,7 +31,7 @@ from neubau.node_types.layer_modules import (
 from neubau.node_types.moe import SoftmaxGatingNode
 from neubau.node_types.transformer_blocks import DecoderLayer, EncoderLayer
 from neubau.node_types.transformer_heads import AdapterWithTiedHead, MultiTokenPredictionHeadNode
-from neubau.utils import deepcopy_network, validate_flag, walk_child_nodes
+from neubau.utils import _is_traced, deepcopy_network, validate_flag, walk_child_nodes
 
 QuantizationBits = Literal[8, 4]
 QUANTIZATION_BITS: tuple[QuantizationBits, ...] = (8, 4)
@@ -402,7 +402,7 @@ class QuantizedLinear(torch.nn.Module):
             return False
         if x.numel() // self.in_features != 1:
             return False
-        return not torch.compiler.is_compiling() or bool(inductor_config.coordinate_descent_tuning)
+        return not _is_traced() or bool(inductor_config.coordinate_descent_tuning)
 
     def _int4_kernel_forward(self, x: Tensor) -> Tensor:
         """Multiply with PyTorch's int4 kernel, on the weight that :meth:`_prepare_int4_kernel` packed."""

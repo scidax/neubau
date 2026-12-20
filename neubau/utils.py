@@ -126,6 +126,27 @@ def make_causal_mask(tgt_len: int, *, device: torch.device | str | None = None) 
     return torch.triu(torch.ones((length, length), dtype=torch.bool, device=device), diagonal=1)
 
 
+def _is_traced() -> bool:
+    """Return whether the calling thread's code is being traced, as by ``torch.compile`` or ``torch.export``.
+
+    ``torch.compiler.is_compiling()`` and ``is_exporting()`` read process-wide flags, which
+    ``torch.export`` and, in newer releases such as PyTorch 2.13, ``torch.compile`` set while
+    they trace in any thread, so they would skip the checks of eager code in every other thread.
+    The signals read here belong to the calling thread: ``is_dynamo_compiling()``, which Dynamo
+    folds to True in the frames it traces (``torch.compile``, strict ``torch.export``) and is
+    False elsewhere; the fake tensor mode, under which non-strict ``torch.export``, AOTAutograd
+    and ``make_fx`` with fake tensors run Python code; and the proxy mode of ``make_fx`` with
+    real tensors. Eager code run under a ``FakeTensorMode`` of the caller's own counts as traced
+    as well.
+    """
+
+    return (
+        torch.compiler.is_dynamo_compiling()
+        or torch._C._get_dispatch_mode(torch._C._TorchDispatchModeKey.FAKE) is not None
+        or torch._C._get_dispatch_mode(torch._C._TorchDispatchModeKey.PROXY) is not None
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class ParameterSource:
     """Parameters owned by one node, optionally through a parent node."""

@@ -36,6 +36,7 @@ from neubau.node_types import (
     SparseTopKCausalEncoderPopulationLayerNode,
     SparseTopKMoELayerNode,
 )
+from neubau.node_types.base_node import validate_right_padded
 from neubau.persistence.nodes import compute_node_state_id
 from neubau.run_settings import RUN_SETTING_NAMES, UNSAVED_RUN_SETTINGS, validate_run_setting, validate_run_settings
 from neubau.utils import deepcopy_network, make_causal_mask, walk_child_nodes
@@ -756,8 +757,7 @@ def test_eager_prompts_of_compiled_caches_leave_compiled_code_in_other_threads_c
         return run
 
     torch._dynamo.reset()
-    # Compiled before the threads start, as a thread that compiles makes torch.compiler.is_compiling()
-    # read True in every thread
+    # Compiled before the threads start, so that it runs compiled code while both prompts run
     elsewhere = torch.compile(lambda x: x * 2 + 1, backend=recording_backend)
     elsewhere(torch.randn(3))
     both_in_prompts = threading.Barrier(3, timeout=60)
@@ -798,6 +798,58 @@ def test_eager_prompts_of_compiled_caches_leave_compiled_code_in_other_threads_c
     assert compiled_runs == ["elsewhere"] * 3
     assert "step" in graphs
     assert all(torch.equal(tokens[name], expected) for name in ("first", "second"))
+
+
+@pytest.mark.parametrize("tracer", ["compile", "export"])
+def test_eager_calls_keep_their_checks_while_another_thread_traces(tracer: str) -> None:
+    # torch.compiler.is_compiling() reads a process-wide flag, which torch.export and newer releases
+    # of torch.compile set while they trace in any thread; eager calls in other threads still check
+    lm = _lm()
+    prompts = torch.randint(0, VOCAB, (2, 4))
+    expected, _ = generate(lm, prompts, max_new_tokens=5)
+    tracing, release = threading.Event(), threading.Event()
+
+    def hold(x: torch.Tensor) -> torch.Tensor:
+        tracing.set()
+        release.wait(timeout=60)
+        return x
+
+    def held_backend(graph: torch.fx.GraphModule, example_inputs: list[torch.Tensor]) -> Callable[..., object]:
+        hold(example_inputs[0])
+        return graph.forward
+
+    class Held(torch.nn.Module):
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return hold(x) + 1
+
+    def trace() -> None:
+        if tracer == "compile":
+            torch.compile(lambda x: x + 1, backend=held_backend)(torch.randn(3))
+        else:
+            torch.export.export(Held(), (torch.randn(3),), strict=False)
+
+    torch._dynamo.reset()
+    thread = threading.Thread(target=trace)
+    thread.start()
+    try:
+        assert tracing.wait(timeout=60)
+        if tracer == "export":
+            assert torch.compiler.is_compiling()
+        tokens, _ = generate(lm, prompts, max_new_tokens=5, cache=KVCache(lm, batch_size=2, max_len=MAX_SEQ_LEN))
+        assert torch.equal(tokens, expected)
+        with pytest.raises(ValueError, match="KVCache is full"):
+            KVCache(lm, batch_size=2, max_len=4).network(
+                input_ids=torch.randint(0, VOCAB, (2, 6)),
+                pad_mask=torch.zeros(2, 6, dtype=torch.bool),
+                causal_mask=make_causal_mask(6),
+            )
+        with pytest.raises(ValueError, match="pad_mask must be right-padded"):
+            validate_right_padded(torch.tensor([[True, False, False]]))
+    finally:
+        release.set()
+        thread.join(timeout=60)
+    torch._dynamo.reset()
+    assert not thread.is_alive()
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
