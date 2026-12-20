@@ -144,7 +144,7 @@ def _with_any_length_inputs(network: Network, *, name: str) -> Network:
     """Return a network over the nodes and connections of ``network`` whose inputs take any length."""
 
     nodes = {
-        key: InputNode(name=node.name, schema=[WILDCARD_DIM] * len(node.schema))
+        key: InputNode(name=node.name, schema=[WILDCARD_DIM] * len(node.schema), optional=node.optional)
         if isinstance(node, InputNode)
         else node
         for key, node in network.nodes.items()

@@ -240,7 +240,8 @@ torch.save(network.state_dict(), "image_classifier.pt")
   accepts a tensor of shape `(16,)` or `(batch, 16)`. Images are `[channels, height, width]`, token IDs
   `[seq_len]` and hidden states `[seq_len, d_model]`.
 - **Inputs by name.** Call `network(**inputs)` with one keyword argument per `InputNode`, named by
-  `InputNode.name`. A missing input raises `ValueError`.
+  `InputNode.name`. A missing input raises `ValueError`, unless its node was made with `optional=True`: then the ports
+  it links to receive None.
 - **Outputs as a dict.** `network(...)` returns a dict keyed by `OutputNode.name`.
 - **Keys and names.** `link(source, target)` takes the keys of the `nodes` mapping. Names identify inputs and
   outputs and appear in error messages; they must be unique within a network. Most code uses the same string for
@@ -297,6 +298,44 @@ multi_token_lm: 15 nodes
 
 A `FactoryState` is bound to the first spec it is used with; passing it to a factory with a different spec raises
 `ValueError`.
+
+A row of a training batch can hold several documents one after another instead of one and its padding.
+`build_text_input_group(..., documents=True)` adds an optional `documents` input, an integer index of the document
+each token belongs to, which `build_lm_network` links to the positional encoding and the causal layers. Positions
+then start again at each document's first token, and each token attends only within its own document, so each
+document gets the logits it would get alone. Calls that leave the input out, such as `generate`'s, run as before:
+
+```python
+import torch
+
+from neubau.builders import build_causal_body, build_lm_network, build_text_input_group
+from neubau.node_types import WILDCARD_DIM, OutputNode, TiedTokenProjectionNode
+from neubau.utils import make_causal_mask
+
+inputs = build_text_input_group(
+    vocab_size=100, d_model=32, max_seq_len=16, seq_len=WILDCARD_DIM, positional_encoding="learned", documents=True
+)
+body = build_causal_body(d_model=32, num_heads=4, d_ff=64, num_encoder_layers=2)
+head = {
+    "lm_head": TiedTokenProjectionNode(name="lm_head", embedding_node=inputs["text_embed"], d_model=32),
+    "logits": OutputNode(name="logits"),
+}
+lm = build_lm_network(input_nodes=inputs, body_nodes=body, output_head_nodes=head).eval()
+
+first, second = torch.randint(0, 100, (1, 6)), torch.randint(0, 100, (1, 10))
+packed = lm(
+    input_ids=torch.cat([first, second], dim=1),
+    pad_mask=torch.zeros(1, 16, dtype=torch.bool),
+    causal_mask=make_causal_mask(16),
+    documents=torch.tensor([[0] * 6 + [1] * 10]),
+)["logits"]
+alone = lm(input_ids=second, pad_mask=torch.zeros(1, 10, dtype=torch.bool), causal_mask=make_causal_mask(10))["logits"]
+print(torch.allclose(packed[:, 6:], alone, atol=1e-5))
+```
+
+```text
+True
+```
 
 `build_gpt2_lm` builds the dense language model in GPT-2's layout, dropout included, from the values of a Hugging
 Face `GPT2Config` (the defaults are those of GPT-2's 124M model) and loads GPT-2's published weights into it. In

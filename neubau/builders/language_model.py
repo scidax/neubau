@@ -11,14 +11,23 @@ _CAUSAL_MASKED_TYPES = {
 
 
 def _link_lm_body(network: Network, body_nodes: list[Node]) -> str:
-    """Wire the shared LM body chain and return the terminal node name."""
+    """Wire the shared LM body chain and return the terminal node name.
 
+    A ``documents`` input, if the network has one, goes to the positional encoding's second
+    port and each causal layer's fourth.
+    """
+
+    documents = "documents" in network.nodes
+    if documents:
+        network.link("documents", "text_pos", input_index=1)
     previous = "text_pos"
     for node in body_nodes:
         if getattr(node, "type", None) in _CAUSAL_MASKED_TYPES:
             network.link(previous, node.name, input_index=0)
             network.link("pad_mask", node.name, input_index=1)
             network.link("causal_mask", node.name, input_index=2)
+            if documents:
+                network.link("documents", node.name, input_index=3)
         else:
             network.link(previous, node.name)
         previous = node.name
@@ -32,7 +41,11 @@ def build_lm_network(
     body_nodes: list[Node],
     output_head_nodes: dict[str, Node],
 ) -> Network:
-    """Assemble a causal LM graph from node groups."""
+    """Assemble a causal LM graph from node groups.
+
+    With a ``documents`` input among ``input_nodes`` (see
+    :func:`~neubau.builders.build_text_input_group`), rows may pack several documents.
+    """
 
     nodes = {
         **input_nodes,

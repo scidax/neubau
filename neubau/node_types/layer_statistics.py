@@ -30,19 +30,19 @@ AttentionModule = torch.nn.MultiheadAttention | SplitProjectionAttention | Group
 
 
 def attention_queries_and_keys(
-    attention: AttentionModule, x: Tensor, memory: Tensor | None = None
+    attention: AttentionModule, x: Tensor, memory: Tensor | None = None, *, positions: Tensor | None = None
 ) -> tuple[Tensor, Tensor]:
     """Return the queries ``(B, heads, T, head_dim)`` and keys ``(B, kv_heads, S, head_dim)`` that ``attention`` makes.
 
     The queries come from ``x``, and the keys from ``memory`` or, without it, from ``x``. Rotary
-    positions count from 0, as in the layers' calls without a key-value cache; a
-    :class:`GroupedQueryAttention` attends only to ``x``.
+    positions are ``positions``, ``(B, T)``, or count from 0 without them, as in the layers'
+    calls without a key-value cache; a :class:`GroupedQueryAttention` attends only to ``x``.
     """
 
     if isinstance(attention, GroupedQueryAttention):
         if memory is not None:
             raise ValueError("GroupedQueryAttention attends to its own input only")
-        query, key, _ = attention.project_qkv(x)
+        query, key, _ = attention.project_qkv(x, positions)
         return query, key
     source = x if memory is None else memory
     heads = attention.num_heads

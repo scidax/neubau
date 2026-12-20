@@ -1180,7 +1180,11 @@ def _any_length_nodes(source: Network) -> dict[str, Any]:
     masks = _causal_mask_inputs(source)
     return {
         key: (
-            InputNode(name=node.name, schema=_any_length_schema(node.schema, seq_len, causal_mask=key in masks))
+            InputNode(
+                name=node.name,
+                schema=_any_length_schema(node.schema, seq_len, causal_mask=key in masks),
+                optional=node.optional,
+            )
             if isinstance(node, InputNode)
             else node
         )

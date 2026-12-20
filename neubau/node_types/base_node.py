@@ -61,6 +61,29 @@ def validate_batch_sequence_mask(
         raise ValueError(f"{name} must have shape ({batch_size}, {seq_len}), got {tuple(mask.shape)}")
 
 
+def validate_documents(documents: torch.Tensor, *, batch_size: int, seq_len: int) -> None:
+    """Validate a ``(B, S)`` integer document index, which gives the document each token belongs to."""
+
+    if not isinstance(documents, torch.Tensor):
+        raise ValueError(f"documents must be a torch.Tensor, got {type(documents)!r}")
+    if documents.dtype == torch.bool or documents.is_floating_point() or documents.is_complex():
+        raise ValueError(f"documents must have an integer dtype, got {documents.dtype}")
+    if documents.ndim != 2 or documents.shape[0] != batch_size or documents.shape[1] != seq_len:
+        raise ValueError(f"documents must have shape ({batch_size}, {seq_len}), got {tuple(documents.shape)}")
+
+
+def validate_documents_schema(node: Node, documents_schema: Schema, seq_len: int | None) -> None:
+    """Validate the schema of ``node``'s document-index port: ``[seq_len]``, a wildcard matching any length."""
+
+    matches = len(documents_schema) == 1 and (
+        seq_len is None or -1 in (seq_len, documents_schema[0]) or documents_schema == [seq_len]
+    )
+    if not matches:
+        raise ValueError(
+            f"{type(node).__name__} {node.name!r} expected documents schema [{seq_len}], got {documents_schema}"
+        )
+
+
 # Bounded caches of masks whose content check already passed, keyed by
 # (id(mask), mask._version, ...) so a mask reused across an N-layer stack is
 # content-validated once, avoiding a GPU->CPU sync per layer per step. A
@@ -1061,6 +1084,8 @@ __all__ = [
     "validate_batch_sequence_hidden",
     "validate_batch_sequence_mask",
     "validate_causal_mask",
+    "validate_documents",
+    "validate_documents_schema",
     "validate_kv_cache",
     "validate_right_padded",
 ]

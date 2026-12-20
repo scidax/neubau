@@ -24,6 +24,8 @@ from neubau.node_types.base_node import (
     _empty_attention_output,
     validate_batch_sequence_mask,
     validate_causal_mask,
+    validate_documents,
+    validate_documents_schema,
     validate_kv_cache,
     validate_right_padded,
     _NO_NETWORK,
@@ -60,6 +62,8 @@ from neubau.node_types.layer_statistics import (
 from neubau.utils import (
     ActivationName,
     _is_traced,
+    document_mask,
+    document_positions,
     ensure_int_list,
     get_activation_module,
     validate_activation_name,
@@ -668,7 +672,9 @@ class EncoderLayer(Node):
             raise ValueError(f"EncoderLayer {self.name!r} expected [T, {self.d_model}], got {schema}")
         return super().configure_from_schema(schema)
 
-    def _self_attention(self, x: Tensor, pad_mask: Tensor | None, attn_mask: Tensor | None = None) -> Tensor:
+    def _self_attention(
+        self, x: Tensor, pad_mask: Tensor | None, attn_mask: Tensor | None = None, documents: Tensor | None = None
+    ) -> Tensor:
         """Apply self-attention; a query row with no visible key gets a zero output.
 
         ``pad_mask`` is a boolean ``(B, T)`` mask (True marks padding) and ``attn_mask`` a
@@ -682,10 +688,13 @@ class EncoderLayer(Node):
         An input without positions, an empty batch or a zero-length sequence, gets an empty
         output, which ``MultiheadAttention`` itself cannot produce. A
         :class:`~neubau.node_types.layer_modules.GroupedQueryAttention` treats such rows in the
-        same way, with its rotary positions counted from the start of ``x``.
+        same way, with its rotary positions counted from the start of ``x``. Only causal layers
+        take a document index, ``documents``.
         """
 
         # Validate inputs
+        if documents is not None:
+            raise ValueError(f"{type(self).__name__} {self.name!r} takes no document index; causal layers do")
         if pad_mask is not None:
             validate_batch_sequence_mask(
                 pad_mask,
@@ -716,24 +725,28 @@ class EncoderLayer(Node):
             return feed_forward_with_activity(self.ffn, x)
         return self._feed_forward(x, pad_mask), None
 
-    def _encode(self, x: Tensor, pad_mask: Tensor | None, attn_mask: Tensor | None = None) -> Tensor:
+    def _encode(
+        self, x: Tensor, pad_mask: Tensor | None, attn_mask: Tensor | None = None, documents: Tensor | None = None
+    ) -> Tensor:
         """Apply the attention and FFN sub-layers with the configured norm placement."""
 
         counting = self._counts_statistics()
         if self.norm_first:
             attention_input = self.norm1(x)
-            attended = self._self_attention(attention_input, pad_mask, attn_mask)
+            attended = self._self_attention(attention_input, pad_mask, attn_mask, documents)
             x = x + self.dropout(attended)
             fed, active = self._counted_feed_forward(self.norm2(x), pad_mask, counting)
             output = x + self.dropout(fed)
         else:
             attention_input = x
-            attended = self._self_attention(x, pad_mask, attn_mask)
+            attended = self._self_attention(x, pad_mask, attn_mask, documents)
             x = self.norm1(x + self.dropout(attended))
             fed, active = self._counted_feed_forward(x, pad_mask, counting)
             output = self.norm2(x + self.dropout(fed))
         if counting:
-            self._count_layer_statistics(attention_input, attended, fed, pad_mask, attn_mask, active=active)
+            self._count_layer_statistics(
+                attention_input, attended, fed, pad_mask, attn_mask, active=active, documents=documents
+            )
         return output
 
     # Statistics
@@ -748,12 +761,14 @@ class EncoderLayer(Node):
         attn_mask: Tensor | None,
         *,
         active: Tensor | None = None,
+        documents: Tensor | None = None,
     ) -> None:
         """Add one call's statistics (see the class docstring) to the counters, in place on the device.
 
         ``attention_input`` is the input of the attention sub-layer, ``attended`` its output and
         ``fed`` the feed-forward sub-layer's output, each ``(B, T, d_model)``, and ``active``,
         ``(B, T, d_ff)``, where the units of the layer's own feed-forward layers are active.
+        ``documents`` is the call's document index, if any.
         """
 
         batch_size, seq_len = int(attention_input.shape[0]), int(attention_input.shape[1])
@@ -765,7 +780,7 @@ class EncoderLayer(Node):
             weight = real.to(torch.float32)
             sums = torch.cat(
                 (
-                    self._attention_entropy(attention_input, pad_mask, attn_mask, weight),
+                    self._attention_entropy(attention_input, pad_mask, attn_mask, weight, documents),
                     mean_square_sums((attended, fed), weight),
                 )
             )
@@ -775,15 +790,25 @@ class EncoderLayer(Node):
                 self._statistics_counter("active", (int(active.shape[-1]),), device).add_(active_counts(active, real))
 
     def _attention_entropy(
-        self, x: Tensor, pad_mask: Tensor | None, attn_mask: Tensor | None, weight: Tensor
+        self,
+        x: Tensor,
+        pad_mask: Tensor | None,
+        attn_mask: Tensor | None,
+        weight: Tensor,
+        documents: Tensor | None = None,
     ) -> Tensor:
         """Return each query head's summed entropy of the attention weights of the tokens ``weight`` marks with 1.
 
-        ``x`` is the attention's input, ``(B, T, d_model)``, and ``weight`` ``(B, T)``.
+        ``x`` is the attention's input, ``(B, T, d_model)``, and ``weight`` ``(B, T)``. With a
+        document index ``documents``, ``(B, T)``, the weights are those within each document.
         """
 
-        query, key = attention_queries_and_keys(self.self_attn, x)
+        positions = None if documents is None else document_positions(documents)
+        query, key = attention_queries_and_keys(self.self_attn, x, positions=positions)
         mask = self._attention_score_mask(int(x.shape[1]), pad_mask, attn_mask, x.device)
+        if documents is not None:
+            other_documents = _additive_mask(document_mask(documents), torch.float32).unsqueeze(1)  # (B, 1, T, T)
+            mask = other_documents if mask is None else mask + other_documents
         return entropy_sums(query, key, mask, weight)
 
     def _attention_score_mask(
@@ -919,6 +944,18 @@ class CausalEncoderLayer(EncoderLayer):
     keeps ``is_causal=True``, whose kernels skip the blocks above the diagonal already. A
     ``"flex"`` layer gives the outputs of ``"sdpa"`` up to rounding, a row with no visible key
     zeros as well. One-token steps of a compiled cache take the cache's ``decode_attention``.
+
+    An optional fourth input port takes a document index, an integer ``(B, T)`` tensor that gives
+    the document each token belongs to, for rows that hold several documents one after another,
+    as packed training batches do. Each token then sees only the keys of its own document that
+    the other masks leave visible, and rotary positions start at 0 at each document's first
+    token, so each document computes what it would alone, up to rounding (see
+    :func:`~neubau.utils.document_positions`). The masks combine in one mask per row, whichever
+    ``padding_side`` says: flex attention's block mask with ``"flex"`` where it runs, which skips
+    the blocks between documents, and otherwise a dense boolean mask, with which PyTorch picks
+    its memory-efficient kernel rather than flash attention. The port takes None as well, as from
+    an optional input left out of a call, which leaves the layer as without the port. A document
+    index cannot go with a key-value cache.
     """
 
     RUN_SETTINGS: ClassVar[dict[str, Any]] = {
@@ -996,14 +1033,20 @@ class CausalEncoderLayer(EncoderLayer):
             "right_padding_check": payload.get("right_padding_check", "first"),
         }
 
-    def _self_attention(self, x: Tensor, pad_mask: Tensor | None, attn_mask: Tensor | None = None) -> Tensor:
+    def _self_attention(
+        self, x: Tensor, pad_mask: Tensor | None, attn_mask: Tensor | None = None, documents: Tensor | None = None
+    ) -> Tensor:
         """Apply self-attention as :class:`EncoderLayer` does, or causal-only for ``"right"`` or a cache.
 
         For ``padding_side="right"`` and with a key-value cache the causal mask has already
         been validated to block exactly the future positions, so ``attn_mask`` is not used.
-        With ``sliding_window`` set, the positions outside the window are blocked as well.
+        With ``sliding_window`` set, the positions outside the window are blocked as well. With
+        a document index ``documents`` the layer attends within each document (see the class
+        docstring).
         """
 
+        if documents is not None:
+            return self._document_self_attention(x, pad_mask, attn_mask, documents)
         if self.kv_cache is not None:
             return self._cached_self_attention(x, pad_mask)
         if self.padding_side == "any":
@@ -1077,6 +1120,69 @@ class CausalEncoderLayer(EncoderLayer):
         if pad_mask is not None:
             blocked = blocked | pad_mask[:, None, :]
         return output * (~blocked.all(dim=-1)).unsqueeze(-1).to(output.dtype)
+
+    def _document_self_attention(
+        self, x: Tensor, pad_mask: Tensor | None, attn_mask: Tensor | None, documents: Tensor
+    ) -> Tensor:
+        """Attend from each token to the keys of its own document that the masks and the window leave visible.
+
+        ``documents`` is the ``(B, T)`` document index; rotary positions count from each
+        document's first token. A query row with no visible key gets a zero output, as in
+        :meth:`EncoderLayer._self_attention`.
+        """
+
+        # Validate inputs
+        if pad_mask is not None:
+            validate_batch_sequence_mask(
+                pad_mask,
+                name="pad_mask",
+                batch_size=x.shape[0],
+                seq_len=x.shape[1],
+            )
+            if self.padding_side == "right":
+                self._check_right_padding(pad_mask)
+        empty = _empty_attention_output(x, x)
+        if empty is not None:
+            return empty
+
+        # One mask per row: other documents, the causal mask, the window and padding block a key
+        batch_size, seq_len = int(x.shape[0]), int(x.shape[1])
+        blocked = document_mask(documents)  # (B, T, T)
+        if attn_mask is not None:
+            blocked = blocked | attn_mask
+        if self.sliding_window is not None:
+            positions = torch.arange(seq_len, device=x.device)
+            blocked = blocked | ~_within_window(positions, positions, self.sliding_window)
+        if pad_mask is not None:
+            blocked = blocked | pad_mask[:, None, :]
+        empty_rows = blocked.all(dim=-1)  # (B, T): queries that see no key
+
+        # Core computation
+        query, key, value = self._project_qkv(x, document_positions(documents))
+        if self._uses_flex_attention(x, attn_mask):
+            block_mask = sequence_block_mask(
+                batch_size,
+                seq_len,
+                x.device,
+                pad_mask=pad_mask,
+                attn_mask=attn_mask,
+                window=self.sliding_window,
+                documents=documents,
+            )
+            attended = flex_sequence_attention(query, key, value, block_mask)
+        else:
+            # Rows with no visible key see every key, and the product below zeroes them
+            visible = ~(blocked & ~empty_rows.unsqueeze(-1))
+            attended = torch.nn.functional.scaled_dot_product_attention(
+                query,
+                key,
+                value,
+                attn_mask=visible.unsqueeze(1),
+                dropout_p=self.self_attn.dropout if self.self_attn.training else 0.0,
+                enable_gqa=self._grouped_heads,
+            )
+        output = self._project_output(attended)
+        return output * (~empty_rows).unsqueeze(-1).to(output.dtype)
 
     def _check_right_padding(self, pad_mask: Tensor) -> None:
         """Check that ``pad_mask`` is right-padded, for the batches ``right_padding_check`` names."""
@@ -1233,10 +1339,12 @@ class CausalEncoderLayer(EncoderLayer):
         return torch.nn.functional.linear(merged, attention.out_proj.weight, attention.out_proj.bias)
 
     def configure_from_schemas(self, input_schemas: Schemas) -> Schemas:
-        """Configure from hidden states, padding mask, and causal mask."""
+        """Configure from hidden states, padding mask, causal mask and an optional document index."""
 
-        if len(input_schemas) != 3:
-            raise ValueError(f"CausalEncoderLayer {self.name!r} expected 3 input schemas, " f"got {len(input_schemas)}")
+        if len(input_schemas) not in {3, 4}:
+            raise ValueError(
+                f"CausalEncoderLayer {self.name!r} expected 3 or 4 input schemas, " f"got {len(input_schemas)}"
+            )
         schemas = [ensure_int_list(schema) for schema in input_schemas]
         hidden_schema = schemas[0]
         seq_len = hidden_schema[0] if len(hidden_schema) == 2 else None
@@ -1248,6 +1356,8 @@ class CausalEncoderLayer(EncoderLayer):
                 f"CausalEncoderLayer {self.name!r} expected causal_mask schema "
                 f"[{seq_len}, {seq_len}], got {causal_schema}"
             )
+        if len(schemas) == 4:
+            validate_documents_schema(self, schemas[3], seq_len)
         output_schemas = super().configure_from_schemas(schemas[:2])
         self.input_schema = None
         self.input_schemas = schemas
@@ -1258,12 +1368,24 @@ class CausalEncoderLayer(EncoderLayer):
         x: Tensor,
         pad_mask: Tensor,
         causal_mask: Tensor,
+        documents: Tensor | None = None,
     ) -> tuple[Tensor, ...]:
-        """Apply causal self-attention and FFN."""
+        """Apply causal self-attention and FFN, within each document of ``documents`` if given."""
 
         exact = self.padding_side == "right" or self.kv_cache is not None
         validate_causal_mask(causal_mask, tgt_len=x.shape[1], exact=exact)
-        return (self._run_sublayers(self._encode, x, pad_mask, causal_mask),)
+        if documents is None:
+            return (self._run_sublayers(self._encode, x, pad_mask, causal_mask),)
+        _check_documents(self, documents, x)
+        return (self._run_sublayers(self._encode, x, pad_mask, causal_mask, documents),)
+
+
+def _check_documents(layer: CausalEncoderLayer, documents: Tensor, x: Tensor) -> None:
+    """Raise ``ValueError`` unless ``documents`` is a ``(B, T)`` integer index for ``x`` and ``layer`` runs without a cache."""
+
+    validate_documents(documents, batch_size=x.shape[0], seq_len=x.shape[1])
+    if layer.kv_cache is not None:
+        raise ValueError(f"{type(layer).__name__} {layer.name!r}: a document index cannot go with a KVCache")
 
 
 def _within_window(query_positions: Tensor, key_positions: Tensor, window: int) -> Tensor:

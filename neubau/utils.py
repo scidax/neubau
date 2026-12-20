@@ -126,6 +126,33 @@ def make_causal_mask(tgt_len: int, *, device: torch.device | str | None = None) 
     return torch.triu(torch.ones((length, length), dtype=torch.bool, device=device), diagonal=1)
 
 
+def document_positions(documents: Tensor) -> Tensor:
+    """Return each token's position in its document, ``(B, T)``, for the document index ``documents``, ``(B, T)``.
+
+    ``documents`` holds the index of the document each token belongs to, with each document's
+    tokens consecutive in their row, as several documents packed into one row are. Positions
+    count from 0 at each token whose index differs from the token's before it.
+    """
+
+    seq_len = int(documents.shape[-1])
+    steps = torch.arange(seq_len, device=documents.device).expand_as(documents)
+    starts = torch.ones_like(documents, dtype=torch.bool)
+    starts[..., 1:] = documents[..., 1:] != documents[..., :-1]
+    # The position of the latest start at or before each token
+    latest_start = torch.cummax(torch.where(starts, steps, 0), dim=-1).values
+    return steps - latest_start
+
+
+def document_mask(documents: Tensor) -> Tensor:
+    """Return a boolean ``(B, T, T)`` mask that blocks each token's keys in other documents (True blocks).
+
+    ``documents``, ``(B, T)``, holds the index of the document each token belongs to (see
+    :func:`document_positions`).
+    """
+
+    return documents.unsqueeze(-1) != documents.unsqueeze(-2)
+
+
 def _is_traced() -> bool:
     """Return whether the calling thread's code is being traced, as by ``torch.compile`` or ``torch.export``.
 

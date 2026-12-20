@@ -14,6 +14,10 @@ class InputNode(Node):
 
     A tensor may match the schema directly or have one leading batch axis. A
     schema entry of :data:`WILDCARD_DIM` (``-1``) matches any size on that axis.
+
+    An ``optional`` input may be left out of a network's call, or given as None. The ports it
+    links to then receive None, so only ports that take None, such as the document index of a
+    :class:`~neubau.node_types.transformer_blocks.CausalEncoderLayer`, may follow it.
     """
 
     def __init__(
@@ -21,11 +25,14 @@ class InputNode(Node):
         name: str,
         schema: Schema | None = None,
         data_sample: Tensor | None = None,
+        *,
+        optional: bool = False,
     ) -> None:
         """Create an input node from a schema or sample tensor."""
 
         super().__init__(name=name)
         self.type = "input_node"
+        self.optional = bool(optional)
         if schema is not None:
             self.schema = ensure_int_list(schema)
         elif data_sample is not None and data_sample.numel() > 0:
@@ -34,9 +41,12 @@ class InputNode(Node):
             raise ValueError(f"InputNode {name!r}: provide either a schema or a data sample")
 
     def to_persisted_config(self) -> dict[str, Any]:
-        """Return persisted input configuration."""
+        """Return persisted input configuration, with ``optional`` only where set, so other inputs keep their state IDs."""
 
-        return {"schema": list(self.schema)}
+        config: dict[str, Any] = {"schema": list(self.schema)}
+        if self.optional:
+            config["optional"] = True
+        return config
 
     @classmethod
     def from_persisted_config(cls, *, name: str, payload: dict[str, Any]) -> InputNode:
@@ -45,7 +55,7 @@ class InputNode(Node):
         schema = payload.get("schema")
         if not isinstance(schema, list):
             raise ValueError(f"InputNode payload missing list 'schema': {payload}")
-        return cls(name=name, schema=schema)
+        return cls(name=name, schema=schema, optional=bool(payload.get("optional", False)))
 
     def configure_from_schema(self, input_schema: Schema) -> Schema:
         """Configure this input to emit its declared schema."""

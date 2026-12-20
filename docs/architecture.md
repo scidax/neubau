@@ -103,6 +103,16 @@ Schema propagation is transactional across each node hierarchy. Validation compu
 candidate interface and restores every affected node and child when configuration fails,
 so rejected shared-node reuse cannot alter an already-valid network.
 
+A node that only one network uses is no shared node: when that network's links change its
+interface, such as an optional port linked after the others, the node takes the new interface.
+The check above applies once another network uses the node too.
+
+An `InputNode` made with `optional=True` may be left out of a call, or given as None. Its
+schema is configured as any input's, but in a call without it the ports it links to receive
+None, so only ports that take None may follow it: the document index of a causal layer and of a
+positional encoding (see "Packed documents" below). An input that is not optional saves as
+before, so its state ID does not change.
+
 ### Hierarchical composition
 
 Nodes can own other nodes. This creates a hierarchy without requiring child nodes to
@@ -312,6 +322,31 @@ FFN or MoE child, and for population layers the routing) under non-reentrant
 with the forward pass's RNG state, so the option changes memory and compute but not
 outputs, gradients or weights. Input checks run again in the recomputation; the mask
 checks reuse their cached results there, so the repeat costs no host sync.
+
+### Packed documents
+
+A row can hold several documents one after another instead of one document and its padding.
+A document index, an integer `(batch, seq_len)` tensor that gives the document each token
+belongs to, then goes to an optional fourth port of the causal layers and an optional second
+port of `PositionalEncodingNode`; `build_text_input_group(..., documents=True)` makes it an
+optional input, which `build_lm_network` links. Learned, sinusoidal and rotary positions start
+again at each document's first token (`neubau.utils.document_positions`), and a token sees only
+the keys of its own document that the causal mask, the window and the padding leave visible.
+Each document therefore gets the outputs and gradients it would get alone, up to rounding. The
+documents' tokens must be consecutive in their row: the positions restart wherever the index
+changes, while attention compares the indices themselves.
+
+With a document index the layer attends on one path, whatever `padding_side` says, which
+projects with the `self_attn` weights itself, as the `padding_side="right"` path does, so the
+remark above about hooks and wrappers on `self_attn` applies on both padding sides. The masks
+combine into one per row. Under `attention_kernel="flex"`, where flex attention runs, it is a
+block mask that reads the index and skips the blocks of keys that lie wholly in other documents;
+elsewhere it is a dense boolean `(batch, 1, seq_len, seq_len)` mask, for which PyTorch picks its
+memory-efficient kernel rather than flash attention. A `right_padding_check` still runs for
+`padding_side="right"`. A row with no visible key, a padded position whose document holds no
+real token before it, gets zeros, as with `padding_side="any"`. Statistics count the attention
+within each document. A document index cannot go with a key-value cache: generation leaves the
+optional input out, and the network computes as one built without it.
 
 ### Layer options of open models
 

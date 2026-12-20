@@ -7,7 +7,16 @@ import pytest
 import torch
 
 from neubau import Network
-from neubau.node_types import WILDCARD_DIM, FullyConnectedNode, InputNode, Node, OutputNode, ReLUNode, base_node
+from neubau.node_types import (
+    WILDCARD_DIM,
+    FullyConnectedNode,
+    InputNode,
+    Node,
+    OutputNode,
+    PositionalEncodingNode,
+    ReLUNode,
+    base_node,
+)
 from neubau.node_types.base_node import validate_causal_mask
 from neubau.utils import make_causal_mask
 
@@ -339,6 +348,38 @@ def test_rejected_shared_schema_reuse_restores_original_node_state() -> None:
     assert shared._capture_schema_state() == original_state
     assert shared.state_id == original_state_id
     assert first(first_x=torch.randn(2, 4))["first_out"].shape == (2, 4)
+
+
+def test_a_strict_node_only_its_network_uses_takes_the_interface_of_its_new_links() -> None:
+    positions = PositionalEncodingNode(name="positions", d_model=4, encoding="learned")
+    nodes = {
+        "x": InputNode(name="x", schema=[3, 4]),
+        "documents": InputNode(name="documents", schema=[3], optional=True),
+        "positions": positions,
+        "out": OutputNode(name="out"),
+    }
+    network = Network(name="first", nodes=nodes)
+    network.link("x", "positions")
+    network.link("positions", "out")
+    assert positions.configured_schema == ([[3, 4]], [[3, 4]])
+
+    # An optional port linked after the others: the node is no other network's, so it takes the new interface
+    network.link("documents", "positions", input_index=1)
+    output = network(x=torch.zeros(1, 3, 4), documents=torch.tensor([[0, 0, 1]]))["out"]
+
+    assert positions.configured_schema == ([[3, 4], [3]], [[3, 4]])
+    embedding = positions.model["position_embedding"].weight  # type: ignore[index]
+    torch.testing.assert_close(output[0], embedding[[0, 1, 0]])
+
+    # Shared with another network, the node keeps its interface and the change raises
+    other = Network(
+        name="second",
+        nodes={"x": InputNode(name="x2", schema=[3, 4]), "positions": positions, "out": OutputNode(name="out2")},
+    )
+    other.link("x", "positions")
+    other.link("positions", "out")
+    with pytest.raises(ValueError, match="reused with incompatible schemas"):
+        other(x2=torch.zeros(1, 3, 4))
 
 
 def _shared_relu_network(name: str, shared: Node, schema: list[int]) -> Network:

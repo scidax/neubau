@@ -50,6 +50,28 @@ version is below 1.0, minor versions may change the public API and the save form
   Layers attend to a copy multiplied back by the scales, so the cache saves memory, not time.
   `KVCache.nbytes` gives the bytes of a cache's keys and values, and `cache.quantized` whether it
   keeps them in 8 bits.
+- **Packed documents.** A row can hold several documents one after another, as packed training
+  batches do, instead of one and its padding. An integer document index, `(batch, seq_len)`, on
+  an optional fourth port of `CausalEncoderLayer` and `SparseTopKCausalEncoderPopulationLayerNode`
+  keeps each token's attention within its own document and starts rotary positions again at each
+  document's first token; on an optional second port of `PositionalEncodingNode` it does the same
+  for learned and sinusoidal positions. Each document then gets the logits and gradients it would
+  get alone, up to rounding, with either `padding_side`, sliding windows, activation
+  checkpointing, statistics and `torch.compile`. The masks combine in one mask per row: flex
+  attention's block mask under `attention_kernel="flex"`, which skips the blocks between
+  documents, and otherwise a dense mask, with which PyTorch takes its memory-efficient kernel
+  rather than flash attention. A document index cannot go with a `KVCache`.
+  - `InputNode(..., optional=True)` makes an input a call may leave out or give as None; the
+    ports it links to then receive None. An input that is not optional saves as before.
+  - `build_text_input_group(..., documents=True)` adds an optional `documents` input, which
+    `build_lm_network` and `build_multi_token_lm_network` link to the positional encoding and the
+    causal layers. A network built with it and called without it computes as one built without.
+  - `neubau.utils.document_positions(documents)` gives each token's position in its document,
+    and `document_mask(documents)` the `(batch, seq_len, seq_len)` mask that blocks the keys of
+    other documents.
+  - A node that only one network uses takes the interface of that network's current links when
+    they change, such as an optional port linked after the others. A node shared with another
+    network still raises `ValueError` for an incompatible interface.
 
 ## 0.3.0 (2026-12-20)
 

@@ -1,11 +1,12 @@
 """Flex attention over whole sequences under block masks, for padded batches, sliding windows and prompts.
 
 Scaled dot-product attention takes the mask of a batch padded anywhere, which merges each
-sequence's padding into the causal mask, or that of a sliding window, as a dense boolean tensor.
-No fused kernel skips what such a mask blocks, so the memory-efficient kernel computes the scores
-above the diagonal, those of a left-padded sequence's padding and, with a window much shorter
-than the sequence, those outside it, only to discard them; a cached prompt likewise computes
-scores for every position of the cache's buffers. Flex attention takes a block mask instead,
+sequence's padding into the causal mask, that of a sliding window, or that of several documents
+packed into one row, as a dense boolean tensor. No fused kernel skips what such a mask blocks, so
+the memory-efficient kernel computes the scores above the diagonal, those of a left-padded
+sequence's padding, those between packed documents and, with a window much shorter than the
+sequence, those outside it, only to discard them; a cached prompt likewise computes scores for
+every position of the cache's buffers. Flex attention takes a block mask instead,
 which lists per sequence the blocks of 128 queries and 128 keys to compute with the mask, those
 to compute without it and, by leaving them out, those to skip, so its work follows the positions
 each query sees. Causal layers attend with it under the run setting ``attention_kernel="flex"``
@@ -67,16 +68,18 @@ def sequence_block_mask(
     pad_mask: Tensor | None = None,
     attn_mask: Tensor | None = None,
     window: int | None = None,
+    documents: Tensor | None = None,
 ) -> BlockMask:
     """Return the block mask of self-attention over ``seq_len`` positions of ``batch`` sequences.
 
     A query sees a key unless ``attn_mask``, a boolean ``(seq_len, seq_len)`` mask, blocks it
     (True blocks), ``pad_mask``, a boolean ``(batch, seq_len)`` mask, marks the key as padding,
-    or, with ``window``, the key lies after the query or ``window`` positions or more before it.
-    The mask reads ``pad_mask`` and ``attn_mask`` themselves: ``torch.compile`` lowers flex
-    attention for a mask that reads inputs of the graph (see
-    :func:`~neubau.decode_attention.decode_block_mask`). Without ``pad_mask`` every sequence
-    has the same mask.
+    ``documents``, an integer ``(batch, seq_len)`` document index, puts the key in another
+    document than the query, or, with ``window``, the key lies after the query or ``window``
+    positions or more before it. The mask reads ``pad_mask``, ``attn_mask`` and ``documents``
+    themselves: ``torch.compile`` lowers flex attention for a mask that reads inputs of the
+    graph (see :func:`~neubau.decode_attention.decode_block_mask`). Without ``pad_mask`` and
+    ``documents`` every sequence has the same mask.
     """
 
     def visible(b: Tensor, h: Tensor, q: Tensor, kv: Tensor) -> Tensor:
@@ -89,10 +92,13 @@ def sequence_block_mask(
             seen = seen & (kv <= q) & (q - kv < window)
         if pad_mask is not None:
             seen = seen & ~pad_mask[b, kv]
+        if documents is not None:
+            seen = seen & (documents[b, q] == documents[b, kv])
         return seen
 
+    per_sequence = pad_mask is not None or documents is not None
     return create_block_mask(
-        visible, batch if pad_mask is not None else None, None, seq_len, seq_len, device=device, BLOCK_SIZE=BLOCK_SIZE
+        visible, batch if per_sequence else None, None, seq_len, seq_len, device=device, BLOCK_SIZE=BLOCK_SIZE
     )
 
 
