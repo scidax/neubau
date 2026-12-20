@@ -110,6 +110,8 @@ def _record_run_settings(signature: Any, members: list[tuple[Any, dict[str, Any]
     """
 
     def token(value: Any) -> str:
+        """Return ``value`` as it enters the key: its repr for plain values, else its type and object ID."""
+
         if value is None or isinstance(value, (bool, int, float, str)):
             return repr(value)
         return f"{type(value).__qualname__}@{id(value):x}"
@@ -425,6 +427,8 @@ def run_setting(name: str, validate: Callable[[Any], Any], doc: str) -> Any:
     """
 
     def get(node: Any) -> Any:
+        """Return the value ``node`` runs with: the running network's in its forward passes, else the held one."""
+
         settings = _RUN_STATE.settings
         if settings is not None:
             network_values, key = settings
@@ -435,6 +439,8 @@ def run_setting(name: str, validate: Callable[[Any], Any], doc: str) -> Any:
         return node._run_setting_values[name]
 
     def set_value(node: Any, value: Any) -> None:
+        """Validate ``value`` and make it the node's own value of the setting, and the one it holds."""
+
         value = validate(value)
         node.__dict__.setdefault("_own_run_settings", {})[name] = value
         node.__dict__.setdefault("_run_setting_values", dict(type(node).RUN_SETTINGS))[name] = value
@@ -481,6 +487,8 @@ def _apply_instead(
     apply = type(module)._apply
 
     def apply_instead(fn: Callable[[torch.Tensor], torch.Tensor], recurse: bool = True) -> torch.nn.Module:
+        """Apply ``convert`` to the tensors of ``module``, or nothing without it, whatever ``fn`` is."""
+
         _ = fn
         return module if convert is None else apply(module, convert, recurse)
 

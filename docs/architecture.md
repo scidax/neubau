@@ -1221,9 +1221,10 @@ counts the real tokens in a whole-count counter and, in a counter of sums in dou
 query head's entropies and the mean squares of the two sub-layers' outputs, from which
 `statistics()` gives means and root mean squares. The entropy needs the attention weights, which
 `scaled_dot_product_attention` never returns, so the layer projects the queries and keys once more,
-without gradients and outside autocast, and takes the softmax of their scores under the layer's own
-masks, a few query rows at a time so that no more than 2**24 scores exist at once; the loop has a
-fixed length for a fixed shape, so it compiles into the graph. A recomputation by activation
+without gradients and under the autocast of its call, as the attention itself does, and takes the
+softmax of their scores in float32 outside autocast, under the layer's own masks, a few query rows
+at a time so that no more than 2**24 scores exist at once; the loop has a fixed length for a fixed
+shape, so it compiles into the graph. A recomputation by activation
 checkpointing in backward does not count (`torch._C._current_graph_task_id()` is -1 only outside
 backward). Decoder layers, feed-forward blocks and the attention nodes count in the same way, with
 the functions of `neubau.node_types.layer_statistics`. The share of the tokens for which a hidden
