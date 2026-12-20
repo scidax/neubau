@@ -1063,6 +1063,56 @@ def test_transformations_refuse_quantised_layers(kind: str, transform: Callable[
         transform(node)
 
 
+def _rotary_nodes(make: Callable[[str], Any]) -> list[Node]:
+    position_result, results = learned_to_rotary(make("positions"), [make("causal_encoder")])
+    return [position_result.node, *(result.node for result in results)]
+
+
+@pytest.mark.parametrize("training", [False, True])
+@pytest.mark.parametrize(
+    "transform",
+    [
+        pytest.param(lambda make: [widen_feed_forward(make("feed_forward_block"), d_ff=2 * D_FF).node], id="widen"),
+        pytest.param(
+            lambda make: [widen_feed_forward(make("causal_encoder_with_moe"), d_ff=2 * D_FF).node], id="widen_ffn_node"
+        ),
+        pytest.param(lambda make: [prune_feed_forward(make("causal_population"), units=[0]).node], id="prune_pool"),
+        pytest.param(lambda make: [add_attention_heads(make("causal_encoder"), num_heads=2 * HEADS).node], id="heads"),
+        pytest.param(lambda make: [dense_to_moe(make("feed_forward_block"), num_experts=2).node], id="to_moe"),
+        pytest.param(lambda make: [dense_to_moe(make("causal_encoder"), num_experts=2).node], id="layer_to_moe"),
+        pytest.param(
+            lambda make: [
+                result.node
+                for result in dense_to_shared_moe([make("causal_encoder"), make("causal_encoder")], experts_per_layer=1)
+            ],
+            id="shared_moe",
+        ),
+        pytest.param(lambda make: [split_expert(make("sparse_moe"), expert=0).node], id="split"),
+        pytest.param(lambda make: [split_expert(make("causal_encoder_with_moe"), expert=0).node], id="split_in_layer"),
+        pytest.param(lambda make: [zero_output_layer(make("causal_encoder"), name="new").node], id="zero_output"),
+        pytest.param(lambda make: [post_norm_to_pre_norm([make("causal_encoder")])[0].node], id="pre_norm"),
+        pytest.param(_rotary_nodes, id="rotary"),
+    ],
+)
+def test_a_transformed_node_is_in_the_training_mode_of_the_original(
+    transform: Callable[[Callable[[str], Any]], list[Node]], training: bool
+) -> None:
+    def make(kind: str) -> Any:
+        node = _positions() if kind == "positions" else _node(kind)
+        for visit in walk_child_nodes([node]):
+            cast(torch.nn.Module, visit.node.model).train(training)
+        return node
+
+    for node in transform(make):
+        modes = {
+            f"{visit.node.name}.{name}": module.training
+            for visit in walk_child_nodes([node])
+            if visit.node.model is not None
+            for name, module in visit.node.model.named_modules()
+        }
+        assert modes == dict.fromkeys(modes, training)
+
+
 # Shared expert pools
 
 

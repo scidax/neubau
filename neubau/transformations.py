@@ -191,9 +191,7 @@ def add_attention_heads(
     _keep_requires_grad(attention, grown_attention)
     grown = cast(LayerT, layer.clone())
     grown.num_heads, grown.num_kv_heads, grown.self_attn = built.num_heads, built.num_kv_heads, grown_attention
-    grown._build_model()
-    # The new container of the layer's modules takes the mode of the old one
-    cast(torch.nn.Module, grown.model).training = cast(torch.nn.Module, layer.model).training
+    _rebuild_model(grown, layer)
 
     # Copy the weights, the old heads' among the new ones
     group = num_heads // num_kv_heads
@@ -435,7 +433,7 @@ def dense_to_moe(
     else:
         copied = cast(EncoderLayer, layer.clone())
         copied.ffn_node = mixture
-        copied._build_model()
+        _rebuild_model(copied, layer)
         transformed = copied
     reasons = []
     if noise_std > 0:
@@ -900,7 +898,7 @@ def learned_to_rotary(
         attention.train(old_attention.training)
         copied.self_attn = attention
         copied.rotary, copied.rotary_base = True, rotary_base
-        copied._build_model()
+        _rebuild_model(copied, layer)
         results.append(
             Transformation(
                 copied,
@@ -1175,7 +1173,7 @@ def _edit_feed_forward(node: Node, edit: Callable[[torch.nn.Module, Node], bool]
     if isinstance(layer, EncoderLayer) and layer.ffn_node is not None:
         child, exact = _edit_feed_forward(layer.ffn_node, edit, operation)
         cast(EncoderLayer, copied_layer).ffn_node = child
-        cast(EncoderLayer, copied_layer)._build_model()
+        _rebuild_model(cast(EncoderLayer, copied_layer), layer)
         return copied_layer, exact
     stack = cast(EncoderLayer | DecoderLayer, copied_layer).ffn
     exact = edit(stack, copied_layer)
@@ -1194,7 +1192,10 @@ def _edit_mixture(node: Node, edit: Callable[[MoELayerNode], MoELayerNode], oper
 
 
 def _with_ffn_node(layer: EncoderLayer, ffn_node: Node) -> EncoderLayer:
-    """Return a copy of ``layer`` that holds ``ffn_node``; a causal population layer's ``num_experts`` follows it."""
+    """Return a copy of ``layer`` that holds ``ffn_node``; a causal population layer's ``num_experts`` follows it.
+
+    The copy is in the training mode of ``layer``; ``ffn_node`` keeps its own.
+    """
 
     if getattr(ffn_node, "d_model", layer.d_model) != layer.d_model:
         raise ValueError(
@@ -1212,8 +1213,21 @@ def _with_ffn_node(layer: EncoderLayer, ffn_node: Node) -> EncoderLayer:
     copied.ffn_node = ffn_node
     if isinstance(copied, SparseTopKCausalEncoderPopulationLayerNode):
         copied.num_experts = len(cast(SparseTopKMoELayerNode, ffn_node).expert_nodes)
-    copied._build_model()
+    _rebuild_model(copied, layer)
     return copied
+
+
+def _rebuild_model(layer: EncoderLayer, original: Node) -> None:
+    """Assemble the module of ``layer``, a copy whose modules changed, again, in the training mode of ``original``'s.
+
+    ``EncoderLayer._build_model`` makes a new container for the layer's modules, which is in
+    training mode while the modules keep their own modes; it takes the mode of the container of
+    ``original`` instead, so that a copy of a layer in evaluation mode stays in it.
+    """
+
+    layer._build_model()
+    if original.model is not None:
+        cast(torch.nn.Module, layer.model).training = original.model.training
 
 
 def _mixture_of(node: Node, operation: str) -> MoELayerNode:

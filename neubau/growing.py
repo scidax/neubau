@@ -50,6 +50,7 @@ from neubau.transformations import (
     _keep_state,
     _mixture_like,
     _place_like,
+    _rebuild_model,
     _refuse_quantized,
     _replace_nodes,
     _validate_capacity_factor,
@@ -680,9 +681,10 @@ def merge_networks(
         mixture = _mixture_of_copies(
             sources[0].ffn, name=f"{sources[0].name}_moe", top_k=top_k, capacity_factor=capacity_factor, experts=experts
         )
-        layer = cast(EncoderLayer, cast(EncoderLayer, merged.nodes[key]).clone())
+        original = cast(EncoderLayer, merged.nodes[key])
+        layer = cast(EncoderLayer, original.clone())
         layer.ffn_node = mixture
-        layer._build_model()
+        _rebuild_model(layer, original)
         replace_node(merged, key, layer)
     return merged
 

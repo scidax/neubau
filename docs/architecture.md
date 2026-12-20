@@ -1032,8 +1032,8 @@ IDs and the original's name, so the original keeps working in every network that
 `exact` means the same outputs in evaluation mode, up to rounding, at every position that is not
 padding: a mixture gives padding zero output, where a dense layer computes one. A transformed node
 keeps what a copy of the original keeps, also where it is built anew, as for a wider residual
-stream: its description, metadata, run settings, history and statistics, and the original's frozen
-parameters stay frozen. Counts of units that change, such as the activity of hidden units or the
+stream: its training mode, description, metadata, run settings, history and statistics, and the
+original's frozen parameters stay frozen. Counts of units that change, such as the activity of hidden units or the
 attention entropy of heads, stay with the units that remain, and new units count from zero; a
 mixture with a new expert counts its routing from zero. Nodes built new, such as a zero-output
 layer, start without a history. A new mixture places its experts as the original did (see
