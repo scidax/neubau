@@ -405,9 +405,9 @@ these in-memory caches and enter no saved state.
 
 ### Run settings
 
-`activation_checkpointing`, `padding_side`, `right_padding_check`, `dispatch` and `kv_cache` are
-run settings: they choose how a node computes, not what it computes, so they describe how a
-network runs rather than what a node is. They are no part of a node's state ID; the network
+`activation_checkpointing`, `padding_side`, `right_padding_check`, `dispatch`, `attention_kernel`
+and `kv_cache` are run settings: they choose how a node computes, not what it computes, so they
+describe how a network runs rather than what a node is. They are no part of a node's state ID; the network
 saves them in its own manifest, except `kv_cache`, which holds a key-value cache of one session
 (see "Key-value cache" below). A node type lists the run settings it takes, with their
 defaults, in its `RUN_SETTINGS` class attribute, and makes each a property with
