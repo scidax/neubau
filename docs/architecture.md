@@ -956,7 +956,8 @@ step 5.70 ms instead of 6.01 ms.
 
 `SparseTopKMoELayerNode.place_experts` places a mixture's experts (see "Attention, expert and
 memory options"), and `spread_experts(network, devices)` gives expert `i` of `n` the device
-`devices[i * len(devices) // n]`, in every mixture of a network. The mixture records the
+`devices[i * len(devices) // n]`, in every mixture of a network. Both check every device before
+any expert moves and raise a `ValueError` for one the machine lacks. The mixture records the
 devices, and the network checks that each placed expert is still on its device. `Network.to`, `cuda`
 and `cpu` and `Node.to` leave placed experts where they are: for the length of the move,
 `keeping_placed_nodes` gives the modules of each placed expert an `_apply` of their own, which

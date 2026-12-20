@@ -492,6 +492,31 @@ def test_placing_experts_validates_the_devices(devices: Any, message: str) -> No
         _layer("grouped").place_experts(devices)
 
 
+def test_placing_experts_on_a_device_the_machine_lacks_moves_no_expert() -> None:
+    layer = _layer("grouped")
+    missing = f"cuda:{torch.cuda.device_count()}"
+
+    with pytest.raises(ValueError, match=f"cannot place experts on {missing}, which this machine lacks"):
+        layer.place_experts([META, META, missing, None])
+
+    assert layer.expert_devices is None
+    assert {expert.device for expert in layer.expert_nodes} == {torch.device("cpu")}
+    x, pad_mask = _inputs()
+    assert layer(x, pad_mask)[0].device == torch.device("cpu")
+
+
+def test_spreading_experts_checks_every_device_before_any_expert_moves() -> None:
+    lm = _moe_lm()
+    missing = f"cuda:{torch.cuda.device_count()}"
+
+    # Four experts use the first four devices only
+    with pytest.raises(ValueError, match=f"spread_experts cannot place experts on {missing}, which this machine"):
+        spread_experts(lm, ["cpu", "cpu", META, META, missing])
+
+    assert all(mixture.expert_devices is None for mixture in _mixtures(lm))
+    assert {parameter.device for parameter in lm.parameters()} == {torch.device("cpu")}
+
+
 def test_spreading_experts_gives_each_device_a_contiguous_share_of_each_mixture() -> None:
     lm = _moe_lm()
 
@@ -502,7 +527,7 @@ def test_spreading_experts_gives_each_device_a_contiguous_share_of_each_mixture(
     assert lm.device == cpu
 
 
-@pytest.mark.parametrize("devices", [[], "cpu"])
+@pytest.mark.parametrize("devices", [[], "cpu", ["cpu", "nowhere"]])
 def test_spreading_experts_needs_a_sequence_of_devices(devices: Any) -> None:
     with pytest.raises(ValueError, match="devices must be a non-empty sequence of devices"):
         spread_experts(_moe_lm(), devices)

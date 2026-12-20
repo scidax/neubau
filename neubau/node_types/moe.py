@@ -12,6 +12,7 @@ from neubau.node_types.base_node import (
     _FORWARD_PASS,
     Node,
     Schema,
+    _device_exists,
     _note_device_change,
     run_setting,
     validate_kv_cache,
@@ -513,7 +514,8 @@ class SparseTopKMoELayerNode(MoELayerNode):
         place it again then. The placement is no part of the layer's state ID. A network saves
         the placement of its mixtures with its own state, and loading it places the experts again
         (see :func:`~neubau.persistence.networks.load_network`); a layer saved or loaded by itself
-        has no placed experts.
+        has no placed experts. Every device is checked before any expert moves: a device this
+        machine lacks raises a ``ValueError`` and leaves the experts where they are.
         """
 
         # Validate inputs
@@ -531,6 +533,13 @@ class SparseTopKMoELayerNode(MoELayerNode):
                     targets.append(None if device is None else torch.device(device))
                 except RuntimeError as error:
                     raise ValueError(f"SparseTopKMoELayerNode {self.name!r}: {device!r} is not a device") from error
+            # Every device before any expert moves, so that a missing one leaves the experts as they are
+            missing = sorted({str(target) for target in targets if target is not None and not _device_exists(target)})
+            if missing:
+                raise ValueError(
+                    f"SparseTopKMoELayerNode {self.name!r} cannot place experts on {', '.join(missing)}, "
+                    "which this machine lacks"
+                )
 
         # Move the experts, and record where their tensors went, such as cuda:0 for "cuda"
         router_device = self.gating_node.device

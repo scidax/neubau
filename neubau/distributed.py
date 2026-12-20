@@ -10,7 +10,7 @@ import torch
 
 from neubau.network import Network
 from neubau.node_types import BaseNode, SparseTopKMoELayerNode
-from neubau.node_types.base_node import _note_device_change
+from neubau.node_types.base_node import _device_exists, _note_device_change
 from neubau.utils import walk_child_nodes
 
 if TYPE_CHECKING:
@@ -25,11 +25,19 @@ def spread_experts(network: Network, devices: Sequence[torch.device | str]) -> N
     device holds a contiguous share of each mixture (see
     :meth:`~neubau.node_types.SparseTopKMoELayerNode.place_experts`). The mixtures may be child
     nodes, such as those of encoder layers, and nodes of composite nodes. The rest of the network
-    stays on its device, which its inputs must be on.
+    stays on its device, which its inputs must be on. Every device is checked before any expert
+    moves, also one that no mixture has enough experts to use.
     """
 
     if isinstance(devices, (str, torch.device)) or not devices:
         raise ValueError(f"devices must be a non-empty sequence of devices, got {devices!r}")
+    try:
+        targets = [torch.device(device) for device in devices]
+    except RuntimeError as error:
+        raise ValueError(f"devices must be a non-empty sequence of devices, got {devices!r}") from error
+    missing = sorted({str(target) for target in targets if not _device_exists(target)})
+    if missing:
+        raise ValueError(f"spread_experts cannot place experts on {', '.join(missing)}, which this machine lacks")
     mixtures = {
         id(visit.node): visit.node
         for visit in walk_child_nodes(network.nodes.values())

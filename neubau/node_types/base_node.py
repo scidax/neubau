@@ -169,6 +169,21 @@ def _note_device_change() -> None:
     _DEVICE_MARKER[0] = object()
 
 
+def _device_exists(name: torch.device | str) -> bool:
+    """Return whether this machine has the device ``name``, such as ``"cuda:1"``."""
+
+    device = torch.device(name)
+    if device.type in ("cpu", "meta"):
+        return True
+    if device.type == "cuda":
+        return torch.cuda.is_available() and (device.index or 0) < torch.cuda.device_count()
+    try:
+        torch.empty(0, device=device)
+    except (RuntimeError, AssertionError):
+        return False
+    return True
+
+
 # Masks that passed a content check, keyed by mask tensor and version, with the check's result
 _CAUSAL_MASK_VALIDATED: dict[tuple[Any, ...], tuple[weakref.ref[torch.Tensor], bool]] = {}
 _RIGHT_PADDED_VALIDATED: dict[tuple[Any, ...], tuple[weakref.ref[torch.Tensor], bool]] = {}

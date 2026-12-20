@@ -29,6 +29,7 @@ from neubau.persistence.nodes import (
     save_node,
 )
 from neubau.persistence.validation import validate_network_manifest
+from neubau.node_types.base_node import _device_exists
 from neubau.node_types.moe import SparseTopKMoELayerNode
 from neubau.utils import validate_flag, walk_child_nodes
 
@@ -205,21 +206,6 @@ def _place_saved_experts(network: Network, placement: dict[str, list[str | None]
         targets.append((mixture, devices))
     for mixture, devices in targets:
         mixture.place_experts(devices)
-
-
-def _device_exists(name: str) -> bool:
-    """Return whether this machine has the device ``name``, such as ``"cuda:1"``."""
-
-    device = torch.device(name)
-    if device.type in ("cpu", "meta"):
-        return True
-    if device.type == "cuda":
-        return torch.cuda.is_available() and (device.index or 0) < torch.cuda.device_count()
-    try:
-        torch.empty(0, device=device)
-    except (RuntimeError, AssertionError):
-        return False
-    return True
 
 
 def compute_network_state_id(network: Network) -> str:
