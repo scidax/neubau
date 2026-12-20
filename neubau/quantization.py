@@ -93,6 +93,29 @@ def _size_problem(in_features: int, bits: QuantizationBits, group_size: int | No
     return None
 
 
+def _validate_outlier_indices(outlier_indices: Tensor, in_features: int, device: torch.device) -> Tensor:
+    """Return ``outlier_indices`` as a flat ``torch.long`` tensor on ``device``.
+
+    Raises ``ValueError`` unless they name between 1 and ``in_features - 1`` distinct input
+    features of ``in_features``.
+    """
+
+    indices = outlier_indices.detach().to(device=device, dtype=torch.long).flatten()
+    count = int(indices.numel())
+    if (
+        count == 0
+        or count >= in_features
+        or int(indices.min()) < 0
+        or int(indices.max()) >= in_features
+        or int(indices.unique().numel()) != count
+    ):
+        raise ValueError(
+            f"outlier_indices must name between 1 and {in_features - 1} distinct input features "
+            f"of {in_features}, got {indices.tolist()}"
+        )
+    return indices
+
+
 class QuantizedLinear(torch.nn.Module):
     """A linear layer whose weight is stored in 8 or 4 bits and dequantised in the forward pass.
 
@@ -287,19 +310,7 @@ class QuantizedLinear(torch.nn.Module):
                 f"got {tuple(weight.shape)}"
             )
         if outlier_indices is not None:
-            outlier_indices = outlier_indices.detach().to(device=weight.device, dtype=torch.long).flatten()
-            count = int(outlier_indices.numel())
-            if (
-                count == 0
-                or count >= self.in_features
-                or int(outlier_indices.min()) < 0
-                or int(outlier_indices.max()) >= self.in_features
-                or int(outlier_indices.unique().numel()) != count
-            ):
-                raise ValueError(
-                    f"outlier_indices must name between 1 and {self.in_features - 1} distinct input features "
-                    f"of {self.in_features}, got {outlier_indices.tolist()}"
-                )
+            outlier_indices = _validate_outlier_indices(outlier_indices, self.in_features, weight.device)
         if clip is not None:
             clip_shape = self.scales.shape
             if tuple(clip.shape) != tuple(clip_shape) or not bool(((clip > 0) & (clip <= 1)).all()):
@@ -542,18 +553,30 @@ def fit_clip(
     AWQ's does. Ties keep the larger fraction, so 1, the whole range, stays unless a smaller one
     does better. The input features ``outlier_indices`` names keep their weights unquantised and
     take no part. Returns ``(out_features,)`` for 8 bits and ``(out_features, in_features //
-    group_size)`` for 4, in float32, for ``clip``.
+    group_size)`` for 4, in float32, for ``clip``. Raises ``ValueError`` for a weight that
+    :class:`QuantizedLinear` cannot hold so, inputs of another width, and ``outlier_indices``
+    that do not name distinct input features and leave some.
     """
 
+    # Validate inputs
     bits = _validate_bits(bits)
     group_size = _validate_group_size(bits, group_size)
+    if weight.ndim != 2:
+        raise ValueError(f"fit_clip needs a weight of shape (out_features, in_features), got {tuple(weight.shape)}")
     out_features, in_features = (int(size) for size in weight.shape)
+    problem = _size_problem(in_features, bits, group_size)
+    if problem is not None:
+        raise ValueError(f"fit_clip cannot fit the scales of a {bits}-bit weight: {problem}")
     if inputs.ndim != 2 or int(inputs.shape[1]) != in_features:
         raise ValueError(f"fit_clip needs inputs of shape (rows, {in_features}), got {tuple(inputs.shape)}")
+    if outlier_indices is not None:
+        outlier_indices = _validate_outlier_indices(outlier_indices, in_features, weight.device)
+
+    # Core computation
     values, scale_dtype = _weight_values(weight, outlier_indices)
     features = inputs.detach().to(device=values.device, dtype=values.dtype, copy=True)
     if outlier_indices is not None:
-        features[:, outlier_indices.to(device=values.device, dtype=torch.long)] = 0
+        features[:, outlier_indices] = 0
     width = in_features if group_size is None else group_size
     shape = (out_features, in_features // width)
     feature_groups = features.reshape(int(features.shape[0]), -1, width)
@@ -967,7 +990,7 @@ def quantize(
 
     # Validate inputs
     if not isinstance(network, Network):
-        raise TypeError(f"quantize needs a Network, got {type(network).__name__}")
+        raise ValueError(f"network must be a Network, got {type(network).__name__}")
     bits = _validate_bits(bits)
     group_size = _validate_group_size(bits, group_size)
     tied_heads = validate_flag("tied_heads", tied_heads)

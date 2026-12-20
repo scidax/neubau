@@ -529,7 +529,7 @@ def test_quantize_checks_every_module_before_it_changes_any() -> None:
         quantize(lm, tied_heads="yes")  # type: ignore[arg-type]
     with pytest.raises(ValueError, match=r"has no nodes \['missing'\]"):
         quantize(lm, nodes=["text_encoder_0", "missing"])
-    with pytest.raises(TypeError, match="quantize needs a Network"):
+    with pytest.raises(ValueError, match="network must be a Network, got Linear"):
         quantize(torch.nn.Linear(4, 4))  # type: ignore[arg-type]
     # Width 16 divides into groups of 16, the feed-forward width 32 too, but not into groups of 32
     with pytest.raises(

@@ -154,6 +154,24 @@ def test_clip_shapes_and_values_are_checked() -> None:
         fit_clip(weight, torch.ones(4, 16))
 
 
+def test_fit_clip_checks_the_weight_and_the_outlier_indices_as_quantised_layers_do() -> None:
+    weight, inputs = _heavy_tailed(4, 12), torch.ones(5, 12)
+    with pytest.raises(
+        ValueError,
+        match="fit_clip cannot fit the scales of a 4-bit weight: in_features=12 is not a multiple of group_size=8",
+    ):
+        fit_clip(weight, inputs, bits=4, group_size=8)
+    with pytest.raises(ValueError, match="in_features=11 is odd"):
+        fit_clip(_heavy_tailed(4, 11), torch.ones(5, 11), bits=4, group_size=1)
+    with pytest.raises(
+        ValueError, match=r"fit_clip needs a weight of shape \(out_features, in_features\), got \(12,\)"
+    ):
+        fit_clip(weight[0], inputs)
+    for indices in ([], [3, 3], [20], [-1], list(range(12))):
+        with pytest.raises(ValueError, match="outlier_indices must name between 1 and 11 distinct input features"):
+            fit_clip(weight, inputs, outlier_indices=torch.tensor(indices, dtype=torch.long))
+
+
 def test_outlier_features_take_no_part_in_the_fit_and_keep_their_columns() -> None:
     weight, inputs = _heavy_tailed(16, 32), torch.randn(100, 32, generator=torch.Generator().manual_seed(1))
     outliers = torch.tensor([3, 17])
