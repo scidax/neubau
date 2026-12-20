@@ -146,6 +146,38 @@ def test_a_paged_cache_refuses_a_call_with_too_few_free_blocks_and_gets_them_bac
     assert torch.equal(tokens, generate(lm, prompts, pad_mask=pad_mask, max_new_tokens=9)[0])
 
 
+def test_a_call_refused_for_too_few_free_blocks_leaves_rolling_buffers_as_they_were() -> None:
+    # The first layer keeps a rolling buffer and runs before the second, which takes blocks
+    torch.manual_seed(0)
+    lm = build_default_lm(dataclasses.replace(SPEC, sliding_window=3, sliding_window_layers=(0,))).eval()
+    generator = torch.Generator().manual_seed(1)
+    tokens = torch.randint(0, SPEC.vocab_size, (1, 5), generator=generator)
+    refused = torch.randint(0, SPEC.vocab_size, (1, 5), generator=generator)
+
+    def call(cache: KVCache, chunk: Tensor) -> Tensor:
+        with torch.no_grad():
+            return cache.network(
+                input_ids=chunk,
+                pad_mask=torch.zeros_like(chunk, dtype=torch.bool),
+                causal_mask=make_causal_mask(int(chunk.shape[1])),
+            )["logits"]
+
+    reference = KVCache(lm, batch_size=1, max_len=24, rolling_windows=True)
+    cache = KVCache(lm, batch_size=1, max_len=24, rolling_windows=True, block_size=4, num_blocks=2)
+    assert [cache.rolls(layer) for layer in cache._layers] == [True, False]
+    call(reference, tokens[:, :4])
+    call(cache, tokens[:, :4])
+    rolling_keys, rolling_values = cache._keys[0].clone(), cache._values[0].clone()
+
+    # Positions 4 to 8 need the second and third blocks, and only one is free
+    with pytest.raises(ValueError, match="KVCache has 1 of 2 blocks free, too few for the 2 that the call needs"):
+        call(cache, refused)
+
+    assert cache.lengths.tolist() == [4] and cache.free_blocks == 1
+    assert torch.equal(cache._keys[0], rolling_keys) and torch.equal(cache._values[0], rolling_values)
+    torch.testing.assert_close(call(cache, tokens[:, 4:5]), call(reference, tokens[:, 4:5]))
+
+
 def test_paging_options_are_checked() -> None:
     lm = _lm("sinusoidal")
     with pytest.raises(ValueError, match="KVCache num_blocks needs a block_size"):

@@ -233,10 +233,8 @@ class KVCache:
         )
         self._held_blocks = torch.zeros(self.batch_size, dtype=torch.long, device=device)
         self._free_count = torch.tensor(self.num_blocks, device=device)
-        # The first layer that writes to a pool hands out the blocks of a call
-        self._first_paged_slot: int | None = None
-        if self.block_size is not None:
-            self._first_paged_slot = next((slot for slot, window in enumerate(self._windows) if window is None), None)
+        # Whether a layer keeps a pool of blocks, so that each call hands out the blocks it needs
+        self._has_pools = self.block_size is not None and any(window is None for window in self._windows)
         # The slot the next layer appends to, checked in calls that run eagerly throughout
         self._next_slot = 0
         self._checks_turns = True
@@ -508,6 +506,10 @@ class KVCache:
             if pad_mask is not None and seq_len > 1:
                 # Skipped while torch.compile traces the call
                 validate_right_padded(pad_mask)
+            if self._has_pools:
+                # Before any layer writes, so that a call refused for too few free blocks leaves
+                # the rolling buffers of earlier layers as they were too
+                self._hand_out_blocks(seq_len)
 
         device = self.lengths.device
         positions = self.new_positions(seq_len)
@@ -518,8 +520,6 @@ class KVCache:
                 self.advance(layer, seq_len, pad_mask)
             return attended
         if self.block_size is not None:
-            if slot == self._first_paged_slot:
-                self._hand_out_blocks(seq_len)
             attended = self._write_paged(slot, key, value, positions, window)
             if advance:
                 self.advance(layer, seq_len, pad_mask)

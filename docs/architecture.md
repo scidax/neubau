@@ -529,9 +529,10 @@ at 512 sequences, so the limit leaves room for larger models.
 
 A paged cache (`block_size`) keeps the positions of the layers without a rolling buffer in pools
 of blocks, `(num_blocks + 1, num_kv_heads, block_size, head_dim)`, which all sequences share, and
-one block table for all layers, `(batch, ceil(max_len / block_size) + 1)`. The first such layer of
-a call hands out the blocks: each sequence needs those up to the one that holds the last position
-the call writes, padding included. Blocks come back only all at once, on `reset`, so the free
+one block table for all layers, `(batch, ceil(max_len / block_size) + 1)`. The first layer of a
+call hands out the blocks, with the checks that the call fits, before any layer writes, so that a
+call refused for too few free blocks leaves rolling buffers as they were too: each sequence needs
+those up to the one that holds the last position the call writes, padding included. Blocks come back only all at once, on `reset`, so the free
 blocks are always blocks 0 to `free_count - 1`, and the sequences take the highest of them in turn,
 each below those of the sequences before it, by a cumulative sum on the device. Nothing is read on
 the host, so a compiled step keeps its shapes and its graph and can run as a CUDA graph; only the
