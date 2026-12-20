@@ -146,6 +146,37 @@ def test_a_draft_that_is_the_network_has_all_its_proposals_kept() -> None:
     assert calls == [3, 3]
 
 
+def test_the_draft_takes_one_call_per_proposal(monkeypatch: pytest.MonkeyPatch) -> None:
+    lm = _lm("sinusoidal")
+    prompts, pad_mask = _prompts()
+    expected, _ = generate(lm, prompts, pad_mask=pad_mask, max_new_tokens=MAX_NEW_TOKENS)
+    batch, max_len = len(PROMPT_LENGTHS), max(PROMPT_LENGTHS) + MAX_NEW_TOKENS + 2
+    draft_cache = KVCache(lm, batch_size=batch, max_len=max_len)
+    lengths: list[int] = []
+    call = type(draft_cache.network).__call__
+
+    def recording(network: Network, **inputs: Tensor) -> object:
+        if network is draft_cache.network:
+            lengths.append(int(inputs["input_ids"].shape[1]))
+        return call(network, **inputs)
+
+    monkeypatch.setattr(type(draft_cache.network), "__call__", recording)
+    tokens, _ = generate(
+        lm,
+        prompts,
+        pad_mask=pad_mask,
+        max_new_tokens=MAX_NEW_TOKENS,
+        draft=lm,
+        draft_tokens=3,
+        draft_cache=draft_cache,
+    )
+
+    assert torch.equal(tokens, expected)
+    # The prompts, then 3 calls per round: the network kept every proposal, so the second round's first call
+    # takes the first round's last proposal, which the draft has not taken in, with the pending token
+    assert lengths == [max(PROMPT_LENGTHS), 1, 1, 1, 2, 1, 1]
+
+
 def _counting_backend(graphs: list[str], name: str) -> Callable[..., object]:
     def backend(graph: torch.fx.GraphModule, example_inputs: list[Tensor]) -> Callable[..., object]:
         graphs.append(name)
@@ -187,10 +218,10 @@ def test_compiled_and_paged_caches_give_the_same_tokens(compile_prompts: bool) -
         after_first_run = after_first_run or list(graphs)
     torch._dynamo.reset()
 
-    # The draft steps compile once, and so do the network's checks of 4 tokens, as steps of that length
-    # rather than as prompts; compiled prompts take one graph for the prompts' length
+    # The draft's steps of one and two tokens compile once each, and so do the network's checks of 4 tokens, as
+    # steps of that length rather than as prompts; compiled prompts take one graph for the prompts' length
     assert graphs == after_first_run
-    assert graphs.count("draft step") == 1 and graphs.count("step") == 1
+    assert graphs.count("draft step") == 2 and graphs.count("step") == 1
     assert graphs.count("prompt") == (1 if compile_prompts else 0)
 
 

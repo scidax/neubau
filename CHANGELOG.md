@@ -31,8 +31,8 @@ version is below 1.0, minor versions may change the public API and the save form
     layers' flex attention masks now read instead of `lengths`.
 - **Speculative decoding.** `generate(..., draft=small_lm, draft_tokens=4, draft_cache=None)`
   lets a draft network with the same inputs and vocabulary propose `draft_tokens` tokens per
-  sequence, which the network checks in one call of `draft_tokens + 1` tokens (Leviathan et al.,
-  2023; Chen et al., 2023). Greedy tokens are those of `generate` without a draft; sampling keeps
+  sequence in as many calls, which the network checks in one call of `draft_tokens + 1` tokens
+  (Leviathan et al., 2023; Chen et al., 2023). Greedy tokens are those of `generate` without a draft; sampling keeps
   a proposal with probability `min(1, p / q)` and draws the next token from `max(0, p - q)`, so
   the tokens follow the network's distribution. A compiled cache runs the checks as steps of
   that length, in a graph of their own with the fixed dispatch, rather than as prompts. Both

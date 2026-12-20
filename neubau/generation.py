@@ -575,9 +575,10 @@ class KVCache:
         and in a model with mixtures that many for each piece between the breaks.
 
         :func:`generate` decoding with a draft runs the network's calls of ``draft_tokens + 1``
-        tokens per sequence, which check the draft's proposals, as steps too: a compiled cache
-        runs them in a graph of that fixed shape with the fixed dispatch, a mixture's one graph,
-        rather than as prompts. That is one more graph towards the limit.
+        tokens per sequence, which check the draft's proposals, and the draft's calls of two
+        tokens as steps too: a compiled cache runs them in a graph of that fixed shape with the
+        fixed dispatch, a mixture's one graph, rather than as prompts. That is one more graph
+        towards the limit for each of the two caches.
 
         A network with 8-bit layers (:func:`~neubau.quantization.quantize` with ``bits=8``)
         compiles with Inductor's coordinate-descent tuning, and ``cache.tunes_steps`` then reads
@@ -1346,24 +1347,26 @@ def generate(
 
     With a ``draft`` network, a smaller language model with the same inputs and vocabulary,
     ``generate`` decodes speculatively (Leviathan et al., 2023; Chen et al., 2023): in each round
-    the draft proposes ``draft_tokens`` tokens per sequence, one step at a time, and
-    ``network`` scores all of them in one call. Greedily, it keeps the proposals up to the first
-    one that is not its own most likely token, and adds that token, so the tokens are those of
-    greedy decoding without a draft, up to rounding. Sampling, it keeps each proposal with
-    probability ``min(1, p / q)``, for ``network``'s probability ``p`` and the draft's ``q``
-    after ``temperature`` and ``top_k``, and draws the token after the last one kept from
-    ``max(0, p - q)``, normalised, or from ``p`` once it kept them all, so the tokens follow
+    the draft proposes ``draft_tokens`` tokens per sequence in as many calls, and ``network``
+    scores all of them in one call. Where ``network`` kept all proposals of a round, the draft's
+    first call of the next takes the last of them, which it has not taken in, with the next token,
+    so that the draft makes no call only to take in its last proposal. Greedily, ``network`` keeps
+    the proposals up to the first one that is not its own most likely token, and adds that token,
+    so the tokens are those of greedy decoding without a draft, up to rounding. Sampling, it keeps
+    each proposal with probability ``min(1, p / q)``, for ``network``'s probability ``p`` and the
+    draft's ``q`` after ``temperature`` and ``top_k``, and draws the token after the last one kept
+    from ``max(0, p - q)``, normalised, or from ``p`` once it kept them all, so the tokens follow
     ``network``'s distribution. Each round therefore adds one to ``draft_tokens + 1`` tokens per
     sequence for one call of ``network``, whose steps take about as long for a few tokens as for
-    one where reading the weights takes most of a step. Both caches then drop the positions of
-    the proposals not kept (see :meth:`KVCache.truncate`), so they need
-    ``prompt_len + max_new_tokens + draft_tokens - 1`` positions and no rolling buffers.
-    ``draft_cache`` is the draft's cache, made as ``cache`` is otherwise. ``network``'s calls of
-    ``draft_tokens + 1`` tokens run as steps of that length: compiled, in a graph of their own
-    with the fixed dispatch (see :meth:`KVCache.compile`). The draft's are steps. Decoding with a draft takes one batch of all prompts, not continuous
-    batching. How many rounds it takes depends on the proposals kept, so processes that share
-    the weights of a sharded network (see :class:`KVCache`) would call it unequally often:
-    decode without a draft there.
+    one where reading the weights takes most of a step. Both caches then drop the positions of the
+    proposals not kept (see :meth:`KVCache.truncate`), so they need ``prompt_len + max_new_tokens +
+    draft_tokens - 1`` positions and no rolling buffers. ``draft_cache`` is the draft's cache, made
+    as ``cache`` is otherwise. ``network``'s calls of ``draft_tokens + 1`` tokens run as steps of
+    that length: compiled, in a graph of their own with the fixed dispatch (see
+    :meth:`KVCache.compile`). The draft's, of one or two tokens, are steps too. Decoding with a
+    draft takes one batch of all prompts, not continuous batching. How many rounds it takes depends
+    on the proposals kept, so processes that share the weights of a sharded network (see
+    :class:`KVCache`) would call it unequally often: decode without a draft there.
     """
 
     if not isinstance(input_ids, Tensor) or input_ids.ndim != 2 or input_ids.dtype != torch.long:
@@ -1636,11 +1639,17 @@ def _generate_speculatively(
         device=device,
     )
     step_causal_mask = make_causal_mask(1, device=device)
+    catch_up_causal_mask = make_causal_mask(2, device=device)
     check_causal_mask = make_causal_mask(draft_tokens + 1, device=device)
     offsets = torch.arange(draft_tokens + 1, device=device)
+    # The sequences whose draft cache lacks the last proposal of the round before, which the
+    # network kept with all the others, and that proposal
+    lagging = torch.zeros(batch_size, dtype=torch.bool, device=device)
+    last_proposal = torch.zeros(batch_size, dtype=torch.long, device=device)
 
-    # A compiled cache runs the network's checks of draft_tokens + 1 tokens as steps of that length
-    with torch.no_grad(), cache._steps_of(draft_tokens + 1):
+    # Compiled caches run the network's checks of draft_tokens + 1 tokens, and the draft's calls
+    # of two, as steps of those lengths
+    with torch.no_grad(), cache._steps_of(draft_tokens + 1), draft_cache._steps_of(2):
         # Both networks take the prompts; the first new token is the network's own
         prompts = {
             "input_ids": input_ids,
@@ -1664,18 +1673,25 @@ def _generate_speculatively(
             stopped = stopped | (pending == stop_token)
 
         while not bool(stopped.all()):
-            # Each cache holds every token so far but the pending one, the last chosen
-            held, draft_held = cache.lengths.clone(), draft_cache.lengths.clone()
-            # The draft proposes draft_tokens tokens, and takes in the last one too, so that both
-            # caches hold the same positions at the end of the round
+            # The network's cache holds every token so far but the pending one, the last chosen,
+            # and so does the draft's, but for the last proposal kept where it lags
+            held = cache.lengths.clone()
+            # The draft proposes draft_tokens tokens in as many calls: the first takes the pending
+            # token, after that proposal where the draft lags, and each later one the proposal before
             fed, proposals, proposal_logits = pending, [], []
-            for index in range(draft_tokens + 1):
-                outputs = draft_cache.network(
-                    input_ids=fed[:, None], pad_mask=stopped[:, None], causal_mask=step_causal_mask
-                )
-                if index == draft_tokens:
-                    break
-                step_logits = _output(outputs, output_name)[:, -1]
+            for index in range(draft_tokens):
+                if index == 0 and bool(lagging.any()):
+                    outputs = draft_cache.network(
+                        input_ids=torch.stack((torch.where(lagging, last_proposal, pending), pending), dim=1),
+                        pad_mask=torch.stack((stopped, stopped | ~lagging), dim=1),
+                        causal_mask=catch_up_causal_mask,
+                    )
+                    step_logits = _output(outputs, output_name)[rows, lagging.long()]
+                else:
+                    outputs = draft_cache.network(
+                        input_ids=fed[:, None], pad_mask=stopped[:, None], causal_mask=step_causal_mask
+                    )
+                    step_logits = _output(outputs, output_name)[:, -1]
                 fed = _choose_tokens(step_logits, temperature=temperature, top_k=top_k, generator=generator)
                 proposals.append(fed)
                 proposal_logits.append(step_logits)
@@ -1712,11 +1728,14 @@ def _generate_speculatively(
                 finished = finished | ((new == stop_token) & written).any(dim=1)
             counts = counts + added
 
-            # Both caches keep the pending token and the proposals kept, for the sequences that go on
+            # Both caches keep the pending token and the proposals kept, for the sequences that go on.
+            # The draft took in all proposals but the last, so it lacks that one where all were kept
             stopped = stopped | finished
             keep = (kept + 1).masked_fill(stopped, 0)
             cache.truncate(held + keep)
-            draft_cache.truncate(draft_held + keep)
+            lagging = ~stopped & (kept == draft_tokens)
+            draft_cache.truncate(torch.minimum(held + keep - lagging.long(), draft_cache.lengths))
+            last_proposal = proposed[:, -1]
             pending = next_token
 
     for held_cache in (cache, draft_cache):
