@@ -49,7 +49,7 @@ These defaults apply repo-wide unless a task explicitly says otherwise.
 ### Documentation
 - Write British English in docs, docstrings, comments, error messages, and commit messages, with -ise spellings (`behaviour`, `initialise`, `normalisation`, `modelling`). Keep the spelling of code identifiers and API names, which stay as they are (`initialized_in_network`, PyTorch's `optimizer`)
 - Add a docstring to every class, function, and method in library code
-- Do not add module/file docstrings unless explicitly requested or the file already uses them for script-level documentation
+- A module may open with a docstring that says what it provides and how its parts fit together; keep it to what a reader needs before the code
 - Do not add docstrings to pytest test functions
 - Keep docstrings concise, usually 1-4 lines for shorter functions. Larger, more complex function can warrant longer docstrings
 - Include tensor shapes, dict schemas, coordinate conventions, or data formats when they are important for correct use
