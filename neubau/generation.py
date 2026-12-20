@@ -314,12 +314,12 @@ class KVCache:
         """Compile ``cache.network`` in place with ``torch.compile``, with ``dynamic=False`` unless given.
 
         A network compiled in place still sets its run settings before every call. Every
-        one-token call has the same shapes, so the steps compile once; calls of other
-        lengths, such as a prompt, compile again unless they run eagerly, as :func:`generate`
-        runs the prompts (under ``torch.compiler.set_stance("force_eager")``). Other options,
-        such as ``backend``, ``mode`` and ``fullgraph``, go to ``torch.compile``. The cache's
-        buffers are marked as static inputs, so with ``mode="reduce-overhead"`` the steps run
-        as CUDA graphs.
+        one-token call has the same shapes, so the steps compile once. Calls of more tokens
+        per sequence, such as prompts, run eagerly unless ``prompts`` compiles them too: they
+        bypass the compiled call of ``cache.network`` alone, so other compiled code, in other
+        threads too, runs compiled meanwhile. Other options, such as ``backend``, ``mode`` and
+        ``fullgraph``, go to ``torch.compile``. The cache's buffers are marked as static
+        inputs, so with ``mode="reduce-overhead"`` the steps run as CUDA graphs.
 
         Once compiled, ``cache.network`` runs every call of one token per sequence with the
         run setting ``dispatch="fixed"`` on every node that takes it: the mixtures, those of
@@ -361,8 +361,8 @@ class KVCache:
         ``sliding_window + 1`` positions.
 
         ``prompts=True`` compiles the calls of more than one token per sequence as well, such
-        as the prompts, which :func:`generate` otherwise runs eagerly; ``cache.compiles_prompts``
-        then reads True. They compile apart from the steps, with ``dynamic=True``, so that
+        as the prompts, which otherwise run eagerly; ``cache.compiles_prompts`` then reads
+        True. They compile apart from the steps, with ``dynamic=True``, so that
         prompts of every length share one graph rather than compiling one each: the first
         prompt waits for the compilation, which takes seconds, and every later one saves the
         time the host takes to launch the prompt's kernels one at a time, a few milliseconds
@@ -385,8 +385,8 @@ class KVCache:
         of each kernel, so the first step takes longer to compile. A layer chooses that form of
         its product while ``torch.compile`` traces it, from Inductor's
         ``torch._inductor.config.coordinate_descent_tuning``, so the cache turns that setting on
-        for the duration of each of its calls, other than compiled prompts, and leaves it as it
-        was outside them; other code that compiles in another thread meanwhile sees it on too.
+        for the duration of each of its calls other than prompts, and leaves it as it was
+        outside them; other code that compiles in another thread meanwhile sees it on too.
         This applies with the default backend, Inductor, and whatever ``mode``; options of
         Inductor that set ``coordinate_descent_tuning`` (``options={"coordinate_descent_tuning":
         False}``) decide instead.
@@ -697,7 +697,8 @@ class _CachedNetwork(Network):
     and the first dimension of every other input whose first dimension has the source's
     sequence length (see ``_sequence_length``), or of every input where that is unknown.
     Once compiled, or on a CUDA device for at most 128 sequences, it runs calls of one token
-    per sequence with the fixed dispatch (see :meth:`KVCache.compile`).
+    per sequence with the fixed dispatch, and once compiled, it runs calls of more tokens
+    eagerly unless the cache compiles prompts (see :meth:`KVCache.compile`).
     """
 
     # Class defaults, as Network.__init__ already works out the run settings
@@ -708,7 +709,7 @@ class _CachedNetwork(Network):
     # Calls leave the values the nodes hold as they were, so the nodes run as before outside them
     _leaves_run_settings = False
     # The compiled module call that runs calls of more than one token per sequence, if the
-    # cache compiles prompts (see KVCache.compile)
+    # cache compiles prompts (see KVCache.compile); otherwise a compiled network runs them eagerly
     _prompt_call: Callable[..., Any] | None = None
     # Whether the calls run with Inductor's coordinate-descent tuning (see KVCache.compile)
     _tunes_steps = False
@@ -750,10 +751,16 @@ class _CachedNetwork(Network):
         # Known before the call, so the compiled step sees the same dispatch every time
         fixed_steps = self._compiled or self.kv_cache._eager_fixed_dispatch
         self._fixed_dispatch = fixed_steps and length == 1
-        prompt_call = self._prompt_call if length is not None and length > 1 else None
+        # Once compiled, calls of several tokens per sequence, such as prompts, run with the
+        # prompts' compiled module call or else eagerly, with the module call itself: that
+        # bypasses the compiled call of this network alone, where a stance such as force_eager
+        # would hold in every thread
+        prompts = self._compiled and length is not None and length > 1
+        eager_prompt = prompts and self._prompt_call is None
+        prompt_call = (self._call_impl if eager_prompt else self._prompt_call) if prompts else None
         # A compiled call that breaks its graph, as at a mixture's dispatch, may run some layers
         # eagerly and others compiled, which leaves no count of turns to check
-        self.kv_cache._checks_turns = not (self._compiled or prompt_call is not None)
+        self.kv_cache._checks_turns = not self._compiled or eager_prompt
         try:
             # A sharded network gathers the weights it shards itself around the call
             return source._call_as_root(self._call_outermost, prompt_call, *args, **kwargs)
@@ -762,10 +769,10 @@ class _CachedNetwork(Network):
             self.kv_cache._checks_turns = True
 
     def _call_outermost(self, prompt_call: Callable[..., Any] | None, *args: Any, **kwargs: Any) -> Any:
-        """Run an outermost call, with the prompts' compiled module call if given."""
+        """Run an outermost call, with ``prompt_call``, the prompts' compiled module call or the eager one, if given."""
 
         if prompt_call is not None:
-            # As Network.__call__ runs the module call, with the prompts' compiled one
+            # As Network.__call__ runs the module call, with the prompts' own
             with self._outermost_pass():
                 return prompt_call(*args, **kwargs)
         if self._tunes_steps:
@@ -1052,17 +1059,13 @@ def generate(
     tokens: list[Tensor] = []
     padding: list[Tensor] = []
     with torch.no_grad():
-        # The prompts run eagerly, so a compiled cache network compiles only the one-token step,
-        # unless the cache compiles prompts apart, with dynamic shapes
-        stance: contextlib.AbstractContextManager[Any] = (
-            contextlib.nullcontext() if cache.compiles_prompts else torch.compiler.set_stance("force_eager")
+        # A compiled cache network runs the prompts eagerly, so that it compiles only the
+        # one-token step, unless the cache compiles prompts apart, with dynamic shapes
+        outputs = cache.network(
+            input_ids=input_ids,
+            pad_mask=pad_mask,
+            causal_mask=make_causal_mask(prompt_len, device=device),
         )
-        with stance:
-            outputs = cache.network(
-                input_ids=input_ids,
-                pad_mask=pad_mask,
-                causal_mask=make_causal_mask(prompt_len, device=device),
-            )
         rows = torch.arange(batch_size, device=device)
         next_logits = _output(outputs, output_name)[rows, cache.lengths - 1]
         step_causal_mask = make_causal_mask(1, device=device)

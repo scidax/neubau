@@ -7,6 +7,7 @@ from dataclasses import replace
 from pathlib import Path
 import contextlib
 import copy
+import threading
 from unittest import mock
 
 import pytest
@@ -603,7 +604,7 @@ def test_a_compiled_cache_writes_its_buffers_with_index_put() -> None:
     expected = _cached_logits(KVCache(lm, batch_size=2, max_len=6), sequences, prompt_lengths=[3, 3])
     torch._dynamo.reset()
     cache = KVCache(lm, batch_size=2, max_len=6)
-    cache.compile(backend=aot_autograd(fw_compiler=record), fullgraph=True)
+    cache.compile(backend=aot_autograd(fw_compiler=record), fullgraph=True, prompts=True)
     cached = _cached_logits(cache, sequences, prompt_lengths=[3, 3])
     torch._dynamo.reset()
 
@@ -679,10 +680,17 @@ def test_a_cache_runs_prompts_eagerly_unless_it_compiles_them() -> None:
     cache.compile(backend=_counting_backend(graphs, "again"))
     assert not cache.compiles_prompts
     tokens, _ = generate(lm, prompts, max_new_tokens=3, cache=cache)
+    # Called directly as well, a call of several tokens per sequence runs eagerly
+    cache.reset()
+    with torch.no_grad():
+        logits = cache.network(
+            input_ids=prompts, pad_mask=torch.zeros(2, 4, dtype=torch.bool), causal_mask=make_causal_mask(4)
+        )["logits"]
     torch._dynamo.reset()
 
     assert graphs == ["first", "first", "again"]
     assert torch.equal(tokens, generate(lm, prompts, max_new_tokens=3)[0])
+    torch.testing.assert_close(logits, _full_logits(lm, prompts), rtol=1e-4, atol=1e-5)
 
 
 @pytest.mark.parametrize("layout", ["moe_post_norm_sinusoidal", "population_post_norm_sinusoidal"])
@@ -700,6 +708,68 @@ def test_compiled_prompts_of_mixtures_give_the_tokens_of_eager_ones(layout: str)
             tokens, _ = generate(lm, prompts, max_new_tokens=4, cache=cache)
             assert torch.equal(tokens, expected)
     torch._dynamo.reset()
+
+
+def test_eager_prompts_of_compiled_caches_leave_compiled_code_in_other_threads_compiled() -> None:
+    # Two threads generate with compiled caches, whose prompts run eagerly and overlap: the
+    # first ends while the second still runs. A process-wide stance such as force_eager would
+    # run other compiled code eagerly meanwhile, and could stay behind once both have ended
+    lm = _lm().eval()
+    prompts = torch.randint(0, VOCAB, (2, 4))
+    expected, _ = generate(lm, prompts, max_new_tokens=3)
+    graphs: list[str] = []
+    compiled_runs: list[str] = []
+
+    def recording_backend(graph: torch.fx.GraphModule, example_inputs: list[torch.Tensor]) -> Callable[..., object]:
+        def run(*args: torch.Tensor) -> object:
+            compiled_runs.append("elsewhere")
+            return graph.forward(*args)
+
+        return run
+
+    torch._dynamo.reset()
+    # Compiled before the threads start, as a thread that compiles makes torch.compiler.is_compiling()
+    # read True in every thread
+    elsewhere = torch.compile(lambda x: x * 2 + 1, backend=recording_backend)
+    elsewhere(torch.randn(3))
+    both_in_prompts = threading.Barrier(3, timeout=60)
+    checked, first_done = threading.Event(), threading.Event()
+    layer = next(node for node in lm.nodes.values() if isinstance(node, CausalEncoderLayer))
+
+    def pause_in_prompt(module: torch.nn.Module, args: tuple[torch.Tensor, ...]) -> None:
+        if int(args[0].shape[1]) > 1:
+            both_in_prompts.wait()
+            (checked if threading.current_thread().name == "first" else first_done).wait(timeout=60)
+
+    tokens: dict[str, torch.Tensor] = {}
+
+    def run() -> None:
+        cache = KVCache(lm, batch_size=2, max_len=MAX_SEQ_LEN)
+        cache.compile(backend=_counting_backend(graphs, "step"))
+        tokens[threading.current_thread().name] = generate(lm, prompts, max_new_tokens=3, cache=cache)[0]
+
+    threads = [threading.Thread(target=run, name=name) for name in ("first", "second")]
+    handle = layer.ffn.register_forward_pre_hook(pause_in_prompt)
+    try:
+        for thread in threads:
+            thread.start()
+        both_in_prompts.wait()
+        elsewhere(torch.randn(3))
+        checked.set()
+        threads[0].join(timeout=60)
+    finally:
+        checked.set()
+        first_done.set()
+        for thread in threads:
+            thread.join(timeout=60)
+        handle.remove()
+    elsewhere(torch.randn(3))
+    torch._dynamo.reset()
+
+    # Compiled before, while both prompts ran, and after both generations
+    assert compiled_runs == ["elsewhere"] * 3
+    assert "step" in graphs
+    assert all(torch.equal(tokens[name], expected) for name in ("first", "second"))
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
