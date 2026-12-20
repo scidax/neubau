@@ -182,7 +182,8 @@ class ModelFactorySpec:
     positions to the token embeddings and turns the queries and keys of the text layers by
     their positions instead, with base ``rotary_base`` and frequencies scaled by
     ``rotary_scaling`` if given, turning the first ``rotary_dim`` features of each head if given
-    and all of them otherwise (see :class:`~neubau.node_types.EncoderLayer`); ``"none"`` gives
+    and all of them otherwise (see :class:`~neubau.node_types.EncoderLayer`); setting any of
+    these three without rotary positions raises ``ValueError``. ``"none"`` gives
     the token inputs no positions at all. ``padding_idx`` names a padding token
     whose embedding starts at zero and is not trained; the default ``None`` trains every
     token, since the pad mask already marks padding.
@@ -386,6 +387,11 @@ class ModelFactorySpec:
         """Validate the layer options of open models."""
 
         _validate_positive_number(spec_name, "rotary_base", self.rotary_base)
+        if self.rotary_base != DEFAULT_ROTARY_BASE and self.positional_encoding != "rotary":
+            raise ValueError(
+                f"{spec_name}.rotary_base needs positional_encoding='rotary'; got rotary_base={self.rotary_base} "
+                f"with positional_encoding={self.positional_encoding!r}"
+            )
         if self.rotary_scaling is not None:
             if not isinstance(self.rotary_scaling, RotaryScaling):
                 raise ValueError(

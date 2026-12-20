@@ -1094,6 +1094,10 @@ def test_spec_fingerprints_stay_the_same_unless_an_option_is_set() -> None:
         ({"positional_encoding": "rotary", "rotary_dim": 1}, "rotary_dim must be an integer >= 2"),
         ({"positional_encoding": "rotary", "rotary_dim": 6}, "rotary_dim must be even and at most the head size 4"),
         ({"rotary_base": -1.0}, "rotary_base must be finite and > 0"),
+        (
+            {"rotary_base": 5e5, "positional_encoding": "learned"},
+            "rotary_base needs positional_encoding='rotary'; got rotary_base=500000.0 with positional_encoding='learned'",
+        ),
         ({"qk_norm": 1}, "qk_norm must be bool"),
         ({"tie_embeddings": "no"}, "tie_embeddings must be bool"),
         ({"norm": "Layer"}, "ModelFactorySpec.norm must be one of"),
@@ -1230,5 +1234,5 @@ def test_moe_family_takes_the_attention_and_norm_options() -> None:
 def test_population_family_refuses_the_layer_options(changes: dict[str, Any], named: str) -> None:
     with pytest.raises(ValueError, match=f"population layers take none of the layer options .* sets {named}"):
         PopulationFactorySpec(base=ModelFactorySpec(**changes))
-    # Rotary base and untied heads alone change no population layer
-    PopulationFactorySpec(base=ModelFactorySpec(rotary_base=500.0, tie_embeddings=False))
+    # An untied head alone changes no population layer
+    PopulationFactorySpec(base=ModelFactorySpec(tie_embeddings=False))
