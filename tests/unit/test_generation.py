@@ -430,6 +430,29 @@ def test_cache_raises_when_full_and_keeps_its_contents() -> None:
     torch.testing.assert_close(call(tokens[:, :4]), _full_logits(lm, tokens[:, :4]), rtol=1e-4, atol=1e-5)
 
 
+@pytest.mark.parametrize("rolling", [False, True], ids=["full", "rolling"])
+def test_append_without_a_pad_mask_gives_what_a_mask_without_padding_gives(rolling: bool) -> None:
+    torch.manual_seed(0)
+    lm = build_default_lm(replace(SPEC, sliding_window=3)).eval()
+    without_mask, with_mask = (
+        KVCache(lm, batch_size=2, max_len=MAX_SEQ_LEN, rolling_windows=rolling) for _ in range(2)
+    )
+    assert all(without_mask.rolls(layer) == rolling for layer in without_mask._layers)
+    generator = torch.Generator().manual_seed(1)
+
+    for seq_len in (4, 1, 1, 2, 1):
+        for layer in without_mask._layers:
+            key, value = (
+                torch.randn(2, layer.num_kv_heads, seq_len, layer.head_dim, generator=generator) for _ in range(2)
+            )
+            attended = without_mask.append(layer, key, value, None, window=layer.sliding_window)
+            expected = with_mask.append(
+                layer, key, value, torch.zeros(2, seq_len, dtype=torch.bool), window=layer.sliding_window
+            )
+            assert all(torch.equal(actual, wanted) for actual, wanted in zip(attended, expected, strict=True))
+    assert without_mask.lengths.tolist() == with_mask.lengths.tolist() == [9, 9]
+
+
 def test_cache_refuses_calls_it_cannot_run() -> None:
     lm = _lm()
     cache = KVCache(lm, batch_size=2, max_len=6)

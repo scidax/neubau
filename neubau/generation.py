@@ -637,9 +637,10 @@ class KVCache:
         batch_size, kv_heads, seq_len, _ = key.shape
         device = key.device
         steps = torch.arange(seq_len, device=device)
-        # Real tokens come first in each row, so each sequence keeps the last window of them
+        # Real tokens come first in each row, so each sequence keeps the last window of them;
+        # (batch, seq_len), also without a pad_mask
         real = seq_len if pad_mask is None else (~pad_mask).sum(dim=1, keepdim=True)
-        kept = (steps < real) & (steps >= real - window)
+        kept = ((steps < real) & (steps >= real - window)).expand(batch_size, seq_len)
         index = (
             torch.arange(batch_size, device=device)[:, None, None],
             torch.arange(kv_heads, device=device)[None, :, None],
