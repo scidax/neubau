@@ -157,7 +157,9 @@ def test_a_cache_of_8_bit_layers_compiles_with_coordinate_descent_tuning() -> No
     finally:
         handle.remove()
         torch._dynamo.reset()
-    assert tuning and all(tuning)
+    # The prompt runs eagerly by itself, which compiles nothing, so without the setting; the step
+    # runs with it
+    assert tuning == [False, True]
     assert not torch._inductor.config.coordinate_descent_tuning
 
     # Other backends, Inductor options that set it, and networks without 8-bit layers leave it
