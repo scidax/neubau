@@ -111,7 +111,7 @@ class KVCache:
     for scales of ``s`` bytes instead of ``head_dim * e`` in a dtype of ``e`` bytes: 51.6 % of
     bfloat16 with heads of 64 dimensions, as GPT-2's, and 26.6 % of float32 (:attr:`nbytes`
     gives the total). Rounding moves each key and value by at most half a step of its scale,
-    and the logits by about a thousandth of their range in the tests. The layers attend to the
+    and the logits by less than 1 % of their range in the tests. The layers attend to the
     keys and values multiplied back, a copy of the whole buffer in each call, so the cache saves
     memory, not time.
 
