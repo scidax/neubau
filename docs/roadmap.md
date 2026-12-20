@@ -15,17 +15,18 @@ it. While the version is below 1.0, planned work may change the API and the save
   where launching kernels takes most of a step, this hardly shows; Qwen3 4B on an RTX 4070 generated
   at half its bfloat16 speed (26.8 against 53.9 tokens per second for one sequence without the
   tuning, 389 against 763 for sixteen). With the tuning one sequence runs faster than in bfloat16:
-  72.7 against 54.4 tokens per second for Qwen3 4B, and 407 against 292 for 0.6B, and
-  `KVCache.compile` now turns the tuning on for networks with 8-bit layers. For several rows, a
-  kernel that reads the 8-bit weight, such as Inductor's matrix multiplication template with the
-  cast fused into it, would fix this. Compiled with `mode="max-autotune"` and prologue fusion,
+  72.7 tokens per second for Qwen3 4B, against 54.4 in bfloat16 in that run, and 407 against 292 for
+  0.6B, and `KVCache.compile` now turns the tuning on for networks with 8-bit layers. For several
+  rows, a kernel that reads the 8-bit weight, such as Inductor's matrix multiplication template with
+  the cast fused into it, would fix this. Compiled with `mode="max-autotune"` and prologue fusion,
   sixteen sequences still ran at 388 tokens per second: Inductor uses its matrix multiplication
   templates only on GPUs with at least 68 streaming multiprocessors, and the RTX 4070 has 46. The
   fused kernel needs a larger GPU or its own kernel.
 - **Export to other runtimes' formats.** `export_network` gives a `torch.export` program, which runs
-  where PyTorch runs, for inputs of one shape or of any batch size and length, on the CPU or a CUDA
-  device, without a key-value cache. Formats such as GGUF for llama.cpp and the quantised
-  checkpoints vLLM loads, and programs that keep a key-value cache, are not there.
+  where PyTorch runs, for inputs of one shape or of any batch size and length (PyTorch 2.13 or newer
+  for any length), on the CPU or a CUDA device, without a key-value cache. Formats such as GGUF for
+  llama.cpp and the quantised checkpoints vLLM loads, and programs that keep a key-value cache, are
+  not there.
 
 ### Long-context attention
 
