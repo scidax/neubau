@@ -22,6 +22,8 @@ class AdapterWithTiedHead(torch.nn.Sequential):
     """
 
     def forward(self, x: Tensor) -> Tensor:
+        """Run ``x`` through the adapter layers in order, leaving out ``head``."""
+
         for name, module in self._modules.items():
             if name != "head" and module is not None:
                 x = module(x)

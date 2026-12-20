@@ -472,6 +472,8 @@ class QuantizedLinear(torch.nn.Module):
         self._prepare_int4_kernel()
 
     def extra_repr(self) -> str:
+        """Return the sizes, whether there is a bias, and the scheme, which the module's ``repr`` shows."""
+
         group = "" if self.group_size is None else f", group_size={self.group_size}"
         outliers = f", outliers={self.outliers}" if self.outliers else ""
         return (
@@ -1196,6 +1198,8 @@ def _calibration_inputs(
     per_call = -(-rows // max(1, len(batches)))
 
     def record(module: torch.nn.Module, args: tuple[Any, ...]) -> None:
+        """Note the largest magnitude of each input feature of the call, and keep some of its rows."""
+
         inputs = args[0]
         if inputs.numel() == 0:
             return

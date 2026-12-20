@@ -192,6 +192,8 @@ class _NamedInputs(torch.nn.Module):
     """
 
     def __init__(self, network: Network, names: list[str]) -> None:
+        """Hold ``network`` and give the module a ``forward`` that takes the inputs ``names``, in that order."""
+
         super().__init__()
         self.network = network
         signature = inspect.Signature(
@@ -199,6 +201,8 @@ class _NamedInputs(torch.nn.Module):
         )
 
         def forward(*args: Any, **kwargs: Any) -> Any:
+            """Call the network with the inputs bound to their names, by position or keyword."""
+
             return self.network(**signature.bind(*args, **kwargs).arguments)
 
         setattr(forward, "__signature__", signature)
