@@ -688,10 +688,14 @@ def merge_networks(
 
 
 def _parameter_count(network: Network) -> int:
+    """Return how many values the parameters of ``network`` hold, counting a shared parameter once."""
+
     return sum(int(parameter.numel()) for parameter in network.parameters())
 
 
 def _parameter_shapes(network: Network) -> list[tuple[str, tuple[int, ...]]]:
+    """Return the name and shape of every parameter of ``network``, in the order it lists them."""
+
     return [(parameter_name, tuple(parameter.shape)) for parameter_name, parameter in network.named_parameters()]
 
 
