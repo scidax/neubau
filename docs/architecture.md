@@ -802,6 +802,29 @@ weight's standard deviation added to the draft's weights it took 19, 16 and 12 c
 tokens of every row. These counts do not depend on the hardware; the time saved does, and was
 not measured on a GPU here.
 
+### Keys and values in 8 bits
+
+`KVCache(..., dtype=torch.int8)` stores keys and values in 8 bits, to fit more or longer
+sequences into the same memory. Each vector of `head_dim` keys or values of one position and
+head has its own symmetric scale, its largest magnitude over 127, kept in the dtype of the
+layer's weights in a buffer of the same shape with a last dimension of 1; the values are
+`round(x / scale)`, within half a step of the vector. Scales per position follow the tokens
+wherever the cache moves them, since every write and read of a buffer applies the same index to
+its scales: rows of a call for some rows, blocks of a paged cache and slots of a rolling buffer.
+`KVCache.truncate` and `reset` only change lengths and block tables, so they need nothing more.
+A call quantises the keys and values of its new tokens as it writes them, and the layers attend
+to the buffers multiplied back by their scales. A call of several tokens with a rolling buffer,
+which attends to its new keys before writing them, attends to them quantised and multiplied
+back as well, so that every call sees the keys that later calls read.
+
+A vector takes `head_dim + s` bytes, for scales of `s` bytes, instead of `head_dim * e` in a
+dtype of `e` bytes: for a GPT-2-sized network in bfloat16 (12 layers of 12 heads of 64
+dimensions), 8 sequences of 1024 positions take 148.5 MiB instead of 288 MiB, 51.6 %, which
+`KVCache.nbytes` reports. In the tests the logits of every layout move by less than 1 % of their
+range, about 0.1 % at initialisation, and each position's most likely token stays the same. The copy of each
+layer's buffer multiplied back costs time in every call; reading 8-bit keys and values inside
+the attention kernel would save it, which takes a kernel of its own that is not written here.
+
 ### Weight-only quantisation
 
 `neubau.quantize` stores the linear weights of a trained network in fewer bits for inference,

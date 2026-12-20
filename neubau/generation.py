@@ -104,6 +104,17 @@ class KVCache:
     weights when the cache is made, in their dtype or in ``dtype``, for example
     ``torch.bfloat16`` under autocast.
 
+    With ``dtype=torch.int8`` (``cache.quantized``) the cache keeps keys and values in 8 bits:
+    each vector of ``head_dim`` keys or values of a position and head is stored as ``int8``
+    values with one scale in the dtype of the layer's weights, its largest magnitude over 127,
+    and multiplied back by it when a layer attends. A vector then takes ``head_dim + s`` bytes
+    for scales of ``s`` bytes instead of ``head_dim * e`` in a dtype of ``e`` bytes: 51.6 % of
+    bfloat16 with heads of 64 dimensions, as GPT-2's, and 26.6 % of float32 (:attr:`nbytes`
+    gives the total). Rounding moves each key and value by at most half a step of its scale,
+    and the logits by about a thousandth of their range in the tests. The layers attend to the
+    keys and values multiplied back, a copy of the whole buffer in each call, so the cache saves
+    memory, not time.
+
     Call ``cache.network`` directly, and compile it with :meth:`compile`. A network sets its
     run settings only when it runs as the outermost network, so called inside another
     network's forward pass, ``cache.network`` would run without the cache, and it raises
@@ -187,6 +198,12 @@ class KVCache:
             raise ValueError(f"KVCache needs a Network, got {type(network).__name__}")
         if dtype is not None and not isinstance(dtype, torch.dtype):
             raise ValueError(f"KVCache dtype must be a torch.dtype or None, got {dtype!r}")
+        if dtype is not None and not dtype.is_floating_point and dtype != torch.int8:
+            raise ValueError(
+                f"KVCache dtype must be a floating dtype, or torch.int8 for keys and values in 8 bits, got {dtype}"
+            )
+        # 8 bits per key and value, with a scale per position and head
+        self.quantized = dtype == torch.int8
         if not isinstance(rolling_windows, bool):
             raise ValueError(f"KVCache rolling_windows must be True or False, got {rolling_windows!r}")
         self.rolling_windows = rolling_windows
@@ -213,6 +230,10 @@ class KVCache:
         self._slots: dict[str, int] = {}
         self._keys: list[Tensor] = []
         self._values: list[Tensor] = []
+        # In 8 bits: the scales of the keys and values of each position and head, (..., 1),
+        # in the dtype of the layer's weights; empty otherwise
+        self._key_scales: list[Tensor] = []
+        self._value_scales: list[Tensor] = []
         # The window of each layer with a rolling buffer, None for a buffer of max_len positions
         self._windows: list[int | None] = []
         for slot, layer in enumerate(layers):
@@ -231,6 +252,9 @@ class KVCache:
             buffer_dtype = weight.dtype if dtype is None else dtype
             self._keys.append(torch.zeros(shape, dtype=buffer_dtype, device=weight.device))
             self._values.append(torch.zeros(shape, dtype=buffer_dtype, device=weight.device))
+            scale_shape = (*shape[:-1], 1) if self.quantized else (0,)
+            self._key_scales.append(torch.zeros(scale_shape, dtype=weight.dtype, device=weight.device))
+            self._value_scales.append(torch.zeros(scale_shape, dtype=weight.dtype, device=weight.device))
             self._slots[str(layer.object_id)] = slot
         device = _projection_weight(layers[0]).device
         self.lengths = torch.zeros(self.batch_size, dtype=torch.long, device=device)
@@ -294,11 +318,12 @@ class KVCache:
     def __repr__(self) -> str:
         """Return the cache's network, sizes, number of layers and, where set, its rolling and paging options."""
 
+        in_8_bits = ", dtype=torch.int8" if self.quantized else ""
         rolling = ", rolling_windows=True" if self.rolling_windows else ""
         paged = "" if self.block_size is None else f", block_size={self.block_size}, num_blocks={self.num_blocks}"
         return (
             f"KVCache(network={self.source.name!r}, batch_size={self.batch_size}, max_len={self.max_len}, "
-            f"layers={len(self._keys)}{rolling}{paged})"
+            f"layers={len(self._keys)}{in_8_bits}{rolling}{paged})"
         )
 
     @property
@@ -306,6 +331,13 @@ class KVCache:
         """Return the block of the pools that holds each sequence's positions from ``j * block_size`` on, ``num_blocks`` for none."""
 
         return self._block_table[:, : self._blocks_per_sequence]
+
+    @property
+    def nbytes(self) -> int:
+        """Return how many bytes the keys and values take, with their scales in 8 bits."""
+
+        buffers = (*self._keys, *self._values, *self._key_scales, *self._value_scales)
+        return sum(buffer.numel() * buffer.element_size() for buffer in buffers)
 
     @property
     def free_blocks(self) -> int:
@@ -560,7 +592,8 @@ class KVCache:
         # changes otherwise prevents. Unguarded: a new cache of the same shape still reuses the
         # compiled step, which CUDA graphs record again for its addresses
         paging = (self._block_table, self._held_blocks, self._free_count, self._free_stack)
-        for tensor in (*self._keys, *self._values, self.lengths, self._key_positions, *paging):
+        buffers = (*self._keys, *self._values, *self._key_scales, *self._value_scales)
+        for tensor in (*buffers, self.lengths, self._key_positions, *paging):
             torch._dynamo.mark_static_address(tensor, guard=False)
         self.network.compile(**options)
         cast(_CachedNetwork, self.network).compile_prompts(prompt_options)
@@ -679,12 +712,10 @@ class KVCache:
             torch.arange(key.shape[1], device=device)[None, :, None],
             positions[:, None, :],
         )
-        keys, values = self._keys[slot], self._values[slot]
-        keys.index_put_(index, key.to(dtype=keys.dtype))
-        values.index_put_(index, value.to(dtype=values.dtype))
-        if self._call_rows is not None:
-            # A call for some rows attends to theirs alone
-            keys, values = keys[self._call_rows], values[self._call_rows]
+        self._store(slot, index, key, value)
+        rows = self._call_rows
+        # A call for some rows attends to theirs alone
+        keys, values = self._held(slot, lambda buffer: buffer if rows is None else buffer[rows])
         visible = self._key_positions <= positions[:, None, :, None]
         if window is not None:
             visible = visible & (self._key_positions > positions[:, None, :, None] - window)
@@ -748,7 +779,7 @@ class KVCache:
         """Write new keys and values into the blocks of a paged cache; return what :meth:`append` returns."""
 
         block_size = cast(int, self.block_size)
-        pool_keys, pool_values = self._keys[slot], self._values[slot]
+        pool_keys = self._keys[slot]
         rows = self._call_rows
         table_rows = self._block_table if rows is None else self._block_table[rows]
         blocks = table_rows.gather(1, torch.div(positions, block_size, rounding_mode="floor"))
@@ -757,15 +788,14 @@ class KVCache:
             torch.arange(key.shape[1], device=key.device)[None, :, None],
             torch.remainder(positions, block_size)[:, None, :],
         )
-        pool_keys.index_put_(index, key.to(dtype=pool_keys.dtype))
-        pool_values.index_put_(index, value.to(dtype=pool_values.dtype))
+        self._store(slot, index, key, value)
         # Each sequence's blocks in order, as an unpaged buffer holds its positions
         table = table_rows[:, : self._blocks_per_sequence]
-        batch, heads, head_dim = int(table.shape[0]), int(pool_keys.shape[1]), int(pool_keys.shape[3])
+        batch, heads = int(table.shape[0]), int(pool_keys.shape[1])
         span = self._blocks_per_sequence * block_size
-        keys, values = (
-            pool[table].permute(0, 2, 1, 3, 4).reshape(batch, heads, span, head_dim)[:, :, : self.max_len]
-            for pool in (pool_keys, pool_values)
+        keys, values = self._held(
+            slot,
+            lambda pool: pool[table].permute(0, 2, 1, 3, 4).reshape(batch, heads, span, -1)[:, :, : self.max_len],
         )
         visible = self._key_positions <= positions[:, None, :, None]
         if window is not None:
@@ -784,7 +814,6 @@ class KVCache:
         the last slot, which no later call reads.
         """
 
-        keys, values = self._keys[slot], self._values[slot]
         batch_size, kv_heads, seq_len, _ = key.shape
         device = key.device
         steps = torch.arange(seq_len, device=device)
@@ -800,12 +829,10 @@ class KVCache:
         )
         if seq_len == 1:
             # A step's own position takes the place of one that its window no longer reaches
-            keys.index_put_(index, key.to(dtype=keys.dtype))
-            values.index_put_(index, value.to(dtype=values.dtype))
+            self._store(slot, index, key, value)
             held = _held_positions(positions - (~kept).long(), window)
             visible = (held >= 0) & (held > positions - window)
-            if rows is not None:
-                keys, values = keys[rows], values[rows]
+            keys, values = self._held(slot, lambda buffer: buffer if rows is None else buffer[rows])
             # A padded step, which keeps nothing, sees itself in the last slot
             return keys, values, torch.cat((visible, ~kept), dim=1)[:, None, None, :]
         # Several tokens may take the places of positions that earlier ones among them still
@@ -814,12 +841,59 @@ class KVCache:
         earlier = (held >= 0) & (held > positions[:, :, None] - window)
         among_new = (steps[None, :] <= steps[:, None]) & (steps[None, :] > steps[:, None] - window)
         visible = torch.cat((earlier, among_new.expand(batch_size, -1, -1)), dim=2)[:, None]
-        held_keys, held_values = (keys, values) if rows is None else (keys[rows], values[rows])
-        attended_keys = torch.cat((held_keys[:, :, :window], key.to(dtype=keys.dtype)), dim=2)
-        attended_values = torch.cat((held_values[:, :, :window], value.to(dtype=values.dtype)), dim=2)
-        keys.index_put_(index, key.to(dtype=keys.dtype))
-        values.index_put_(index, value.to(dtype=values.dtype))
+        held_keys, held_values = self._held(
+            slot, lambda buffer: (buffer if rows is None else buffer[rows])[:, :, :window]
+        )
+        new_keys, new_values = self._as_stored(slot, key, value)
+        attended_keys = torch.cat((held_keys, new_keys), dim=2)
+        attended_values = torch.cat((held_values, new_values), dim=2)
+        self._store(slot, index, key, value)
         return attended_keys, attended_values, visible
+
+    def _store(self, slot: int, index: tuple[Tensor, ...], key: Tensor, value: Tensor) -> None:
+        """Write ``key`` and ``value``, ``(batch, kv_heads, seq_len, head_dim)``, into the buffers of ``slot`` at ``index``.
+
+        ``index`` gives the buffer's entry of each batch row, head and token, as ``index_put_``
+        takes it. In 8 bits the scales of each token and head go to the same entries.
+        """
+
+        if not self.quantized:
+            self._keys[slot].index_put_(index, key.to(dtype=self._keys[slot].dtype))
+            self._values[slot].index_put_(index, value.to(dtype=self._values[slot].dtype))
+            return
+        for buffer, scales, new in (
+            (self._keys[slot], self._key_scales[slot], key),
+            (self._values[slot], self._value_scales[slot], value),
+        ):
+            quantized, scale = _quantize_vectors(new)
+            buffer.index_put_(index, quantized)
+            scales.index_put_(index, scale.to(dtype=scales.dtype))
+
+    def _held(self, slot: int, select: Callable[[Tensor], Tensor]) -> tuple[Tensor, Tensor]:
+        """Return ``select`` of the key and value buffers of ``slot``, in 8 bits multiplied by ``select`` of their scales.
+
+        ``select`` takes positions apart in the same way from a buffer and from its scales,
+        whose last dimension has a size of 1.
+        """
+
+        if not self.quantized:
+            return select(self._keys[slot]), select(self._values[slot])
+        return (
+            select(self._keys[slot]).to(dtype=self._key_scales[slot].dtype) * select(self._key_scales[slot]),
+            select(self._values[slot]).to(dtype=self._value_scales[slot].dtype) * select(self._value_scales[slot]),
+        )
+
+    def _as_stored(self, slot: int, key: Tensor, value: Tensor) -> tuple[Tensor, Tensor]:
+        """Return ``key`` and ``value`` as the buffers of ``slot`` give them back once written."""
+
+        if not self.quantized:
+            return key.to(dtype=self._keys[slot].dtype), value.to(dtype=self._values[slot].dtype)
+        dtype = self._key_scales[slot].dtype
+        (key_quantized, key_scale), (value_quantized, value_scale) = _quantize_vectors(key), _quantize_vectors(value)
+        return (
+            key_quantized.to(dtype=dtype) * key_scale.to(dtype=dtype),
+            value_quantized.to(dtype=dtype) * value_scale.to(dtype=dtype),
+        )
 
     def advance(self, layer: Node, seq_len: int, pad_mask: Tensor | None) -> None:
         """Count a call's new tokens in ``lengths`` if ``layer`` is the network's last causal layer.
@@ -854,6 +928,19 @@ class KVCache:
                 f"KVCache is full: a sequence holds {held} of max_len={self.max_len} positions, so {seq_len} new "
                 "positions do not fit; make a cache with a larger max_len, or reset it"
             )
+
+
+def _quantize_vectors(tensor: Tensor) -> tuple[Tensor, Tensor]:
+    """Return ``tensor`` in 8 bits, ``torch.int8``, and the float32 scale of each vector along its last dimension.
+
+    Symmetric: each vector's largest magnitude becomes 127, and ``quantized * scale`` gives it
+    back, up to half a step of ``scale``. A vector of zeros has a scale of 0.
+    """
+
+    values = tensor.float()
+    scale = values.abs().amax(dim=-1, keepdim=True) / 127.0
+    quantized = torch.round(values / scale.clamp(min=torch.finfo(torch.float32).tiny)).clamp(-127, 127)
+    return quantized.to(dtype=torch.int8), scale
 
 
 def _held_positions(last: Tensor, window: int) -> Tensor:

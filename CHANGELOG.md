@@ -5,6 +5,11 @@ version is below 1.0, minor versions may change the public API and the save form
 
 ## Unreleased
 
+### Upgrading from 0.3.0
+
+- `KVCache` refuses a `dtype` that is neither floating nor `torch.int8`. It used to accept one
+  and wrote the keys and values into it, converted to integers.
+
 ### New
 
 - **Continuous batching.** `generate(..., max_batch_size=...)`, or a cache with fewer rows than
@@ -37,6 +42,14 @@ version is below 1.0, minor versions may change the public API and the save form
   The architecture notes describe it ("Speculative decoding").
   - `KVCache.truncate(lengths)` shortens the sequences to the given lengths, which drops the
     proposals the network does not keep; a paged cache keeps their blocks for the sequence.
+- **Keys and values in 8 bits.** `KVCache(..., dtype=torch.int8)` stores keys and values as
+  `int8` with a symmetric scale per position and head in the weights' dtype, for paged, rolling
+  and unpaged buffers, compiled or not. A vector of `head_dim` values takes `head_dim + 2` bytes
+  instead of `2 * head_dim` in bfloat16: a GPT-2-sized cache of 8 sequences of 1024 positions
+  takes 148.5 instead of 288 MiB. The logits move by less than 1 % of their range in the tests.
+  Layers attend to a copy multiplied back by the scales, so the cache saves memory, not time.
+  `KVCache.nbytes` gives the bytes of a cache's keys and values, and `cache.quantized` whether it
+  keeps them in 8 bits.
 
 ## 0.3.0 (2026-12-20)
 
