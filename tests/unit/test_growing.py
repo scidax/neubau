@@ -10,7 +10,7 @@ import pytest
 import torch
 from torch import Tensor
 
-from neubau import Network, prune_feed_forward, replace_node, widen_feed_forward
+from neubau import Network, prune_feed_forward, quantize, replace_node, widen_feed_forward
 from neubau.factories import (
     ModelFactorySpec,
     MoeFactorySpec,
@@ -220,10 +220,28 @@ def test_the_recipes_refuse_what_they_cannot_grow() -> None:
         merge_networks([lm, _lm(d_ff=64)])
     with pytest.raises(ValueError, match="top_k=3 is larger than the 2 networks"):
         merge_networks([lm, deepcopy_network(lm)], top_k=3)
+    with pytest.raises(ValueError, match="top_k must be an integer >= 1, got 1.5"):
+        merge_networks([lm, deepcopy_network(lm)], top_k=1.5)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="capacity_factor must be a finite number, got nan"):
+        merge_networks([lm, deepcopy_network(lm)], capacity_factor=float("nan"))
+    quantised = quantize(lm, copy=True)
+    with pytest.raises(ValueError, match="merge_networks cannot change quantised layers"):
+        merge_networks([quantised, deepcopy_network(quantised)])
     torch.manual_seed(0)
     population = build_population_lm(PopulationFactorySpec(base=SPEC))
     with pytest.raises(ValueError, match="needs a layer with feed-forward layers of its own"):
         merge_networks([population, deepcopy_network(population)])
+
+
+def test_deepening_after_one_layer_takes_its_key() -> None:
+    lm, inputs = _lm(), _inputs()
+    expected = _logits(lm, inputs)
+
+    record = deepen_network(lm, after="text_encoder_0")
+
+    assert record.layers == ("text_encoder_0_grown",)
+    assert stack_layers(lm) == ["text_encoder_0", "text_encoder_0_grown", "text_encoder_1"]
+    torch.testing.assert_close(_logits(lm, inputs), expected)
 
 
 def test_widening_that_a_layer_cannot_take_leaves_the_network_unchanged() -> None:

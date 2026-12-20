@@ -50,7 +50,10 @@ from neubau.transformations import (
     _keep_state,
     _mixture_like,
     _place_like,
+    _refuse_quantized,
     _replace_nodes,
+    _validate_capacity_factor,
+    _validate_count,
     _validate_non_negative,
     _mixture_of_copies,
     _own_feed_forward_layer,
@@ -515,13 +518,13 @@ def _widen_stack(
 
 
 def deepen_network(
-    network: Network, *, after: Sequence[str] | None = None, init: Literal["zero", "copy"] = "zero"
+    network: Network, *, after: str | Sequence[str] | None = None, init: Literal["zero", "copy"] = "zero"
 ) -> GrowthRecord:
     """Insert a new layer after each layer of ``network``'s stack that ``after`` names, in place.
 
-    ``after`` lists layer keys of the stack (see :func:`stack_layers`); None takes every layer,
-    which doubles the depth. Each new layer, named and keyed ``f"{key}_grown"`` (with a number
-    added if that is taken), comes right after its layer:
+    ``after`` is a layer key of the stack (see :func:`stack_layers`) or a list of them; None
+    takes every layer, which doubles the depth. Each new layer, named and keyed
+    ``f"{key}_grown"`` (with a number added if that is taken), comes right after its layer:
 
     - ``init="zero"``: a layer from :func:`~neubau.transformations.zero_output_layer`, whose
       residual branches start at zero output. A pre-norm network keeps its function exactly; a
@@ -534,7 +537,12 @@ def deepen_network(
     if init not in ("zero", "copy"):
         raise ValueError(f"init must be 'zero' or 'copy', got {init!r}")
     layers = stack_layers(network)
-    chosen = list(layers) if after is None else [str(key) for key in after]
+    if after is None:
+        chosen = list(layers)
+    elif isinstance(after, str):
+        chosen = [after]
+    else:
+        chosen = [str(key) for key in after]
     unknown = sorted(set(chosen) - set(layers))
     if unknown:
         raise ValueError(f"Network '{network.name}' has no stack layers {unknown}; its layers are {layers}")
@@ -608,8 +616,10 @@ def merge_networks(
     :class:`~neubau.node_types.moe.SparseTopKMoELayerNode` as its ``ffn_node``, named
     ``f"{layer}_moe"``, whose expert ``i`` holds the feed-forward weights of ``networks[i]``,
     with a new router choosing ``top_k`` of them, as in
-    :func:`~neubau.transformations.dense_to_moe`. The result is named ``name``, by default after
-    the first network, and is in its training mode.
+    :func:`~neubau.transformations.dense_to_moe`, which takes ``top_k`` and ``capacity_factor``
+    as this function does. The result is named ``name``, by default after the first network, and
+    is in its training mode. Networks with quantised layers are refused, as by the
+    transformations: their integer weights cannot be averaged.
 
     Merging equal networks keeps their function exactly, without a capacity limit; otherwise the
     mean weights and the untrained router move the outputs, and a repair by training follows,
@@ -620,6 +630,11 @@ def merge_networks(
     networks = list(networks)
     if len(networks) < 2 or not all(isinstance(network, Network) for network in networks):
         raise ValueError("merge_networks needs two or more Networks")
+    top_k = _validate_count("top_k", top_k)
+    capacity_factor = _validate_capacity_factor(capacity_factor)
+    for network in networks:
+        for node in network.nodes.values():
+            _refuse_quantized(node, "merge_networks")
     first = networks[0]
     shapes = _parameter_shapes(first)
     for network in networks[1:]:

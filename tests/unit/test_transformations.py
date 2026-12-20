@@ -457,6 +457,8 @@ def test_noisy_experts_move_the_outputs_and_the_experts_and_router_learn() -> No
         (lambda: _node("feed_forward_block"), {"num_experts": 1}, "num_experts must be >= 2"),
         (lambda: _node("feed_forward_block"), {"num_experts": 2, "top_k": 3}, "top_k must be in"),
         (lambda: _node("feed_forward_block"), {"num_experts": 2, "noise_std": -0.1}, "noise_std must be"),
+        (lambda: _node("feed_forward_block"), {"num_experts": 2, "capacity_factor": math.nan}, "must be a finite"),
+        (lambda: _node("feed_forward_block"), {"num_experts": 2, "capacity_factor": math.inf}, "must be a finite"),
         (lambda: LayerNormNode("norm", normalized_shape=D_MODEL), {"num_experts": 2}, "dense_to_moe takes"),
     ],
 )
@@ -1137,7 +1139,8 @@ def test_gated_layers_share_a_pool_of_gated_experts_without_biases() -> None:
         (lambda: [_node("causal_encoder")], {"experts_per_layer": 0}, "experts_per_layer must be an integer >= 1"),
         (lambda: [_node("causal_encoder")], {"name": ""}, "name must be a non-empty string"),
         (lambda: [_node("causal_encoder")], {"noise_std": -1.0}, "noise_std must be a finite number >= 0"),
-        (lambda: [_node("causal_encoder")], {"capacity_factor": "1"}, "capacity_factor must be a number"),
+        (lambda: [_node("causal_encoder")], {"capacity_factor": "1"}, "capacity_factor must be a finite number"),
+        (lambda: [_node("causal_encoder")], {"capacity_factor": math.nan}, "capacity_factor must be a finite number"),
     ],
 )
 def test_dense_to_shared_moe_rejects_invalid_requests(

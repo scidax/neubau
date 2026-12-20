@@ -401,8 +401,7 @@ def dense_to_moe(
     num_experts = _validate_count("num_experts", num_experts)
     top_k = _validate_count("top_k", top_k)
     noise_std = _validate_non_negative("noise_std", noise_std)
-    if isinstance(capacity_factor, bool) or not isinstance(capacity_factor, Real):
-        raise ValueError(f"capacity_factor must be a number, got {capacity_factor!r}")
+    capacity_factor = _validate_capacity_factor(capacity_factor)
     _refuse_quantized(node, "dense_to_moe")
     layer: EncoderLayer | None = None
     stack: torch.nn.Module
@@ -434,7 +433,7 @@ def dense_to_moe(
         mixture.description, mixture.metadata = node.description, copy.deepcopy(node.metadata)
         transformed = mixture
     else:
-        copied = layer.clone()
+        copied = cast(EncoderLayer, layer.clone())
         copied.ffn_node = mixture
         copied._build_model()
         transformed = copied
@@ -495,6 +494,8 @@ def dense_to_shared_moe(
     first_layer = _own_feed_forward_layer(layers[0], "dense_to_shared_moe")
 
     def shape(layer: EncoderLayer) -> dict[str, Any]:
+        """Return the sizes and kind of the feed-forward layers of ``layer``, which every layer must share."""
+
         first, _, _ = _feed_forward_layers(layer.ffn, layer)
         return {
             "d_model": layer.d_model,
@@ -514,8 +515,7 @@ def dense_to_shared_moe(
     experts_per_layer = _validate_count("experts_per_layer", experts_per_layer)
     top_k = _validate_count("top_k", top_k)
     noise_std = _validate_non_negative("noise_std", noise_std)
-    if isinstance(capacity_factor, bool) or not isinstance(capacity_factor, Real):
-        raise ValueError(f"capacity_factor must be a number, got {capacity_factor!r}")
+    capacity_factor = _validate_capacity_factor(capacity_factor)
     if top_k > experts_per_layer * len(layers):
         raise ValueError(f"top_k must be at most the pool's {experts_per_layer * len(layers)} experts, got {top_k}")
     name = f"{first_layer.name}_shared_moe" if name is None else name
@@ -1667,6 +1667,14 @@ def _validate_index(name: str, value: Any) -> int:
     if isinstance(value, bool) or not isinstance(value, Integral) or int(value) < 0:
         raise ValueError(f"{name} must be an integer >= 0, got {value!r}")
     return int(value)
+
+
+def _validate_capacity_factor(value: Any) -> float:
+    """Return ``value`` as a float if it is a finite number, a mixture's ``capacity_factor``; 0 or less sets no limit."""
+
+    if isinstance(value, bool) or not isinstance(value, Real) or not math.isfinite(value):
+        raise ValueError(f"capacity_factor must be a finite number, got {value!r}")
+    return float(value)
 
 
 def _validate_non_negative(name: str, value: Any) -> float:
