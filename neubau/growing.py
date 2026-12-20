@@ -66,7 +66,7 @@ from neubau.transformations import (
     widen_feed_forward,
     zero_output_layer,
 )
-from neubau.utils import deepcopy_network
+from neubau.utils import deepcopy_network, walk_child_nodes
 
 
 @dataclass(frozen=True, slots=True)
@@ -609,11 +609,14 @@ def merge_networks(
 ) -> Network:
     """Return a network whose layers' feed-forward layers are mixtures of those of ``networks``.
 
-    ``networks`` are two or more trained networks of one structure: the same nodes under the
-    same keys, with parameters of the same names and shapes, such as branches trained from one
-    base on different data. The result has their structure and, for every parameter outside
-    the stack layers' feed-forward layers, the mean of theirs. Each layer of the stack (see
-    :func:`stack_layers`), which must have feed-forward layers of its own, gets a
+    ``networks`` are two or more trained networks of one structure, such as branches trained
+    from one base on different data: they differ in their weights alone, and have the same nodes
+    under the same keys, of the same types and saved options, such as ``norm_first`` or a
+    layer's activation, with the same child nodes, connections and parameter shapes. A
+    ``ValueError`` names the first other difference, before anything changes. The result has
+    their structure and, for every parameter outside the stack layers' feed-forward layers, the
+    mean of theirs. Each layer of the stack (see :func:`stack_layers`), which must have
+    feed-forward layers of its own, gets a
     :class:`~neubau.node_types.moe.SparseTopKMoELayerNode` as its ``ffn_node``, named
     ``f"{layer}_moe"``, whose expert ``i`` holds the feed-forward weights of ``networks[i]``,
     with a new router choosing ``top_k`` of them, as in
@@ -637,12 +640,12 @@ def merge_networks(
         for node in network.nodes.values():
             _refuse_quantized(node, "merge_networks")
     first = networks[0]
-    shapes = _parameter_shapes(first)
-    for network in networks[1:]:
-        if list(network.nodes) != list(first.nodes) or _parameter_shapes(network) != shapes:
+    for index, network in enumerate(networks[1:], start=1):
+        difference = _structure_difference(network, first)
+        if difference is not None:
             raise ValueError(
-                f"merge_networks needs networks of one structure, but '{network.name}' differs from '{first.name}' "
-                "in its nodes or parameters"
+                f"merge_networks needs networks of one structure, but networks[{index}] ('{network.name}') "
+                f"differs from networks[0] ('{first.name}'): {difference}"
             )
     layers = stack_layers(first)
     if not layers:
@@ -687,6 +690,66 @@ def merge_networks(
         _rebuild_model(layer, original)
         replace_node(merged, key, layer)
     return merged
+
+
+def _structure_difference(network: Network, first: Network) -> str | None:
+    """Return how ``network`` differs from ``first`` other than in its weights, the first difference found, or None.
+
+    Networks of one structure have the same nodes under the same keys, each of the same type and
+    saved options (see :meth:`~neubau.node_types.base_node.Node.to_persisted_config`) and with
+    the same child nodes, and the same connections and parameter names and shapes.
+    """
+
+    def option(payload: dict[str, Any], name: str) -> str:
+        """Describe the saved option ``name`` of ``payload``, which a node leaves out at its default."""
+
+        return f"{name}={payload[name]!r}" if name in payload else f"{name} at its default"
+
+    def parameter(shapes: dict[str, tuple[int, ...]], name: str) -> str:
+        """Describe the parameter ``name`` among ``shapes``, by name, or say that there is none."""
+
+        return f"the parameter {name!r} of shape {shapes[name]}" if name in shapes else f"no parameter {name!r}"
+
+    def links(of: Network, source: str) -> list[tuple[str, int, int]]:
+        """Return the target, output port and input port of each connection from ``source`` in ``of``."""
+
+        return [(link.target, link.output_index, link.input_index) for link in of.connections.get(source, [])]
+
+    # The nodes, their types and saved options, and their child nodes
+    if list(network.nodes) != list(first.nodes):
+        return f"it has the nodes {list(network.nodes)}, where networks[0] has {list(first.nodes)}"
+    for key, node in network.nodes.items():
+        if type(node) is not type(first.nodes[key]):
+            return f"node {key!r} is a {type(node).__name__}, where networks[0] has a {type(first.nodes[key]).__name__}"
+        visits = list(walk_child_nodes([node]))
+        expected = list(walk_child_nodes([first.nodes[key]]))
+        if len(visits) != len(expected):
+            return f"node {key!r} has {len(visits) - 1} child nodes, where networks[0] has {len(expected) - 1}"
+        paths = [visit.child_path for visit in visits]
+        wanted_paths = [visit.child_path for visit in expected]
+        if paths != wanted_paths:
+            return f"node {key!r} has child nodes at the paths {paths[1:]}, where networks[0] has {wanted_paths[1:]}"
+        for visit, wanted in zip(visits, expected, strict=True):
+            where = f"node {key!r}" if not visit.child_path else f"the child node {visit.node.name!r} of node {key!r}"
+            if type(visit.node) is not type(wanted.node):
+                return f"{where} is a {type(visit.node).__name__}, where networks[0] has a {type(wanted.node).__name__}"
+            payload, wanted_payload = visit.node.to_persisted_config(), wanted.node.to_persisted_config()
+            for name in dict.fromkeys([*wanted_payload, *payload]):
+                if (name in payload, payload.get(name)) != (name in wanted_payload, wanted_payload.get(name)):
+                    return f"{where} has {option(payload, name)}, where networks[0] has {option(wanted_payload, name)}"
+
+    # The connections and the parameters
+    for source in dict.fromkeys([*first.connections, *network.connections]):
+        if links(network, source) != links(first, source):
+            return (
+                f"node {source!r} feeds {links(network, source)} (target, output port, input port), "
+                f"where networks[0] has it feed {links(first, source)}"
+            )
+    shapes, wanted_shapes = dict(_parameter_shapes(network)), dict(_parameter_shapes(first))
+    for name in dict.fromkeys([*wanted_shapes, *shapes]):
+        if shapes.get(name) != wanted_shapes.get(name):
+            return f"it has {parameter(shapes, name)}, where networks[0] has {parameter(wanted_shapes, name)}"
+    return None
 
 
 def _parameter_count(network: Network) -> int:

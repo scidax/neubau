@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import dataclasses
 import functools
+import re
 from typing import Any
 
 import pytest
@@ -28,7 +29,7 @@ from neubau.growing import (
     widen_network,
     widen_residual,
 )
-from neubau.node_types import CausalEncoderLayer, SparseTopKMoELayerNode
+from neubau.node_types import CausalEncoderLayer, FullyConnectedNode, InputNode, OutputNode, SparseTopKMoELayerNode
 from neubau.utils import deepcopy_network, make_causal_mask
 
 SPEC = ModelFactorySpec(
@@ -216,7 +217,7 @@ def test_the_recipes_refuse_what_they_cannot_grow() -> None:
         grow(lm, [lambda network: None])  # type: ignore[list-item,return-value]
     with pytest.raises(ValueError, match="merge_networks needs two or more Networks"):
         merge_networks([lm])
-    with pytest.raises(ValueError, match="differs from 'lm' in its nodes or parameters"):
+    with pytest.raises(ValueError, match="node 'text_encoder_0' has d_ff=64, where networks\\[0\\] has d_ff=32"):
         merge_networks([lm, _lm(d_ff=64)])
     with pytest.raises(ValueError, match="top_k=3 is larger than the 2 networks"):
         merge_networks([lm, deepcopy_network(lm)], top_k=3)
@@ -231,6 +232,52 @@ def test_the_recipes_refuse_what_they_cannot_grow() -> None:
     population = build_population_lm(PopulationFactorySpec(base=SPEC))
     with pytest.raises(ValueError, match="needs a layer with feed-forward layers of its own"):
         merge_networks([population, deepcopy_network(population)])
+
+
+@pytest.mark.parametrize(
+    ("options", "difference"),
+    [
+        ({"norm_first": False}, "node 'text_encoder_0' has norm_first=False, where networks[0] has norm_first=True"),
+        (
+            {"activation": "relu"},
+            "node 'text_encoder_0' has activation='relu', where networks[0] has activation='gelu'",
+        ),
+        ({"norm": "rms"}, "node 'text_encoder_0' has norm='rms', where networks[0] has norm at its default"),
+        (
+            {"positional_encoding": "learned"},
+            "node 'text_pos' has encoding='learned', where networks[0] has encoding='sinusoidal'",
+        ),
+        (
+            {"tie_embeddings": False},
+            "node 'lm_head' is a FullyConnectedNode, where networks[0] has a TiedTokenProjectionNode",
+        ),
+    ],
+)
+def test_merging_refuses_networks_that_differ_in_more_than_their_weights(
+    options: dict[str, Any], difference: str
+) -> None:
+    message = f"networks[1] ('lm') differs from networks[0] ('lm'): {difference}"
+    with pytest.raises(ValueError, match=re.escape(message)):
+        merge_networks([_lm(), _lm(**options)])
+
+
+def test_merging_refuses_networks_whose_nodes_are_connected_otherwise() -> None:
+    def chain(order: list[str]) -> Network:
+        nodes = {
+            "x": InputNode("x", schema=[4]),
+            "a": FullyConnectedNode("a", 4, 4),
+            "b": FullyConnectedNode("b", 4, 4),
+        }
+        network = Network("chain", nodes={**nodes, "y": OutputNode("y")})
+        for source, target in zip(["x", *order], [*order, "y"], strict=True):
+            network.link(source, target)
+        return network
+
+    message = (
+        "node 'x' feeds [('b', 0, 0)] (target, output port, input port), where networks[0] has it feed [('a', 0, 0)]"
+    )
+    with pytest.raises(ValueError, match=re.escape(message)):
+        merge_networks([chain(["a", "b"]), chain(["b", "a"])])
 
 
 def test_deepening_after_one_layer_takes_its_key() -> None:

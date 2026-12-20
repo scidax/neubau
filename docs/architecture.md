@@ -1132,7 +1132,10 @@ it divides its output for every node it feeds. NEUBAU has not measured how a wid
 yet. `merge_networks` follows the Branch-Train-MiX method, which found that branches trained from
 one base on different data stay close enough in their attention and embeddings for the mean of those
 to serve all of them, while their feed-forward layers become experts that a new router chooses
-between, so that a repair mostly trains the router. NEUBAU has not measured this itself yet.
+between, so that a repair mostly trains the router. NEUBAU has not measured this itself yet. The
+branches must differ in their weights alone: `merge_networks` compares the types, saved options and
+child nodes of their nodes, their connections and their parameter shapes, and names the first other
+difference, such as one layer's `norm_first`, before it builds anything.
 
 ## Persistence
 
