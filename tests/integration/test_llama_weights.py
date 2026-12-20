@@ -383,6 +383,8 @@ MODELS: dict[str, tuple[Callable[..., Network], dict[str, Any], dict[str, Any]]]
     ),
     "phi3_windowed": (build_phi3_lm, {**LLAMA, "sliding_window": 3}, {}),
 }
+# The models whose rotary positions turn only part of each head, which only Phi-3's layout holds
+PARTLY_TURNING = ["phi4_mini", "phi3_longrope"]
 
 
 def _model(name: str) -> tuple[Network, dict[str, Tensor], dict[str, Any]]:
@@ -414,7 +416,7 @@ def test_older_checkpoints_load_with_their_rotary_buffers_and_tied_heads() -> No
     torch.testing.assert_close(_logits(lm, input_ids), _reference_logits(weights, config, input_ids))
 
 
-@pytest.mark.parametrize("name", list(MODELS))
+@pytest.mark.parametrize("name", [name for name in MODELS if name not in PARTLY_TURNING])
 def test_llama_state_dict_gives_back_the_loaded_weights_as_views_of_the_network(name: str) -> None:
     lm, weights, _ = _model(name)
     exported = llama_state_dict(lm)
@@ -703,6 +705,14 @@ def test_rotary_scalings_take_transformers_defaults_and_inputs_may_outgrow_the_o
         _logits(lm, torch.zeros(1, 7, dtype=torch.long))
     longer = build_llama_lm(**dynamic, rope_scaling=rope_scaling, max_seq_len=12)
     assert _logits(longer, torch.zeros(1, 12, dtype=torch.long)).shape == (1, 12, LLAMA["vocab_size"])
+
+
+@pytest.mark.parametrize("name", PARTLY_TURNING)
+def test_llama_state_dict_refuses_heads_that_turn_in_part(name: str) -> None:
+    lm = _model(name)[0]
+    with pytest.raises(ValueError, match=r"is not in Llama's layout: 'text_encoder_0' turns \d of the 8 features"):
+        llama_state_dict(lm)
+    assert "model.layers.0.self_attn.qkv_proj.weight" in phi3_state_dict(lm)
 
 
 def test_llama_state_dict_and_gpt2_state_dict_refuse_each_others_networks() -> None:

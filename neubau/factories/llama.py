@@ -481,7 +481,9 @@ def llama_state_dict(network: Network) -> dict[str, Tensor]:
     from :func:`~neubau.factories.build_default_lm` in Llama's layout. As in ``state_dict()``, the
     tensors are detached and share memory with the network: the query, key and value
     projections, and the gate and up projections, are slices of NEUBAU's fused ones. Raises
-    ``ValueError`` for a network in another layout.
+    ``ValueError`` for a network in another layout, such as one whose rotary positions turn
+    only part of each head, as Phi-4-mini's do, which Llama's attention cannot compute: export
+    that with :func:`phi3_state_dict`.
     """
 
     weights = _llama_parameters(network)
@@ -692,6 +694,8 @@ def _llama_parameters(network: Network, *, fused: bool = False) -> dict[str, Ten
 
     # Validate the layout
     def layout_error(problem: str) -> ValueError:
+        """Return the error for a network that is not in the layout, saying why."""
+
         return ValueError(f"Network {network.name!r} is not in {'Phi-3' if fused else 'Llama'}'s layout: {problem}")
 
     nodes = network.nodes
@@ -725,6 +729,11 @@ def _llama_parameters(network: Network, *, fused: bool = False) -> dict[str, Ten
             )
         if fused and (layer.attention_bias or layer.attention_out_bias or layer.ffn_bias or layer.qk_norm):
             raise layout_error(f"{layer.name!r} has biases or QK-norm, which Phi-3's layers do not have")
+        if not fused and layer.rotary_dim is not None:
+            raise layout_error(
+                f"{layer.name!r} turns {layer.rotary_dim} of the {layer.head_dim} features of each head, where "
+                "Llama's attention turns all of them"
+            )
         layers.append(layer)
     if not layers:
         raise layout_error("it has no layer 'text_encoder_0'")
