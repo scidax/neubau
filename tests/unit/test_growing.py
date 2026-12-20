@@ -11,7 +11,14 @@ import torch
 from torch import Tensor
 
 from neubau import Network
-from neubau.factories import ModelFactorySpec, PopulationFactorySpec, build_default_lm, build_population_lm
+from neubau.factories import (
+    ModelFactorySpec,
+    MoeFactorySpec,
+    PopulationFactorySpec,
+    build_default_lm,
+    build_moe_lm,
+    build_population_lm,
+)
 from neubau.growing import (
     GrowthRecord,
     deepen_network,
@@ -217,6 +224,29 @@ def test_the_recipes_refuse_what_they_cannot_grow() -> None:
     population = build_population_lm(PopulationFactorySpec(base=SPEC))
     with pytest.raises(ValueError, match="needs a layer with feed-forward layers of its own"):
         merge_networks([population, deepcopy_network(population)])
+
+
+def test_growing_leaves_placed_experts_on_their_devices() -> None:
+    # The meta device stands in for another one, as in test_expert_devices.py, and shows where tensors are
+    cpu, meta = torch.device("cpu"), torch.device("meta")
+    torch.manual_seed(0)
+    lm = build_moe_lm(MoeFactorySpec(base=SPEC, num_experts=4))
+    layers = stack_layers(lm)
+    for key in layers:
+        lm.nodes[key].ffn_node.place_experts([meta, None, None, None])
+
+    # Experts on the meta device hold no weights to measure a spread from
+    widen_network(lm, d_ff=48, num_heads=8, init_std=0.02)
+    deepen_network(lm, after=layers[:1])
+    widen_residual(lm, split_std=0.02)
+
+    assert lm.device == cpu
+    assert len(stack_layers(lm)) == len(layers) + 1
+    for key in stack_layers(lm):
+        mixture = lm.nodes[key].ffn_node
+        assert isinstance(mixture, SparseTopKMoELayerNode) and mixture.d_model == 2 * SPEC.d_model
+        assert mixture.expert_devices == (meta, None, None, None)
+        assert [expert.device for expert in mixture.expert_nodes] == [meta, cpu, cpu, cpu]
 
 
 @pytest.mark.parametrize(

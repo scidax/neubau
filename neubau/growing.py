@@ -371,7 +371,11 @@ def _widened(
     )
 
     def placed(new: NodeT) -> NodeT:
-        """Move ``new`` to the device and dtype of ``node`` before weights are copied into it, which would round them."""
+        """Move ``new`` to the device and dtype of ``node`` before weights are copied into it, which would round them.
+
+        Only the module of ``new`` moves (see :func:`~neubau.transformations._place_like`): a
+        layer's ``ffn_node`` is placed as its own node, and a mixture keeps its placed experts.
+        """
 
         if reference is not None:
             _place_like(new, reference)

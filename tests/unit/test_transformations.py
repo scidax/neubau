@@ -25,6 +25,7 @@ from neubau import (
     SparseTopKCausalEncoderPopulationLayerNode,
     SparseTopKEncoderPopulationLayerNode,
     SparseTopKMoELayerNode,
+    add_attention_heads,
     dense_to_moe,
     dense_to_shared_moe,
     dropped_pairs,
@@ -850,6 +851,55 @@ def test_a_new_mixture_keeps_counting_routing_statistics() -> None:
     cast(torch.nn.Module, split.model).train()
     split(_hidden())
     assert len(split.statistics()["expert_tokens"]) == 5
+
+
+# Experts placed on devices of their own
+
+# A stand-in for another device, as in test_expert_devices.py: the experts recorded on cpu:0 run through
+# the code path of experts on another device. The meta device, which holds no data, shows where
+# tensors are without running them.
+STAND_IN = torch.device("cpu", 0)
+META = torch.device("meta")
+
+
+def test_a_transformed_mixture_keeps_its_experts_placed() -> None:
+    mixture = _moe()
+    mixture.expert_devices = (STAND_IN, None, STAND_IN, None)
+    x = _hidden()
+
+    widened = cast(SparseTopKMoELayerNode, widen_feed_forward(mixture, d_ff=2 * D_FF).node)
+    pruned = cast(SparseTopKMoELayerNode, prune_feed_forward(widened, units=list(range(D_FF, 2 * D_FF))).node)
+    split = cast(SparseTopKMoELayerNode, split_expert(mixture, expert=0).node)
+
+    assert widened.expert_devices == pruned.expert_devices == (STAND_IN, None, STAND_IN, None)
+    # The new expert is placed on no device of its own, so it runs with the router
+    assert split.expert_devices == (STAND_IN, None, STAND_IN, None, None)
+    assert output_drift(mixture, widened, x) <= EXACT and output_drift(mixture, pruned, x) <= EXACT
+    assert 0 < output_drift(mixture, split, x) < math.inf
+
+
+def test_layers_made_from_a_layer_with_placed_experts_leave_them_on_their_devices() -> None:
+    cpu = torch.device("cpu")
+    layer = cast(CausalEncoderLayer, _node("causal_encoder_with_moe"))
+    mixture = cast(SparseTopKMoELayerNode, layer.ffn_node)
+    mixture.place_experts([META, None, None, None])
+
+    # A layer with more heads holds the same mixture, which stays where it is
+    grown = add_attention_heads(layer, num_heads=2 * HEADS).node
+    assert grown.ffn_node is mixture and mixture.expert_devices == (META, None, None, None)
+    assert [expert.device for expert in mixture.expert_nodes] == [META, cpu, cpu, cpu]
+
+    # New mixtures place their experts as the old one did, by index, and a split's new expert with the router
+    widened = widen_feed_forward(layer, d_ff=2 * D_FF, init_std=0.02).node
+    fresh = zero_output_layer(layer, name="new").node
+    split = split_expert(layer, expert=1).node
+    for new_layer in (widened, fresh, split):
+        new_mixture = cast(SparseTopKMoELayerNode, new_layer.ffn_node)
+        assert new_mixture is not mixture
+        devices = [expert.device for expert in new_mixture.expert_nodes]
+        assert devices == [META, cpu, cpu, cpu, *[cpu] * (new_layer is split)]
+        assert new_mixture.expert_devices == (META, None, None, None, *[None] * (new_layer is split))
+        assert new_mixture.gating_node.device == cpu
 
 
 # Learned to rotary positions

@@ -24,7 +24,7 @@ import torch
 from torch import Tensor
 
 from neubau.network import Connection, Network
-from neubau.node_types.base_node import Node
+from neubau.node_types.base_node import Node, keeping_placed_nodes
 from neubau.node_types.embeddings import PositionalEncodingNode
 from neubau.node_types.layer_modules import (
     DEFAULT_ROTARY_BASE,
@@ -561,6 +561,8 @@ def split_expert(
     _refuse_quantized(node, "split_expert")
 
     def split(mixture: MoELayerNode) -> MoELayerNode:
+        """Return a copy of ``mixture`` with the expert at index ``expert`` split into two."""
+
         experts = list(mixture.expert_nodes)
         if expert >= len(experts):
             raise ValueError(f"expert must be below the {len(experts)} experts of {mixture.name!r}, got {expert}")
@@ -601,6 +603,10 @@ def split_expert(
         new_expert.name = f"{mixture.name}_expert_{count}"
         if new_expert.model is not None:
             _add_noise(new_expert.model, noise_std, generator)
+        # The new expert is placed on no device of its own, so it runs with the router
+        router_device = new_gate.device
+        if router_device is not None:
+            new_expert.to(router_device)
         return _mixture_like(mixture, name=mixture.name, gating_node=new_gate, expert_nodes=[*new_experts, new_expert])
 
     split_node = cast(NodeT, _edit_mixture(node, split, "split_expert"))
@@ -1191,7 +1197,14 @@ def _mixture_like(
     expert_nodes: list[Node],
     d_model: int | None = None,
 ) -> MoELayerNode:
-    """Return a mixture of the type and settings of ``mixture`` over the given router and experts, and ``d_model`` if given."""
+    """Return a mixture of the type and settings of ``mixture`` over the given router and experts, and ``d_model`` if given.
+
+    The expert at each index of ``expert_nodes`` takes the place of the expert at that index of
+    ``mixture``, and any after them are new. The placement of the experts carries over by index
+    (see :meth:`~neubau.node_types.SparseTopKMoELayerNode.place_experts`): each expert must be on
+    the device that its counterpart was placed on, and a new expert, which none was placed on, on
+    the router's.
+    """
 
     new: MoELayerNode
     if isinstance(mixture, SparseTopKMoELayerNode):
@@ -1211,24 +1224,43 @@ def _mixture_like(
         raise ValueError(f"Mixtures of type {type(mixture).__name__} cannot be transformed")
     _adopt_settings(mixture, new)
     _set_training_mode(new, cast(torch.nn.Module, mixture.model).training)
+    devices = getattr(mixture, "expert_devices", None)
+    if isinstance(new, SparseTopKMoELayerNode) and devices is not None:
+        new.expert_devices = tuple(
+            devices[index] if index < len(devices) else None for index in range(len(expert_nodes))
+        )
     if name == mixture.name:
         new.description, new.metadata = mixture.description, copy.deepcopy(mixture.metadata)
     return new
 
 
 def _fresh_like(node: Node, name: str) -> Node:
-    """Return a new node, named ``name``, of the type and configuration of ``node``, with new weights."""
+    """Return a new node, named ``name``, of the type and configuration of ``node``, with new weights.
+
+    The new node and its child nodes are placed like their counterparts in ``node``, on their
+    devices and in their floating dtypes, and a mixture's experts as the old ones were placed.
+    """
+
+    def placed(new: NodeT, old: Node) -> NodeT:
+        """Return ``new``, moved to the device and floating dtype of the weights of ``old``."""
+
+        parameters = [] if old.model is None else list(old.model.parameters())
+        reference = next((parameter for parameter in parameters if parameter.is_floating_point()), None)
+        if reference is not None:
+            _place_like(new, reference)
+        return new
 
     fresh: Node
     if isinstance(node, (FeedForwardBlock, FFNExpertNode)):
-        fresh = type(node).from_persisted_config(name=name, payload=node.to_persisted_config())
+        fresh = placed(type(node).from_persisted_config(name=name, payload=node.to_persisted_config()), node)
     elif isinstance(node, MoELayerNode):
         gate = node.gating_node
         fresh = _mixture_like(
             node,
             name=name,
-            gating_node=SoftmaxGatingNode.from_persisted_config(
-                name=f"{name}_gate", payload=gate.to_persisted_config()
+            gating_node=placed(
+                SoftmaxGatingNode.from_persisted_config(name=f"{name}_gate", payload=gate.to_persisted_config()),
+                gate,
             ),
             expert_nodes=[
                 _fresh_like(expert, f"{name}_expert_{index}") for index, expert in enumerate(node.expert_nodes)
@@ -1461,12 +1493,26 @@ def _add_noise(module: torch.nn.Module, std: float, generator: torch.Generator |
 
 
 def _place_like(node: Node, reference: Tensor) -> None:
-    """Move the modules of ``node`` and its child nodes to the device and floating dtype of ``reference``."""
+    """Move the module of ``node``, a node built anew, to the device and floating dtype of ``reference``.
 
-    for visit in walk_child_nodes([node]):
-        model = getattr(visit.node, "model", None)
-        if model is not None:
-            model.to(device=reference.device, dtype=reference.dtype)
+    The module holds those of the child nodes that ``node`` owns, such as a mixture's router and
+    experts, but not that of a node it holds by reference, such as a layer's ``ffn_node``, which
+    stays where it is. Experts placed on devices of their own (see
+    :meth:`~neubau.node_types.SparseTopKMoELayerNode.place_experts`) stay there and take the
+    dtype alone, as when a network moves.
+    """
+
+    model = node.model
+    if model is None:
+        return
+
+    def convert(tensor: Tensor) -> Tensor:
+        """Return ``tensor``, if it is floating-point in the dtype of ``reference``, on its own device."""
+
+        return tensor.to(dtype=reference.dtype) if tensor.is_floating_point() else tensor
+
+    with keeping_placed_nodes([node], convert):
+        model.to(device=reference.device, dtype=reference.dtype)
 
 
 def _adopt_settings(source: Node, target: Node) -> None:
