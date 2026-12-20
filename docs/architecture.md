@@ -722,11 +722,13 @@ Outlier features (`outlier_features`) keep a few input columns of a layer's weig
 dtype. Activations rather than weights are what is large there, so finding them takes inputs:
 `quantize` holds the original weights, runs the network on the calibration batches through the
 quantised layers, whose forward pre-hooks record the largest magnitude of each input feature,
-and quantises the layers again with zeros in the chosen columns, so that they widen no group's
-range. The layer keeps what the original columns differ from the dequantised zeros by, not the
-columns themselves, so that every form of its product, the dequantised weight, the scaled output
-of one 8-bit row and PyTorch's int4 kernel, adds them back exactly: `index_add` into the
-dequantised weight, or a product with the outlier inputs added to the output.
+and quantises the layers again with zeros in the chosen columns. A zero widens no 8-bit row's
+range, which is symmetric about zero, nor that of a 4-bit group whose weights have both signs; in
+a 4-bit group whose other weights all share a sign it stretches the range to zero, which rounds
+them more coarsely. The layer keeps what the original columns differ from the dequantised zeros
+by, not the columns themselves, so that every form of its product, the dequantised weight, the
+scaled output of one 8-bit row and PyTorch's int4 kernel, adds them back exactly: `index_add` into
+the dequantised weight, or a product with the outlier inputs added to the output.
 
 Fitted scales (`fit_scales`) take inputs as well, from the same calibration run: the pre-hooks
 also keep a few hundred rows of each layer's inputs, from each call up to an even share of 512,

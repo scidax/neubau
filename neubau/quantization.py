@@ -159,7 +159,8 @@ class QuantizedLinear(torch.nn.Module):
     ``(out_features, outliers)`` in the dtype of the scales, holds what the original weights of
     their columns differ from the dequantised ones by, so the layer multiplies with the original
     columns. The quantised weight has zeros in their place, which leave the other features'
-    scales alone. A few input features of models such as GPT-2 reach values a hundred times the
+    scales alone, except in a 4-bit group whose other weights all share a sign, whose range they
+    stretch to zero. A few input features of models such as GPT-2 reach values a hundred times the
     others', which magnify the rounding of their columns; :func:`quantize` finds them with
     ``outlier_features`` from calibration inputs.
 
