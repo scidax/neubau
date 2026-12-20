@@ -8,7 +8,7 @@ prompts with a cache, greedily or by sampling.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping, Sequence
 import contextlib
 import math
 from numbers import Integral, Real
@@ -132,13 +132,14 @@ class KVCache:
     ceil(max_len / block_size))``, says which block of the pools holds each sequence's
     positions from ``j * block_size`` on; all layers use the same table. A call hands each
     sequence the free blocks that the positions it writes need, and :meth:`reset` takes them
-    all back, so the pools need room for the positions the sequences hold together rather than
-    for ``batch_size * max_len``: ``num_blocks`` defaults to the latter, in blocks, and a
-    smaller one saves the difference. ``free_blocks`` counts the blocks left. The blocks are
-    handed out on the device, without reading anything on the host, so compiled steps keep
-    their shapes and can run as CUDA graphs. In eager mode a call for which too few blocks are
-    free raises ``ValueError`` before any layer writes. A compiled call is not checked: one
-    that runs out of blocks overwrites blocks of other sequences, which makes the outputs
+    back, all of them or those of some rows, so the pools need room for the positions the
+    sequences hold together rather than for ``batch_size * max_len``: ``num_blocks`` defaults
+    to the latter, in blocks, and a smaller one saves the difference. ``free_blocks`` counts
+    the blocks left. The blocks are handed out on the device, without reading anything on the
+    host, so compiled steps keep their shapes and can run as CUDA graphs. In eager mode a call
+    for which too few blocks are free raises ``ValueError`` before any layer writes. A
+    compiled call is not checked: one that runs out of blocks overwrites blocks of other
+    sequences, which makes the outputs
     wrong without an error, and leaves ``free_blocks`` negative. The next eager call then
     raises ``ValueError``, and so does :func:`generate` after its last step, so give a compiled
     cache the blocks its calls need. Each layer attends to its sequences' blocks gathered
@@ -153,6 +154,10 @@ class KVCache:
     equally often, since each call gathers weights from all of them. :func:`generate` stops
     early on a process whose sequences have all stopped, so give the processes the same
     ``max_new_tokens`` and no ``stop_token``, or prompts that stop together.
+
+    A row can start a new sequence while the others go on: :meth:`reset` with ``rows`` empties
+    some rows, and calls inside :meth:`for_rows` run for some rows only, such as the prompts
+    of the new sequences. :func:`generate` batches continuously this way.
 
     Copying a node or network does not copy its cache: the copy holds the same cache, which
     has buffers for the original layers only, so a copy of ``cache.network`` or of a layer
@@ -237,6 +242,12 @@ class KVCache:
         )
         self._held_blocks = torch.zeros(self.batch_size, dtype=torch.long, device=device)
         self._free_count = torch.tensor(self.num_blocks, device=device)
+        # The free blocks, the first free_count entries of a stack from which calls take the top
+        # ones; reset(rows) pushes the blocks of those rows. The last entry takes the pushes of
+        # entries that are no block, since index_put_ writes every entry of its index
+        self._free_stack = torch.arange(self.num_blocks + 1, device=device)
+        # The rows of the cache that the calls run for, within for_rows, or None for all rows
+        self._call_rows: Tensor | None = None
         # Whether a layer keeps a pool of blocks, so that each call hands out the blocks it needs
         self._has_pools = self.block_size is not None and any(window is None for window in self._windows)
         # The slot the next layer appends to, checked in calls that run eagerly throughout
@@ -308,14 +319,101 @@ class KVCache:
 
         return self
 
-    def reset(self) -> None:
-        """Empty the cache for new sequences; the buffers keep their size, and a paged cache gets all its blocks back."""
+    def reset(self, rows: Tensor | Sequence[int] | None = None) -> None:
+        """Empty the cache for new sequences, or with ``rows`` only those rows, which then hold no positions.
 
-        self.lengths.zero_()
-        self._next_slot = 0
-        self._block_table.fill_(self.num_blocks)
-        self._held_blocks.zero_()
-        self._free_count.fill_(self.num_blocks)
+        The buffers keep their size, and a paged cache gets the blocks of the emptied rows back
+        for any sequence to take. The other rows keep their positions, so a sequence that stops
+        can give its row to a new one while the others go on (see :meth:`for_rows`). ``rows``
+        holds distinct row indices. Emptying some rows of a paged cache whose compiled calls ran
+        out of blocks raises ``ValueError``; emptying all of it starts it afresh.
+        """
+
+        if rows is None:
+            self.lengths.zero_()
+            self._next_slot = 0
+            self._block_table.fill_(self.num_blocks)
+            self._held_blocks.zero_()
+            self._free_count.fill_(self.num_blocks)
+            self._free_stack.copy_(torch.arange(self.num_blocks + 1, device=self._free_stack.device))
+            return
+        row_index = self._validate_rows(rows, "reset")
+        if self.block_size is not None:
+            self._check_blocks()
+            # Push each row's blocks, the first held[b] entries of its table row, onto the free stack
+            held = self._held_blocks[row_index]  # (rows,)
+            order = torch.arange(self._blocks_per_sequence, device=held.device)
+            pushed = order < held[:, None]  # (rows, blocks per sequence)
+            destination = self._free_count + (torch.cumsum(held, dim=0) - held)[:, None] + order
+            blocks = self._block_table[row_index, : self._blocks_per_sequence]
+            self._free_stack.index_put_(
+                (torch.where(pushed, destination, self.num_blocks),), torch.where(pushed, blocks, self.num_blocks)
+            )
+            self._free_count.add_(held.sum())
+            self._block_table.index_fill_(0, row_index, self.num_blocks)
+            self._held_blocks.index_fill_(0, row_index, 0)
+        self.lengths.index_fill_(0, row_index, 0)
+
+    @contextlib.contextmanager
+    def for_rows(self, rows: Tensor | Sequence[int]) -> Iterator[None]:
+        """Run the calls of ``cache.network`` inside for these rows of the cache only.
+
+        The inputs of such a call hold ``len(rows)`` sequences, the ``i``-th of which continues
+        row ``rows[i]``; the other rows keep their positions. A sequence that takes the row of
+        one that stopped (see :meth:`reset`) has its prompt run this way while the others
+        generate in calls of all rows. These calls run as prompts do, eagerly or with the
+        compiled prompts (see :meth:`compile`), whatever their length, so that the compiled
+        steps keep their shapes. ``rows`` holds distinct row indices.
+        """
+
+        row_index = self._validate_rows(rows, "for_rows")
+        previous = self._call_rows
+        self._call_rows = row_index
+        try:
+            yield
+        finally:
+            self._call_rows = previous
+
+    def _validate_rows(self, rows: Tensor | Sequence[int], caller: str) -> Tensor:
+        """Return ``rows`` as a ``(rows,)`` tensor of indices on the cache's device, after checking them."""
+
+        if isinstance(rows, Tensor):
+            if rows.ndim != 1 or rows.dtype.is_floating_point or rows.dtype == torch.bool:
+                raise ValueError(
+                    f"KVCache.{caller} needs rows as a 1-D tensor of integers, got a {rows.dtype} tensor of shape "
+                    f"{list(rows.shape)}"
+                )
+            values = [int(row) for row in rows.tolist()]
+        elif isinstance(rows, Sequence) and not isinstance(rows, str):
+            values = list(rows)
+        else:
+            raise ValueError(f"KVCache.{caller} needs rows as a sequence of integers, got {type(rows).__name__}")
+        if not values or any(
+            isinstance(row, bool) or not isinstance(row, Integral) or not 0 <= int(row) < self.batch_size
+            for row in values
+        ):
+            raise ValueError(
+                f"KVCache.{caller} needs rows as integers in [0, {self.batch_size}), at least one, got {values}"
+            )
+        if len(set(values)) != len(values):
+            raise ValueError(f"KVCache.{caller} needs distinct rows, got {values}")
+        return torch.tensor([int(row) for row in values], dtype=torch.long, device=self.lengths.device)
+
+    def call_lengths(self) -> Tensor:
+        """Return how many positions each sequence of the current call holds, ``(batch,)``.
+
+        That is ``lengths``, or within :meth:`for_rows` the lengths of those rows. The causal
+        layers read it, rather than ``lengths``, wherever they need the lengths of the call.
+        """
+
+        return self.lengths if self._call_rows is None else self.lengths[self._call_rows]
+
+    def _row_index(self) -> Tensor:
+        """Return the rows of the cache that the current call runs for, ``(batch,)``."""
+
+        if self._call_rows is not None:
+            return self._call_rows
+        return torch.arange(self.batch_size, device=self.lengths.device)
 
     def compile(
         self, *, decode_attention: str = "flex", prompts: bool | Mapping[str, Any] = False, **options: Any
@@ -381,9 +479,11 @@ class KVCache:
         would record a CUDA graph for each prompt length, and ``fullgraph`` would fail on the
         mixtures. Prompts keep each mixture's own dispatch, whose copy to the host breaks their
         graph at every mixture, and attend with ``scaled_dot_product_attention``. A call of one
-        token per sequence is a step, whatever it follows. Compiled prompts count towards the
+        token per sequence is a step, whatever it follows, unless it runs for some rows only
+        (see :meth:`for_rows`): such calls run as prompts do. Compiled prompts count towards the
         limit above as well: one more graph for each shape of cache, whatever the prompts'
-        lengths, and in a model with mixtures one for each piece between the breaks.
+        lengths, two more if calls run for some rows, one for a single row and one for several,
+        and in a model with mixtures that many for each piece between the breaks.
 
         A network with 8-bit layers (:func:`~neubau.quantization.quantize` with ``bits=8``)
         compiles with Inductor's coordinate-descent tuning, and ``cache.tunes_steps`` then reads
@@ -421,7 +521,7 @@ class KVCache:
         # into them can run as a CUDA graph (mode="reduce-overhead"), which an input that
         # changes otherwise prevents. Unguarded: a new cache of the same shape still reuses the
         # compiled step, which CUDA graphs record again for its addresses
-        paging = (self._block_table, self._held_blocks, self._free_count)
+        paging = (self._block_table, self._held_blocks, self._free_count, self._free_stack)
         for tensor in (*self._keys, *self._values, self.lengths, self._key_positions, *paging):
             torch._dynamo.mark_static_address(tensor, guard=False)
         self.network.compile(**options)
@@ -467,7 +567,7 @@ class KVCache:
         causal layer with rotary positions turns its queries and keys by these positions.
         """
 
-        return self.lengths[:, None] + torch.arange(seq_len, device=self.lengths.device)
+        return self.call_lengths()[:, None] + torch.arange(seq_len, device=self.lengths.device)
 
     def append(
         self,
@@ -537,13 +637,16 @@ class KVCache:
         # scatter_, is written in place by torch.compile; a compiled scatter_ into the buffer
         # would copy all of it in every call
         index = (
-            torch.arange(batch_size, device=device)[:, None, None],
+            self._row_index()[:, None, None],
             torch.arange(key.shape[1], device=device)[None, :, None],
             positions[:, None, :],
         )
         keys, values = self._keys[slot], self._values[slot]
         keys.index_put_(index, key.to(dtype=keys.dtype))
         values.index_put_(index, value.to(dtype=values.dtype))
+        if self._call_rows is not None:
+            # A call for some rows attends to theirs alone
+            keys, values = keys[self._call_rows], values[self._call_rows]
         visible = self._key_positions <= positions[:, None, :, None]
         if window is not None:
             visible = visible & (self._key_positions > positions[:, None, :, None] - window)
@@ -560,8 +663,10 @@ class KVCache:
         """
 
         block_size, blocks = cast(int, self.block_size), self._blocks_per_sequence
-        needed = torch.div(self.lengths + seq_len + block_size - 1, block_size, rounding_mode="floor")
-        new = (needed.clamp(max=blocks) - self._held_blocks).clamp(min=0)  # (batch,)
+        rows = self._call_rows
+        held = self._held_blocks if rows is None else self._held_blocks[rows]
+        needed = torch.div(self.call_lengths() + seq_len + block_size - 1, block_size, rounding_mode="floor")
+        new = (needed.clamp(max=blocks) - held).clamp(min=0)  # (batch,)
         total = new.sum()
         if not _is_traced():
             self._check_blocks()
@@ -570,15 +675,19 @@ class KVCache:
                     f"KVCache has {int(self._free_count)} of {self.num_blocks} blocks free, too few for the "
                     f"{int(total)} that the call needs; make a cache with more num_blocks, or reset it"
                 )
-        # New block j of sequence b is the free block below those of the earlier sequences
+        # New block j of sequence b is the free block below those of the earlier sequences on
+        # the stack of free blocks
         order = torch.arange(-(-seq_len // block_size) + 1, device=new.device)  # (most new blocks,)
         taken = new[:, None] > order  # (batch, most new blocks)
         before = torch.cumsum(new, dim=0) - new
-        block = (self._free_count - 1 - (before[:, None] + order)).clamp(min=0)
-        logical = torch.where(taken, self._held_blocks[:, None] + order, blocks)
-        rows = torch.arange(self.batch_size, device=new.device)[:, None].expand_as(logical)
-        self._block_table.index_put_((rows, logical), torch.where(taken, block, self.num_blocks))
-        self._held_blocks.add_(new)
+        block = self._free_stack[(self._free_count - 1 - (before[:, None] + order)).clamp(min=0)]
+        logical = torch.where(taken, held[:, None] + order, blocks)
+        table_rows = self._row_index()[:, None].expand_as(logical)
+        self._block_table.index_put_((table_rows, logical), torch.where(taken, block, self.num_blocks))
+        if rows is None:
+            self._held_blocks.add_(new)
+        else:
+            self._held_blocks.index_add_(0, rows, new)
         self._free_count.sub_(total)
 
     def _check_blocks(self) -> None:
@@ -602,7 +711,9 @@ class KVCache:
 
         block_size = cast(int, self.block_size)
         pool_keys, pool_values = self._keys[slot], self._values[slot]
-        blocks = self._block_table.gather(1, torch.div(positions, block_size, rounding_mode="floor"))
+        rows = self._call_rows
+        table_rows = self._block_table if rows is None else self._block_table[rows]
+        blocks = table_rows.gather(1, torch.div(positions, block_size, rounding_mode="floor"))
         index = (
             blocks[:, None, :],
             torch.arange(key.shape[1], device=key.device)[None, :, None],
@@ -611,8 +722,8 @@ class KVCache:
         pool_keys.index_put_(index, key.to(dtype=pool_keys.dtype))
         pool_values.index_put_(index, value.to(dtype=pool_values.dtype))
         # Each sequence's blocks in order, as an unpaged buffer holds its positions
-        table = self.block_table
-        batch, heads, head_dim = self.batch_size, int(pool_keys.shape[1]), int(pool_keys.shape[3])
+        table = table_rows[:, : self._blocks_per_sequence]
+        batch, heads, head_dim = int(table.shape[0]), int(pool_keys.shape[1]), int(pool_keys.shape[3])
         span = self._blocks_per_sequence * block_size
         keys, values = (
             pool[table].permute(0, 2, 1, 3, 4).reshape(batch, heads, span, head_dim)[:, :, : self.max_len]
@@ -643,8 +754,9 @@ class KVCache:
         # (batch, seq_len), also without a pad_mask
         real = seq_len if pad_mask is None else (~pad_mask).sum(dim=1, keepdim=True)
         kept = ((steps < real) & (steps >= real - window)).expand(batch_size, seq_len)
+        rows = self._call_rows
         index = (
-            torch.arange(batch_size, device=device)[:, None, None],
+            self._row_index()[:, None, None],
             torch.arange(kv_heads, device=device)[None, :, None],
             torch.where(kept, positions % window, window)[:, None, :],
         )
@@ -654,16 +766,19 @@ class KVCache:
             values.index_put_(index, value.to(dtype=values.dtype))
             held = _held_positions(positions - (~kept).long(), window)
             visible = (held >= 0) & (held > positions - window)
+            if rows is not None:
+                keys, values = keys[rows], values[rows]
             # A padded step, which keeps nothing, sees itself in the last slot
             return keys, values, torch.cat((visible, ~kept), dim=1)[:, None, None, :]
         # Several tokens may take the places of positions that earlier ones among them still
         # see, so they attend to the buffer as it was and to themselves, and are written after
-        held = _held_positions(self.lengths[:, None] - 1, window)[:, None, :]
+        held = _held_positions(self.call_lengths()[:, None] - 1, window)[:, None, :]
         earlier = (held >= 0) & (held > positions[:, :, None] - window)
         among_new = (steps[None, :] <= steps[:, None]) & (steps[None, :] > steps[:, None] - window)
         visible = torch.cat((earlier, among_new.expand(batch_size, -1, -1)), dim=2)[:, None]
-        attended_keys = torch.cat((keys[:, :, :window], key.to(dtype=keys.dtype)), dim=2)
-        attended_values = torch.cat((values[:, :, :window], value.to(dtype=values.dtype)), dim=2)
+        held_keys, held_values = (keys, values) if rows is None else (keys[rows], values[rows])
+        attended_keys = torch.cat((held_keys[:, :, :window], key.to(dtype=keys.dtype)), dim=2)
+        attended_values = torch.cat((held_values[:, :, :window], value.to(dtype=values.dtype)), dim=2)
         keys.index_put_(index, key.to(dtype=keys.dtype))
         values.index_put_(index, value.to(dtype=values.dtype))
         return attended_keys, attended_values, visible
@@ -677,16 +792,25 @@ class KVCache:
 
         if self._slots.get(str(layer.object_id)) == len(self._keys) - 1:
             # Padding does not count, so the next real token takes the first padded position
-            self.lengths.add_(seq_len if pad_mask is None else (~pad_mask).sum(dim=1))
+            if self._call_rows is None:
+                self.lengths.add_(seq_len if pad_mask is None else (~pad_mask).sum(dim=1))
+                return
+            real = torch.full_like(self._call_rows, seq_len) if pad_mask is None else (~pad_mask).sum(dim=1)
+            self.lengths.index_add_(0, self._call_rows, real)
 
     def _check_call(self, batch_size: int, seq_len: int) -> None:
         """Raise ``ValueError`` for another batch size and, in eager mode, for a call that does not fit."""
 
-        if batch_size != self.batch_size:
+        if self._call_rows is not None and batch_size != int(self._call_rows.shape[0]):
+            raise ValueError(
+                f"KVCache runs this call for {int(self._call_rows.shape[0])} rows (see for_rows), got a batch of "
+                f"{batch_size}"
+            )
+        if self._call_rows is None and batch_size != self.batch_size:
             raise ValueError(f"KVCache holds batch_size={self.batch_size} sequences, got a batch of {batch_size}")
         if _is_traced():
             return
-        held = int(self.lengths.max())
+        held = int(self.call_lengths().max())
         if held + seq_len > self.max_len:
             raise ValueError(
                 f"KVCache is full: a sequence holds {held} of max_len={self.max_len} positions, so {seq_len} new "
@@ -776,14 +900,16 @@ class _CachedNetwork(Network):
         # whenever it was sharded (see shard_network)
         self._node_runners = source._node_runners
         length = self._call_length(kwargs)
+        # A call for some rows of the cache (see KVCache.for_rows) runs as a prompt does
+        some_rows = self.kv_cache._call_rows is not None
         # Known before the call, so the compiled step sees the same dispatch every time
         fixed_steps = self._compiled or self.kv_cache._eager_fixed_dispatch
-        self._fixed_dispatch = fixed_steps and length == 1
+        self._fixed_dispatch = fixed_steps and length == 1 and not some_rows
         # Once compiled, calls of several tokens per sequence, such as prompts, run with the
         # prompts' compiled module call or else eagerly, with the module call itself: that
         # bypasses the compiled call of this network alone, where a stance such as force_eager
         # would hold in every thread
-        prompts = self._compiled and length is not None and length > 1
+        prompts = self._compiled and length is not None and (length > 1 or some_rows)
         eager_prompt = prompts and self._prompt_call is None
         prompt_call = (self._call_impl if eager_prompt else self._prompt_call) if prompts else None
         # A compiled call that breaks its graph, as at a mixture's dispatch, may run some layers
@@ -1019,6 +1145,7 @@ def generate(
     stop_token: int | None = None,
     generator: torch.Generator | None = None,
     cache: KVCache | None = None,
+    max_batch_size: int | None = None,
     output_name: str = "logits",
 ) -> tuple[Tensor, Tensor]:
     """Extend a batch of prompts by up to ``max_new_tokens`` tokens each, with a :class:`KVCache`.
@@ -1040,12 +1167,26 @@ def generate(
     tokens, and True where a sequence had already stopped, where ``tokens`` holds
     ``stop_token``. Runs without gradients and leaves the training mode as it is, so call
     ``network.eval()`` first unless dropout is wanted. Without ``cache`` it makes one of
-    ``prompt_len + max_new_tokens - 1`` positions. A cache made from ``network`` for this batch
-    size and large enough is reset and reused instead, with its compiled network if
-    :meth:`KVCache.compile` was called, so that later calls do not compile again. A paged
-    cache also needs blocks for the positions its sequences hold together: an eager call that
-    needs more raises ``ValueError``, and compiled steps that ran out of them, which gave wrong
-    tokens, make ``generate`` raise ``ValueError`` after its last step.
+    ``prompt_len + max_new_tokens - 1`` positions, with a row for every prompt, or for at most
+    ``max_batch_size`` of them. A cache made from ``network`` with that many positions is reset
+    and reused instead, with its compiled network if :meth:`KVCache.compile` was called, so
+    that later calls do not compile again. A paged cache also needs blocks for the positions
+    its sequences hold together: an eager call that needs more raises ``ValueError``, and
+    compiled steps that ran out of them, which gave wrong tokens, make ``generate`` raise
+    ``ValueError`` after its last step.
+
+    A cache with fewer rows than prompts, or a ``max_batch_size`` below their number, batches
+    continuously: the rows take the first prompts, and as soon as a sequence stops, after its
+    stop token or its ``max_new_tokens`` tokens, its row is emptied (see :meth:`KVCache.reset`)
+    and takes the next prompt, so that no row feeds padding while prompts wait. The prompts
+    that rows take in a step run together in a call for those rows (see
+    :meth:`KVCache.for_rows`), eagerly unless the cache compiles prompts, and the other rows
+    then take their step in a call of all rows, so that compiled steps keep their shapes.
+    Every sequence is extended as it would be alone, up to rounding: greedy tokens are those
+    of one batch of all prompts, while sampled tokens come from ``generator`` in another order.
+    A paged cache gives the blocks of a sequence that stopped to the sequences after it. A cache
+    with more rows than prompts leaves the extra rows idle, so that a compiled cache of one
+    size serves any number of prompts.
     """
 
     if not isinstance(input_ids, Tensor) or input_ids.ndim != 2 or input_ids.dtype != torch.long:
@@ -1068,6 +1209,8 @@ def generate(
         top_k = _validate_count("top_k", top_k, minimum=1)
     if stop_token is not None:
         stop_token = _validate_count("stop_token", stop_token, minimum=0)
+    if max_batch_size is not None:
+        max_batch_size = _validate_count("max_batch_size", max_batch_size, minimum=1)
     if pad_mask is None:
         pad_mask = torch.zeros_like(input_ids, dtype=torch.bool)
     elif pad_mask.dtype != torch.bool or tuple(pad_mask.shape) != tuple(input_ids.shape):
@@ -1089,15 +1232,29 @@ def generate(
 
     needed = prompt_len + max_new_tokens - 1
     if cache is None:
-        cache = KVCache(network, batch_size=batch_size, max_len=needed)
+        rows = batch_size if max_batch_size is None else min(batch_size, max_batch_size)
+        cache = KVCache(network, batch_size=rows, max_len=needed)
     else:
         if cache.source is not network:
             raise ValueError("generate got a KVCache made from another network")
-        if cache.batch_size != batch_size or cache.max_len < needed:
+        if max_batch_size is not None and max_batch_size != cache.batch_size:
             raise ValueError(
-                f"generate needs a KVCache for {batch_size} sequences of {needed} positions, got {cache!r}"
+                f"generate got max_batch_size={max_batch_size} and a KVCache of batch_size={cache.batch_size}; "
+                "give one of them"
             )
+        if cache.max_len < needed:
+            raise ValueError(f"generate needs a KVCache of at least {needed} positions, got {cache!r}")
         cache.reset()
+    if cache.batch_size != batch_size:
+        return _generate_continuously(
+            cache,
+            input_ids,
+            pad_mask,
+            max_new_tokens=max_new_tokens,
+            sampling=(temperature, top_k, generator),
+            stop_token=stop_token,
+            output_name=output_name,
+        )
 
     device = cache.lengths.device
     tokens: list[Tensor] = []
@@ -1131,6 +1288,135 @@ def generate(
         # Compiled steps hand out blocks unchecked, so that they read nothing on the host
         cache._check_blocks()
     return torch.stack(tokens, dim=1), torch.stack(padding, dim=1)
+
+
+def _generate_continuously(
+    cache: KVCache,
+    input_ids: Tensor,
+    pad_mask: Tensor,
+    *,
+    max_new_tokens: int,
+    sampling: tuple[float, int | None, torch.Generator | None],
+    stop_token: int | None,
+    output_name: str,
+) -> tuple[Tensor, Tensor]:
+    """Extend the prompts in the rows of ``cache``, each row taking the next prompt once its sequence stops.
+
+    Returns what :func:`generate` returns, for checked arguments and an empty cache whose batch
+    size differs from the number of prompts.
+    """
+
+    temperature, top_k, generator = sampling
+    num_prompts, rows = int(input_ids.shape[0]), cache.batch_size
+    device = cache.lengths.device
+    prompt_lengths = (~pad_mask).sum(dim=1).tolist()
+    # The tokens of each prompt's sequence and how many it has, with a last row that takes
+    # what idle rows write
+    tokens = torch.full(
+        (num_prompts + 1, max_new_tokens), 0 if stop_token is None else stop_token, dtype=torch.long, device=device
+    )
+    counts = torch.zeros(num_prompts + 1, dtype=torch.long, device=device)
+    # Each row's prompt (num_prompts while idle), its tokens so far, and whether it generates
+    row_prompt = torch.full((rows,), num_prompts, dtype=torch.long, device=device)
+    row_count = torch.zeros(rows, dtype=torch.long, device=device)
+    live = torch.zeros(rows, dtype=torch.bool, device=device)
+    free_rows, queued, live_rows = list(range(rows)), 0, 0
+    # The rows that feed their token in the next step, and the tokens they feed
+    stepping: Tensor | None = None
+    token = row_count
+    next_logits: Tensor | None = None
+    step_causal_mask = make_causal_mask(1, device=device)
+
+    with torch.no_grad():
+        while True:
+            # Free rows take the next prompts, which give their first tokens' logits
+            refilled = free_rows[: num_prompts - queued]
+            refill_logits = None
+            if refilled:
+                prompts = list(range(queued, queued + len(refilled)))
+                refill_logits = _run_prompts(
+                    cache,
+                    refilled,
+                    input_ids[prompts],
+                    pad_mask[prompts],
+                    [prompt_lengths[i] for i in prompts],
+                    output_name,
+                )
+                refilled_index = torch.tensor(refilled, dtype=torch.long, device=device)
+                row_prompt.index_copy_(0, refilled_index, torch.tensor(prompts, dtype=torch.long, device=device))
+                row_count.index_fill_(0, refilled_index, 0)
+                live.index_fill_(0, refilled_index, True)
+                queued += len(refilled)
+                free_rows = free_rows[len(refilled) :]
+            # The rows that went on take their step; the others feed padding
+            if stepping is not None and live_rows > 0:
+                outputs = cache.network(
+                    input_ids=token[:, None], pad_mask=~stepping[:, None], causal_mask=step_causal_mask
+                )
+                next_logits = _output(outputs, output_name)[:, -1]
+            if refill_logits is not None:
+                if next_logits is None:
+                    next_logits = refill_logits.new_zeros((rows, int(refill_logits.shape[-1])))
+                next_logits = next_logits.index_copy(0, refilled_index, refill_logits)
+                live_rows += len(refilled)
+            if live_rows == 0:
+                break
+            next_logits = cast(Tensor, next_logits)
+
+            # Choose and record each live row's next token; idle rows write into the last row
+            token = _choose_tokens(next_logits, temperature=temperature, top_k=top_k, generator=generator)
+            tokens.index_put_((row_prompt, row_count.clamp(max=max_new_tokens - 1)), token)
+            row_count.add_(live.long())
+            counts.index_put_((row_prompt,), row_count)
+            done = live & (row_count >= max_new_tokens)
+            if stop_token is not None:
+                done = done | (live & (token == stop_token))
+            stepping = live & ~done
+            live = stepping.clone()
+            finished = done.nonzero().flatten().tolist()
+            live_rows -= len(finished)
+            if finished:
+                # Emptied, the rows of stopped sequences take the next prompts, and in a paged
+                # cache their blocks go to whichever sequence needs them
+                cache.reset(rows=finished)
+                row_prompt.index_fill_(0, torch.tensor(finished, dtype=torch.long, device=device), num_prompts)
+                free_rows = sorted(free_rows + finished)
+
+    if cache.block_size is not None:
+        cache._check_blocks()
+    counts = counts[:num_prompts]
+    steps = int(counts.max())
+    stopped = torch.arange(steps, device=device)[None, :] >= counts[:, None]
+    return tokens[:num_prompts, :steps], stopped
+
+
+def _run_prompts(
+    cache: KVCache, rows: list[int], input_ids: Tensor, pad_mask: Tensor, lengths: list[int], output_name: str
+) -> Tensor:
+    """Run prompts in the given rows of ``cache``; return the logits of their last tokens, ``(rows, vocab)``.
+
+    ``input_ids`` and ``pad_mask`` hold one right-padded prompt per row, of ``lengths`` tokens.
+    """
+
+    width = max(lengths)
+    if cache.compiles_prompts and width == 1 and cache.max_len > 1:
+        # Padded to two tokens, so that compiled prompts of one token take the graph of longer ones
+        input_ids = torch.cat((input_ids, input_ids[:, :1]), dim=1)
+        pad_mask = torch.cat((pad_mask, torch.ones_like(pad_mask[:, :1])), dim=1)
+        width = 2
+    inputs = {
+        "input_ids": input_ids[:, :width],
+        "pad_mask": pad_mask[:, :width],
+        "causal_mask": make_causal_mask(width, device=cache.lengths.device),
+    }
+    if rows == list(range(cache.batch_size)):
+        outputs = cache.network(**inputs)
+    else:
+        with cache.for_rows(rows):
+            outputs = cache.network(**inputs)
+    logits = _output(outputs, output_name)
+    last = torch.tensor(lengths, dtype=torch.long, device=logits.device) - 1
+    return logits[torch.arange(len(rows), device=logits.device), last]
 
 
 def _choose_tokens(

@@ -3,6 +3,28 @@
 Notable changes to NEUBAU. Versions follow [semantic versioning](https://semver.org/); while the
 version is below 1.0, minor versions may change the public API and the save format.
 
+## Unreleased
+
+### New
+
+- **Continuous batching.** `generate(..., max_batch_size=...)`, or a cache with fewer rows than
+  prompts, extends that many sequences at a time, and a row whose sequence stops takes the next
+  prompt at once, instead of feeding padding until the longest sequence of its batch ends. Greedy
+  tokens are those of one batch of all prompts; sampling stays reproducible with a generator but
+  draws in another order. A cache with more rows than prompts leaves the extra rows idle, so a
+  compiled cache of one size serves any number of prompts. On a CPU, 64 prompts with replies of 1
+  to 32 tokens (12.6 on average) in rows of 8 left 9.8 % of the row-steps idle instead of 60.5 %
+  in batches of 8, with 111 instead of 248 one-token calls. The architecture notes describe it
+  ("Continuous batching").
+  - `KVCache.reset(rows=...)` empties some rows: their lengths become 0, and a paged cache takes
+    back their blocks, onto a stack of free blocks from which the next calls take them.
+  - `KVCache.for_rows(rows)` runs the calls of `cache.network` inside it for those rows only,
+    such as the prompts of new sequences while the others go on. These calls run as prompts do,
+    eagerly or with the compiled prompts, so a compiled step keeps its shape; compiled prompts take
+    one more graph for calls for several rows and one for a single row.
+  - `KVCache.call_lengths()` gives the lengths of the rows a call runs for, which the causal
+    layers' flex attention masks now read instead of `lengths`.
+
 ## 0.3.0 (2026-12-20)
 
 ### Upgrading from 0.2.0

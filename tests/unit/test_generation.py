@@ -986,7 +986,7 @@ def test_generate_reuses_a_given_cache() -> None:
     for _ in range(2):
         assert torch.equal(generate(lm, input_ids, max_new_tokens=5, cache=cache)[0], expected)
     assert cache.lengths.tolist() == [8, 8]
-    with pytest.raises(ValueError, match="generate needs a KVCache for 2 sequences of 13 positions"):
+    with pytest.raises(ValueError, match="generate needs a KVCache of at least 13 positions"):
         generate(lm, input_ids, max_new_tokens=10, cache=cache)
     with pytest.raises(ValueError, match="generate got a KVCache made from another network"):
         generate(_lm(), input_ids, max_new_tokens=2, cache=cache)

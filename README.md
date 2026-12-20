@@ -410,6 +410,11 @@ each of them a rolling buffer of `sliding_window + 1` positions, attended to wit
 `KVCache(..., block_size=16, num_blocks=...)` pages the cache: sequences of different lengths share pools of blocks,
 handed out as they grow, so the cache needs room for the positions they hold together rather than for `max_len` each.
 
+With more prompts than rows, `generate` batches continuously: `generate(lm, prompts, ..., max_batch_size=32)`, or a
+cache with fewer rows than prompts, extends 32 sequences at a time, and a row whose sequence stops takes the next prompt
+at once instead of feeding padding until the longest sequence ends. Greedy tokens are those of one batch of all
+prompts, and a compiled cache of one size serves any number of prompts.
+
 `quantize` stores the linear weights of a trained network in fewer bits, for inference: in 8 bits with a scale per
 output feature, or in 4 bits with a scale and zero point per group of input features (128 by default). The network then
 generates, compiles, saves and loads as before. Embeddings, norms and routers keep their weights, and so do output and

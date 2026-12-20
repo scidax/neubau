@@ -547,13 +547,16 @@ of blocks, `(num_blocks + 1, num_kv_heads, block_size, head_dim)`, which all seq
 one block table for all layers, `(batch, ceil(max_len / block_size) + 1)`. The first layer of a
 call hands out the blocks, with the checks that the call fits, before any layer writes, so that a
 call refused for too few free blocks leaves rolling buffers as they were too: each sequence needs
-those up to the one that holds the last position the call writes, padding included. Blocks come
-back only all at once, on `reset`, so the free blocks are always blocks 0 to `free_count - 1`,
-and the sequences take the highest of them in turn, each below those of the sequences before it,
-by a cumulative sum on the device. Nothing is read on the host, so a compiled step keeps its
-shapes and its graph and can run as a CUDA graph; only the eager check that enough blocks are
-free reads the count. A compiled call that runs out of blocks hands out block 0 for each block it
-lacks, so sequences write over each other's blocks and the outputs are wrong, and leaves the count
+those up to the one that holds the last position the call writes, padding included. The free
+blocks are the first `free_count` entries of a stack, `(num_blocks + 1,)`, and the sequences take
+the top ones in turn, each below those of the sequences before it, by a cumulative sum on the
+device. `reset` puts every block back in order; `reset(rows=...)` pushes the blocks of those
+rows, the first entries of their rows of the table, onto the stack, also by a cumulative sum, so a
+sequence that starts in an emptied row takes the blocks that one which stopped gave back. Nothing
+is read on the host, so a compiled step keeps its shapes and its graph and can run as a CUDA
+graph; only the eager check that enough blocks are free reads the count. A compiled call that
+runs out of blocks hands out the block at the bottom of the stack for each block it lacks, so
+sequences write over each other's blocks and the outputs are wrong, and leaves the count
 negative: the next eager call and `generate`, after its last step, read it and raise `ValueError`.
 The extra block, which no sequence holds, fills the table's empty entries, and the table's extra
 column takes the writes of the entries that a call hands no block, since `index_put_` writes every
@@ -711,6 +714,44 @@ steps with temperature and top-k, a stop token and a token limit. NEUBAU leaves 
 its users, but a cache must be driven in a particular way, which this loop shows and tests from
 end to end; callers who need other sampling, such as top-p, per-sequence generators or beam
 search, drive `cache.network` the same way.
+
+### Continuous batching
+
+A batch of one call per step keeps its rows until its longest sequence ends: a sequence that
+stops after its stop token feeds padding from then on, and in reinforcement learning, where many
+replies to the same prompts end at very different lengths, most rows of the last steps can be
+padding. With more prompts than the cache has rows (`max_batch_size`, or a cache with fewer
+rows), `generate` therefore gives a row the next prompt as soon as its sequence stops.
+
+The cache supports this with two operations on rows. `reset(rows=...)` empties some rows: their
+lengths become 0, and a paged cache pushes their blocks onto its stack of free blocks (see above).
+`for_rows(rows)` is a context in which calls of `cache.network` run for those rows only: their
+inputs hold one sequence per selected row, positions and pad masks are those rows', each layer
+writes its keys and values into those rows of its buffers or their blocks, attends to them alone,
+and the last layer advances their lengths alone, with `index_add_`. The selection lives on the
+cache, and the cache's methods take it into account where the layers ask for positions and
+lengths: `new_positions`, `positions`, `append`, `advance` and `call_lengths`, the lengths that
+the flex attention masks read. Calls outside the context run for all rows exactly as before, so a
+compiled step's graph does not change.
+
+Each round of the loop chooses a token for every live row, writes it into the output at that
+row's prompt and count, and finds the rows whose sequence stopped, the one read on the host per
+step. Those rows are reset, the next prompts run together in one call for the free rows, sliced
+to the longest of them, and the rows that went on take their step in a call of all rows, in which
+the new and the idle rows feed padding at their own positions, as stopped sequences do in a batch
+of one call. Since a row that stopped is emptied before that step, its padding lands at position
+0, and a sequence never needs more than its prompt and `max_new_tokens - 1` positions, as alone.
+The step is the same one-token call of all rows as in `generate`'s batch, so a compiled step serves
+it without recompiling. The calls for some rows run as prompts do, eagerly or with the compiled
+prompts, whatever their length: a one-token call for one row compiled as a step would compile a
+step of another shape. Compiled with dynamic shapes, they take one graph for several rows and one
+for a single row, since PyTorch specialises sizes of 1, and one-token prompts are padded to two
+tokens so that they share the graph of longer ones.
+
+Each sequence is computed as it would be alone, with masks that keep padding and other rows out,
+so greedy tokens are those of one batch of all prompts, which the tests check for every layout,
+paged or not. Sampling draws from the generator for all rows in every round, idle ones included,
+so it is reproducible with a generator but draws other tokens than a batch of all prompts.
 
 ### Weight-only quantisation
 

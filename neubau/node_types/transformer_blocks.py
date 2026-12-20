@@ -1180,12 +1180,14 @@ class CausalEncoderLayer(EncoderLayer):
                 query,
                 keys.to(dtype=query.dtype),
                 values.to(dtype=query.dtype),
-                cache.lengths,
+                cache.call_lengths(),
                 window=self.sliding_window,
             )
             cache.advance(self, int(x.shape[1]), pad_mask)
         elif flex_prompt:
-            block_mask = cached_block_mask(cache.lengths, int(x.shape[1]), int(keys.shape[2]), self.sliding_window)
+            block_mask = cached_block_mask(
+                cache.call_lengths(), int(x.shape[1]), int(keys.shape[2]), self.sliding_window
+            )
             attended = flex_sequence_attention(
                 query, keys.to(dtype=query.dtype), values.to(dtype=query.dtype), block_mask
             )
