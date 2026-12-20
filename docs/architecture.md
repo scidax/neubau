@@ -1046,7 +1046,8 @@ the previous state, schemas included. Run settings set for the replaced node, or
 nodes at the same positions, carry over to the new node, which takes the network's training
 mode. `insert_node` wires the new node's other inputs from the sources of the node it follows,
 such as a stack's masks. Other networks and parent nodes that hold the old node keep it, and an
-optimiser must be built again for the new parameters.
+optimiser must be built again for the new parameters. Both refuse a sharded network, whose FSDP
+units would keep running the old nodes: a network changes before `shard_network` shards it.
 
 Layers can share one `ffn_node`, as causal population layers share their expert pool. A
 transformation of one of them copies that layer with a new `ffn_node`, so the layer leaves the

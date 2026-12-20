@@ -896,7 +896,8 @@ def replace_node(network: Network, key: str, node: Node) -> None:
     (``Network.set_run_settings(nodes=...)``) carry over to the node and its child nodes at the
     same positions that take them. Raises ``ValueError``,
     and leaves the network unchanged, when ``node`` does not fit its inputs or its name is
-    another node's. Other networks and parent nodes that hold the replaced node keep it, and an
+    another node's, or when the network is sharded (see :func:`~neubau.distributed.shard_network`),
+    whose FSDP units would keep running the replaced node. Other networks and parent nodes that hold the replaced node keep it, and an
     optimiser over the network's parameters needs the new ones.
     """
 
@@ -973,8 +974,8 @@ def insert_node(network: Network, key: str, node: Node, *, after: str, output_in
     ``after``, such as the pad and causal masks of the layers of a stack. The node takes the
     network's training mode, and the network configures the node's schemas, registers its
     modules and sets its run settings. Raises
-    ``ValueError``, and leaves the network unchanged, when ``node`` does not fit or ``key`` or
-    its name is taken.
+    ``ValueError``, and leaves the network unchanged, when ``node`` does not fit, ``key`` or
+    its name is taken, or the network is sharded, as :func:`replace_node` says.
     """
 
     # Validate inputs
@@ -1065,8 +1066,22 @@ def _set_training_mode(node: Node, training: bool) -> None:
 
 
 def _restructure(network: Network, nodes: dict[str, Node], connections: dict[str, list[Connection]]) -> None:
-    """Give ``network`` new nodes and connections, or raise and leave it unchanged if they do not fit."""
+    """Give ``network`` new nodes and connections, or raise and leave it unchanged if they do not fit.
 
+    A sharded network (see :func:`~neubau.distributed.shard_network`) is refused: its FSDP units
+    would keep running the old nodes.
+    """
+
+    sharded = bool(network._node_runners)
+    if not sharded and torch.distributed.is_available():
+        from torch.distributed.fsdp import FSDPModule
+
+        sharded = isinstance(network, FSDPModule)
+    if sharded:
+        raise ValueError(
+            f"Network '{network.name}' is sharded, and the nodes of a sharded network must not change: "
+            "change them before sharding it (shard_network)"
+        )
     network._validate_unique_node_names(nodes)
     previous = (
         network.nodes,

@@ -30,6 +30,7 @@ from neubau import (
     replace_node,
     save_network,
     save_node,
+    shard_network,
     split_expert,
     widen_feed_forward,
     zero_output_layer,
@@ -258,6 +259,33 @@ def test_replace_node_rejects_a_node_that_does_not_fit_and_leaves_the_network_un
 
     assert network.nodes["text_encoder_1"] is previous
     assert output_drift(original, network, **inputs) == 0
+
+
+@pytest.mark.skipif(
+    not (torch.distributed.is_available() and torch.distributed.is_gloo_available()),
+    reason="needs torch.distributed with gloo",
+)
+def test_a_sharded_network_refuses_to_change_its_nodes(tmp_path: Path) -> None:
+    from torch.distributed.device_mesh import init_device_mesh
+
+    network = _lm(norm_first=True)
+    pruned = prune_feed_forward(network.nodes["text_encoder_0"], d_ff=8).node
+    layer = zero_output_layer(cast(CausalEncoderLayer, network.nodes["text_encoder_0"]), name="new").node
+    # One process, as the sharding tests set it up
+    torch.distributed.init_process_group("gloo", init_method=f"file://{tmp_path / 'init'}", rank=0, world_size=1)
+    try:
+        shard_network(network, init_device_mesh("cpu", (1,)))
+        nodes, connections = dict(network.nodes), dict(network.connections)
+
+        # The sharded units would keep running the old nodes
+        with pytest.raises(ValueError, match="Network 'lm' is sharded, and the nodes of a sharded network must not"):
+            replace_node(network, "text_encoder_0", pruned)
+        with pytest.raises(ValueError, match="is sharded"):
+            insert_node(network, "new", layer, after="text_encoder_0")
+
+        assert network.nodes == nodes and network.connections == connections
+    finally:
+        torch.distributed.destroy_process_group()
 
 
 # Mixtures of experts
