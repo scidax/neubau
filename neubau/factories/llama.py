@@ -122,9 +122,11 @@ def build_llama_lm(
     padding, where Transformers' ``attention_mask`` is 1 at tokens. Positions count from the
     start of the input, as in Transformers without ``position_ids``; since rotary attention
     depends only on how far apart two positions are, left padding changes no output at a
-    token. :func:`~neubau.generation.generate` continues a batch of prompts with a key-value
-    cache that holds the key and value heads only. Like every PyTorch module, the network
-    starts in training mode; call ``eval()`` for the model's outputs without dropout.
+    token, unless ``"dynamic"`` or ``"longrope"`` scaling chooses the frequencies by the largest
+    position of a call, padding included. :func:`~neubau.generation.generate` continues a batch
+    of prompts with a key-value cache that holds the key and value heads only. Like every
+    PyTorch module, the network starts in training mode; call ``eval()`` for the model's outputs
+    without dropout.
 
     ``state_dict`` maps Llama's parameter names to tensors, as ``LlamaForCausalLM.state_dict()``
     or a published ``model.safetensors`` holds them. With ``tie_word_embeddings=True`` it may

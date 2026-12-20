@@ -309,6 +309,23 @@ def test_cached_logits_follow_transformers_cache_as_the_frequencies_change(name:
     assert not torch.allclose(whole, torch.cat(expected, dim=1), atol=1e-5, rtol=1e-5)
 
 
+def test_dynamic_scaling_depends_on_the_current_call_alone() -> None:
+    reference = _transformers_model("llama_dynamic")
+    lm = _neubau_model("llama_dynamic", reference.state_dict())
+    longer = torch.randint(0, LLAMA["vocab_size"], (1, 2 * SEQ_LEN))
+    shorter = torch.randint(0, LLAMA["vocab_size"], (1, SEQ_LEN))
+    with torch.no_grad():
+        fresh = reference(input_ids=shorter).logits
+        reference(input_ids=longer)
+        after_longer = reference(input_ids=shorter).logits
+    _logits(lm, longer, torch.ones_like(longer))
+
+    # Both calls pass the original context of 6 positions: Transformers' model keeps the
+    # frequencies of its longest call, where NEUBAU's computes them from each call
+    torch.testing.assert_close(_logits(lm, shorter, torch.ones_like(shorter)), fresh, atol=1e-5, rtol=1e-5)
+    assert not torch.allclose(after_longer, fresh, atol=1e-5, rtol=1e-5)
+
+
 @pytest.mark.parametrize("compiled", [False, True], ids=["eager", "compiled"])
 @pytest.mark.parametrize("name", [name for name in MODELS if name not in RECOMPUTED_IN_GENERATE])
 def test_greedy_generation_gives_transformers_tokens(name: str, compiled: bool) -> None:

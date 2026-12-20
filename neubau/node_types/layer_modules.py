@@ -77,7 +77,9 @@ class RotaryScaling:
     - ``"dynamic"`` (dynamic NTK scaling) leaves the frequencies alone while a call's positions
       stay within ``original_max_position_embeddings``. Beyond it, it raises the base to
       ``base * (factor * n / original - (factor - 1)) ** (head_dim / (head_dim - 2))``, where
-      ``n`` is one more than the call's largest position.
+      ``n`` is one more than the call's largest position. The frequencies depend on the current
+      call alone: Transformers' model keeps those of its longest call until a call stays below
+      the original context again, so after a longer call it computes other values.
     - ``"yarn"`` divides by ``factor`` the frequencies that turn fewer than ``beta_slow`` times
       (default 1) over ``original_max_position_embeddings`` positions, keeps those that turn more
       than ``beta_fast`` times (default 32), and moves those in between along a linear ramp,
@@ -93,8 +95,8 @@ class RotaryScaling:
 
     ``"dynamic"`` and ``"longrope"`` thus choose their frequencies by the largest position of a
     call, padding included, as Transformers does: a sequence's outputs can depend on the other
-    sequences of its batch, and the keys of a key-value cache keep the frequencies of the call
-    that computed them.
+    sequences of its batch and on its left padding, and the keys of a key-value cache keep the
+    frequencies of the call that computed them.
 
     Each kind needs ``factor`` and the fields above that it names without a default; it takes no
     field of another kind. Raises ``ValueError`` for other kinds, missing or foreign fields and

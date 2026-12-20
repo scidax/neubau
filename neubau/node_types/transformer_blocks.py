@@ -270,8 +270,10 @@ class EncoderLayer(Node):
       they are, so left padding shifts no scores.
     - ``rotary_scaling``: a :class:`~neubau.node_types.layer_modules.RotaryScaling`, or a
       mapping of its fields, that scales the rotary frequencies for contexts longer than a model
-      first trained on, as Llama 3.1 and later do (``"llama3"``), or ``"linear"``; it needs
-      ``rotary=True``.
+      first trained on: ``"linear"``, ``"llama3"`` as in Llama 3.1 and later, ``"dynamic"``
+      (dynamic NTK scaling), ``"yarn"`` or ``"longrope"``; it needs ``rotary=True``. With
+      ``"dynamic"`` and ``"longrope"`` the frequencies depend on the largest position of a call,
+      padding included, so left padding changes the outputs.
     - ``rotary_dim``: the number of features of each head, the first ones, that the rotary
       positions turn (default all ``head_dim``), as Phi-4-mini's ``partial_rotary_factor`` sets
       it; the others pass unturned. It needs ``rotary=True``, and must be even and at most

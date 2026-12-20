@@ -346,7 +346,9 @@ operations and order: `"linear"` divides them all by its factor; `"llama3"`, Lla
 only those whose wavelength is above the context the model first trained on, divided by
 `low_freq_factor`, and moves those between that and the context divided by `high_freq_factor`
 smoothly towards their divided value; `"dynamic"` raises the base once a call's largest position
-passes that context; `"yarn"` divides the frequencies that turn few times over that context, keeps
+passes that context, from that call alone, where Transformers' model keeps the base of its longest
+call until a call stays below that context again; `"yarn"` divides the frequencies that turn few
+times over that context, keeps
 those that turn many times and ramps those between, and multiplies the cosine and sine, and so the
 queries and keys, by its attention factor; and `"longrope"` divides each frequency by a factor of
 its own, from one list within that context and another beyond it, with an attention factor too.
@@ -356,7 +358,8 @@ keys keep the frequencies of the call that computed them, which agrees with Tran
 not with one pass over the whole sequence. The layer saves the scaling as a mapping of its fields.
 Positions count from the start of the input, or with a key-value cache from each sequence's own
 length (`KVCache.new_positions`); since rotary attention depends only on how far apart two positions
-are, left padding changes no output at a token. `GatedFeedForward` computes
+are, left padding changes no output at a token, except with dynamic scaling and LongRoPE, which
+choose their frequencies by the largest position, padding included. `GatedFeedForward` computes
 `down(act(gate(x)) * up(x))` with one fused `gate_up_proj`, whose rows hold the gate first, and
 drops out the product.
 
