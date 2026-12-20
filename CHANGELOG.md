@@ -144,7 +144,8 @@ version is below 1.0, minor versions may change the public API and the save form
     frequencies by the largest position of a call, padding included: padding on either side that
     takes a call past `original_max_position_embeddings` changes a sequence's outputs, which can
     thus depend on the other sequences of its batch, and a cache's keys keep the frequencies of the
-    call that computed them.
+    call that computed them. Dynamic scaling works its frequencies out from each call alone, where
+    Transformers keeps those of its longest call until a call falls below the original context.
   - `CausalEncoderLayer` takes `sliding_window`: each position sees itself and the
     `sliding_window - 1` positions before it, as Transformers' `sliding_window` does, with either
     padding side, with a cache and in compiled one-token steps on CUDA devices, where the decoding
@@ -158,12 +159,15 @@ version is below 1.0, minor versions may change the public API and the save form
     those of `"sdpa"` up to rounding, but on an RTX 4070, in training steps of GPT-2 small's shape
     at 1,024 positions in bfloat16, flex attention ran at 22,200 tokens per second against 38,300
     with left padding, so `"sdpa"` stays the default.
-  - `RMSNormNode` normalises with RMS norm and learned scales, and `neubau.builders.build_norm_node`
-    builds it for `norm="rms"`, otherwise a `LayerNormNode`. `PositionalEncodingNode` takes
-    `encoding="none"`, which adds no positions and keeps the dropout and the length check. The
-    builders of encoder bodies take the layer options, pass them to every layer and build their
-    trailing norm with `build_norm_node`; `build_causal_encoder_nodes` and `build_causal_body` take
-    `windowed_layers`.
+  - The RMS norms of the layers, QK-norm and the new `RMSNormNode` are
+    `neubau.node_types.layer_modules.LlamaRMSNorm`, a `torch.nn.RMSNorm` that casts back to the
+    input's dtype before it multiplies by its weight, as Transformers' `LlamaRMSNorm` does: in
+    bfloat16, SmolLM2-135M gives the logits of Transformers' model exactly. `RMSNormNode` normalises
+    with RMS norm and learned scales, and `neubau.builders.build_norm_node` builds it for
+    `norm="rms"`, otherwise a `LayerNormNode`. `PositionalEncodingNode` takes `encoding="none"`,
+    which adds no positions and keeps the dropout and the length check. The builders of encoder
+    bodies take the layer options, pass them to every layer and build their trailing norm with
+    `build_norm_node`; `build_causal_encoder_nodes` and `build_causal_body` take `windowed_layers`.
   - `ModelFactorySpec` takes the layer options; `positional_encoding="rotary"` with `rotary_base`,
     `rotary_scaling` and `rotary_dim`, which turns the queries and keys of the text layers while
     vision inputs keep sinusoidal patch positions, and `"none"`, which gives the token inputs no
@@ -174,15 +178,15 @@ version is below 1.0, minor versions may change the public API and the save form
     default and MoE families pass the layer options to every encoder layer, text and vision, and the
     norm options to the trailing norms; the MoE family gives `gated_ffn` and `ffn_bias` to its
     experts instead of its layers, and the population family refuses the layer options and the
-    window.
+    window. A `rotary_base` without `positional_encoding="rotary"` raises a `ValueError`.
   - `ModelFactorySpec` also takes the dropout of its models: `embedding_dropout_p` on the token and
     position embeddings of every family (GPT-2's `embd_pdrop`), and `attention_dropout_p`,
     `ffn_dropout_p` and `residual_dropout_p` for the encoder layers of the default family; the MoE
     and population families keep taking those three from their own specs. The defaults, 0, 0.1, 0.1
     and `None` (which uses `ffn_dropout_p`), are what the factories used before, so default models
-    are unchanged; GPT-2 has 0.1, 0.1, 0 and 0.1. The fields of the layer options count in
-    `spec_fingerprint` only where they differ from their defaults, but the dropout fields always
-    count, so every spec's fingerprint differs from 0.2.0's.
+    are unchanged; GPT-2 has 0.1, 0.1, 0 and 0.1. The new fields, the dropout rates included, count
+    in `spec_fingerprint` only where they differ from their defaults, so specs that leave them alone
+    keep their 0.2.0 fingerprints.
   - `neubau.factories.build_gpt2_lm` builds a language model in GPT-2's layout, dropout included,
     from the values of Transformers' `GPT2Config` (by default those of GPT-2's 124M model) and loads
     GPT-2's weights into it: a mapping of GPT-2's parameter names to tensors, as
@@ -208,7 +212,8 @@ version is below 1.0, minor versions may change the public API and the save form
     three quarters of each head. `max_seq_len`, NEUBAU's own and by default
     `max_position_embeddings`, is the longest input, so that a model can run past the context its
     configuration names. `llama_state_dict` and `phi3_state_dict` return a network's weights under
-    these names.
+    these names; `llama_state_dict` refuses layers whose heads turn only in part, which
+    `phi3_state_dict` takes.
   - These builders read the rotary scalings above from `rope_parameters` or `rope_scaling`, with
     Transformers' defaults; `build_phi3_lm` reads `"su"` and `"yarn"` as LongRoPE, as `Phi3Config`
     does. The weights are checked before anything is copied: missing, unexpected or mis-shaped
@@ -282,12 +287,12 @@ version is below 1.0, minor versions may change the public API and the save form
     new modules, which `network` and the composite nodes in it hold afterwards, through the new
     `CompositeNode.refresh_model()`; another network that shares such a node keeps registering the
     old module, in `parameters()`, `state_dict()` and `to()`, until `quantize` is called on it too.
-    The weights cannot be trained, `gpt2_state_dict`, `llama_state_dict` and `phi3_state_dict` do
-    not take quantised networks, and the node transformations other than `post_norm_to_pre_norm`
-    refuse quantised nodes: load weights and transform first, and quantise last. On an RTX 4070,
-    over 256 LAMBADA passages, GPT-2 with 8-bit layers kept the most likely token of its bfloat16
-    model at 91.7 % of positions; quantising its tied head costs much more ("Weight-only
-    quantisation" in the architecture notes).
+    The weights cannot be trained, `gpt2_state_dict`, `llama_state_dict` and `phi3_state_dict`
+    refuse quantised networks with a `ValueError`, and the node transformations other than
+    `post_norm_to_pre_norm` refuse quantised nodes: load weights and transform first, and quantise
+    last. On an RTX 4070, over 256 LAMBADA passages, GPT-2 with 8-bit layers kept the most likely
+    token of its bfloat16 model at 91.7 % of positions; quantising its tied head costs much more
+    ("Weight-only quantisation" in the architecture notes).
   - `quantize(..., outlier_features=k, calibration=inputs)` keeps unquantised the weights of the `k`
     input features of each layer with the largest magnitudes in its inputs when the network runs on
     `calibration`, a batch of inputs or a sequence of them. `fit_scales=True` fits each scale to the
@@ -295,11 +300,14 @@ version is below 1.0, minor versions may change the public API and the save form
     0.05 (`FIT_CLIP_RATIOS`), under which its share of the error of the layer's outputs is least, as
     AWQ clips them; `fit_clip` runs the search for one weight, and `QuantizedLinear.from_weight`
     takes the fractions as `clip`. A layer that no calibration batch reaches stays as it was
-    quantised. Both save and load with the layer and enter its state ID. On 32 LAMBADA passages,
-    with 16 outlier features per layer and 4-bit groups of 128, the two together cut the mean KL
-    divergence of 4-bit Qwen3 1.7B from the unquantised model from 0.84 to 0.11; outlier features
-    did more than fitted scales in every model measured, and add 1 to 3 % to the size of 4-bit
-    weights.
+    quantised. When calibration fails, such as on inputs the network refuses, `quantize` gives the
+    nodes their modules back and the network stays as it was; a call with `outlier_features` or
+    `fit_scales` that finds no module left to quantise raises a `ValueError`, since quantised
+    modules stay as they are. Both save and load with the layer and enter its state ID. On 32
+    LAMBADA passages, with 16 outlier features per layer and 4-bit groups of 128, the two together
+    cut the mean KL divergence of 4-bit Qwen3 1.7B from the unquantised model from 0.84 to 0.11;
+    outlier features did more than fitted scales in every model measured, and add 1 to 3 % to the
+    size of 4-bit weights.
   - `KVCache.compile` turns on Inductor's coordinate-descent tuning for networks with 8-bit layers
     during the cache's calls (`cache.tunes_steps`), unless another backend or the caller's options
     set it; the flag is global, so code compiling in another thread meanwhile sees it too. Without
