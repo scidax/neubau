@@ -753,6 +753,55 @@ so greedy tokens are those of one batch of all prompts, which the tests check fo
 paged or not. Sampling draws from the generator for all rows in every round, idle ones included,
 so it is reproducible with a generator but draws other tokens than a batch of all prompts.
 
+### Speculative decoding
+
+Each step of `generate` reads all of the network's weights for one token per sequence, and where
+reading them takes most of the step, as on a GPU, a step of a few tokens takes about as long.
+With a `draft` network, a smaller model with the same inputs and vocabulary, `generate` decodes
+speculatively (Leviathan et al., 2023; Chen et al., 2023): the draft proposes `draft_tokens`
+tokens per sequence in as many steps, and the network scores the last token it chose and all
+proposals in one call of `draft_tokens + 1` tokens. Each sequence keeps the proposals up to the
+first one the network rejects and adds the network's own token after them, so a round adds 1 to
+`draft_tokens + 1` tokens for one call of the network and `draft_tokens + 1` steps of the draft.
+
+Both networks take the prompts first, and the first new token is the network's. At the start of
+a round, each cache holds every token but the last one chosen, the pending token. The draft takes
+the pending token and proposes `d1`, takes `d1` and proposes `d2`, and so on; its last step only
+takes in `dk`, so that both caches hold the same positions after the round. The network's call
+takes `[pending, d1, ..., dk]` and gives the logits for `d1` to `dk` and for the token after
+`dk`. Greedily, a sequence keeps `d1` to `dj` while each is the network's most likely token, and
+adds the network's choice at `j + 1`; these are the tokens that greedy decoding without a draft
+chooses. Sampling, `di` stays if `u * q(di) < p(di)` for a uniform `u`, for the network's
+probability `p` and the draft's `q` after `temperature` and `top_k`, as long as all proposals
+before it stayed; the token after them is drawn from `max(0, p - q)`, normalised, at the first
+proposal not kept, or from `p` after the last one. Then each token follows the network's
+distribution, whatever the draft proposes. Rows stop at a stop token or `max_new_tokens` within
+a round, and a row that stopped feeds padding, as in a batch of one call.
+
+Both caches then drop the positions of the proposals not kept with `KVCache.truncate`, which
+sets the lengths of the sequences: the positions past them stay in the buffers until the next
+calls write over them, and no call reads them meanwhile, since a new token attends to the
+positions up to its own. A paged cache keeps the blocks of those positions for the sequence,
+which writes them again in the next round. A rolling buffer has written over positions a
+shorter sequence needs again, so decoding with a draft needs caches without rolling buffers, and
+room for `draft_tokens` positions past the last token kept, `prompt_len + max_new_tokens +
+draft_tokens - 1` in all. The draft's calls are one-token steps, compiled if its cache compiles;
+the network's calls of `draft_tokens + 1` tokens run as prompts do, eagerly or with compiled
+prompts, which keeps the network's step graph out of it.
+
+All rows of a batch take the same rounds, until the last of them stops, so the row that keeps
+fewest proposals sets the pace; decoding with a draft therefore runs one batch of all prompts and
+does not combine with continuous batching. The tests check greedy tokens against `generate`
+without a draft for several layouts, paged and compiled caches and rows that keep different
+numbers of proposals, and sampled tokens against the network's exact distribution over two
+tokens of a vocabulary of 5 with a chi-square test. On a CPU, a network of 4 layers of width 64
+with a copy of itself as draft generated 48 tokens for 16 prompts in 17 calls instead of 48 with
+`draft_tokens=2`, 11 with 4 and 7 with 8 (the prompt call included). With noise of 2 % of each
+weight's standard deviation added to the draft's weights it took 19, 16 and 12 calls, with 5 %
+39, 37 and 37, and with 10 % or more 47 or 48: the draft has to agree with the network for most
+tokens of every row. These counts do not depend on the hardware; the time saved does, and was
+not measured on a GPU here.
+
 ### Weight-only quantisation
 
 `neubau.quantize` stores the linear weights of a trained network in fewer bits for inference,
