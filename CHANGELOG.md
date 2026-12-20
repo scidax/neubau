@@ -38,13 +38,15 @@ version is below 1.0, minor versions may change the public API and the save form
   that length, in a graph of their own with the fixed dispatch, rather than as prompts. Both caches
   need `draft_tokens` more positions and no rolling buffers. With fewer rows than prompts
   (`max_batch_size`, or caches with fewer rows) it batches continuously, a row taking the next
-  prompt in both caches once its sequence stops. On a CPU, a network of 4 layers with a copy of
-  itself as draft generated 48 tokens for 16 prompts in 17, 11 and 7 of its calls instead of 48
-  with 2, 4 and 8 proposals per round; with noise of 2 % of each weight's standard deviation on the
-  draft in 19, 16 and 12, and with 5 % in 39, 37 and 37. In rows of 8, 64 prompts with replies of 1
-  to 32 tokens (16.7 on average) took 73 rounds instead of 165 in batches of 8, with 17.0 % of the
-  row-rounds idle instead of 63.3 %, for a draft proposing 2 tokens of which the network kept
-  57.6 %. The architecture notes describe it ("Speculative decoding").
+  prompt in both caches once its sequence stops. With `draft_statistics=DraftStatistics()`,
+  `generate` adds up the rounds, the proposals checked and those kept (`acceptance_rate`). On a
+  CPU, a network of 4 layers with a copy of itself as draft generated 48 tokens for 16 prompts in
+  17, 11 and 7 of its calls instead of 48 with 2, 4 and 8 proposals per round; with noise of 2 % of
+  each weight's standard deviation on the draft in 19, 16 and 12, and with 5 % in 39, 37 and 37. In
+  rows of 8, 64 prompts with replies of 1 to 32 tokens (16.7 on average) took 73 rounds instead of
+  165 in batches of 8, with 17.0 % of the row-rounds idle instead of 63.3 %, for a draft proposing
+  2 tokens of which the network kept 57.6 %. The architecture notes describe it ("Speculative
+  decoding").
   - `KVCache.truncate(lengths)` shortens the sequences to the given lengths, which drops the
     proposals the network does not keep; a paged cache keeps their blocks for the sequence.
 - **Keys and values in 8 bits.** `KVCache(..., dtype=torch.int8)` stores keys and values as

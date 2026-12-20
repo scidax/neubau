@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterator, Mapping, Sequence
 import contextlib
+import dataclasses
 import math
 from numbers import Integral, Real
 from typing import Any, cast
@@ -1288,6 +1289,29 @@ def _nodes_in_run_order(node: Node) -> Iterator[Node]:
         yield visit.node
 
 
+@dataclasses.dataclass
+class DraftStatistics:
+    """How many proposals of a draft :func:`generate` checked and kept, given as ``draft_statistics``.
+
+    ``generate`` adds to the counts, so one instance can sum several calls. ``rounds`` counts
+    the network's calls that check proposals, ``proposed`` the proposals checked,
+    ``draft_tokens`` for each sequence that was generating in a round, and ``accepted`` those
+    the network kept, also ones after a stop token or past ``max_new_tokens``, which
+    ``generate`` then drops. A sequence kept ``draft_tokens * acceptance_rate`` proposals per
+    round on average, and added the network's own token after them.
+    """
+
+    rounds: int = 0
+    proposed: int = 0
+    accepted: int = 0
+
+    @property
+    def acceptance_rate(self) -> float:
+        """Return the share of the proposals that the network kept, ``accepted / proposed``, or 0.0 before any."""
+
+        return self.accepted / self.proposed if self.proposed else 0.0
+
+
 def generate(
     network: Network,
     input_ids: Tensor,
@@ -1303,6 +1327,7 @@ def generate(
     draft: Network | None = None,
     draft_tokens: int = 4,
     draft_cache: KVCache | None = None,
+    draft_statistics: DraftStatistics | None = None,
     output_name: str = "logits",
 ) -> tuple[Tensor, Tensor]:
     """Extend a batch of prompts by up to ``max_new_tokens`` tokens each, with a :class:`KVCache`.
@@ -1365,8 +1390,9 @@ def generate(
     that length: compiled, in a graph of their own with the fixed dispatch (see
     :meth:`KVCache.compile`). The draft's, of one or two tokens, are steps too. With fewer rows
     than prompts, decoding with a draft batches continuously as above, in both caches: the rows
-    of the sequences that stopped in a round take the next prompts before the next round. How many
-    rounds it takes depends on the proposals kept, so
+    of the sequences that stopped in a round take the next prompts before the next round.
+    ``draft_statistics``, a :class:`DraftStatistics`, adds up the rounds and the proposals that
+    ``network`` checked and kept. How many rounds it takes depends on the proposals kept, so
     processes that share the weights of a sharded network (see :class:`KVCache`) would call it
     unequally often: decode without a draft there.
     """
@@ -1395,6 +1421,10 @@ def generate(
         max_batch_size = _validate_count("max_batch_size", max_batch_size, minimum=1)
     if draft is None and draft_cache is not None:
         raise ValueError("generate got a draft_cache without a draft network")
+    if draft is None and draft_statistics is not None:
+        raise ValueError("generate got draft_statistics without a draft network")
+    if draft_statistics is not None and not isinstance(draft_statistics, DraftStatistics):
+        raise ValueError(f"generate needs draft_statistics as a DraftStatistics, got {type(draft_statistics).__name__}")
     if draft is not None:
         if not isinstance(draft, Network):
             raise ValueError(f"generate needs draft as a Network, got {type(draft).__name__}")
@@ -1461,6 +1491,7 @@ def generate(
             sampling=(temperature, top_k, generator),
             stop_token=stop_token,
             output_name=output_name,
+            statistics=draft_statistics,
         )
     if cache.batch_size != batch_size:
         return _generate_continuously(
@@ -1618,6 +1649,7 @@ def _generate_speculatively(
     sampling: tuple[float, int | None, torch.Generator | None],
     stop_token: int | None,
     output_name: str,
+    statistics: DraftStatistics | None,
 ) -> tuple[Tensor, Tensor]:
     """Extend the prompts with proposals of the draft that ``cache.source`` checks, ``draft_tokens`` at a time.
 
@@ -1653,6 +1685,7 @@ def _generate_speculatively(
     catch_up_causal_mask = make_causal_mask(2, device=device)
     check_causal_mask = make_causal_mask(draft_tokens + 1, device=device)
     offsets = torch.arange(draft_tokens + 1, device=device)
+    rounds, proposed_total, accepted_total = 0, row_count.new_zeros(()), row_count.new_zeros(())
 
     def empty(ended: list[int]) -> None:
         """Empty the rows of sequences that stopped in both caches, for the next prompts."""
@@ -1740,6 +1773,9 @@ def _generate_speculatively(
                 top_k=top_k,
                 generator=generator,
             )
+            rounds += 1
+            proposed_total += draft_tokens * live.sum()
+            accepted_total += kept.masked_fill(idle, 0).sum()
 
             # New tokens: the proposals kept, then the network's own; up to a stop token and
             # max_new_tokens, and none for idle rows, whose writes go to the last row
@@ -1776,6 +1812,10 @@ def _generate_speculatively(
     for held_cache in (cache, draft_cache):
         if held_cache.block_size is not None:
             held_cache._check_blocks()
+    if statistics is not None:
+        statistics.rounds += rounds
+        statistics.proposed += int(proposed_total)
+        statistics.accepted += int(accepted_total)
     counts = counts[:num_prompts]
     steps = int(counts.max())
     return tokens[:num_prompts, :steps], torch.arange(steps, device=device)[None, :] >= counts[:, None]
@@ -1888,4 +1928,4 @@ def _validate_count(name: str, value: Any, *, minimum: int) -> int:
     return int(value)
 
 
-__all__ = ["KVCache", "generate"]
+__all__ = ["DraftStatistics", "KVCache", "generate"]

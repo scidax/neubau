@@ -422,7 +422,8 @@ With a smaller `draft` network of the same vocabulary, `generate(lm, prompts, ..
 decodes speculatively: the draft proposes 4 tokens per sequence and the network checks them in one call, keeping those
 it would have chosen itself. Greedy tokens are those of `generate` without a draft, and sampled tokens follow the
 network's distribution, so only the number of the network's calls changes: from one per token to as few as one per 5
-tokens when the draft agrees with it. It batches continuously with `max_batch_size` as well.
+tokens when the draft agrees with it. It batches continuously with `max_batch_size` as well, and `generate(...,
+draft_statistics=DraftStatistics())` counts the proposals checked and kept.
 
 `quantize` stores the linear weights of a trained network in fewer bits, for inference: in 8 bits with a scale per
 output feature, or in 4 bits with a scale and zero point per group of input features (128 by default). The network then

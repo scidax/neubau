@@ -803,20 +803,22 @@ batching"): at the end of a round the rows of the sequences that stopped are emp
 caches, and before the next round the next prompts run in calls for those rows, in the network
 and in the draft, while the rounds' calls of all rows keep their shapes. Whether a row's draft
 lags, and its last proposal, belong to the row and start afresh with its prompt; a sequence whose
-first token already ends it frees its row before any round. On a CPU, 64 prompts with replies of
-1 to 32 tokens (16.7 on average) and a draft with noise of 2 % on the weights of a network of 4
-layers of width 64, proposing 2 tokens of which the network kept 57.6 %, took 73 rounds in rows
-of 8 instead of 165 in batches of 8 prompts, with 17.0 % of the row-rounds idle instead of
-63.3 %; with 4 proposals, 64 instead of 149 rounds. The tests check greedy tokens against
-`generate` without a draft for several layouts, paged and compiled caches, fewer rows than
-prompts and rows that keep different numbers of proposals, and sampled tokens against the
-network's exact distribution over two tokens of a vocabulary of 5 with a chi-square test. On a
-CPU, a network of 4 layers of width 64 with a copy of itself as draft generated 48 tokens for 16
-prompts in 17 calls instead of 48 with `draft_tokens=2`, 11 with 4 and 7 with 8 (the prompt call
-included). With noise of 2 % of each weight's standard deviation added to the draft's weights it
-took 19, 16 and 12 calls, with 5 % 39, 37 and 37, and with 10 % or more 47 or 48: the draft has
-to agree with the network for most tokens of every row. These counts do not depend on the
-hardware; the time saved does, and was not measured on a GPU here.
+first token already ends it frees its row before any round. `DraftStatistics` counts the rounds,
+the proposals checked for the rows that were generating and those kept, on the device, read once
+after the last round. On a CPU, 64 prompts with replies of 1 to 32 tokens (16.7 on average) and a
+draft with noise of 2 % on the weights of a network of 4 layers of width 64, proposing 2 tokens
+of which the network kept 57.6 %, took 73 rounds in rows of 8 instead of 165 in batches of 8
+prompts, with 17.0 % of the row-rounds idle instead of 63.3 %; with 4 proposals, 64 instead of
+149 rounds. The tests check greedy tokens against `generate` without a draft for several layouts,
+paged and compiled caches, fewer rows than prompts and rows that keep different numbers of
+proposals, and sampled tokens against the network's exact distribution over two tokens of a
+vocabulary of 5 with a chi-square test. On a CPU, a network of 4 layers of width 64 with a copy
+of itself as draft generated 48 tokens for 16 prompts in 17 calls instead of 48 with
+`draft_tokens=2`, 11 with 4 and 7 with 8 (the prompt call included). With noise of 2 % of each
+weight's standard deviation added to the draft's weights it took 19, 16 and 12 calls, with 5 %
+39, 37 and 37, and with 10 % or more 47 or 48: the draft has to agree with the network for most
+tokens of every row. These counts do not depend on the hardware; the time saved does, and was not
+measured on a GPU here.
 
 ### Keys and values in 8 bits
 

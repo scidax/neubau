@@ -12,7 +12,7 @@ import pytest
 import torch
 from torch import Tensor
 
-from neubau import KVCache, Network, generate
+from neubau import DraftStatistics, KVCache, Network, generate
 from neubau.factories import (
     ModelFactorySpec,
     MoeFactorySpec,
@@ -192,6 +192,51 @@ def test_a_draft_that_is_the_network_has_all_its_proposals_kept() -> None:
     assert torch.equal(tokens, expected)
     # The first token comes from the prompts' call, then each round adds 4: two rounds for 8 tokens
     assert calls == [3, 3]
+
+
+def test_draft_statistics_count_the_proposals_checked_and_kept() -> None:
+    lm = _lm("sinusoidal")
+    prompts, pad_mask = _prompts()
+    batch = len(PROMPT_LENGTHS)
+
+    same = DraftStatistics()
+    generate(
+        lm, prompts, pad_mask=pad_mask, max_new_tokens=MAX_NEW_TOKENS, draft=lm, draft_tokens=3, draft_statistics=same
+    )
+    # Two rounds for all 6 sequences, each keeping all 3 proposals, as above
+    assert same == DraftStatistics(rounds=2, proposed=2 * 3 * batch, accepted=2 * 3 * batch)
+    assert same.acceptance_rate == 1.0 and DraftStatistics().acceptance_rate == 0.0
+
+    checks: list[int] = []
+
+    def counting(*args: object, **kwargs: object) -> tuple[Tensor, Tensor]:
+        checks.append(1)
+        return _check_proposals(*args, **kwargs)  # type: ignore[arg-type]
+
+    for rows in (batch, 2):
+        once, twice = DraftStatistics(), DraftStatistics()
+        checks.clear()
+        for statistics in (once, twice, twice):
+            with mock.patch("neubau.generation._check_proposals", counting):
+                generate(
+                    lm,
+                    prompts,
+                    pad_mask=pad_mask,
+                    max_new_tokens=MAX_NEW_TOKENS,
+                    max_batch_size=rows,
+                    draft=_drafts(lm)["near"],
+                    draft_tokens=2,
+                    draft_statistics=statistics,
+                )
+        # The counts add up over calls, and every call of the network after the prompts is a round
+        assert twice == DraftStatistics(rounds=2 * once.rounds, proposed=2 * once.proposed, accepted=2 * once.accepted)
+        assert len(checks) == 3 * once.rounds
+        # 2 proposals for each sequence in each of its rounds; a round adds the proposals kept and one
+        # token more, up to the 7 tokens after the first, so some proposals are kept, not all
+        sequence_rounds = once.proposed // 2
+        assert once.proposed % 2 == 0 and sequence_rounds >= once.rounds
+        assert once.accepted + sequence_rounds >= batch * (MAX_NEW_TOKENS - 1)
+        assert 0.0 < once.acceptance_rate < 1.0
 
 
 def test_the_draft_takes_one_call_per_proposal(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -464,6 +509,10 @@ def test_generate_checks_its_draft_arguments() -> None:
         run(draft=draft, draft_cache=KVCache(draft, batch_size=batch, max_len=12))
     with pytest.raises(ValueError, match="needs a draft_cache of the cache's 2 rows and 13 positions"):
         run(draft=draft, max_batch_size=2, draft_cache=KVCache(draft, batch_size=batch, max_len=13))
+    with pytest.raises(ValueError, match="got draft_statistics without a draft network"):
+        run(draft_statistics=DraftStatistics())
+    with pytest.raises(ValueError, match="needs draft_statistics as a DraftStatistics, got dict"):
+        run(draft=draft, draft_statistics={})
     with pytest.raises(ValueError, match="got a draft_cache made from another network than draft"):
         run(draft=draft, draft_cache=KVCache(lm, batch_size=batch, max_len=13))
     with pytest.raises(ValueError, match="only with caches without rolling buffers"):
