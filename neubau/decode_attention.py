@@ -68,6 +68,8 @@ def decode_block_mask(lengths: Tensor, max_len: int, window: int | None = None) 
     partial_indices = (order + full[:, None]).clamp(max=blocks - 1)[:, None, None, :].to(torch.int32)
 
     def visible(b: Tensor, h: Tensor, q: Tensor, kv: Tensor) -> Tensor:
+        """Return whether the new token of sequence ``b`` sees position ``kv``: up to its own."""
+
         return kv <= lengths[b]
 
     return BlockMask.from_kv_blocks(
@@ -101,6 +103,8 @@ def _window_block_mask(lengths: Tensor, max_len: int, window: int) -> BlockMask:
     partial_indices = torch.where(order == 0, torch.where(head, first_block, last_block)[:, None], last_block[:, None])
 
     def visible(b: Tensor, h: Tensor, q: Tensor, kv: Tensor) -> Tensor:
+        """Return whether the new token of sequence ``b`` sees position ``kv``: up to its own, within the window."""
+
         return (kv <= lengths[b]) & (kv > lengths[b] - window)
 
     return BlockMask.from_kv_blocks(

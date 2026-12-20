@@ -79,6 +79,8 @@ def sequence_block_mask(
     """
 
     def visible(b: Tensor, h: Tensor, q: Tensor, kv: Tensor) -> Tensor:
+        """Return whether query ``q`` of sequence ``b`` sees key ``kv`` under the masks and the window."""
+
         seen = kv >= 0
         if attn_mask is not None:
             seen = seen & ~attn_mask[q, kv]
@@ -103,6 +105,8 @@ def cached_block_mask(lengths: Tensor, seq_len: int, max_len: int, window: int |
     """
 
     def visible(b: Tensor, h: Tensor, q: Tensor, kv: Tensor) -> Tensor:
+        """Return whether new token ``q`` of sequence ``b`` sees position ``kv``: up to its own, in the window."""
+
         position = lengths[b] + q
         seen = kv <= position
         if window is not None:

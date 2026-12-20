@@ -177,11 +177,11 @@ class KVCache:
         """Allocate a cache for ``batch_size`` sequences of up to ``max_len`` positions each, paged with ``block_size``."""
 
         if not isinstance(network, Network):
-            raise TypeError(f"KVCache needs a Network, got {type(network).__name__}")
+            raise ValueError(f"KVCache needs a Network, got {type(network).__name__}")
         if dtype is not None and not isinstance(dtype, torch.dtype):
-            raise TypeError(f"KVCache dtype must be a torch.dtype or None, got {dtype!r}")
+            raise ValueError(f"KVCache dtype must be a torch.dtype or None, got {dtype!r}")
         if not isinstance(rolling_windows, bool):
-            raise TypeError(f"KVCache rolling_windows must be True or False, got {rolling_windows!r}")
+            raise ValueError(f"KVCache rolling_windows must be True or False, got {rolling_windows!r}")
         self.rolling_windows = rolling_windows
         self.batch_size = _validate_count("batch_size", batch_size, minimum=1)
         self.max_len = _validate_count("max_len", max_len, minimum=1)
@@ -279,6 +279,8 @@ class KVCache:
         return layers
 
     def __repr__(self) -> str:
+        """Return the cache's network, sizes, number of layers and, where set, its rolling and paging options."""
+
         rolling = ", rolling_windows=True" if self.rolling_windows else ""
         paged = "" if self.block_size is None else f", block_size={self.block_size}, num_blocks={self.num_blocks}"
         return (
@@ -406,7 +408,7 @@ class KVCache:
         elif isinstance(prompts, Mapping):
             prompt_options = dict(prompts)
         else:
-            raise TypeError(
+            raise ValueError(
                 f"KVCache.compile: prompts must be a bool or a mapping of torch.compile options, got {prompts!r}"
             )
         if prompt_options is not None:
@@ -739,6 +741,8 @@ class _CachedNetwork(Network):
     _tunes_steps = False
 
     def __init__(self, source: Network, cache: KVCache) -> None:
+        """Make a network over the nodes of ``source``, linked as ``source`` is, that runs them with ``cache``."""
+
         masks = _causal_mask_inputs(source)
         nodes = _any_length_nodes(source)
         super().__init__(name=f"{source.name}_kv_cache", nodes=nodes)
@@ -1045,7 +1049,14 @@ def generate(
     """
 
     if not isinstance(input_ids, Tensor) or input_ids.ndim != 2 or input_ids.dtype != torch.long:
-        raise ValueError("generate needs input_ids as a (batch, prompt_len) tensor of token ids (torch.long)")
+        got = (
+            f"a {input_ids.dtype} tensor of shape {list(input_ids.shape)}"
+            if isinstance(input_ids, Tensor)
+            else type(input_ids).__name__
+        )
+        raise ValueError(
+            f"generate needs input_ids as a (batch, prompt_len) tensor of token ids (torch.long), got {got}"
+        )
     batch_size, prompt_len = (int(size) for size in input_ids.shape)
     max_new_tokens = _validate_count("max_new_tokens", max_new_tokens, minimum=0)
     if isinstance(temperature, bool) or not isinstance(temperature, Real) or not math.isfinite(temperature):
@@ -1064,8 +1075,14 @@ def generate(
             f"generate needs pad_mask as a boolean tensor shaped like input_ids {list(input_ids.shape)}, "
             f"got {pad_mask.dtype} {list(pad_mask.shape)}"
         )
-    if prompt_len == 0 or bool(pad_mask.all(dim=1).any()):
-        raise ValueError("generate needs at least one token in every prompt")
+    if prompt_len == 0:
+        raise ValueError(f"generate needs at least one token in every prompt, got input_ids of shape {[batch_size, 0]}")
+    empty_rows = pad_mask.all(dim=1).nonzero().flatten().tolist()
+    if empty_rows:
+        raise ValueError(
+            f"generate needs at least one token in every prompt, but pad_mask marks every position of rows "
+            f"{empty_rows} as padding"
+        )
     validate_right_padded(pad_mask)
     if max_new_tokens == 0:
         return input_ids.new_empty((batch_size, 0)), pad_mask.new_empty((batch_size, 0))
@@ -1138,7 +1155,8 @@ def _output(outputs: dict[str, Any], output_name: str) -> Tensor:
         raise ValueError(f"generate: the network has no output {output_name!r}; it has {sorted(outputs)}")
     logits = outputs[output_name]
     if not isinstance(logits, Tensor) or logits.ndim != 3:
-        raise ValueError(f"generate needs logits shaped (batch, seq_len, vocab) under {output_name!r}")
+        got = f"shape {list(logits.shape)}" if isinstance(logits, Tensor) else type(logits).__name__
+        raise ValueError(f"generate needs logits shaped (batch, seq_len, vocab) under {output_name!r}, got {got}")
     return logits
 
 

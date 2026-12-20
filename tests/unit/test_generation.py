@@ -25,6 +25,7 @@ from neubau.factories import (
     build_moe_lm,
     build_population_lm,
 )
+from neubau.generation import _output
 from neubau.node_types import (
     CausalEncoderLayer,
     CompositeNode,
@@ -481,6 +482,10 @@ def test_cache_refuses_networks_it_cannot_run() -> None:
         KVCache(lm, batch_size=1, max_len=positions.max_len + 1)
     with pytest.raises(ValueError, match="batch_size must be an integer >= 1"):
         KVCache(lm, batch_size=0, max_len=4)
+    with pytest.raises(ValueError, match="KVCache needs a Network, got str"):
+        KVCache("lm", batch_size=1, max_len=4)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="KVCache dtype must be a torch.dtype or None, got 'float16'"):
+        KVCache(lm, batch_size=1, max_len=4, dtype="float16")  # type: ignore[arg-type]
     with pytest.raises(ValueError, match=r"\(EncoderLayer\) of network 'image_cls' combines positions"):
         KVCache(build_default_image_classifier(SPEC), batch_size=1, max_len=4)
 
@@ -692,7 +697,7 @@ def test_a_cache_runs_prompts_eagerly_unless_it_compiles_them() -> None:
     prompts = torch.randint(0, VOCAB, (2, 4))
     torch._dynamo.reset()
     cache = KVCache(lm, batch_size=2, max_len=MAX_SEQ_LEN)
-    with pytest.raises(TypeError, match="prompts must be a bool or a mapping of torch.compile options"):
+    with pytest.raises(ValueError, match="prompts must be a bool or a mapping of torch.compile options"):
         cache.compile(prompts="yes")
     assert not cache.compiles_prompts
     # The prompts take the steps' backend
@@ -950,7 +955,7 @@ def test_generate_reuses_a_given_cache() -> None:
         ({"max_new_tokens": 2, "output_name": "scores"}, "the network has no output 'scores'"),
         (
             {"max_new_tokens": 2, "pad_mask": torch.tensor([[False, False], [True, True]])},
-            "at least one token in every prompt",
+            r"at least one token in every prompt, but pad_mask marks every position of rows \[1\] as padding",
         ),
         (
             {"max_new_tokens": 2, "pad_mask": torch.tensor([[False, False], [True, False]])},
@@ -962,5 +967,13 @@ def test_generate_reuses_a_given_cache() -> None:
 def test_generate_validates_its_arguments(options: dict[str, object], message: str) -> None:
     with pytest.raises(ValueError, match=message):
         generate(_lm(), torch.randint(0, VOCAB, (2, 2)), **options)  # type: ignore[arg-type]
-    with pytest.raises(ValueError, match="needs input_ids as a"):
+    with pytest.raises(
+        ValueError, match=r"needs input_ids as a .* \(torch.long\), got a torch.float32 tensor of shape \[2, 2\]"
+    ):
         generate(_lm(), torch.zeros(2, 2), max_new_tokens=2)
+    with pytest.raises(ValueError, match=r"at least one token in every prompt, got input_ids of shape \[2, 0\]"):
+        generate(_lm(), torch.zeros(2, 0, dtype=torch.long), max_new_tokens=2)
+    with pytest.raises(
+        ValueError, match=r"logits shaped \(batch, seq_len, vocab\) under 'logits', got shape \[2, 40\]"
+    ):
+        _output({"logits": torch.zeros(2, VOCAB)}, "logits")

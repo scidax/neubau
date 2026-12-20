@@ -927,7 +927,7 @@ def test_rolling_buffers_keep_only_the_window_and_compute_what_the_whole_sequenc
     # A window that reaches every position of the cache keeps the buffer of max_len
     short = KVCache(lm, batch_size=3, max_len=3, rolling_windows=True)
     assert [keys.shape[2] for keys in short._keys] == [3, 3] and not any(short.rolls(layer) for layer in short._layers)
-    with pytest.raises(TypeError, match="rolling_windows must be True or False, got 1"):
+    with pytest.raises(ValueError, match="rolling_windows must be True or False, got 1"):
         KVCache(lm, batch_size=3, max_len=12, rolling_windows=1)  # type: ignore[arg-type]
 
 
