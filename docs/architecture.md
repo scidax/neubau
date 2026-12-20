@@ -330,7 +330,13 @@ values, and `out_proj` maps the merged heads back to `d_model`; `q_norm` and `k_
 scales of QK-norm. The causal paths read both modules in the same way, and the layer attends in
 one `scaled_dot_product_attention` call with `enable_gqa`, each key and value head serving
 `num_heads // num_kv_heads` consecutive query heads. QK-norm normalises each query and key head
-before the rotary positions turn it. The rotary angles follow the "rotate half" convention of
+before the rotary positions turn it. The RMS norms, those of `norm="rms"`, QK-norm and
+`RMSNormNode`, are `LlamaRMSNorm`, a `torch.nn.RMSNorm` that rounds as Transformers' `LlamaRMSNorm`
+does: it normalises in float32, casts back to the input's dtype and only then multiplies by its
+weight, where `torch.nn.RMSNorm` multiplies in float32 and casts once. The two orders are the same
+in float32; in bfloat16 PyTorch's put the logits of SmolLM2-135M up to 1.6 away from those of
+Transformers' model in bfloat16, and Transformers' order gives them exactly. The rotary angles
+follow the "rotate half" convention of
 Transformers' Llama and are computed in float32 from the positions in every call: a buffer of them
 would be rounded when the network is cast to bfloat16, and would be state to save. With `rotary_dim`
 only the first `rotary_dim` features of each head turn, with the frequencies spread over them as

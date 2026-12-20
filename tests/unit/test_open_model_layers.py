@@ -38,7 +38,7 @@ from neubau.node_types import (
     SparseTopKMoELayerNode,
     TiedTokenProjectionNode,
 )
-from neubau.node_types.layer_modules import apply_rotary, rotary_angles
+from neubau.node_types.layer_modules import LlamaRMSNorm, apply_rotary, rotary_angles
 from neubau.utils import make_causal_mask
 
 D_MODEL, HEADS, D_FF = 16, 4, 24
@@ -234,7 +234,7 @@ def test_options_build_the_modules_of_open_models_and_are_saved_where_set(name: 
     assert isinstance(layer.self_attn, GroupedQueryAttention if grouped else torch.nn.MultiheadAttention)
     assert isinstance(layer.ffn, GatedFeedForward if options.get("gated_ffn") else torch.nn.Sequential)
     rms = options.get("norm") == "rms"
-    assert isinstance(layer.norm1, torch.nn.RMSNorm if rms else torch.nn.LayerNorm)
+    assert isinstance(layer.norm1, LlamaRMSNorm if rms else torch.nn.LayerNorm)
     assert (layer.self_attn.in_proj_bias is None) == (options.get("attention_bias") is False)
     out_bias = options.get("attention_out_bias", options.get("attention_bias", True))
     assert (layer.self_attn.out_proj.bias is None) == (out_bias is False)
@@ -758,6 +758,26 @@ def test_norm_nodes_and_positions_without_a_table() -> None:
     assert positions.model is not None and positions.model.state_dict() == {}
     assert torch.equal(positions(x)[0], x)
     assert positions.to_persisted_config()["encoding"] == "none"
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
+def test_rms_norms_cast_back_before_their_weight_as_llama_does(dtype: torch.dtype) -> None:
+    layer = _layer(CausalEncoderLayer, norm="rms", norm_eps=1e-6, qk_norm=True)
+    norms = {
+        "layer": layer.norm1,
+        "qk_norm": cast(torch.nn.Module, cast(GroupedQueryAttention, layer.self_attn).q_norm),
+        "node": cast(torch.nn.Module, RMSNormNode(name="norm", normalized_shape=D_MODEL, eps=1e-6).model),
+    }
+    for name, norm in norms.items():
+        assert isinstance(norm, LlamaRMSNorm), name
+        norm = norm.to(dtype)
+        with torch.no_grad():
+            norm.weight.uniform_(0.5, 1.5)
+        x = (torch.randn(8, 64, norm.normalized_shape[0]) * 3).to(dtype)
+        # Transformers' LlamaRMSNorm: normalise in float32, cast back, then multiply by the weight
+        upcast = x.float()
+        expected = norm.weight * (upcast * torch.rsqrt(upcast.pow(2).mean(-1, keepdim=True) + 1e-6)).to(dtype)
+        assert torch.equal(norm(x), expected), name
 
 
 # Builders and language models

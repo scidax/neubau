@@ -5,7 +5,7 @@ import torch
 from torch import Tensor
 
 from neubau.node_types.base_node import Node, Schema
-from neubau.node_types.layer_modules import validate_positive_number
+from neubau.node_types.layer_modules import LlamaRMSNorm, validate_positive_number
 from neubau.utils import ensure_int_list
 
 
@@ -152,9 +152,10 @@ class LayerNormNode(Node):
 class RMSNormNode(Node):
     """Apply RMS normalisation over the last dimension, with learned scales and no bias.
 
-    ``torch.nn.RMSNorm`` divides by the root mean square of the features plus ``eps`` under
-    the square root, computing in float32 for lower-precision inputs, and then multiplies by
-    its weight, as Llama's final norm does.
+    The model, a :class:`~neubau.node_types.layer_modules.LlamaRMSNorm`, divides by the root
+    mean square of the features plus ``eps`` under the square root, computing in float32 for
+    lower-precision inputs, casts back and then multiplies by its weight, as Llama's final norm
+    does.
     """
 
     def __init__(self, name: str, *, normalized_shape: int, eps: float = 1e-5) -> None:
@@ -166,7 +167,7 @@ class RMSNormNode(Node):
         self.schema_reuse = "tolerant"
         self.normalized_shape = int(normalized_shape)
         self.eps = validate_positive_number("eps", eps)
-        self.model = torch.nn.RMSNorm(self.normalized_shape, eps=self.eps)
+        self.model = LlamaRMSNorm(self.normalized_shape, eps=self.eps)
         self.trainable = True
 
     def to_persisted_config(self) -> dict[str, Any]:

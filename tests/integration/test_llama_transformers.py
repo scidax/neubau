@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, cast
 
 import pytest
 import torch
@@ -17,6 +17,7 @@ from neubau.factories import (
     llama_state_dict,
     phi3_state_dict,
 )
+from neubau.node_types import CausalEncoderLayer, GroupedQueryAttention
 from neubau.utils import make_causal_mask
 
 # Hugging Face Transformers is no dependency of NEUBAU; CI installs it in a job of its own
@@ -230,6 +231,23 @@ def test_models_loaded_from_transformers_give_their_logits(name: str, attn_imple
     assert logits.shape == expected.shape
     torch.testing.assert_close(logits[tokens], expected[tokens], atol=1e-5, rtol=1e-5)
     assert torch.isfinite(logits).all()
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+def test_rms_norms_round_as_transformers_in_lower_precision(dtype: torch.dtype) -> None:
+    reference = _transformers_model("qwen3")
+    lm = _neubau_model("qwen3", reference.state_dict()).to(dtype)
+    reference = reference.to(dtype)
+    layer, reference_layer = cast(CausalEncoderLayer, lm.nodes["text_encoder_0"]), reference.model.layers[0]
+    attention = cast(GroupedQueryAttention, layer.self_attn)
+    hidden = (torch.randn(3, SEQ_LEN, QWEN3["hidden_size"]) * 3).to(dtype)
+    heads = (torch.randn(3, SEQ_LEN, QWEN3["num_attention_heads"], QWEN3["head_dim"]) * 3).to(dtype)
+
+    # The layers' norms, QK-norm and the final norm
+    with torch.no_grad():
+        assert torch.equal(layer.norm1(hidden), reference_layer.input_layernorm(hidden))
+        assert torch.equal(cast(torch.nn.Module, attention.q_norm)(heads), reference_layer.self_attn.q_norm(heads))
+        assert torch.equal(lm.nodes["text_encoder_ln"](hidden)[0], reference.model.norm(hidden))
 
 
 @pytest.mark.parametrize("name", [name for name in MODELS if name not in CALL_DEPENDENT])

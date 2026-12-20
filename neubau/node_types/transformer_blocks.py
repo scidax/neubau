@@ -280,8 +280,9 @@ class EncoderLayer(Node):
       (Llama's have none). ``attention_out_bias``, if given, decides the output projection's
       bias apart: Qwen2 has biases in its query, key and value projections only.
     - ``norm`` and ``norm_eps``: ``"layer"`` (``torch.nn.LayerNorm``, the default) or ``"rms"``
-      (``torch.nn.RMSNorm``, as in Llama) for ``norm1`` and ``norm2``, with epsilon ``norm_eps``
-      (default 1e-5, PyTorch's for LayerNorm).
+      (:class:`~neubau.node_types.layer_modules.LlamaRMSNorm`, a ``torch.nn.RMSNorm`` that rounds
+      as Llama's does) for ``norm1`` and ``norm2``, with epsilon ``norm_eps`` (default 1e-5,
+      PyTorch's for LayerNorm).
     - ``gated_ffn`` and ``ffn_bias``: a gated feed-forward layer, ``down(act(gate(x)) * up(x))``,
       which is SwiGLU with ``activation="silu"``, as in Llama, with ``ffn_dropout_p`` on the
       product; ``ffn_bias=False`` leaves out the biases of the feed-forward layers, dense or

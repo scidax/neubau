@@ -350,15 +350,27 @@ def validate_optional_count(name: str, value: Any) -> int | None:
     return int(value)
 
 
-def make_norm(norm: NormKind, size: int, *, eps: float) -> torch.nn.Module:
-    """Return ``torch.nn.LayerNorm`` or ``torch.nn.RMSNorm`` over the last dimension of ``size``.
+class LlamaRMSNorm(torch.nn.RMSNorm):
+    """``torch.nn.RMSNorm`` that rounds as Llama's ``LlamaRMSNorm`` in Hugging Face Transformers does.
 
-    ``torch.nn.RMSNorm`` computes in float32 for lower-precision inputs, casts back and then
-    multiplies by its weight, as Llama's ``LlamaRMSNorm`` does.
+    It normalises in float32 for lower-precision inputs, casts the result back to the input's
+    dtype and only then multiplies by ``weight``. ``torch.nn.RMSNorm`` multiplies in float32 and
+    casts once, which gives the same values in float32 but in bfloat16 and float16 differs by a
+    rounding step per norm. The parameters keep their names, so state dicts are unchanged.
     """
 
+    def forward(self, x: Tensor) -> Tensor:
+        """Return ``x`` divided by the root mean square of its last ``normalized_shape`` features, times ``weight``."""
+
+        normalised = torch.nn.functional.rms_norm(x, self.normalized_shape, None, self.eps)
+        return normalised if self.weight is None else normalised * self.weight
+
+
+def make_norm(norm: NormKind, size: int, *, eps: float) -> torch.nn.Module:
+    """Return ``torch.nn.LayerNorm`` or, for ``"rms"``, :class:`LlamaRMSNorm` over the last dimension of ``size``."""
+
     if norm == "rms":
-        return torch.nn.RMSNorm(size, eps=eps)
+        return LlamaRMSNorm(size, eps=eps)
     return torch.nn.LayerNorm(size, eps=eps)
 
 
@@ -410,7 +422,8 @@ class GroupedQueryAttention(torch.nn.Module):
     bias apart, as in Qwen2, whose query, key and value projections alone have biases.
 
     With ``qk_norm=True``, ``q_norm`` and ``k_norm`` normalise each query and key head with
-    RMSNorm over its ``head_dim`` features (epsilon ``norm_eps``, learned scales), as Qwen3 does.
+    :class:`LlamaRMSNorm` over its ``head_dim`` features (epsilon ``norm_eps``, learned scales), as
+    Qwen3 does.
     With ``rotary=True`` the queries and keys then turn by their positions (see
     :func:`rotary_angles`, base ``rotary_base``, frequencies scaled by ``rotary_scaling`` if
     given), so attention depends on how far apart two positions are rather than on where they
@@ -445,6 +458,8 @@ class GroupedQueryAttention(torch.nn.Module):
         out_bias: bool | None = None,
         rotary_dim: int | None = None,
     ) -> None:
+        """Create the projections and, with ``qk_norm``, the norms; raise ``ValueError`` for options that do not fit."""
+
         super().__init__()
         self.embed_dim = int(d_model)
         self.num_heads = int(num_heads)
@@ -476,8 +491,8 @@ class GroupedQueryAttention(torch.nn.Module):
         self.in_proj_weight = torch.nn.Parameter(torch.empty(query_size + 2 * key_size, self.embed_dim))
         self.in_proj_bias = torch.nn.Parameter(torch.zeros(query_size + 2 * key_size)) if bias else None
         self.out_proj = torch.nn.Linear(query_size, self.embed_dim, bias=bias if out_bias is None else out_bias)
-        self.q_norm = torch.nn.RMSNorm(self.head_dim, eps=norm_eps) if qk_norm else None
-        self.k_norm = torch.nn.RMSNorm(self.head_dim, eps=norm_eps) if qk_norm else None
+        self.q_norm = LlamaRMSNorm(self.head_dim, eps=norm_eps) if qk_norm else None
+        self.k_norm = LlamaRMSNorm(self.head_dim, eps=norm_eps) if qk_norm else None
         # The fused projection as a module, which quantisation sets in place of the parameters
         self.in_proj: torch.nn.Module | None = None
         # The initialisation of MultiheadAttention: Xavier for the fused projection, zero biases
@@ -747,6 +762,7 @@ __all__ = [
     "GatedFeedForward",
     "GroupedQueryAttention",
     "LayerOptions",
+    "LlamaRMSNorm",
     "NORM_KINDS",
     "NormKind",
     "ROTARY_SCALING_KINDS",
