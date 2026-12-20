@@ -34,11 +34,13 @@ version is below 1.0, minor versions may change the public API and the save form
   sequence, which the network checks in one call of `draft_tokens + 1` tokens (Leviathan et al.,
   2023; Chen et al., 2023). Greedy tokens are those of `generate` without a draft; sampling keeps
   a proposal with probability `min(1, p / q)` and draws the next token from `max(0, p - q)`, so
-  the tokens follow the network's distribution. Both caches need `draft_tokens` more positions
-  and no rolling buffers, and decoding with a draft runs one batch of all prompts. On a CPU, a
-  network of 4 layers with a copy of itself as draft generated 48 tokens for 16 prompts in 17,
-  11 and 7 of its calls instead of 48 with 2, 4 and 8 proposals per round; with noise of 2 % of
-  each weight's standard deviation on the draft in 19, 16 and 12, and with 5 % in 39, 37 and 37.
+  the tokens follow the network's distribution. A compiled cache runs the checks as steps of
+  that length, in a graph of their own with the fixed dispatch, rather than as prompts. Both
+  caches need `draft_tokens` more positions and no rolling buffers, and decoding with a draft runs
+  one batch of all prompts. On a CPU, a network of 4 layers with a copy of itself as draft
+  generated 48 tokens for 16 prompts in 17, 11 and 7 of its calls instead of 48 with 2, 4 and 8
+  proposals per round; with noise of 2 % of each weight's standard deviation on the draft in 19,
+  16 and 12, and with 5 % in 39, 37 and 37.
   The architecture notes describe it ("Speculative decoding").
   - `KVCache.truncate(lengths)` shortens the sequences to the given lengths, which drops the
     proposals the network does not keep; a paged cache keeps their blocks for the sequence.

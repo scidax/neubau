@@ -785,9 +785,12 @@ positions up to its own. A paged cache keeps the blocks of those positions for t
 which writes them again in the next round. A rolling buffer has written over positions a
 shorter sequence needs again, so decoding with a draft needs caches without rolling buffers, and
 room for `draft_tokens` positions past the last token kept, `prompt_len + max_new_tokens +
-draft_tokens - 1` in all. The draft's calls are one-token steps, compiled if its cache compiles;
-the network's calls of `draft_tokens + 1` tokens run as prompts do, eagerly or with compiled
-prompts, which keeps the network's step graph out of it.
+draft_tokens - 1` in all. The draft's calls are one-token steps, compiled if its cache compiles.
+The network's calls of `draft_tokens + 1` tokens for all rows have a fixed shape too, so
+`generate` runs them as steps of that length (`KVCache._steps_of`): compiled, they take a graph of
+their own beside the one-token step, with the fixed dispatch, so that a mixture's check is one
+graph, rather than running eagerly as prompts do or breaking at every mixture as compiled
+prompts do.
 
 All rows of a batch take the same rounds, until the last of them stops, so the row that keeps
 fewest proposals sets the pace; decoding with a draft therefore runs one batch of all prompts and

@@ -285,6 +285,9 @@ class KVCache:
         self.decode_attention = "flex"
         # Whether calls of more than one token per sequence, such as prompts, run compiled too (see compile)
         self.compiles_prompts = False
+        # The numbers of tokens per sequence of the calls of all rows that a compiled cache runs as
+        # steps: one, and within _steps_of those of generate's calls with a draft
+        self._step_lengths: tuple[int, ...] = (1,)
         # Whether the compiled calls run with Inductor's coordinate-descent tuning (see compile)
         self.tunes_steps = False
 
@@ -407,6 +410,22 @@ class KVCache:
             yield
         finally:
             self._call_rows = previous
+
+    @contextlib.contextmanager
+    def _steps_of(self, length: int) -> Iterator[None]:
+        """Run the calls of all rows with ``length`` tokens per sequence as steps inside, as one-token calls run.
+
+        Compiled, such a call takes a graph of its own fixed shape and the fixed dispatch, instead
+        of running as a prompt; :func:`generate` runs the calls of a fixed length that decoding
+        with a draft makes this way.
+        """
+
+        previous = self._step_lengths
+        self._step_lengths = tuple(sorted({*previous, length}))
+        try:
+            yield
+        finally:
+            self._step_lengths = previous
 
     def _validate_rows(self, rows: Tensor | Sequence[int], caller: str) -> Tensor:
         """Return ``rows`` as a ``(rows,)`` tensor of indices on the cache's device, after checking them."""
@@ -554,6 +573,11 @@ class KVCache:
         limit above as well: one more graph for each shape of cache, whatever the prompts'
         lengths, two more if calls run for some rows, one for a single row and one for several,
         and in a model with mixtures that many for each piece between the breaks.
+
+        :func:`generate` decoding with a draft runs the network's calls of ``draft_tokens + 1``
+        tokens per sequence, which check the draft's proposals, as steps too: a compiled cache
+        runs them in a graph of that fixed shape with the fixed dispatch, a mixture's one graph,
+        rather than as prompts. That is one more graph towards the limit.
 
         A network with 8-bit layers (:func:`~neubau.quantization.quantize` with ``bits=8``)
         compiles with Inductor's coordinate-descent tuning, and ``cache.tunes_steps`` then reads
@@ -973,7 +997,8 @@ class _CachedNetwork(Network):
     sequence length (see ``_sequence_length``), or of every input where that is unknown.
     Once compiled, or on a CUDA device for at most 128 sequences, it runs calls of one token
     per sequence with the fixed dispatch, and once compiled, it runs calls of more tokens
-    eagerly unless the cache compiles prompts (see :meth:`KVCache.compile`).
+    eagerly unless the cache compiles prompts (see :meth:`KVCache.compile`), apart from the
+    calls of a fixed length that :func:`generate` runs as steps when decoding with a draft.
     """
 
     # Class defaults, as Network.__init__ already works out the run settings
@@ -1027,14 +1052,17 @@ class _CachedNetwork(Network):
         length = self._call_length(kwargs)
         # A call for some rows of the cache (see KVCache.for_rows) runs as a prompt does
         some_rows = self.kv_cache._call_rows is not None
+        # A compiled call of all rows with a step's number of tokens per sequence runs as a step,
+        # one token or, within KVCache._steps_of, the calls of fixed length of decoding with a draft
+        step = length in self.kv_cache._step_lengths and not some_rows
         # Known before the call, so the compiled step sees the same dispatch every time
-        fixed_steps = self._compiled or self.kv_cache._eager_fixed_dispatch
-        self._fixed_dispatch = fixed_steps and length == 1 and not some_rows
-        # Once compiled, calls of several tokens per sequence, such as prompts, run with the
+        eager_fixed = self.kv_cache._eager_fixed_dispatch and length == 1 and not some_rows
+        self._fixed_dispatch = (self._compiled and step) or eager_fixed
+        # Once compiled, other calls of several tokens per sequence, such as prompts, run with the
         # prompts' compiled module call or else eagerly, with the module call itself: that
         # bypasses the compiled call of this network alone, where a stance such as force_eager
         # would hold in every thread
-        prompts = self._compiled and length is not None and (length > 1 or some_rows)
+        prompts = self._compiled and length is not None and not step
         eager_prompt = prompts and self._prompt_call is None
         prompt_call = (self._call_impl if eager_prompt else self._prompt_call) if prompts else None
         # A compiled call that breaks its graph, as at a mixture's dispatch, may run some layers
@@ -1331,8 +1359,8 @@ def generate(
     the proposals not kept (see :meth:`KVCache.truncate`), so they need
     ``prompt_len + max_new_tokens + draft_tokens - 1`` positions and no rolling buffers.
     ``draft_cache`` is the draft's cache, made as ``cache`` is otherwise. ``network``'s calls of
-    ``draft_tokens + 1`` tokens run as prompts do, eagerly unless its cache compiles prompts; the
-    draft's are steps. Decoding with a draft takes one batch of all prompts, not continuous
+    ``draft_tokens + 1`` tokens run as steps of that length: compiled, in a graph of their own
+    with the fixed dispatch (see :meth:`KVCache.compile`). The draft's are steps. Decoding with a draft takes one batch of all prompts, not continuous
     batching. How many rounds it takes depends on the proposals kept, so processes that share
     the weights of a sharded network (see :class:`KVCache`) would call it unequally often:
     decode without a draft there.
@@ -1611,7 +1639,8 @@ def _generate_speculatively(
     check_causal_mask = make_causal_mask(draft_tokens + 1, device=device)
     offsets = torch.arange(draft_tokens + 1, device=device)
 
-    with torch.no_grad():
+    # A compiled cache runs the network's checks of draft_tokens + 1 tokens as steps of that length
+    with torch.no_grad(), cache._steps_of(draft_tokens + 1):
         # Both networks take the prompts; the first new token is the network's own
         prompts = {
             "input_ids": input_ids,

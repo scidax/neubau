@@ -187,11 +187,34 @@ def test_compiled_and_paged_caches_give_the_same_tokens(compile_prompts: bool) -
         after_first_run = after_first_run or list(graphs)
     torch._dynamo.reset()
 
-    # The draft steps compile once, and the network's checks of 4 tokens run as prompts do. A paged cache's
-    # prompt graph made for the first length is made again once for any other, as it is without a draft
+    # The draft steps compile once, and so do the network's checks of 4 tokens, as steps of that length
+    # rather than as prompts; compiled prompts take one graph for the prompts' length
     assert graphs == after_first_run
-    assert graphs.count("draft step") == 1
-    assert graphs.count("prompt") == (2 if compile_prompts else 0)
+    assert graphs.count("draft step") == 1 and graphs.count("step") == 1
+    assert graphs.count("prompt") == (1 if compile_prompts else 0)
+
+
+@pytest.mark.parametrize("layout", ["mixture", "population"])
+def test_the_checks_of_a_compiled_cache_take_one_graph_with_the_fixed_dispatch(layout: str) -> None:
+    lm = _lm(layout)
+    draft = _drafts(lm)["near"]
+    prompts, pad_mask = _prompts()
+    expected, _ = generate(lm, prompts, pad_mask=pad_mask, max_new_tokens=MAX_NEW_TOKENS)
+    graphs: list[str] = []
+    torch._dynamo.reset()
+    cache = KVCache(lm, batch_size=len(PROMPT_LENGTHS), max_len=max(PROMPT_LENGTHS) + MAX_NEW_TOKENS + 2)
+    # The mixtures' own dispatch reads the number of tokens per expert on the host, which a whole graph cannot
+    cache.compile(backend=_counting_backend(graphs, "step"), fullgraph=True)
+
+    tokens, _ = generate(
+        lm, prompts, pad_mask=pad_mask, max_new_tokens=MAX_NEW_TOKENS, cache=cache, draft=draft, draft_tokens=3
+    )
+    torch._dynamo.reset()
+
+    assert torch.equal(tokens, expected)
+    assert graphs == ["step"]
+    # Outside generate, calls of 4 tokens are prompts again
+    assert cache._step_lengths == (1,)
 
 
 def _exact_distribution(
