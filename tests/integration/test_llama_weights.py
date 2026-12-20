@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable
 import math
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import pytest
 import torch
@@ -19,6 +19,7 @@ from neubau import (
     RotaryScaling,
     generate,
     load_network,
+    quantize,
     save_network,
 )
 from neubau.factories import (
@@ -713,6 +714,24 @@ def test_llama_state_dict_refuses_heads_that_turn_in_part(name: str) -> None:
     with pytest.raises(ValueError, match=r"is not in Llama's layout: 'text_encoder_0' turns \d of the 8 features"):
         llama_state_dict(lm)
     assert "model.layers.0.self_attn.qkv_proj.weight" in phi3_state_dict(lm)
+
+
+@pytest.mark.parametrize(
+    ("build", "export", "family"),
+    [(build_llama_lm, llama_state_dict, "Llama"), (build_phi3_lm, phi3_state_dict, "Phi-3")],
+)
+def test_state_dicts_refuse_quantised_networks(
+    build: Callable[..., Network], export: Callable[[Network], dict[str, Tensor]], family: str
+) -> None:
+    for nodes in ("text_encoder_1", "lm_head"):
+        lm = quantize(build(**LLAMA), nodes=nodes)
+        with pytest.raises(ValueError, match=f"is not in {family}'s layout: '{nodes}' is quantised"):
+            export(lm)
+    # A tied head's quantised copy is not in the state dict, which holds the embedding it was made from
+    tied = build(**LLAMA, tie_word_embeddings=True)
+    embedding = cast(torch.nn.Embedding, tied.nodes["text_embed"].model).weight.clone()
+    quantize(tied, nodes="lm_head", tied_heads=True)
+    assert torch.equal(export(tied)["lm_head.weight"], embedding)
 
 
 def test_llama_state_dict_and_gpt2_state_dict_refuse_each_others_networks() -> None:

@@ -483,7 +483,9 @@ def llama_state_dict(network: Network) -> dict[str, Tensor]:
     projections, and the gate and up projections, are slices of NEUBAU's fused ones. Raises
     ``ValueError`` for a network in another layout, such as one whose rotary positions turn
     only part of each head, as Phi-4-mini's do, which Llama's attention cannot compute: export
-    that with :func:`phi3_state_dict`.
+    that with :func:`phi3_state_dict`. Raises ``ValueError`` too for a network whose layers or
+    output head are quantised (:func:`~neubau.quantization.quantize`), since the state dict
+    holds floating-point weights.
     """
 
     weights = _llama_parameters(network)
@@ -499,7 +501,8 @@ def phi3_state_dict(network: Network) -> dict[str, Tensor]:
     key and value projections are NEUBAU's fused one itself, as are the gate and up
     projections, and ``lm_head.weight`` is the tensor of ``model.embed_tokens.weight`` when the
     head is tied to the token embedding. As in ``state_dict()``, the tensors are detached and
-    share memory with the network. Raises ``ValueError`` for a network in another layout.
+    share memory with the network. Raises ``ValueError`` for a network in another layout, and
+    for one whose layers or output head are quantised, as :func:`llama_state_dict` does.
     """
 
     weights = _llama_parameters(network, fused=True)
@@ -709,6 +712,8 @@ def _llama_parameters(network: Network, *, fused: bool = False) -> dict[str, Ten
     tied = isinstance(head, TiedTokenProjectionNode) and head.embedding_node is embedding
     if not tied and not (isinstance(head, FullyConnectedNode) and cast(torch.nn.Linear, head.model).bias is None):
         raise layout_error("'lm_head' must be tied to 'text_embed' or a FullyConnectedNode without bias")
+    if not tied and not isinstance(cast(FullyConnectedNode, head).model, torch.nn.Linear):
+        raise layout_error("'lm_head' is quantised, and the state dict holds floating-point weights")
     final_norm = nodes.get("text_encoder_ln")
     if not isinstance(final_norm, RMSNormNode):
         raise layout_error("'text_encoder_ln' must be an RMSNormNode")
@@ -729,6 +734,10 @@ def _llama_parameters(network: Network, *, fused: bool = False) -> dict[str, Ten
             )
         if fused and (layer.attention_bias or layer.attention_out_bias or layer.ffn_bias or layer.qk_norm):
             raise layout_error(f"{layer.name!r} has biases or QK-norm, which Phi-3's layers do not have")
+        attention, ffn = cast(GroupedQueryAttention, layer.self_attn), cast(GatedFeedForward, layer.ffn)
+        linear_modules = (attention.out_proj, ffn.gate_up_proj, ffn.down_proj)
+        if attention.in_proj is not None or not all(isinstance(module, torch.nn.Linear) for module in linear_modules):
+            raise layout_error(f"{layer.name!r} is quantised, and the state dict holds floating-point weights")
         if not fused and layer.rotary_dim is not None:
             raise layout_error(
                 f"{layer.name!r} turns {layer.rotary_dim} of the {layer.head_dim} features of each head, where "
