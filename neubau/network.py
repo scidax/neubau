@@ -4,7 +4,7 @@ from collections import defaultdict, deque
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 import contextlib
 import os
 import uuid
@@ -414,7 +414,8 @@ class Network(torch.nn.Module):
         _, dtype, non_blocking, memory_format = torch._C._nn._parse_to(*args, **kwargs)
 
         def convert(tensor: torch.Tensor) -> torch.Tensor:
-            # What Module.to does to a tensor, without the move
+            """Return what ``Module.to`` makes of ``tensor``, without the move."""
+
             if dtype is not None and (tensor.is_floating_point() or tensor.is_complex()):
                 tensor = tensor.to(dtype=dtype, non_blocking=non_blocking)
             if memory_format is not None and tensor.dim() in (4, 5):
@@ -425,28 +426,34 @@ class Network(torch.nn.Module):
             super().to(*args, **kwargs)
         return self
 
-    def cuda(self, device: Any = None) -> "Network":
-        """Move all node modules to a CUDA device, except experts placed on devices of their own."""
-
-        with keeping_placed_nodes(self.nodes.values()):
-            return super().cuda(device)
-
-    def cpu(self) -> "Network":
-        """Move all node modules to the CPU, except experts placed on devices of their own."""
-
-        with keeping_placed_nodes(self.nodes.values()):
-            return super().cpu()
-
     def _apply(self, fn: Any, recurse: bool = True) -> "Network":
         """Apply ``fn`` to every registered tensor, as ``to``, ``cuda``, ``half`` and the like do.
 
-        ``to``, ``cuda`` and ``cpu`` leave experts placed on devices of their own there (see
-        :meth:`~neubau.node_types.SparseTopKMoELayerNode.place_experts`). Afterwards every network works out its device again before it checks its inputs, since
-        other networks may share the moved nodes (see :meth:`_input_device`).
+        Experts placed on devices of their own stay there (see
+        :meth:`~neubau.node_types.SparseTopKMoELayerNode.place_experts`), whatever moves the
+        network, also a module that holds it, such as ``torch.compile(network)``: where ``fn``
+        would move a tensor of such an expert, the tensor takes only the dtype ``fn`` gives it
+        (``to`` keeps the change of memory format too). Afterwards every network works out its
+        device again before it checks its inputs, since other networks may share the moved nodes
+        (see :meth:`_input_device`).
         """
 
+        def keep_placed(tensor: torch.Tensor) -> torch.Tensor:
+            """Return ``fn(tensor)`` where ``fn`` keeps ``tensor`` on its device, else ``tensor`` in the dtype ``fn`` gives.
+
+            Applied to an empty tensor on the CPU, ``fn`` shows where it puts tensors: on the CPU
+            if it moves none, on their new device if it moves all, as ``to`` does. Where that is
+            not the device of ``tensor``, ``fn`` would move it or change no more than its dtype.
+            """
+
+            probe = fn(torch.empty(0, dtype=tensor.dtype))
+            if probe.device == tensor.device:
+                return cast(torch.Tensor, fn(tensor))
+            return tensor.to(dtype=probe.dtype)
+
         try:
-            return super()._apply(fn, recurse)
+            with keeping_placed_nodes(self.nodes.values(), keep_placed):
+                return super()._apply(fn, recurse)
         finally:
             _note_device_change()
 

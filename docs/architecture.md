@@ -958,13 +958,17 @@ step 5.70 ms instead of 6.01 ms.
 memory options"), and `spread_experts(network, devices)` gives expert `i` of `n` the device
 `devices[i * len(devices) // n]`, in every mixture of a network. Both check every device before
 any expert moves and raise a `ValueError` for one the machine lacks. The mixture records the
-devices, and the network checks that each placed expert is still on its device. `Network.to`, `cuda`
-and `cpu` and `Node.to` leave placed experts where they are: for the length of the move,
-`keeping_placed_nodes` gives the modules of each placed expert an `_apply` of their own, which
-applies only the move's change of dtype and memory format, or nothing, so the experts never pass
-through the main device and its memory. Conversions without a move, such as `half()`, convert placed
-experts where they are. An expert moved by itself, and an expert on another device that was not
-placed, is still an error, so experts moved by mistake are still caught. A network saves the
+devices, and the network checks that each placed expert is still on its device. Every move of a
+network, which reaches `Network._apply` also through a module that holds the network, such as
+`torch.compile(network)` or a parent module, and `Node.to` leave placed experts where they are:
+for the length of the move, `keeping_placed_nodes` gives the modules of each placed expert an
+`_apply` of their own, which applies only the move's change of dtype, or nothing for `Node.to`, so
+the experts never pass through the main device and its memory. `Network.to` knows the move and
+keeps its change of memory format too; `Network._apply` sees only the function that a move applies
+to each tensor, and applies it to an empty tensor on the CPU to tell where it puts tensors and in
+which dtype. Conversions without a move, such as `half()`, convert placed experts where they are.
+An expert moved by itself, and an expert on another device that was not placed, is still an
+error, so experts moved by mistake are still caught. A network saves the
 placement of its mixtures in its manifest, the device of each expert or null by mixture object ID,
 which makes the manifest `neubau.network.v3` and enters the network's state ID; loading places the
 experts again once it has found every device on the machine, unless `place_experts=False`. Composite

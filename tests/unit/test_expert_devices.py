@@ -332,6 +332,34 @@ def test_moving_or_converting_a_network_keeps_placed_experts_on_their_devices() 
     assert [expert.device for expert in other_mixture.expert_nodes] == [META, cpu, cpu, cpu]
 
 
+@pytest.mark.parametrize("holder", ["compiled", "parent"])
+def test_moving_a_module_that_holds_the_network_keeps_placed_experts_on_their_devices(holder: str) -> None:
+    def hold(network: Network) -> torch.nn.Module:
+        return torch.compile(network) if holder == "compiled" else torch.nn.ModuleList([network])
+
+    lm = _moe_lm()
+    mixture = _mixtures(lm)[0]
+    mixture.place_experts(["cpu", "cpu", None, None])
+    cpu = torch.device("cpu")
+
+    hold(lm).double()
+    assert {parameter.dtype for parameter in lm.parameters()} == {torch.float64}
+    hold(lm).to(META, torch.float32)
+
+    assert mixture.expert_devices == (cpu, cpu, None, None)
+    assert [expert.device for expert in mixture.expert_nodes] == [cpu, cpu, META, META]
+    assert mixture.gating_node.device == META and lm.device == META
+    assert {parameter.dtype for parameter in lm.parameters()} == {torch.float32}
+    assert not any("_apply" in vars(module) for module in lm.modules())
+
+    other = _moe_lm()
+    other_mixture = _mixtures(other)[0]
+    other_mixture.place_experts([META, None, None, None])
+    hold(other).cpu()
+    assert [expert.device for expert in other_mixture.expert_nodes] == [META, cpu, cpu, cpu]
+    assert other.device == cpu
+
+
 def test_moving_a_mixture_keeps_its_placed_experts_and_moving_an_expert_moves_it() -> None:
     layer = _layer("grouped")
     layer.place_experts(["cpu", None, "cpu", None])
