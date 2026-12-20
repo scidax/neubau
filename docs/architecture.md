@@ -1013,14 +1013,17 @@ operation returns a `Transformation` holding a new node built from a copy, with 
 IDs and the original's name, so the original keeps working in every network that holds it and
 `output_drift` can compare the two; child nodes that the operation leaves alone stay shared.
 `exact` means the same outputs in evaluation mode, up to rounding, at every position that is not
-padding: a mixture gives padding zero output, where a dense layer computes one. Copies keep the
-original's history; nodes built new start without one. Counts of units that change, such as the
-activity of hidden units, stay with the units that remain, and new units count from zero. A new
-mixture places its experts as the original did (see `place_experts`), by index, and the new expert
-of a split runs with the router. Every operation but `post_norm_to_pre_norm`, which moves only
-norms, raises a `ValueError` for a node that has quantised layers or whose child nodes have, since
-it would have to resize or copy their integer weights and scales; a network is transformed before
-it is quantised.
+padding: a mixture gives padding zero output, where a dense layer computes one. A transformed node
+keeps what a copy of the original keeps, also where it is built anew, as for a wider residual
+stream: its description, metadata, run settings, history and statistics, and the original's frozen
+parameters stay frozen. Counts of units that change, such as the activity of hidden units or the
+attention entropy of heads, stay with the units that remain, and new units count from zero; a
+mixture with a new expert counts its routing from zero. Nodes built new, such as a zero-output
+layer, start without a history. A new mixture places its experts as the original did (see
+`place_experts`), by index, and the new expert of a split runs with the router. Every operation but
+`post_norm_to_pre_norm`, which moves only norms, raises a `ValueError` for a node that has
+quantised layers or whose child nodes have, since it would have to resize or copy their integer
+weights and scales; a network is transformed before it is quantised.
 
 Widening adds hidden units whose output weights are zero. A zero-output layer has zero weights
 and biases in the output projection of its attention and in the output layer of its

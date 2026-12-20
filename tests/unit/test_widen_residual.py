@@ -28,7 +28,7 @@ from neubau.node_types import (
 )
 from neubau.node_types.layer_modules import GroupedQueryAttention
 from neubau.transformations import dense_to_shared_moe, replace_node
-from neubau.utils import make_causal_mask
+from neubau.utils import make_causal_mask, walk_child_nodes
 
 SPEC = ModelFactorySpec(
     vocab_size=40,
@@ -196,6 +196,34 @@ def test_the_new_nodes_keep_names_settings_dtype_and_the_draws_of_their_generato
     torch.manual_seed(5)
     widen_residual(again, generator=torch.Generator().manual_seed(3))
     assert all(torch.equal(a, b) for a, b in zip(lm.parameters(), again.parameters(), strict=True))
+
+
+def test_the_new_nodes_keep_their_history_frozen_weights_and_statistics(tmp_path: Path) -> None:
+    lm = _lm("mixture")
+    lm.enable_statistics()
+    lm.train()
+    with torch.no_grad():
+        lm(**_inputs())
+    lm.save(parts_dir=tmp_path)
+    lm.record_training(100, sources="web")
+    lm.nodes["text_embed"].model.requires_grad_(False)
+    layers = [key for key, node in lm.nodes.items() if isinstance(node, CausalEncoderLayer)]
+    lm.nodes[layers[0]].norm1.requires_grad_(False)
+    nodes = [visit.node for visit in walk_child_nodes(lm.nodes.values()) if visit.node.model is not None]
+    histories = {node.name: (node.history.parent, node.history.training) for node in nodes}
+    statistics = {node.name: node.statistics() for node in nodes}
+    required = {name: parameter.requires_grad for name, parameter in lm.named_parameters()}
+
+    widen_residual(lm)
+
+    widened = [visit.node for visit in walk_child_nodes(lm.nodes.values()) if visit.node.model is not None]
+    assert {node.name: (node.history.parent, node.history.training) for node in widened} == histories
+    assert all(parent is not None for parent, _ in histories.values())
+    assert {node.name: node.statistics() for node in widened} == statistics
+    assert any(statistics[key]["tokens"] for key in layers)
+    after = {name: parameter.requires_grad for name, parameter in lm.named_parameters()}
+    assert {name: after[name] for name in required} == required
+    assert not all(required.values())
 
 
 def _parameters(network: Network) -> dict[str, Tensor]:

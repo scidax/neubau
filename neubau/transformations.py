@@ -163,9 +163,12 @@ def add_attention_heads(
     ``generator``, and their biases, where the projections have biases, are zero. Their columns of
     the output projection are zero, so the layer keeps its function. Those columns get gradients
     at once, the other new weights after the first update; with ``init_std=0`` the new heads
-    output zero and get no gradients, so they never learn. The copy has the layer's name, options,
-    run settings and ``ffn_node``, the same node, and copies of its other weights. A layer that
-    attended with ``torch.nn.MultiheadAttention`` attends with
+    output zero and get no gradients, so they never learn. The copy is a copy of the layer, as
+    :meth:`~neubau.node_types.base_node.Node.clone` makes, with new attention: it has the layer's
+    name, options, run settings, description, metadata, history and ``ffn_node``, the same node,
+    and copies of its other weights, and the new attention's weights require gradients where the
+    old ones did. Its statistics keep each old head's counts, and the new heads' start at zero.
+    A layer that attended with ``torch.nn.MultiheadAttention`` attends with
     :class:`~neubau.node_types.layer_modules.GroupedQueryAttention` afterwards, since its heads no
     longer fill ``d_model``, which computes the same up to rounding.
     """
@@ -177,14 +180,20 @@ def add_attention_heads(
     old_heads, old_kv_heads, head_dim = layer.num_heads, layer.num_kv_heads, layer.head_dim
     old_group = old_heads // old_kv_heads
 
-    # Build the layer
+    # Copy the layer and give it the attention that a layer with the new heads has
     options = type(layer)._options_from_payload(layer.to_persisted_config())
     options.update(num_heads=num_heads, num_kv_heads=num_kv_heads, head_dim=head_dim)
-    grown = cast(LayerT, type(layer)(name=layer.name, ffn_node=layer.ffn_node, **options))
-    _adopt_settings(layer, grown)
+    built = type(layer)(name=layer.name, **options)
     attention = layer.self_attn
-    _place_like(grown, attention.in_proj_weight)
-    _set_training_mode(grown, attention.training)
+    grown_attention = built.self_attn
+    grown_attention.to(device=attention.in_proj_weight.device, dtype=attention.in_proj_weight.dtype)
+    grown_attention.train(attention.training)
+    _keep_requires_grad(attention, grown_attention)
+    grown = cast(LayerT, layer.clone())
+    grown.num_heads, grown.num_kv_heads, grown.self_attn = built.num_heads, built.num_kv_heads, grown_attention
+    grown._build_model()
+    # The new container of the layer's modules takes the mode of the old one
+    cast(torch.nn.Module, grown.model).training = cast(torch.nn.Module, layer.model).training
 
     # Copy the weights, the old heads' among the new ones
     group = num_heads // num_kv_heads
@@ -200,15 +209,18 @@ def add_attention_heads(
         std = float(weight.float().std()) if init_std is None else init_std
 
         def heads(old: Tensor, sources: list[int], *, fill: Callable[[int], Tensor]) -> Tensor:
+            """Return the rows of each head of ``sources``: those of the old head it names, or ``fill`` for -1."""
+
             return torch.cat([old[source] if source >= 0 else fill(index) for index, source in enumerate(sources)])
 
         def drawn(_: int) -> Tensor:
+            """Return the weights of a new head, ``(head_dim, d_model)``, drawn with ``std``."""
+
             values = torch.randn((head_dim, d_model), generator=generator, device=_generator_device(generator))
             return values.mul_(std).to(weight)
 
         sizes = [old_heads * head_dim, old_kv_heads * head_dim, old_kv_heads * head_dim]
         query, key, value = (part.reshape(-1, head_dim, d_model) for part in weight.split(sizes))
-        grown_attention = grown.self_attn
         grown_attention.in_proj_weight.copy_(
             torch.cat(
                 [
@@ -245,10 +257,16 @@ def add_attention_heads(
         for name in ("q_norm", "k_norm"):
             if getattr(attention, name, None) is not None:
                 getattr(grown_attention, name).load_state_dict(getattr(attention, name).state_dict())
-        grown.norm1.load_state_dict(layer.norm1.state_dict())
-        grown.norm2.load_state_dict(layer.norm2.state_dict())
-        if layer.ffn_node is None:
-            grown.ffn.load_state_dict(layer.ffn.state_dict())
+
+    # The statistics: each old head's sums move with it, before the sums of the two sub-layers
+    def head_sums(sums: Tensor) -> Tensor:
+        """Return the layer's counted sums, ``(heads + 2,)``, for the grown heads: zero for the new ones."""
+
+        zero = sums.new_zeros(1)
+        per_head = [sums[source : source + 1] if source >= 0 else zero for source in query_sources]
+        return torch.cat([*per_head, sums[old_heads:]])
+
+    _remap_counts(grown, "sums", (old_heads + 2,), head_sums)
     return Transformation(
         grown,
         True,
@@ -592,14 +610,13 @@ def split_expert(
             use_noisy_gating=gate.use_noisy_gating,
         )
         _adopt_settings(gate, new_gate)
-        new_gate.description, new_gate.metadata = gate.description, copy.deepcopy(gate.metadata)
         with torch.no_grad():
             bias = torch.cat([linear.bias, linear.bias[expert : expert + 1]])
             bias[expert] -= math.log(2.0)
             bias[-1] -= math.log(2.0)
             new_linear = cast(torch.nn.Linear, new_gate.model)
             _set_linear(new_linear, torch.cat([linear.weight, linear.weight[expert : expert + 1]]), bias)
-            new_linear.requires_grad_(linear.weight.requires_grad)
+        _keep_state(gate, new_gate)
 
         # The experts: copies of the old ones, sharing as before, and a noisy copy of the split one
         copies: dict[int, Node] = {}
@@ -850,7 +867,7 @@ def learned_to_rotary(
         name=positions.name, payload={**positions.to_persisted_config(), "encoding": "none"}
     )
     _adopt_settings(positions, position_copy)
-    position_copy.description, position_copy.metadata = positions.description, copy.deepcopy(positions.metadata)
+    _keep_state(positions, position_copy)
     _set_training_mode(position_copy, cast(torch.nn.Module, positions.model).training)
     position_result = Transformation(
         position_copy,
@@ -1230,7 +1247,8 @@ def _mixture_like(
     ``mixture``, and any after them are new. The placement of the experts carries over by index
     (see :meth:`~neubau.node_types.SparseTopKMoELayerNode.place_experts`): each expert must be on
     the device that its counterpart was placed on, and a new expert, which none was placed on, on
-    the router's.
+    the router's. A mixture under the name of ``mixture`` keeps what a copy of it would keep (see
+    :func:`_keep_state`).
     """
 
     new: MoELayerNode
@@ -1257,7 +1275,7 @@ def _mixture_like(
             devices[index] if index < len(devices) else None for index in range(len(expert_nodes))
         )
     if name == mixture.name:
-        new.description, new.metadata = mixture.description, copy.deepcopy(mixture.metadata)
+        _keep_state(mixture, new)
     return new
 
 
@@ -1555,6 +1573,38 @@ def _adopt_settings(source: Node, target: Node) -> None:
             setattr(target, name, value)
     if source.statistics_enabled and type(target).STATISTICS:
         target.statistics_enabled = True
+
+
+def _keep_state(source: Node, target: Node) -> None:
+    """Give ``target``, a node built anew in the place of ``source``, what a copy of ``source`` would keep.
+
+    That is the description, metadata and history of ``source`` (see
+    :meth:`~neubau.node_types.base_node.Node.clone`), its statistics when ``target`` counts them
+    in counters of the same shapes, and whether each parameter requires gradients. Otherwise
+    ``target`` counts its statistics from zero, and so do those its history records since the
+    parent state.
+    """
+
+    target.description, target.metadata = source.description, copy.deepcopy(source.metadata)
+    if "_history" in source.__dict__:
+        target.__dict__["_history"] = copy.deepcopy(source.__dict__["_history"])
+    counters: dict[str, Tensor] = source.__dict__.get("_statistics_counters", {})
+    shapes = target._statistics_counter_shapes()
+    if counters and all(tuple(counter.shape) == shapes.get(name) for name, counter in counters.items()):
+        for store in ("_statistics_counters", "_statistics_saved", "_statistics_reset"):
+            if store in source.__dict__:
+                target.__dict__[store] = copy.deepcopy(source.__dict__[store])
+    if source.model is not None and target.model is not None:
+        _keep_requires_grad(source.model, target.model)
+
+
+def _keep_requires_grad(source: torch.nn.Module, target: torch.nn.Module) -> None:
+    """Make each parameter of ``target`` require gradients as the parameter of the same name in ``source`` does."""
+
+    required = {name: parameter.requires_grad for name, parameter in source.named_parameters()}
+    for name, parameter in target.named_parameters():
+        if name in required:
+            parameter.requires_grad_(required[name])
 
 
 def _remap_counts(node: Node, name: str, shape: tuple[int, ...], remap: Callable[[Tensor], Tensor]) -> None:

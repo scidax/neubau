@@ -157,6 +157,42 @@ def test_a_network_with_new_heads_saves_and_loads(tmp_path: Path) -> None:
         torch.testing.assert_close(loaded(**inputs)["logits"], expected, rtol=0.0, atol=0.0)
 
 
+def test_new_heads_keep_the_layers_description_metadata_history_frozen_weights_and_statistics(
+    tmp_path: Path,
+) -> None:
+    layer = cast(CausalEncoderLayer, _lm().nodes["text_encoder_0"])
+    layer.description, layer.metadata = "first layer", {"source": "test"}
+    layer.statistics_enabled = True
+    inputs = _layer_inputs(layer)
+
+    def count(counted: CausalEncoderLayer) -> dict[str, Any]:
+        cast(torch.nn.Module, counted.model).train()
+        _run(counted, inputs)
+        return counted.statistics()
+
+    counted = count(layer)
+    layer.save(parts_dir=tmp_path)
+    layer.record_training(100, sources="web")
+    layer.self_attn.out_proj.requires_grad_(False)
+    layer.norm1.requires_grad_(False)
+
+    grown = add_attention_heads(layer, num_heads=6).node
+
+    assert (grown.description, grown.metadata) == ("first layer", {"source": "test"})
+    assert grown.metadata is not layer.metadata
+    assert grown.history.parent == layer.history.parent is not None
+    assert grown.history.training == layer.history.training and grown.history.training
+    required = {name: parameter.requires_grad for name, parameter in layer.model.named_parameters()}
+    assert {name: parameter.requires_grad for name, parameter in grown.model.named_parameters()} == required
+    assert not all(required.values())
+    # The old heads keep their counts, and the new ones count from zero
+    assert grown.statistics() == {**counted, "attention_entropy": [*counted["attention_entropy"], 0.0, 0.0]}
+    again = count(grown)
+    assert again["tokens"] == 2 * counted["tokens"]
+    assert again["attention_entropy"][:4] == pytest.approx(counted["attention_entropy"], rel=1e-5)
+    assert all(entropy > 0 for entropy in again["attention_entropy"][4:])
+
+
 def test_heads_that_cannot_be_added_are_refused_before_anything_changes() -> None:
     lm = _lm(num_kv_heads=2, positional_encoding="rotary")
     layer = cast(CausalEncoderLayer, lm.nodes["text_encoder_0"])

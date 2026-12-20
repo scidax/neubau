@@ -22,7 +22,6 @@ longer has: a repair makes its own.
 
 from __future__ import annotations
 
-import copy
 import math
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
@@ -48,6 +47,7 @@ from neubau.transformations import (
     _feed_forward_layers,
     _generator_device,
     _incoming,
+    _keep_state,
     _mixture_like,
     _place_like,
     _replace_nodes,
@@ -231,8 +231,11 @@ def widen_residual(
     the sinusoids of a wider stream are others: ``max_len`` times the new ``d_model`` parameters,
     which then train. Other nodes are refused before anything changes, among them the population
     layers, whose attention has no head size of its own, and quantised nodes. The changed nodes are
-    new objects with the old ones' names, options, run settings and modes; an optimiser made before
-    the step holds parameters the network no longer has.
+    new objects that keep what copies of the old ones would: their names, options, run settings,
+    modes, descriptions, metadata, histories and statistics, the placement of a mixture's experts
+    (see :meth:`~neubau.node_types.SparseTopKMoELayerNode.place_experts`), and parameters that do
+    not require gradients, except a learned table that replaces a sinusoidal one, which trains. An
+    optimiser made before the step holds parameters the network no longer has.
     """
 
     # Validate inputs
@@ -460,7 +463,7 @@ def _widened(
         else:
             new = _widened_layer(cast(EncoderLayer, node), factor, built, split, placed)
     _adopt_settings(node, new)
-    new.description, new.metadata = node.description, copy.deepcopy(node.metadata)
+    _keep_state(node, new)
     built[id(node)] = new
     return new
 
