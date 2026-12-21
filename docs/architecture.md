@@ -836,6 +836,13 @@ and an environment's answer. `generate` takes options for each sequence that ser
   the rows that take tokens in (`KVCache.for_rows`), the logits of the last of them giving the
   next token, while the other rows take their step as before. A sequence never waits for the
   others' turns, and its context is never computed again.
+- `return_log_probs=True` returns the log-probability of each new token as well, under the
+  network's distribution at its position: the log-softmax of the logits over `temperature` (1 when
+  greedy), before `top_k` and `top_p`, by which objectives such as PPO's weigh a sample against
+  the policy that drew it. Each step works it out on the device from the logits it chose from, so
+  the one batch still reads nothing more on the host; with a draft it comes from the network's
+  logits in the call that checks the proposals. Padding gets 0 and fed tokens NaN, which tells
+  them from the generated ones.
 
 The callbacks need the tokens on the host, so with any of these options, or with fewer rows than
 prompts, `generate` takes the loop of continuous batching, which reads them once per step; the

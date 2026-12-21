@@ -506,6 +506,10 @@ print(tokens[:, 3:5].tolist(), (~stopped).sum(dim=1).tolist())  # the answer fed
 [[1, 2], [1, 2]] [8, 6]
 ```
 
+`generate(..., return_log_probs=True)` returns `(tokens, stopped, log_probs)`, with the log-probability of each new
+token under the network's distribution after the temperature, before `top_k` and `top_p`, as policy-gradient objectives
+need: 0 where `stopped` is True and NaN at the tokens a continuation fed.
+
 With a smaller `draft` network of the same vocabulary, `generate(lm, prompts, ..., draft=small_lm, draft_tokens=4)`
 decodes speculatively: the draft proposes 4 tokens per sequence and the network checks them in one call, keeping those
 it would have chosen itself. Greedy tokens are those of `generate` without a draft, and sampled tokens follow the
