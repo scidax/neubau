@@ -3,7 +3,7 @@
 A :class:`KVCache` keeps the keys and values that the causal attention layers of a network
 computed for earlier positions, so that the network runs on new tokens only: a batch of
 prompts once, then one token per sequence and call. :func:`generate` extends a batch of
-prompts with a cache, greedily or by sampling.
+prompts with a cache, or without one, greedily or by sampling.
 """
 
 from __future__ import annotations
@@ -13,7 +13,7 @@ import contextlib
 import dataclasses
 import math
 from numbers import Integral, Real
-from typing import Any, cast
+from typing import Any, Literal, cast, overload
 
 import torch
 import torch._inductor.config as inductor_config
@@ -32,6 +32,7 @@ from neubau.node_types.base_node import (
 from neubau.node_types.composite import CompositeNode
 from neubau.node_types.embeddings import PositionalEncodingNode
 from neubau.node_types.io import InputNode
+from neubau.node_types.moe import SparseTopKMoELayerNode
 from neubau.node_types.pooling import MaskedTokenMeanPoolNode
 from neubau.node_types.transformer_blocks import CausalEncoderLayer, DecoderLayer, EncoderLayer
 from neubau.quantization import QuantizedLinear
@@ -1322,6 +1323,87 @@ class DraftStatistics:
         return self.accepted / self.proposed if self.proposed else 0.0
 
 
+@overload
+def generate(
+    network: Network,
+    input_ids: Tensor,
+    *,
+    max_new_tokens: int | Sequence[int],
+    pad_mask: Tensor | None = ...,
+    temperature: float = ...,
+    top_k: int | None = ...,
+    top_p: float | None = ...,
+    stop_token: int | None = ...,
+    generator: torch.Generator | Sequence[torch.Generator] | None = ...,
+    stop: Callable[[int, list[int]], bool] | None = ...,
+    continuation: Callable[[int, list[int]], Sequence[int] | None] | None = ...,
+    cache: KVCache | None = ...,
+    max_batch_size: int | None = ...,
+    draft: Network | None = ...,
+    draft_tokens: int = ...,
+    draft_cache: KVCache | None = ...,
+    draft_statistics: DraftStatistics | None = ...,
+    output_name: str = ...,
+    use_cache: bool = ...,
+    window: int | None = ...,
+    return_log_probs: Literal[False] = ...,
+) -> tuple[Tensor, Tensor]: ...
+
+
+@overload
+def generate(
+    network: Network,
+    input_ids: Tensor,
+    *,
+    max_new_tokens: int | Sequence[int],
+    pad_mask: Tensor | None = ...,
+    temperature: float = ...,
+    top_k: int | None = ...,
+    top_p: float | None = ...,
+    stop_token: int | None = ...,
+    generator: torch.Generator | Sequence[torch.Generator] | None = ...,
+    stop: Callable[[int, list[int]], bool] | None = ...,
+    continuation: Callable[[int, list[int]], Sequence[int] | None] | None = ...,
+    cache: KVCache | None = ...,
+    max_batch_size: int | None = ...,
+    draft: Network | None = ...,
+    draft_tokens: int = ...,
+    draft_cache: KVCache | None = ...,
+    draft_statistics: DraftStatistics | None = ...,
+    output_name: str = ...,
+    use_cache: bool = ...,
+    window: int | None = ...,
+    return_log_probs: Literal[True],
+) -> tuple[Tensor, Tensor, Tensor]: ...
+
+
+@overload
+def generate(
+    network: Network,
+    input_ids: Tensor,
+    *,
+    max_new_tokens: int | Sequence[int],
+    pad_mask: Tensor | None = ...,
+    temperature: float = ...,
+    top_k: int | None = ...,
+    top_p: float | None = ...,
+    stop_token: int | None = ...,
+    generator: torch.Generator | Sequence[torch.Generator] | None = ...,
+    stop: Callable[[int, list[int]], bool] | None = ...,
+    continuation: Callable[[int, list[int]], Sequence[int] | None] | None = ...,
+    cache: KVCache | None = ...,
+    max_batch_size: int | None = ...,
+    draft: Network | None = ...,
+    draft_tokens: int = ...,
+    draft_cache: KVCache | None = ...,
+    draft_statistics: DraftStatistics | None = ...,
+    output_name: str = ...,
+    use_cache: bool = ...,
+    window: int | None = ...,
+    return_log_probs: bool,
+) -> tuple[Tensor, Tensor] | tuple[Tensor, Tensor, Tensor]: ...
+
+
 def generate(
     network: Network,
     input_ids: Tensor,
@@ -1342,8 +1424,11 @@ def generate(
     draft_cache: KVCache | None = None,
     draft_statistics: DraftStatistics | None = None,
     output_name: str = "logits",
-) -> tuple[Tensor, Tensor]:
-    """Extend a batch of prompts by up to ``max_new_tokens`` tokens each, with a :class:`KVCache`.
+    use_cache: bool = True,
+    window: int | None = None,
+    return_log_probs: bool = False,
+) -> tuple[Tensor, Tensor] | tuple[Tensor, Tensor, Tensor]:
+    """Extend a batch of prompts by up to ``max_new_tokens`` tokens each, with a :class:`KVCache` or without one.
 
     ``network`` is a causal language model with the inputs and output of
     :func:`~neubau.builders.build_lm_network`: ``input_ids``, ``pad_mask`` and ``causal_mask``
@@ -1441,6 +1526,34 @@ def generate(
     ``network`` checked and kept. How many rounds it takes depends on the proposals kept, so
     processes that share the weights of a sharded network (see :class:`KVCache`) would call it
     unequally often: decode without a draft there. A draft takes no ``stop`` or ``continuation``.
+
+    With ``use_cache=False``, ``generate`` makes no cache: each step runs ``network`` once over the
+    sequences that go on, each with its context, its prompt and all the tokens after it, or its last
+    ``window`` tokens where the context is longer, right-padded, and takes the next token from the
+    logits at its last one. That serves networks that a cache cannot run (see :class:`KVCache`)
+    and contexts longer than the network takes, which keep their most recent tokens, at the cost of
+    computing every context again for each token. ``window`` defaults to the longest input the
+    network takes: the length of an ``input_ids`` input of fixed length, to which every call is
+    then padded, or the fewest positions its positional encodings hold; a network with neither
+    needs it given. Calls of inputs of any length are padded to the longest context in them.
+    Sampling, ``stop_token``, ``max_new_tokens``, ``stop`` and ``continuation`` work as with a
+    cache, the latter without one and without a ``max_len``; ``max_batch_size`` batches
+    continuously, a sequence that stops making room for the next prompt in the next call. While
+    the contexts fit into the window, the tokens are those of a cache, up to rounding, but for
+    sampling with one generator for all prompts, which gives its numbers out in another order.
+    Mixtures of experts apply no capacity limit in these calls either: ``generate`` sets their
+    ``capacity_factor`` to 0 and gives it back at the end. Each step reads its tokens on the host.
+    It takes neither ``cache`` nor a draft.
+
+    With ``return_log_probs=True``, ``generate`` returns ``(tokens, pad_mask, log_probs)``:
+    ``log_probs``, float32 ``(batch, n)`` on the tokens' device, holds the log-probability of each
+    new token under the network's distribution at its position, the log-softmax of the logits
+    divided by ``temperature`` (by 1 when greedy), before ``top_k`` and ``top_p``, as the
+    objectives of reinforcement learning that weigh a sample by its probability need. With a
+    draft, it is the network's probability of a token it kept, not the draft's. ``log_probs`` is 0
+    where ``pad_mask`` is True, and NaN at the tokens that ``continuation`` fed, which no
+    distribution chose. It is worked out on the device from the logits of each step, and reads
+    nothing more on the host.
     """
 
     # Validate inputs
@@ -1483,7 +1596,7 @@ def generate(
     for name, callback in (("stop", stop), ("continuation", continuation)):
         if callback is not None and not callable(callback):
             raise ValueError(f"generate needs {name} as a callable, got {type(callback).__name__}")
-    if continuation is not None and cache is None:
+    if continuation is not None and cache is None and use_cache:
         raise ValueError(
             "generate carries sequences on (continuation) only in a given cache, whose max_len bounds each "
             "sequence with the tokens fed to it; pass cache"
@@ -1496,6 +1609,18 @@ def generate(
         raise ValueError("generate got draft_statistics without a draft network")
     if draft_statistics is not None and not isinstance(draft_statistics, DraftStatistics):
         raise ValueError(f"generate needs draft_statistics as a DraftStatistics, got {type(draft_statistics).__name__}")
+    if not isinstance(return_log_probs, bool):
+        raise ValueError(f"generate needs return_log_probs as True or False, got {return_log_probs!r}")
+    if not isinstance(use_cache, bool):
+        raise ValueError(f"generate needs use_cache as True or False, got {use_cache!r}")
+    if use_cache and window is not None:
+        raise ValueError("generate takes a window only to decode without a cache; pass use_cache=False")
+    if not use_cache and (cache is not None or draft is not None):
+        raise ValueError(
+            "generate decodes without a cache (use_cache=False) with neither a cache nor a draft; leave them out"
+        )
+    if window is not None:
+        window = _validate_count("window", window, minimum=1)
     if draft is not None:
         if not isinstance(draft, Network):
             raise ValueError(f"generate needs draft as a Network, got {type(draft).__name__}")
@@ -1522,7 +1647,27 @@ def generate(
         )
     validate_right_padded(pad_mask)
     if longest == 0:
-        return input_ids.new_empty((batch_size, 0)), pad_mask.new_empty((batch_size, 0))
+        no_log_probs = torch.zeros((batch_size, 0), device=input_ids.device) if return_log_probs else None
+        return _results(input_ids.new_empty((batch_size, 0)), pad_mask.new_empty((batch_size, 0)), no_log_probs)
+    if not use_cache:
+        width, window = _recomputed_widths(network, window)
+        return _results(
+            *_generate_recomputing(
+                network,
+                _prompt_lists(input_ids, pad_mask),
+                budgets=budgets,
+                sampling=sampling,
+                stop_token=stop_token,
+                stop=stop,
+                continuation=continuation,
+                output_name=output_name,
+                rows=batch_size if max_batch_size is None else min(batch_size, max_batch_size),
+                window=window,
+                width=width,
+                device=network._input_device() or input_ids.device,
+                log_probs=return_log_probs,
+            )
+        )
 
     # The prompts' call takes prompt_len positions, and a sequence its prompt and the tokens it
     # feeds; a round with a draft writes up to draft_tokens positions past the last token it keeps.
@@ -1533,7 +1678,10 @@ def generate(
     needed += 0 if draft is None else draft_tokens
     if cache is None:
         rows = batch_size if max_batch_size is None else min(batch_size, max_batch_size)
-        cache = KVCache(network, batch_size=rows, max_len=needed)
+        try:
+            cache = KVCache(network, batch_size=rows, max_len=needed)
+        except ValueError as error:
+            raise ValueError(f"{error}; generate(..., use_cache=False) decodes without a cache") from error
     else:
         if cache.source is not network:
             raise ValueError("generate got a KVCache made from another network")
@@ -1564,17 +1712,20 @@ def generate(
                     f"generate decodes with a draft only with caches without rolling buffers, as it drops positions "
                     f"of proposals it does not keep; got {role}={held!r}"
                 )
-        return _generate_speculatively(
-            cache,
-            draft_cache,
-            _prompt_lists(input_ids, pad_mask),
-            budgets=budgets,
-            draft_tokens=draft_tokens,
-            sampling=sampling,
-            stop_token=stop_token,
-            output_name=output_name,
-            statistics=draft_statistics,
-            budget=_BlockBudget((cache, draft_cache), pad_mask, [extra + draft_tokens for extra in extras]),
+        return _results(
+            *_generate_speculatively(
+                cache,
+                draft_cache,
+                _prompt_lists(input_ids, pad_mask),
+                budgets=budgets,
+                draft_tokens=draft_tokens,
+                sampling=sampling,
+                stop_token=stop_token,
+                output_name=output_name,
+                statistics=draft_statistics,
+                budget=_BlockBudget((cache, draft_cache), pad_mask, [extra + draft_tokens for extra in extras]),
+                log_probs=return_log_probs,
+            )
         )
     budget = _BlockBudget((cache,), pad_mask, extras)
     # A paged cache with too few blocks for every sequence at its longest holds prompts back, and
@@ -1588,21 +1739,25 @@ def generate(
         or stop is not None
         or continuation is not None
     ):
-        return _generate_continuously(
-            cache,
-            _prompt_lists(input_ids, pad_mask),
-            budgets=budgets,
-            sampling=sampling,
-            stop_token=stop_token,
-            stop=stop,
-            continuation=continuation,
-            output_name=output_name,
-            budget=budget,
+        return _results(
+            *_generate_continuously(
+                cache,
+                _prompt_lists(input_ids, pad_mask),
+                budgets=budgets,
+                sampling=sampling,
+                stop_token=stop_token,
+                stop=stop,
+                continuation=continuation,
+                output_name=output_name,
+                budget=budget,
+                log_probs=return_log_probs,
+            )
         )
 
     device = cache.lengths.device
     tokens: list[Tensor] = []
     padding: list[Tensor] = []
+    log_probs: list[Tensor] = []
     every_row = list(range(batch_size))
     with torch.no_grad():
         # A compiled cache network runs the prompts eagerly, so that it compiles only the
@@ -1618,6 +1773,8 @@ def generate(
         stopped = torch.zeros(batch_size, dtype=torch.bool, device=device)
         for step in range(longest):
             token = sampling.choose(next_logits, every_row)
+            if return_log_probs:
+                log_probs.append(sampling.log_probs(next_logits, token).masked_fill(stopped, 0.0))
             if stop_token is not None:
                 token = token.masked_fill(stopped, stop_token)
             tokens.append(token)
@@ -1632,7 +1789,19 @@ def generate(
     if cache.block_size is not None:
         # Compiled steps hand out blocks unchecked, so that they read nothing on the host
         cache._check_blocks()
-    return torch.stack(tokens, dim=1), torch.stack(padding, dim=1)
+    return _results(
+        torch.stack(tokens, dim=1),
+        torch.stack(padding, dim=1),
+        torch.stack(log_probs, dim=1) if return_log_probs else None,
+    )
+
+
+def _results(
+    tokens: Tensor, stopped: Tensor, log_probs: Tensor | None
+) -> tuple[Tensor, Tensor] | tuple[Tensor, Tensor, Tensor]:
+    """Return what :func:`generate` returns: the tokens and where sequences had stopped, and the log-probabilities if asked for."""
+
+    return (tokens, stopped) if log_probs is None else (tokens, stopped, log_probs)
 
 
 def _prompt_lists(input_ids: Tensor, pad_mask: Tensor) -> list[list[int]]:
@@ -1686,6 +1855,17 @@ class _Sampling:
             logits = logits.to(self.generators[0].device)
         return _probabilities(logits, temperature=self.temperature, top_k=self.top_k, top_p=self.top_p)
 
+    def log_probs(self, logits: Tensor, tokens: Tensor) -> Tensor:
+        """Return the log-probability of each of ``tokens`` under the softmax of ``logits`` over the temperature.
+
+        ``logits`` is ``(..., vocab)`` and ``tokens`` ``(...)``; greedy decoding takes a temperature
+        of 1. Before ``top_k`` and ``top_p``, in float32 on the logits' device.
+        """
+
+        scores = logits.float() if self.temperature == 0.0 else logits.float() / self.temperature
+        chosen = tokens.to(logits.device)[..., None]
+        return torch.log_softmax(scores, dim=-1).gather(-1, chosen).squeeze(-1)
+
     def choose(self, logits: Tensor, prompts: Sequence[int | None]) -> Tensor:
         """Return the next token of every row from its logits, ``(rows, vocab)``, on their device, ``(rows,)``.
 
@@ -1727,6 +1907,118 @@ class _Sampling:
             for prompt in prompts
         ]
         return torch.stack(rows)
+
+
+def _recomputed_widths(network: Network, window: int | None) -> tuple[int | None, int]:
+    """Return the width of each call of ``network`` without a cache, None for any, and the window, after checking it.
+
+    A network whose ``input_ids`` input has a fixed length takes calls of that length, and
+    contexts of at most that many tokens; one that takes any length, contexts of at most the
+    positions its positional encodings hold.
+    """
+
+    node = network.nodes.get("input_ids")
+    schema = node.schema if isinstance(node, InputNode) else None
+    width = int(schema[0]) if schema and int(schema[0]) != WILDCARD_DIM else None
+    limits = [
+        int(visit.node.max_len)
+        for visit in walk_child_nodes(network.nodes.values())
+        if isinstance(visit.node, PositionalEncodingNode)
+    ]
+    longest = width if width is not None else min(limits, default=None)
+    if window is None:
+        if longest is None:
+            raise ValueError(
+                f"generate cannot tell the longest input of network {network.name!r}, which takes inputs of any "
+                "length and has no positional encoding; pass window"
+            )
+        return width, longest
+    if longest is not None and window > longest:
+        raise ValueError(f"generate got window={window}, more tokens than network {network.name!r} takes, {longest}")
+    return width, window
+
+
+@contextlib.contextmanager
+def _without_capacity_limit(network: Network) -> Iterator[None]:
+    """Run the mixtures of experts of ``network`` without their capacity limit inside the block, as a cache does.
+
+    Sets ``capacity_factor`` to 0 on each :class:`~neubau.node_types.moe.SparseTopKMoELayerNode`
+    with a limit, child nodes included, and gives each its own value back at the end.
+    """
+
+    limited = [
+        (visit.node, visit.node.capacity_factor)
+        for visit in walk_child_nodes(network.nodes.values())
+        if isinstance(visit.node, SparseTopKMoELayerNode) and visit.node.capacity_factor > 0
+    ]
+    for layer, _ in limited:
+        layer.capacity_factor = 0.0
+    try:
+        yield
+    finally:
+        for layer, factor in limited:
+            layer.capacity_factor = factor
+
+
+def _generate_recomputing(
+    network: Network,
+    prompts: list[list[int]],
+    *,
+    budgets: list[int],
+    sampling: _Sampling,
+    stop_token: int | None,
+    stop: Callable[[int, list[int]], bool] | None,
+    continuation: Callable[[int, list[int]], Sequence[int] | None] | None,
+    output_name: str,
+    rows: int,
+    window: int,
+    width: int | None,
+    device: torch.device,
+    log_probs: bool,
+) -> tuple[Tensor, Tensor, Tensor | None]:
+    """Extend the prompts without a cache, in a call of ``network`` over the contexts that go on per new token.
+
+    Each call takes at most ``rows`` contexts, each its last ``window`` tokens, right-padded to
+    ``width``, or to the longest of them for None. A sequence that stops makes room for the next
+    prompt in the next call. Returns what :func:`generate` returns, with the log-probabilities if
+    ``log_probs`` (otherwise None), for checked arguments.
+    """
+
+    num_prompts = len(prompts)
+    sequences = _Sequences(budgets, stop_token=stop_token, stop=stop, continuation=continuation, log_probs=log_probs)
+    # Each prompt and the tokens after it, generated and fed
+    contexts = [list(prompt) for prompt in prompts]
+    # The prompts of the sequences that go on, one per row of the next call
+    active = list(range(min(rows, num_prompts)))
+    queued = len(active)
+    with torch.no_grad(), _without_capacity_limit(network):
+        while active:
+            windows = [contexts[prompt][-window:] for prompt in active]
+            lengths = [len(tokens) for tokens in windows]
+            call_width = max(lengths) if width is None else width
+            last = torch.tensor(lengths, dtype=torch.long, device=device)
+            outputs = network(
+                input_ids=torch.tensor(
+                    [tokens + [0] * (call_width - len(tokens)) for tokens in windows], dtype=torch.long, device=device
+                ),
+                pad_mask=torch.arange(call_width, device=device)[None, :] >= last[:, None],
+                causal_mask=make_causal_mask(call_width, device=device),
+            )
+            logits = _output(outputs, output_name)
+            next_logits = logits[torch.arange(len(active), device=logits.device), last.to(logits.device) - 1]
+            chosen = sampling.choose(next_logits, active)
+            sequences.record(sampling, next_logits, chosen)
+            going_on: list[int] = []
+            for row, (prompt, token) in enumerate(zip(active, chosen.tolist(), strict=True)):
+                more = sequences.add(prompt, token, row, held=0, max_len=None)
+                if more is not None:
+                    contexts[prompt] += [token, *more]
+                    going_on.append(prompt)
+            # The prompts that wait take the places of the sequences that stopped
+            joining = min(rows - len(going_on), num_prompts - queued)
+            active = going_on + list(range(queued, queued + joining))
+            queued += joining
+    return sequences.results(device)
 
 
 class _BlockBudget:
@@ -1808,22 +2100,20 @@ def _generate_continuously(
     continuation: Callable[[int, list[int]], Sequence[int] | None] | None,
     output_name: str,
     budget: _BlockBudget,
-) -> tuple[Tensor, Tensor]:
+    log_probs: bool,
+) -> tuple[Tensor, Tensor, Tensor | None]:
     """Extend the prompts in the rows of ``cache``, each row taking the next prompt once its sequence stops.
 
     A row takes the next prompt only once ``budget`` admits it, and a sequence that
     ``continuation`` carries on takes the tokens it returns in its own row. The sequences are
     kept on the host, which reads the tokens of every step. Returns what :func:`generate`
-    returns, for checked arguments and an empty cache.
+    returns, with the log-probabilities if ``log_probs`` (otherwise None), for checked arguments
+    and an empty cache.
     """
 
     num_prompts, rows, max_len = len(prompts), cache.batch_size, cache.max_len
     device = cache.lengths.device
-    # The tokens after each prompt, those it generated and those fed to it, how many it
-    # generated, and where the segment that stop and continuation see starts
-    sequences: list[list[int]] = [[] for _ in range(num_prompts)]
-    generated = [0] * num_prompts
-    segment_starts = [0] * num_prompts
+    sequences = _Sequences(budgets, stop_token=stop_token, stop=stop, continuation=continuation, log_probs=log_probs)
     # Each row's prompt (None while idle), the positions it holds and its last token
     row_prompts: list[int | None] = [None] * rows
     held = [0] * rows
@@ -1889,35 +2179,24 @@ def _generate_continuously(
             next_logits = cast(Tensor, next_logits)
 
             # Choose each running row's next token, and see which sequences stop
-            chosen = sampling.choose(next_logits, row_prompts).tolist()
+            chosen_tokens = sampling.choose(next_logits, row_prompts)
+            sequences.record(sampling, next_logits, chosen_tokens)
+            chosen = chosen_tokens.tolist()
             stepping, passes = [], {}
             finished: list[int] = []
             for row, prompt in enumerate(row_prompts):
                 if prompt is None:
                     continue
                 token = chosen[row]
-                sequence = sequences[prompt]
-                sequence.append(token)
-                generated[prompt] += 1
                 last[row] = token
                 # A full row cannot take the token in
-                ends = token == stop_token or generated[prompt] >= budgets[prompt] or held[row] >= max_len
-                segment = sequence[segment_starts[prompt] :] if stop is not None or continuation is not None else []
-                if not ends and stop is not None:
-                    ends = bool(stop(prompt, segment))
-                returned = None if not ends or continuation is None else continuation(prompt, list(segment))
-                if not ends:
-                    stepping.append(row)
-                elif returned is None:
+                more = sequences.add(prompt, token, row, held=held[row], max_len=max_len)
+                if more is None:
                     finished.append(row)
+                elif more:
+                    passes[row] = [token, *more]
                 else:
-                    more = _fed_tokens(returned, prompt, generated[prompt], budgets[prompt], held[row], max_len)
-                    sequence.extend(more)
-                    segment_starts[prompt] = len(sequence)
-                    if more:
-                        passes[row] = [token, *more]
-                    else:
-                        stepping.append(row)
+                    stepping.append(row)
             if finished:
                 # Emptied, the rows of stopped sequences take the next prompts, and in a paged
                 # cache their blocks go to whichever sequence needs them
@@ -1930,18 +2209,114 @@ def _generate_continuously(
 
     if cache.block_size is not None:
         cache._check_blocks()
-    lengths = [len(sequence) for sequence in sequences]
-    steps = max(lengths)
-    fill = 0 if stop_token is None else stop_token
-    tokens = torch.tensor(
-        [sequence + [fill] * (steps - len(sequence)) for sequence in sequences], dtype=torch.long, device=device
-    )
-    stopped = torch.arange(steps, device=device)[None, :] >= torch.tensor(lengths, device=device)[:, None]
-    return tokens, stopped
+    return sequences.results(device)
 
 
-def _fed_tokens(fed: Any, prompt: int, generated: int, budget: int, held: int, max_len: int) -> list[int]:
-    """Return the tokens that ``continuation`` returned for a sequence as a list, after checking that they fit."""
+class _Sequences:
+    """The tokens that follow each prompt, generated and fed, for the loops of :func:`generate` that read them.
+
+    ``add`` takes a sequence's next token and says whether the sequence stops, at ``stop_token``,
+    after its ``max_new_tokens`` (``budgets``), once its row is full or where ``stop`` says, and
+    whether ``continuation`` then carries it on. With ``log_probs``, ``record`` keeps the
+    log-probabilities of each step's tokens, on the device, and ``results`` gathers them.
+    """
+
+    def __init__(
+        self,
+        budgets: list[int],
+        *,
+        stop_token: int | None,
+        stop: Callable[[int, list[int]], bool] | None,
+        continuation: Callable[[int, list[int]], Sequence[int] | None] | None,
+        log_probs: bool,
+    ) -> None:
+        """Start a sequence without tokens for each of ``budgets``."""
+
+        self.budgets = budgets
+        self.stop_token = stop_token
+        self.stop = stop
+        self.continuation = continuation
+        # The tokens after each prompt, those it generated and those fed to it, how many it
+        # generated, and where the segment that stop and continuation see starts
+        self.sequences: list[list[int]] = [[] for _ in budgets]
+        self.generated = [0] * len(budgets)
+        self.segment_starts = [0] * len(budgets)
+        # With log_probs: the log-probabilities of the rows of each step, and for each token of
+        # each sequence where its own is among those of all steps, -1 for a fed token
+        self._recorded: list[Tensor] | None = [] if log_probs else None
+        self._sources: list[list[int]] = [[] for _ in budgets]
+        self._step_start = 0
+        self._count = 0
+
+    def record(self, sampling: _Sampling, logits: Tensor, tokens: Tensor) -> None:
+        """Keep the log-probabilities of a step's tokens, one per row, which ``add`` then gives the sequences."""
+
+        if self._recorded is not None:
+            self._recorded.append(sampling.log_probs(logits, tokens))
+            self._step_start = self._count
+            self._count += int(tokens.shape[0])
+
+    def add(self, prompt: int, token: int, row: int, *, held: int, max_len: int | None) -> list[int] | None:
+        """Add the token that the sequence of ``prompt`` drew in ``row`` of the step; return what it does next.
+
+        That is None if the sequence stops, and otherwise the tokens fed to it after ``token``:
+        none if it goes on without them. ``held`` is the positions the sequence holds, before
+        ``token``, of at most ``max_len``, None for no bound.
+        """
+
+        sequence = self.sequences[prompt]
+        sequence.append(token)
+        self.generated[prompt] += 1
+        if self._recorded is not None:
+            self._sources[prompt].append(self._step_start + row)
+        full = max_len is not None and held >= max_len
+        ends = token == self.stop_token or self.generated[prompt] >= self.budgets[prompt] or full
+        callbacks = self.stop is not None or self.continuation is not None
+        segment = sequence[self.segment_starts[prompt] :] if callbacks else []
+        if not ends and self.stop is not None:
+            ends = bool(self.stop(prompt, segment))
+        if not ends:
+            return []
+        returned = None if self.continuation is None else self.continuation(prompt, list(segment))
+        if returned is None:
+            return None
+        fed = _fed_tokens(returned, prompt, self.generated[prompt], self.budgets[prompt], held, max_len)
+        sequence.extend(fed)
+        self._sources[prompt].extend([-1] * len(fed))
+        self.segment_starts[prompt] = len(sequence)
+        return fed
+
+    def results(self, device: torch.device) -> tuple[Tensor, Tensor, Tensor | None]:
+        """Return the tokens, padded after each sequence, where sequences had stopped, and the log-probabilities."""
+
+        lengths = [len(sequence) for sequence in self.sequences]
+        steps = max(lengths)
+        fill = 0 if self.stop_token is None else self.stop_token
+        tokens = torch.tensor(
+            [sequence + [fill] * (steps - len(sequence)) for sequence in self.sequences],
+            dtype=torch.long,
+            device=device,
+        )
+        stopped = torch.arange(steps, device=device)[None, :] >= torch.tensor(lengths, device=device)[:, None]
+        if self._recorded is None:
+            return tokens, stopped, None
+        # Padding takes the 0 after the recorded values, and fed tokens the NaN after it
+        values = torch.cat(
+            [*(each.to(device) for each in self._recorded), torch.tensor([0.0, math.nan], device=device)]
+        )
+        padding, fed = self._count, self._count + 1
+        index = [
+            [fed if source < 0 else source for source in sources] + [padding] * (steps - len(sources))
+            for sources in self._sources
+        ]
+        return tokens, stopped, values[torch.tensor(index, dtype=torch.long, device=device)]
+
+
+def _fed_tokens(fed: Any, prompt: int, generated: int, budget: int, held: int, max_len: int | None) -> list[int]:
+    """Return the tokens that ``continuation`` returned for a sequence as a list, after checking that they fit.
+
+    ``max_len`` bounds the positions of the sequence, ``held`` of them taken, or is None for no bound.
+    """
 
     if not isinstance(fed, Sequence) or isinstance(fed, str):
         raise ValueError(
@@ -1956,7 +2331,7 @@ def _fed_tokens(fed: Any, prompt: int, generated: int, budget: int, held: int, m
             f"generate: continuation carried on the sequence of prompt {prompt}, which generated all its "
             f"max_new_tokens={budget} tokens; return None for a sequence without tokens left"
         )
-    if held + 1 + len(tokens) > max_len:
+    if max_len is not None and held + 1 + len(tokens) > max_len:
         raise ValueError(
             f"generate: the sequence of prompt {prompt} holds {held} positions, so its last token and the "
             f"{len(tokens)} tokens continuation returned do not fit into the cache's max_len={max_len}"
@@ -1976,13 +2351,15 @@ def _generate_speculatively(
     output_name: str,
     statistics: DraftStatistics | None,
     budget: _BlockBudget,
-) -> tuple[Tensor, Tensor]:
+    log_probs: bool,
+) -> tuple[Tensor, Tensor, Tensor | None]:
     """Extend the prompts with proposals of the draft that ``cache.source`` checks, ``draft_tokens`` at a time.
 
     The rows of the caches take the prompts as in :func:`_generate_continuously`: all at once
     for as many rows as prompts, otherwise each row the next prompt once its sequence stops,
     and in either case only once ``budget`` admits it. Returns what :func:`generate` returns,
-    for checked arguments and empty caches of as many rows.
+    with the network's log-probabilities of the tokens if ``log_probs`` (otherwise None), for
+    checked arguments and empty caches of as many rows.
     """
 
     num_prompts, rows = len(prompts), cache.batch_size
@@ -1995,6 +2372,8 @@ def _generate_speculatively(
         (num_prompts + 1, width), 0 if stop_token is None else stop_token, dtype=torch.long, device=device
     )
     counts = torch.zeros(num_prompts + 1, dtype=torch.long, device=device)
+    # With log_probs, the network's log-probability of each of those tokens, written where they are
+    scores = torch.zeros((num_prompts + 1, width), device=device) if log_probs else None
     # Each prompt's max_new_tokens, and one for idle rows
     prompt_budgets = torch.tensor([*budgets, 1], dtype=torch.long, device=device)
     # Each row's prompt (num_prompts while idle), its tokens so far, whether it generates, and its
@@ -2052,6 +2431,8 @@ def _generate_speculatively(
                 refilled_index = torch.tensor(refilled, dtype=torch.long, device=device)
                 prompt_index = torch.tensor(refill_prompts, dtype=torch.long, device=device)
                 tokens[prompt_index, 0] = first
+                if scores is not None:
+                    scores[prompt_index, 0] = sampling.log_probs(logits, first).to(device)
                 counts.index_fill_(0, prompt_index, 1)
                 row_prompt.index_copy_(0, refilled_index, prompt_index)
                 for row, prompt in zip(refilled, refill_prompts, strict=True):
@@ -2102,10 +2483,11 @@ def _generate_speculatively(
                 pad_mask=idle[:, None].repeat(1, draft_tokens + 1),
                 causal_mask=check_causal_mask,
             )
+            check_logits = _output(outputs, output_name)
             kept, next_token = _check_proposals(
                 proposed,
                 torch.stack(proposal_logits, dim=1),
-                _output(outputs, output_name),
+                check_logits,
                 sampling=sampling,
                 prompts=row_prompts,
             )
@@ -2125,6 +2507,10 @@ def _generate_speculatively(
             written = offsets < added[:, None]
             columns = torch.where(written, row_count[:, None] + offsets, width - 1)
             tokens.index_put_((row_prompt[:, None].expand_as(columns), columns), new)
+            if scores is not None:
+                # The network's logits at each of the call's positions are those of the token after it
+                new_scores = sampling.log_probs(check_logits, new).to(device)
+                scores.index_put_((row_prompt[:, None].expand_as(columns), columns), new_scores)
             finished = live & (row_count + added >= row_budget)
             if stop_token is not None:
                 finished = finished | ((new == stop_token) & written).any(dim=1)
@@ -2155,7 +2541,10 @@ def _generate_speculatively(
         statistics.accepted += int(accepted_total)
     counts = counts[:num_prompts]
     steps = int(counts.max())
-    return tokens[:num_prompts, :steps], torch.arange(steps, device=device)[None, :] >= counts[:, None]
+    stopped = torch.arange(steps, device=device)[None, :] >= counts[:, None]
+    if scores is None:
+        return tokens[:num_prompts, :steps], stopped, None
+    return tokens[:num_prompts, :steps], stopped, scores[:num_prompts, :steps].masked_fill(stopped, 0.0)
 
 
 def _check_proposals(

@@ -84,6 +84,22 @@ version is below 1.0, minor versions may change the public API and the save form
     episodes of 4 turns in 8 rows computed 2,456 positions instead of 6,436 with a call per turn
     that runs each context again, and took 1.00 instead of 1.23 s with a network of 4 layers of
     width 256. A draft takes neither `stop` nor `continuation`.
+  - `return_log_probs=True` makes `generate` return `(tokens, pad_mask, log_probs)`: the
+    log-probability of each new token under the network's distribution at its position, the
+    log-softmax of the logits over `temperature` (1 when greedy), before `top_k` and `top_p`, which
+    objectives that weigh a sample by the probability of the policy that drew it, such as PPO's,
+    need. With a draft it is the network's, not the draft's. It is 0 where `pad_mask` is True and
+    NaN at the tokens a continuation fed, and is worked out on the device, without reading more on
+    the host.
+- **Generation without a cache.** `generate(..., use_cache=False)` runs the network over each
+  context again for every new token, for networks a cache cannot run and for contexts longer than
+  the network takes, which keep their last `window` tokens: by default as many as an `input_ids`
+  input of fixed length holds, or the positional encodings. Sampling, `max_new_tokens`, `stop`,
+  `continuation` (without a cache and without `max_len`), `max_batch_size`, which batches
+  continuously, and `return_log_probs` work as with a cache, whose tokens it gives up to rounding
+  while the contexts fit, and mixtures of experts run without their capacity limit here too. Where
+  `generate` cannot make a cache, its error now points to `use_cache=False`. The architecture notes
+  describe it ("Generation without a cache").
 - **Keys and values in 8 bits.** `KVCache(..., dtype=torch.int8)` stores keys and values as
   `int8` with a symmetric scale per position and head in the weights' dtype, for paged, rolling
   and unpaged buffers, compiled or not. A vector of `head_dim` values takes `head_dim + 2` bytes

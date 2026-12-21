@@ -755,7 +755,9 @@ with temperature, top-k and top-p, a stop token and a token limit, and the per-s
 that reinforcement learning with environments needs (see "Sequences that stop and go on"). NEUBAU
 leaves training loops to its users, but a cache must be driven in a particular way, which this
 loop shows and tests from end to end; callers who need other decoding, such as beam search, drive
-`cache.network` the same way.
+`cache.network` the same way. For the networks the cache refuses, and contexts longer than a
+network takes, `generate(..., use_cache=False)` decodes without one (see "Generation without a
+cache").
 
 ### Continuous batching
 
@@ -836,6 +838,13 @@ and an environment's answer. `generate` takes options for each sequence that ser
   the rows that take tokens in (`KVCache.for_rows`), the logits of the last of them giving the
   next token, while the other rows take their step as before. A sequence never waits for the
   others' turns, and its context is never computed again.
+- `return_log_probs=True` returns the log-probability of each new token as well, under the
+  network's distribution at its position: the log-softmax of the logits over `temperature` (1 when
+  greedy), before `top_k` and `top_p`, by which objectives such as PPO's weigh a sample against
+  the policy that drew it. Each step works it out on the device from the logits it chose from, so
+  the one batch still reads nothing more on the host; with a draft it comes from the network's
+  logits in the call that checks the proposals. Padding gets 0 and fed tokens NaN, which tells
+  them from the generated ones.
 
 The callbacks need the tokens on the host, so with any of these options, or with fewer rows than
 prompts, `generate` takes the loop of continuous batching, which reads them once per step; the
@@ -930,6 +939,31 @@ weight's standard deviation added to the draft's weights it took 19, 16 and 12 c
 39, 37 and 37, and with 10 % or more 47 or 48: the draft has to agree with the network for most
 tokens of every row. These counts do not depend on the hardware; the time saved does, and was not
 measured on a GPU here.
+
+### Generation without a cache
+
+`generate(..., use_cache=False)` decodes without a `KVCache`: each step runs the network once over
+the sequences that go on, each with its whole context, its prompt and every token after it,
+generated and fed, right-padded, and takes the next token from the logits at the context's last
+token. That serves what a cache cannot: the networks it refuses (see "Key-value cache"), and
+contexts longer than the network takes. A context longer than `window` keeps its last `window`
+tokens, which then take positions from 0, so a model with absolute positions sees each window as
+it saw the sequences it trained on. `window` defaults to the longest input the network takes: the
+length of an `input_ids` input of fixed length, to which every call is padded, or otherwise the
+fewest positions its positional encodings hold. A network that takes any length runs each call
+padded to its longest context only.
+
+The loop is that of continuous batching without a cache: at most `max_batch_size` sequences per
+call, a sequence that stops making room for the next prompt, and `stop_token`, `max_new_tokens`,
+`stop`, `continuation` and `return_log_probs` as with a cache, with no `max_len` to bound what a
+continuation feeds. Greedily or with a generator per prompt, the tokens are those of a cache up to
+rounding while the contexts fit into the window, which the tests check for dense, grouped-query,
+rotary, windowed, mixture and population layers; one generator for all prompts draws only for the
+sequences in a call, so in another order than a cache's rows. A mixture of experts runs without
+its capacity limit, as under a cache: `generate` sets each mixture's `capacity_factor` to 0 for the
+call and gives it back at the end, also after an error, so that a sequence's tokens do not depend
+on the others in its call. Each new token costs a pass over the whole context instead of one
+position per layer, so the cache stays the default.
 
 ### Keys and values in 8 bits
 
