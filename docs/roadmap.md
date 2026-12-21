@@ -22,6 +22,14 @@ it. While the version is below 1.0, planned work may change the API and the save
   sixteen sequences still ran at 388 tokens per second: Inductor uses its matrix multiplication
   templates only on GPUs with at least 68 streaming multiprocessors, and the RTX 4070 has 46. The
   fused kernel needs a larger GPU or its own kernel.
+- **An 8-bit key-value cache that saves time.** `KVCache(dtype=torch.int8)` keeps each vector of
+  keys or values in 8 bits with a float32 scale, about half the memory of bfloat16. PyTorch's
+  attention takes floating-point inputs only, so every call turns the whole buffer back into
+  floating point, positions no sequence has reached included, and writes and reads that copy.
+  Decoding, which memory reads limit, then runs slower than with a bfloat16 cache, the more so the
+  larger `max_len`. Converting only the positions in use would break the fixed shapes of compiled
+  steps and CUDA graphs. An attention kernel that reads the 8-bit values and their scales directly
+  would fix this; it has to be written and timed on a GPU.
 - **Export to other runtimes' formats.** `export_network` gives a `torch.export` program, which runs
   where PyTorch runs, for inputs of one shape or of any batch size and length (PyTorch 2.13 or newer
   for any length), on the CPU or a CUDA device, without a key-value cache. Formats such as GGUF for
@@ -38,6 +46,18 @@ it. While the version is below 1.0, planned work may change the API and the save
   38,300 with left padding, and 33,900 against 39,000 within windows of 256 positions, in up to 20 %
   more memory, so it stays opt-in. Longer sequences and narrower windows, where it skips more
   blocks, have not been measured.
+- **Packed documents, measured.** With a document index, `documents`, the causal layers attend
+  within each document, and with `attention_kernel="flex"` the block mask skips the blocks between
+  documents. On a CPU flex attention gives the outputs of scaled dot-product attention with a
+  dense mask; its gradients, for which PyTorch has no CPU kernel, and its speed against a dense
+  mask and against rows padded to their longest, have not been measured on a GPU.
+- **Packed documents with attention dropout.** Flex attention takes no dropout: its `score_mod`
+  and `mask_mod` act before the softmax, and dropout acts after it
+  ([pytorch/pytorch#141784](https://github.com/pytorch/pytorch/issues/141784) asks for it). A
+  layer with attention dropout therefore attends with scaled dot-product attention and a dense
+  mask while it trains. Scaled dot-product attention on nested tensors with a jagged layout runs
+  PyTorch's variable-length flash kernel, which takes packed sequences and dropout, and could
+  serve packed documents in training with dropout; to be built and timed on a GPU.
 - **A paged decoding kernel.** A paged cache (`KVCache(..., block_size=...)`) gathers each
   layer's blocks into the layout of an unpaged buffer in every step, a copy of all `max_len`
   positions of every sequence. Flex attention could read the pools through the block table
@@ -45,6 +65,25 @@ it. While the version is below 1.0, planned work may change the API and the save
   positions. On an RTX 4070, in GPT-2 small's shape in bfloat16 compiled with CUDA graphs, paging
   cost 3 to 5 % of the tokens per second for one sequence and 24 to 28 % for sixteen, which such a
   kernel could win back.
+
+### Generation measured on a GPU
+
+- **Speculative decoding with stop conditions and continuations.** `generate` refuses a draft
+  together with `stop` or `continuation`: a draft round adds several tokens to a sequence at once,
+  so a stop among the tokens kept has to cut both caches back to it (`KVCache.truncate` can), and
+  a continuation's tokens have to reach the draft's cache as well. Worth building once
+  speculative decoding shows a gain on a GPU for the sequences that need them, such as an agent's
+  turns.
+- **Fewer host synchronisations with callbacks.** With `stop`, `continuation`, `max_new_tokens`
+  per prompt or a generator per prompt, each step copies its new tokens to the host, so the host
+  waits for every step instead of queueing the next; a generator per prompt also samples row by
+  row. Without them `generate` makes no such copy. How much of a GPU decoding step this costs has
+  to be measured first; then stop sequences matched on the GPU, callbacks every few steps, or all
+  rows drawn at once from a seed per row could remove it.
+- **Continuous batching, timed.** A row that takes the next prompt runs its prompt in a call of
+  its own, so continuous batching makes more calls than one batch of all prompts: 294 against 128
+  in a CPU test of neubau-lm's rollouts. Every call reads all the weights, so on a GPU it may pay
+  only when the prompts do not fit in one batch. A GPU run decides where it pays.
 
 ### Growing models from trained ones
 
