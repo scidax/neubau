@@ -18,6 +18,7 @@ from typing import Any
 import torch
 from torch import Tensor
 from torch.export import Dim
+from torch.nn.attention import SDPBackend, sdpa_kernel
 
 from neubau.constants import WILDCARD_DIM
 from neubau.generation import _any_length_network, _sequence_length
@@ -125,16 +126,21 @@ def export_network(
     try:
         # The copy shares the network's modules, so this puts it in evaluation mode too
         network.eval()
-        if not named:
-            program = torch.export.export(network, args=(), kwargs=dict(inputs), strict=False)
-        else:
-            program = torch.export.export(
-                _NamedInputs(traced, list(inputs)),
-                args=(),
-                kwargs=dict(inputs),
-                dynamic_shapes=shapes,
-                strict=False,
-            )
+        # Trace attention through PyTorch's math kernel. The program keeps
+        # scaled_dot_product_attention and picks its kernel when it runs; tracing through the
+        # memory-efficient kernel, which CUDA may pick for masked attention, pads the mask to a
+        # multiple of 8 positions, and torch.export cannot prove the guard that adds for every length
+        with sdpa_kernel(SDPBackend.MATH):
+            if not named:
+                program = torch.export.export(network, args=(), kwargs=dict(inputs), strict=False)
+            else:
+                program = torch.export.export(
+                    _NamedInputs(traced, list(inputs)),
+                    args=(),
+                    kwargs=dict(inputs),
+                    dynamic_shapes=shapes,
+                    strict=False,
+                )
     finally:
         for module, training in modes.items():
             module.training = training

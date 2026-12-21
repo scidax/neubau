@@ -331,9 +331,14 @@ version is below 1.0, minor versions may change the public API and the save form
     cache. `any_length=True` needs a network with causal layers and PyTorch 2.13 or newer, and
     raises a `ValueError` on older versions. Programs for several shapes need examples of at least
     two sequences and positions and input names that are Python identifiers. Mixtures need
-    `dispatch="fixed"`, and a `ValueError` names those that dispatch otherwise. Programs exported on
-    a CUDA device, dense and 4-bit with outlier features, take any batch and length and give the
-    network's logits there; these CUDA tests passed on an RTX 4070.
+    `dispatch="fixed"`, and a `ValueError` names those that dispatch otherwise. Export traces
+    attention through PyTorch's math kernel; the program keeps `scaled_dot_product_attention` and
+    picks its kernel when it runs. (Traced through the memory-efficient kernel, which CUDA may pick
+    for masked attention, the mask is padded to a multiple of 8 positions, and `torch.export` cannot
+    prove the guard that adds for every length: on an RTX 4090, quantised networks did not export
+    for any length.) Programs exported on a CUDA device, dense and 4-bit with outlier features, take
+    any batch and length and give the network's logits there; these CUDA tests passed on an RTX 4070
+    and an RTX 4090.
 - **Transformations and growing.**
   - `neubau.transformations` changes trained nodes and says whether each change keeps the node's
     function. Each operation returns a `Transformation`: a new node built from a copy, with `exact`
