@@ -55,13 +55,33 @@ it. While the version is below 1.0, planned work may change the API and the save
   dot-product attention, not the flex decoding kernel, whose block mask lowers only for graph
   inputs while the documents' starts are computed in the graph; a block mask for them is to be
   built and timed on a GPU too.
-- **Packed documents with attention dropout.** Flex attention takes no dropout: its `score_mod`
-  and `mask_mod` act before the softmax, and dropout acts after it
-  ([pytorch/pytorch#141784](https://github.com/pytorch/pytorch/issues/141784) asks for it). A
-  layer with attention dropout therefore attends with scaled dot-product attention and a dense
-  mask while it trains. Scaled dot-product attention on nested tensors with a jagged layout runs
-  PyTorch's variable-length flash kernel, which takes packed sequences and dropout, and could
-  serve packed documents in training with dropout; to be built and timed on a GPU.
+- **Packed documents with a variable-length kernel.** A variable-length flash kernel attends
+  within each document from the documents' boundaries alone: no scores between documents, no
+  blocks that documents share in part, which flex attention computes in full, no mask and no
+  compiling. Frameworks that pack documents for fine-tuning mostly use one; Hugging Face
+  [reports](https://huggingface.co/blog/packing-with-FA2) up to twice the throughput of padded
+  rows with FlashAttention-2's for models of 7 to 8 billion parameters on FLAN. PyTorch has one,
+  `torch.nn.attention.varlen.varlen_attn`, in every version NEUBAU supports, though its arguments
+  changed between 2.10 (`is_causal`) and 2.13 (`window_size`, which also gives sliding windows).
+  It takes no dropout, and neither does flex attention: its `score_mod` and `mask_mod` act before
+  the softmax and dropout after it
+  ([pytorch/pytorch#141784](https://github.com/pytorch/pytorch/issues/141784) asks for it), so a
+  layer with attention dropout attends with scaled dot-product attention and a dense mask while it
+  trains. Scaled dot-product attention on nested tensors with a jagged layout runs the same kind
+  of kernel with dropout. Causal layers with a document index could take the first on CUDA
+  without attention dropout and the second with it; both are to be built and timed on a GPU
+  against flex attention and a dense mask.
+- **Prompts shared by several continuations.** The replies of a preference pair, as DPO trains
+  on, or of a group, as GRPO samples them, follow the same prompt. A row could hold the prompt
+  once and each reply after it: a reply attends to the prompt and to itself, not to the other
+  replies, and its positions go on from the prompt's end, so the prompt is computed once. That
+  needs an input that says which prompt and which reply each token belongs to, positions that do
+  not count along the row, and a mask that the variable-length kernel cannot express; flex
+  attention's block mask skips the blocks between the replies.
+  [Wang and Hegde (2024)](https://arxiv.org/abs/2410.20305) report 1.1 to 1.5 times the DPO
+  training throughput this way with flex attention, and 1.3 to 1.6 together with packing. The
+  outputs and gradients have to match those of separate rows, and the gain has to be timed on a
+  GPU.
 - **A paged decoding kernel.** A paged cache (`KVCache(..., block_size=...)`) gathers each
   layer's blocks into the layout of an unpaged buffer in every step, a copy of all `max_len`
   positions of every sequence. Flex attention could read the pools through the block table
