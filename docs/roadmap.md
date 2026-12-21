@@ -50,7 +50,11 @@ it. While the version is below 1.0, planned work may change the API and the save
   within each document, and with `attention_kernel="flex"` the block mask skips the blocks between
   documents. On a CPU flex attention gives the outputs of scaled dot-product attention with a
   dense mask; its gradients, for which PyTorch has no CPU kernel, and its speed against a dense
-  mask and against rows padded to their longest, have not been measured on a GPU.
+  mask and against rows padded to their longest, have not been measured on a GPU. A cache that
+  keeps documents (`KVCache(..., documents=True)`) runs its one-token steps with scaled
+  dot-product attention, not the flex decoding kernel, whose block mask lowers only for graph
+  inputs while the documents' starts are computed in the graph; a block mask for them is to be
+  built and timed on a GPU too.
 - **Packed documents with attention dropout.** Flex attention takes no dropout: its `score_mod`
   and `mask_mod` act before the softmax, and dropout acts after it
   ([pytorch/pytorch#141784](https://github.com/pytorch/pytorch/issues/141784) asks for it). A
