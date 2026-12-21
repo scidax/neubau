@@ -67,10 +67,9 @@ it. While the version is below 1.0, planned work may change the API and the save
   the softmax and dropout after it
   ([pytorch/pytorch#141784](https://github.com/pytorch/pytorch/issues/141784) asks for it), so a
   layer with attention dropout attends with scaled dot-product attention and a dense mask while it
-  trains. Scaled dot-product attention on nested tensors with a jagged layout runs the same kind
-  of kernel with dropout. Causal layers with a document index could take the first on CUDA
-  without attention dropout and the second with it; both are to be built and timed on a GPU
-  against flex attention and a dense mask.
+  trains (see [Retired](#retired)). Causal layers with a document index could take it on CUDA
+  without attention dropout; it is to be built and timed on a GPU against flex attention and a
+  dense mask.
 - **Prompts shared by several continuations.** The replies of a preference pair, as DPO trains
   on, or of a group, as GRPO samples them, follow the same prompt. A row could hold the prompt
   once and each reply after it: a reply attends to the prompt and to itself, not to the other
@@ -153,3 +152,16 @@ unchanged. The speed test now also times compiled models (`--compile`). Its firs
 GPU, on the RTX 4070 with Inductor, put NEUBAU's compiled dense model within 1.4 % of compiled plain
 PyTorch, the grouped mixture 20 % faster for a forward pass and 11 % for a training step than the
 plain one compiled, and the fixed dispatch 42 % and 58 % slower.
+
+## Retired
+
+Dropout stays supported as it is: the rates, the layers' dropout and the fallback from flex
+attention for a layer with attention dropout in training, with their tests. New work does not
+build on it. Large language models have mostly given it up in pretraining, and attention dropout
+above all, since the fastest attention kernels take none.
+
+- **Packed documents with attention dropout.** Scaled dot-product attention on nested tensors
+  with a jagged layout runs a variable-length kernel with dropout, so causal layers with a
+  document index could have kept attention dropout without a dense mask. Retired with the
+  policy above: such a layer attends with scaled dot-product attention and a dense mask while it
+  trains.
