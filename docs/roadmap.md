@@ -23,7 +23,7 @@ it. While the version is below 1.0, planned work may change the API and the save
   templates only on GPUs with at least 68 streaming multiprocessors, and the RTX 4070 has 46. The
   fused kernel needs a larger GPU or its own kernel.
 - **An 8-bit key-value cache that saves time.** `KVCache(dtype=torch.int8)` keeps each vector of
-  keys or values in 8 bits with a float32 scale, about half the memory of bfloat16. PyTorch's
+  keys or values in 8 bits with one scale, about half the memory of bfloat16. PyTorch's
   attention takes floating-point inputs only, so every call turns the whole buffer back into
   floating point, positions no sequence has reached included, and writes and reads that copy.
   Decoding, which memory reads limit, then runs slower than with a bfloat16 cache, the more so the
