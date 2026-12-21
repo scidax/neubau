@@ -13,7 +13,8 @@ each query sees. Causal layers attend with it under the run setting ``attention_
 (see :class:`~neubau.node_types.transformer_blocks.CausalEncoderLayer`) where it can run:
 compiled on a CUDA device, without attention dropout, which flex attention does not apply.
 Uncompiled, flex attention computes the whole score matrix, and its compiled CPU path computes
-no gradients.
+no gradients. Elsewhere the layers attend with scaled dot-product attention and say so with a
+:class:`FlexAttentionFallbackWarning`.
 """
 
 from __future__ import annotations
@@ -41,23 +42,49 @@ def validate_attention_kernel(value: object) -> AttentionKernel:
     return cast(AttentionKernel, value)
 
 
+class FlexAttentionFallbackWarning(UserWarning):
+    """Warned where a causal layer under ``attention_kernel="flex"`` attends with scaled dot-product attention.
+
+    The message names the layer and the reasons, those of :func:`flex_attention_obstacles` and
+    those of the layer's call (see
+    :class:`~neubau.node_types.transformer_blocks.CausalEncoderLayer`). Filter it, for example
+    with ``warnings.filterwarnings("ignore", category=FlexAttentionFallbackWarning)``, where the
+    fallback is expected.
+    """
+
+
+def flex_attention_obstacles(head_dim: int, device: torch.device, *, dropout_p: float) -> list[str]:
+    """Return why a call of several queries with heads of ``head_dim`` dimensions on ``device`` cannot run flex attention.
+
+    Each reason is a clause for :class:`FlexAttentionFallbackWarning`; the list is empty where
+    the call can run it: while ``torch.compile`` traces it, on a device type in
+    ``FLEX_ATTENTION_DEVICE_TYPES``, without dropout, with heads of a power of two of at least 16
+    dimensions, as the kernel's blocks need.
+    """
+
+    reasons: list[str] = []
+    if not _is_traced():
+        reasons.append("it is not compiled, and flex attention runs only where torch.compile traces it")
+    if device.type not in FLEX_ATTENTION_DEVICE_TYPES:
+        allowed = " and ".join(FLEX_ATTENTION_DEVICE_TYPES)
+        reasons.append(f"it runs on a {device.type} device, and flex attention runs on {allowed} devices only")
+    if dropout_p != 0.0:
+        reasons.append(f"it trains with attention dropout {dropout_p}, which flex attention does not apply")
+    if head_dim < 16 or head_dim & (head_dim - 1) != 0:
+        reasons.append(f"its heads have {head_dim} dimensions, and flex attention needs a power of two of at least 16")
+    return reasons
+
+
 def use_flex_attention(seq_len: int, head_dim: int, device: torch.device, *, dropout_p: float) -> bool:
     """Return whether a call of ``seq_len`` queries with heads of ``head_dim`` dimensions on ``device`` can run flex attention.
 
-    Only calls of several queries while ``torch.compile`` traces them, on a device type in
-    ``FLEX_ATTENTION_DEVICE_TYPES``, without dropout, with heads of a power of two of at least 16
-    dimensions, as the kernel's blocks need. One-token steps of a cache have a kernel of their
-    own (:mod:`neubau.decode_attention`).
+    Only calls of several queries that :func:`flex_attention_obstacles` finds nothing against:
+    while ``torch.compile`` traces them, on a device type in ``FLEX_ATTENTION_DEVICE_TYPES``,
+    without dropout, with heads of a power of two of at least 16 dimensions. One-token steps of
+    a cache have a kernel of their own (:mod:`neubau.decode_attention`).
     """
 
-    return (
-        _is_traced()
-        and seq_len > 1
-        and device.type in FLEX_ATTENTION_DEVICE_TYPES
-        and dropout_p == 0.0
-        and head_dim >= 16
-        and head_dim & (head_dim - 1) == 0
-    )
+    return seq_len > 1 and not flex_attention_obstacles(head_dim, device, dropout_p=dropout_p)
 
 
 def sequence_block_mask(
@@ -145,7 +172,9 @@ __all__ = [
     "ATTENTION_KERNELS",
     "FLEX_ATTENTION_DEVICE_TYPES",
     "AttentionKernel",
+    "FlexAttentionFallbackWarning",
     "cached_block_mask",
+    "flex_attention_obstacles",
     "flex_sequence_attention",
     "sequence_block_mask",
     "use_flex_attention",

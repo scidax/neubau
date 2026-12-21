@@ -66,6 +66,7 @@ from neubau.persistence import (
 )
 from neubau.export import export_network
 from neubau.quantization import QuantizedLinear, quantize
+from neubau.sequence_attention import FlexAttentionFallbackWarning
 from neubau.growing import (
     GrowthRecord,
     deepen_network,
@@ -142,6 +143,7 @@ __all__ = [
     "TiedTokenProjectionNode",
     "TrainingRecord",
     "DraftStatistics",
+    "FlexAttentionFallbackWarning",
     "KVCache",
     "LoadedCheckpoint",
     "Transformation",

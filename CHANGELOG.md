@@ -28,6 +28,16 @@ version is below 1.0, minor versions may change the public API and the save form
   rows with 24 blocks of 16 positions, took 137 steps instead of the 200 that admitting each
   sequence at its longest took, and computed 7.9 % more positions, those of preempted sequences
   again.
+- A causal layer under `attention_kernel="flex"` that attends with scaled dot-product attention
+  in a call of several tokens says so with the new `FlexAttentionFallbackWarning`, where it used
+  to fall back silently. The warning names the layer and the reasons: not compiled, a device
+  other than CUDA, attention dropout in training, heads that are not a power of two of at least
+  16 dimensions, a causal mask that is not a boolean `(T, T)` mask, or a cache's rolling
+  buffers. A network warns once per reasons, a layer run on its own too, and while
+  `torch.compile` traces a layer the warning comes as it traces, without breaking the graph.
+  One-token steps never warn. `warnings.filterwarnings("ignore",
+  category=neubau.FlexAttentionFallbackWarning)` silences it, and
+  `neubau.sequence_attention.flex_attention_obstacles` lists the reasons for a call.
 
 ### New
 

@@ -3,16 +3,18 @@
 from __future__ import annotations
 
 import dataclasses
+import warnings
 from collections.abc import Iterator
 from typing import Any
 
 import pytest
 import torch
+import torch._dynamo.testing
 from torch import Tensor
 
 import neubau.node_types.transformer_blocks as transformer_blocks
 import neubau.sequence_attention as sequence_attention
-from neubau import KVCache, generate, load_network, save_network
+from neubau import FlexAttentionFallbackWarning, KVCache, generate, load_network, save_network
 from neubau.factories import ModelFactorySpec, build_default_lm
 from neubau.node_types import CausalEncoderLayer
 from neubau.sequence_attention import (
@@ -158,8 +160,9 @@ def test_a_compiled_flex_layer_gives_the_outputs_of_scaled_dot_product_attention
     with torch.no_grad():
         expected = lm(**inputs)["logits"]
         lm.set_run_settings(attention_kernel="flex")
-        # Uncompiled, the layers attend as before
-        torch.testing.assert_close(lm(**inputs)["logits"], expected, rtol=0, atol=0)
+        # Uncompiled, the layers attend as before, and say so
+        with pytest.warns(FlexAttentionFallbackWarning, match="it is not compiled"):
+            torch.testing.assert_close(lm(**inputs)["logits"], expected, rtol=0, atol=0)
         assert not flex_on_cpu
         logits = torch.compile(lm, backend="aot_eager", fullgraph=True)(**inputs)["logits"]
 
@@ -173,25 +176,106 @@ def test_flex_attention_runs_only_where_it_can(flex_on_cpu: list[int], monkeypat
     compile_options: dict[str, Any] = {"backend": "aot_eager", "fullgraph": True}
     cases = {
         # Right padding without a window keeps is_causal=True, whose kernels skip blocks already
-        "right_padded": _lm("left_padded", padding_side="right"),
+        "right_padded": (_lm("left_padded", padding_side="right"), None),
         # Flex attention applies no dropout to the attention weights
-        "attention_dropout": _lm("left_padded", attention_dropout_p=0.1).train(),
+        "attention_dropout": (
+            _lm("left_padded", attention_dropout_p=0.1).train(),
+            "it trains with attention dropout 0.1, which flex attention does not apply",
+        ),
         # Heads of 8 dimensions are too small for the kernel's blocks
-        "small_heads": _lm("left_padded", num_heads=4),
+        "small_heads": (
+            _lm("left_padded", num_heads=4),
+            "its heads have 8 dimensions, and flex attention needs a power of two of at least 16",
+        ),
     }
-    for name, lm in cases.items():
+    for name, (lm, reason) in cases.items():
         lm.set_run_settings(attention_kernel="flex")
-        with torch.no_grad():
+        with torch.no_grad(), warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
             right_inputs = _inputs("right_padded_window") if name == "right_padded" else inputs
             torch.compile(lm, **compile_options)(**right_inputs)
         assert not flex_on_cpu, name
+        # Traced in a wrapper, each layer warns once, as it is traced
+        assert [str(warning.message) for warning in caught if warning.category is FlexAttentionFallbackWarning] == (
+            []
+            if reason is None
+            else [
+                f"CausalEncoderLayer 'text_encoder_{index}' attends with scaled dot-product attention, not flex "
+                f"attention (attention_kernel='flex'): {reason}"
+                for index in range(SPEC.num_encoder_layers)
+            ]
+        ), name
     assert not use_flex_attention(12, 16, torch.device("cpu"), dropout_p=0.0)  # not compiling
     monkeypatch.setattr(sequence_attention, "FLEX_ATTENTION_DEVICE_TYPES", ("cuda",))
     lm = _lm("left_padded").eval()
     lm.set_run_settings(attention_kernel="flex")
-    with torch.no_grad():
+    with torch.no_grad(), pytest.warns(FlexAttentionFallbackWarning, match="runs on a cpu device"):
         torch.compile(lm, **compile_options)(**inputs)
     assert not flex_on_cpu
+
+
+def test_a_layer_that_cannot_run_flex_attention_warns_once_per_network_and_reasons() -> None:
+    lm = _lm("left_padded").eval()
+    lm.set_run_settings(attention_kernel="flex")
+    inputs = _inputs("left_padded")
+    with warnings.catch_warnings(record=True) as caught, torch.no_grad():
+        warnings.simplefilter("always")
+        for _ in range(3):
+            lm(**inputs)
+        lm.train()
+        lm(**inputs)
+        lm.eval()
+        # Another network, whose layers have the same names
+        other = _lm("left_padded").eval()
+        other.set_run_settings(attention_kernel="flex")
+        other(**inputs)
+
+    messages = [str(warning.message) for warning in caught if warning.category is FlexAttentionFallbackWarning]
+    # Once for each network and reasons, naming the first layer that fell back
+    assert (
+        messages
+        == [
+            "CausalEncoderLayer 'text_encoder_0' attends with scaled dot-product attention, not flex attention "
+            "(attention_kernel='flex'): it is not compiled, and flex attention runs only where torch.compile traces it; "
+            "it runs on a cpu device, and flex attention runs on cuda devices only"
+        ]
+        * 2
+    )
+    assert all(warning.filename == transformer_blocks.__file__ for warning in caught)
+
+
+def test_one_token_steps_and_the_default_kernel_never_warn() -> None:
+    lm = _lm("left_padded").eval()
+    prompts = torch.randint(0, SPEC.vocab_size, (2, 1))
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", FlexAttentionFallbackWarning)
+        lm(**_inputs("left_padded"))
+        lm.set_run_settings(attention_kernel="flex")
+        # Prompts of one token: every call has one token per sequence
+        generate(lm, prompts, max_new_tokens=4, cache=KVCache(lm, batch_size=2, max_len=SPEC.max_seq_len))
+
+
+@pytest.mark.parametrize("training", [False, True])
+def test_the_fallback_warning_leaves_compiled_graphs_whole(training: bool) -> None:
+    # On the CPU, where flex attention does not run, with attention dropout in training
+    lm = _lm("left_padded", attention_dropout_p=0.1).train(training)
+    inputs = _inputs("left_padded")
+    graphs: dict[str, int] = {}
+    for kernel in ("sdpa", "flex"):
+        lm.set_run_settings(attention_kernel=kernel)
+        counter = torch._dynamo.testing.CompileCounter()
+        torch._dynamo.reset()
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            compiled = torch.compile(lm, backend=counter, fullgraph=True)
+            for _ in range(3):
+                compiled(**inputs)
+        graphs[kernel] = counter.frame_count
+        fallbacks = [warning for warning in caught if warning.category is FlexAttentionFallbackWarning]
+        # Warned once per layer, as Dynamo traced it, not on every call
+        assert len(fallbacks) == (SPEC.num_encoder_layers if kernel == "flex" else 0)
+    torch._dynamo.reset()
+    assert graphs == {"sdpa": 1, "flex": 1}
 
 
 @pytest.mark.parametrize("layout", ["left_padded", "grouped_rotary_window"])
@@ -229,7 +313,8 @@ def test_rolling_buffers_keep_scaled_dot_product_attention(flex_on_cpu: list[int
     cache = KVCache(lm, batch_size=2, max_len=SPEC.max_seq_len, rolling_windows=True)
     cache.compile(backend="aot_eager", prompts=True)
 
-    tokens, _ = generate(lm, prompts, max_new_tokens=4, cache=cache)
+    with pytest.warns(FlexAttentionFallbackWarning, match="its key-value cache keeps rolling buffers"):
+        tokens, _ = generate(lm, prompts, max_new_tokens=4, cache=cache)
 
     assert not flex_on_cpu
     lm.set_run_settings(attention_kernel="sdpa")

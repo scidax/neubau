@@ -6,15 +6,18 @@ import weakref
 from collections.abc import Callable, Mapping
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, cast
 import torch
+import torch._guards
 import torch.utils.checkpoint
 from torch import Tensor
+from torch._dynamo.comptime import comptime
 
 from neubau.decode_attention import flex_decode_attention, use_flex_decoding
 from neubau.sequence_attention import (
+    FlexAttentionFallbackWarning,
     cached_block_mask,
+    flex_attention_obstacles,
     flex_sequence_attention,
     sequence_block_mask,
-    use_flex_attention,
     validate_attention_kernel,
 )
 from neubau.node_types.base_node import (
@@ -936,8 +939,14 @@ class CausalEncoderLayer(EncoderLayer):
     ``"sdpa"`` (default), scaled dot-product attention, or ``"flex"``, flex attention under a
     block mask that skips the blocks of 128 queries and 128 keys that no query of a block sees
     (see :mod:`neubau.sequence_attention`). Flex attention runs where it can: compiled, on a
-    CUDA device, without attention dropout and with heads of a power of two of at least 16
-    dimensions; elsewhere the layer attends as with ``"sdpa"``. It takes the place of the dense
+    CUDA device, without attention dropout, with heads of a power of two of at least 16
+    dimensions, with a boolean ``(T, T)`` causal mask or none, and with a cache that keeps no
+    rolling buffers. Elsewhere the layer attends as with ``"sdpa"`` and warns with a
+    :class:`~neubau.sequence_attention.FlexAttentionFallbackWarning` that names it and the
+    reasons, once per running network and reasons, or per layer and reasons outside a network.
+    While ``torch.compile`` traces the layer, the warning comes as it traces, without breaking
+    the graph, and in a network that ``torch.compile`` wraps each layer warns once per
+    compilation. One-token steps never warn. It takes the place of the dense
     masks of ``padding_side="any"``, which merge the padding into the causal mask, and of sliding
     windows, and in calls with a key-value cache of the mask over the cache's whole buffers, so
     prompts compute the positions they see only; ``padding_side="right"`` without a window
@@ -1070,19 +1079,27 @@ class CausalEncoderLayer(EncoderLayer):
             return empty
         return self._causal_self_attention(x)
 
-    def _uses_flex_attention(self, x: Tensor, attn_mask: Tensor | None) -> bool:
+    def _uses_flex_attention(self, x: Tensor, attn_mask: Tensor | None, *, rolling: bool = False) -> bool:
         """Return whether self-attention over ``x`` runs flex attention (see ``attention_kernel``).
 
-        Only for a boolean ``(T, T)`` causal mask or none, which the block mask reads as it is.
+        Only for a boolean ``(T, T)`` causal mask or none, which the block mask reads as it is,
+        and not over a cache's rolling buffers (``rolling``). A call of several tokens under
+        ``"flex"`` that cannot run it warns (see the class docstring).
         """
 
-        if self.attention_kernel != "flex" or (
-            attn_mask is not None and (attn_mask.dtype != torch.bool or attn_mask.ndim != 2)
-        ):
+        if self.attention_kernel != "flex" or int(x.shape[1]) < 2:
             return False
         attention = self.self_attn
         dropout_p = float(attention.dropout) if attention.training else 0.0
-        return use_flex_attention(int(x.shape[1]), int(attention.head_dim), x.device, dropout_p=dropout_p)
+        reasons = flex_attention_obstacles(int(attention.head_dim), x.device, dropout_p=dropout_p)
+        if attn_mask is not None and (attn_mask.dtype != torch.bool or attn_mask.ndim != 2):
+            reasons.insert(0, "its causal mask is not a boolean (T, T) mask, which the block mask reads")
+        if rolling:
+            reasons.insert(0, "its key-value cache keeps rolling buffers, which flex attention does not read")
+        if not reasons:
+            return True
+        _warn_flex_fallback(self, "; ".join(reasons))
+        return False
 
     def _flex_self_attention(self, x: Tensor, pad_mask: Tensor | None, attn_mask: Tensor | None) -> Tensor:
         """Attend as ``padding_side="any"`` does, with flex attention under a block mask of the same masks.
@@ -1276,7 +1293,7 @@ class CausalEncoderLayer(EncoderLayer):
         flex = (
             cache.decode_attention == "flex" and not cache.rolls(self) and use_flex_decoding(query, dropout_p=dropout_p)
         )
-        flex_prompt = not flex and not cache.rolls(self) and self._uses_flex_attention(x, None)
+        flex_prompt = not flex and self._uses_flex_attention(x, None, rolling=cache.rolls(self))
         # Flex attention reads the lengths, so the last layer counts the new tokens after it
         keys, values, visible = cache.append(
             self, key, value, pad_mask, advance=not (flex or flex_prompt), window=self.sliding_window
@@ -1386,6 +1403,60 @@ def _check_documents(layer: CausalEncoderLayer, documents: Tensor, x: Tensor) ->
     validate_documents(documents, batch_size=x.shape[0], seq_len=x.shape[1])
     if layer.kv_cache is not None:
         raise ValueError(f"{type(layer).__name__} {layer.name!r}: a document index cannot go with a KVCache")
+
+
+# The reasons each network, or each layer run outside one, has warned of with FlexAttentionFallbackWarning
+_FLEX_FALLBACKS_WARNED: weakref.WeakKeyDictionary[Any, set[str]] = weakref.WeakKeyDictionary()
+# The compilation Dynamo traces last, and the layers and reasons that warned in it: Dynamo may
+# trace a frame more than once within one compilation
+_FLEX_FALLBACKS_WARNED_IN_COMPILATION: list[Any] = [None, set()]
+
+
+def _warn_flex_fallback(layer: CausalEncoderLayer, reasons: str) -> None:
+    """Warn that ``layer`` attends with scaled dot-product attention under ``attention_kernel="flex"``, for ``reasons``.
+
+    While Dynamo traces the layer, the warning comes as it traces, through ``comptime``, which
+    runs Python at compile time and adds nothing to the graph: ``warnings.warn`` in traced code
+    would break the graph. Elsewhere, in eager mode and in the Python that non-strict
+    ``torch.export`` and ``make_fx`` run, it comes at once.
+    """
+
+    name = f"{type(layer).__name__} {layer.name!r}"
+    if torch.compiler.is_dynamo_compiling():
+        comptime(
+            lambda ctx: _give_flex_fallback_warning(
+                ctx.get_local("name").as_python_constant(), ctx.get_local("reasons").as_python_constant(), None
+            )
+        )
+    else:
+        _give_flex_fallback_warning(name, reasons, layer)
+
+
+def _give_flex_fallback_warning(name: str, reasons: str, layer: CausalEncoderLayer | None) -> None:
+    """Give the warning of :func:`_warn_flex_fallback` unless it was given for ``reasons`` already.
+
+    Once per running network and reasons, or per ``layer`` and reasons outside a network. While
+    Dynamo traces a network that ``torch.compile`` wraps, which is not known yet, the layer
+    (None here) warns once per compilation, under its name.
+    """
+
+    network = _RUN_STATE.network
+    owner = network if network is not None else layer
+    if owner is not None:
+        warned, key = _FLEX_FALLBACKS_WARNED.setdefault(owner, set()), reasons
+    else:
+        compilation = torch._guards.CompileContext.current_compile_id()
+        if _FLEX_FALLBACKS_WARNED_IN_COMPILATION[0] != compilation:
+            _FLEX_FALLBACKS_WARNED_IN_COMPILATION[:] = [compilation, set()]
+        warned, key = _FLEX_FALLBACKS_WARNED_IN_COMPILATION[1], f"{name}: {reasons}"
+    if key in warned:
+        return
+    warned.add(key)
+    warnings.warn(
+        f"{name} attends with scaled dot-product attention, not flex attention (attention_kernel='flex'): {reasons}",
+        FlexAttentionFallbackWarning,
+        stacklevel=1,
+    )
 
 
 def _within_window(query_positions: Tensor, key_positions: Tensor, window: int) -> Tensor:

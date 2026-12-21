@@ -698,12 +698,18 @@ attention runs only compiled on a CUDA device (`use_flex_attention`): uncompiled
 whole score matrix, and on the CPU it has no backward and its compiled form serves inference
 only, which is why the tests let it run on the CPU without gradients
 (`FLEX_ATTENTION_DEVICE_TYPES`). It applies no dropout to the attention weights, so a layer with
-attention dropout attends as before in training. Right-padded batches without a window keep
-`is_causal=True`, whose flash and memory-efficient kernels skip the blocks above the diagonal
-already. The setting stays opt-in: on an RTX 4070, in training steps of GPT-2 small's shape at 1,024
-positions in bfloat16, flex attention ran slower than scaled dot-product attention with a dense
-mask, 22,200 tokens per second against 38,300 with left padding and 33,900 against 39,000 within
-windows of 256 positions, with gradients within 0.7 % of scaled dot-product attention's.
+attention dropout attends as before in training. Wherever a call of several tokens falls back, the
+layer warns (`FlexAttentionFallbackWarning`), once per network and reasons. While Dynamo traces the
+layer, the warning goes through `torch._dynamo.comptime`, which runs it as Dynamo traces and adds
+nothing to the graph: `warnings.warn` in traced code would break the graph in two. A network that
+`torch.compile` wraps runs its outermost call inside the graph, so while it is traced no network is
+known yet, and each layer warns once per compilation; Dynamo may trace a frame more than once in a
+compilation, so the layers remember the compilation they warned in. Right-padded batches without a
+window keep `is_causal=True`, whose flash and memory-efficient kernels skip the blocks above the
+diagonal already. The setting stays opt-in: on an RTX 4070, in training steps of GPT-2 small's shape
+at 1,024 positions in bfloat16, flex attention ran slower than scaled dot-product attention with a
+dense mask, 22,200 tokens per second against 38,300 with left padding and 33,900 against 39,000
+within windows of 256 positions, with gradients within 0.7 % of scaled dot-product attention's.
 
 Padding is on the right, with a length per sequence. The new tokens of a sequence take the
 positions from its length on, and padding in a call follows its real tokens, as in a
