@@ -13,13 +13,21 @@ version is below 1.0, minor versions may change the public API and the save form
   goes to the block that no sequence holds. A short prompt in a batch of longer ones, or a sequence
   that stopped and feeds padding, no longer takes blocks it does not fill, and the outputs at
   padding positions are no longer those of an unpaged cache; at real tokens they are.
-- With a paged cache, `generate` starts a sequence only once the free blocks can hold it at its
-  longest, its prompt and `max_new_tokens - 1` positions more (`draft_tokens` more with a draft),
-  together with the sequences that run. With too few blocks for all prompts at once it holds
-  prompts back and batches continuously, also with a row for every prompt, where it used to raise
-  a `ValueError` once the blocks ran out, or after compiled steps that had run out and given wrong
-  tokens. A prompt whose sequence needs more blocks than the cache has raises a `ValueError`
-  before any call, also when its sequence would have stopped early.
+- With a paged cache too small for every sequence at its longest, its prompt and
+  `max_new_tokens - 1` positions more (`draft_tokens` more with a draft), `generate` batches
+  continuously, also with a row for every prompt, and counts the blocks on the host, where it used
+  to raise a `ValueError` once the blocks ran out, or after compiled steps that had run out and
+  given wrong tokens. A sequence starts once the free blocks hold its prompt and its next call,
+  and takes blocks as it grows; where a call's new positions do not fit, `generate` preempts the
+  sequence that started last, as vLLM does: its blocks go back, and it starts again later with its
+  prompt and all its tokens so far in one call and goes on as before, with the tokens it would
+  have had otherwise, greedily and with a generator per prompt. So a sequence that stops early
+  never holds blocks for positions it does not reach, and only a sequence that alone needs more
+  blocks than the cache has raises a `ValueError`, when it needs them. Compiled steps never run
+  out of blocks. On a CPU, 64 prompts with replies of 1 to 32 tokens that a `stop` ended, in 8
+  rows with 24 blocks of 16 positions, took 137 steps instead of the 200 that admitting each
+  sequence at its longest took, and computed 7.9 % more positions, those of preempted sequences
+  again.
 
 ### New
 
@@ -79,8 +87,8 @@ version is below 1.0, minor versions may change the public API and the save form
     it, such as an environment's answer: the sequence takes them in, in its own row, and goes on
     generating, without the other rows waiting for it and without its context computed again. The
     returned tokens are those that follow each prompt, generated and fed; `max_new_tokens` counts
-    the generated ones. It needs a given cache, whose `max_len` bounds each sequence, and a paged
-    cache then admits a sequence only while its blocks can hold `max_len` positions. On a CPU, 32
+    the generated ones. It needs a given cache, whose `max_len` bounds each sequence; in a paged
+    cache the fed tokens take blocks as they run, as other tokens do. On a CPU, 32
     episodes of 4 turns in 8 rows computed 2,456 positions instead of 6,436 with a call per turn
     that runs each context again, and took 1.00 instead of 1.23 s with a network of 4 layers of
     width 256. A draft takes neither `stop` nor `continuation`.

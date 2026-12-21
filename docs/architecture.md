@@ -793,17 +793,37 @@ step of another shape. Compiled with dynamic shapes, they take one graph for sev
 for a single row, since PyTorch specialises sizes of 1, and one-token prompts are padded to two
 tokens so that they share the graph of longer ones.
 
-A paged cache admits prompts by its blocks. Only real tokens take blocks, so a sequence holds at
-most the blocks of its prompt and `max_new_tokens - 1` positions more, and `draft_tokens` more
-with a draft, which the host works out from the prompt lengths without reading the cache. A row
-takes the next prompt only if those blocks, added to those of the sequences that run, each at
-its longest, fit into `num_blocks`; otherwise the prompt, and those after it, wait until a
-sequence stops and gives its blocks back. Every running sequence can then grow to its longest
-whatever the others do, so compiled steps, which hand out blocks unchecked, never run out, and an
-eager call never refuses. `generate` takes this path with a row for every prompt as well when the
-blocks cannot hold all sequences at their longest at once, and raises `ValueError` before any call
-for a prompt that does not fit alone. The bound is the longest a sequence can grow: one that
-stops early at its stop token gives its blocks back sooner, but its reserve is held until then.
+A paged cache shares its blocks out as the sequences grow. Only real tokens take blocks, so a
+sequence holds at most the blocks of its prompt and `max_new_tokens - 1` positions more, and
+`draft_tokens` more with a draft. Where the blocks hold all sequences at their longest at once,
+nothing can run out, and `generate` takes its one batch, or the loop of continuous batching
+without counting blocks. Otherwise it takes this loop with a row for every prompt as well, and
+counts the blocks on the host. A row takes the next prompt once the free blocks hold the prompt
+and the positions of its next call, one more token, so that a prompt does not start only to stop
+at once; and before every call the host checks that the free blocks hold the positions that the
+call adds, which it knows from the positions each row holds, without reading the cache. Where
+they do not, it preempts the sequence that started last, as vLLM does (Kwon et al., 2023): its
+row is emptied, its blocks go back, and it waits ahead of the prompts that have not started.
+Once the free blocks hold it, it starts again in a call for its row with its prompt and every
+token after it, generated and fed, which gives the logits of its next token as the step it
+missed would have, and it goes on from there. It draws its next token from those logits, so with
+a generator per prompt it draws every number once, in order, and its tokens are those it gets
+alone; one generator for all prompts gives its numbers out in another order, as with continuous
+batching. The log-probabilities of its tokens (`return_log_probs`) were kept as it drew them, so
+starting again neither drops one nor keeps one twice. Compiled steps, which hand out blocks unchecked, therefore never run out, and an eager
+call never refuses. A sequence takes blocks only for the positions it reaches, so one that stops
+early at its stop token never holds the blocks of its longest, and a prompt that would not fit
+at its longest starts all the same; `generate` raises `ValueError` only for a sequence that alone
+needs more blocks than the cache has, when it needs them, or for a prompt that takes more alone.
+The cost is the preempted sequence's tokens, computed again; the round that preempts takes in no
+waiting sequence, so that a sequence does not start again only to be preempted at once, and the
+sequence that started first is never preempted while others run, so it always goes on. On a CPU,
+64 prompts of 16 to 48 tokens, whose replies a `stop` ended after 1 to 32 tokens (15.8 on
+average) of at most 32, in 8 rows with blocks of 16 positions, took 137 steps of all rows with 24
+blocks instead of the 200 that admitting each sequence at its longest took, and computed 3,098
+positions instead of 2,872, 7.9 % more, those of preempted sequences again; with 16 blocks, 202
+steps instead of 310, and 18.4 % more positions. With 40 blocks, which hold 8 sequences at their
+longest, nothing was preempted, and both took 132 steps.
 
 Each sequence is computed as it would be alone, with masks that keep padding and other rows out,
 so greedy tokens are those of one batch of all prompts, which the tests check for every layout,
@@ -858,9 +878,9 @@ given cache, whose `max_len` bounds each sequence: a sequence stops once its row
 positions, which leaves no room for its last token, and tokens that would not fit raise
 `ValueError`. The step of all rows runs before the calls for rows that take tokens in, so that a
 row filled by its tokens never makes the step overflow, and these calls run together where the
-longest fits after the fullest of their rows, and otherwise one per row. A paged cache admits a
-sequence only while the free blocks can hold all `max_len` of its positions, the most it can
-take, so that compiled steps never run out. A draft takes neither callback: a round adds several
+longest fits after the fullest of their rows, and otherwise one per row. In a paged cache the fed
+tokens take blocks when they run, as other tokens do, and count in the check before each call, and
+a sequence preempted after it took them in starts again with them. A draft takes neither callback: a round adds several
 tokens at once, after which a stop could not take back the positions that the draft and the
 network wrote for the tokens after it, and the rounds of all rows run together.
 
@@ -923,7 +943,14 @@ batching"): at the end of a round the rows of the sequences that stopped are emp
 caches, and before the next round the next prompts run in calls for those rows, in the network
 and in the draft, while the rounds' calls of all rows keep their shapes. Whether a row's draft
 lags, and its last proposal, belong to the row and start afresh with its prompt; a sequence whose
-first token already ends it frees its row before any round. `DraftStatistics` counts the rounds,
+first token already ends it frees its row before any round. Paged caches count their blocks as
+without a draft, in both caches: a round reaches `draft_tokens + 1` positions past the network's
+length and `draft_tokens` past the draft's, one more where the draft lags, and the blocks of the
+positions a truncation dropped stay with the sequence. The host reads the caches' lengths and
+blocks once per round to check that the round fits, and preempts the sequence that started last
+in both caches where it does not. A preempted sequence starts again with its prompt and its
+tokens but the pending one, in both caches, which then hold what they held before but the draft's
+lag, so its next round draws what it would have drawn: no number twice. `DraftStatistics` counts the rounds,
 the proposals checked for the rows that were generating and those kept, on the device, read once
 after the last round. On a CPU, 64 prompts with replies of 1 to 32 tokens (16.7 on average) and a
 draft with noise of 2 % on the weights of a network of 4 layers of width 64, proposing 2 tokens

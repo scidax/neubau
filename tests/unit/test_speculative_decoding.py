@@ -21,7 +21,7 @@ from neubau.factories import (
     build_moe_lm,
     build_population_lm,
 )
-from neubau.generation import _check_proposals, _probabilities
+from neubau.generation import _check_proposals, _probabilities, _run_prompts
 from neubau.utils import make_causal_mask
 
 SPEC = ModelFactorySpec(
@@ -177,37 +177,65 @@ def test_a_draft_batches_continuously_with_fewer_rows_than_prompts(layout: str, 
 
 
 @pytest.mark.parametrize("compiled", [False, True])
-def test_a_draft_holds_prompts_back_until_the_free_blocks_hold_their_sequences(compiled: bool) -> None:
+@pytest.mark.parametrize("sampled", [False, True], ids=["greedy", "sampled"])
+def test_a_draft_preempts_the_sequence_that_started_last_where_the_free_blocks_run_out(
+    compiled: bool, sampled: bool
+) -> None:
     lm = _lm("sinusoidal")
     draft = _drafts(lm)["near"]
     prompts, pad_mask = _prompts()
-    stop_token = _stop_token(lm)
-    expected, expected_stopped = generate(
-        lm, prompts, pad_mask=pad_mask, max_new_tokens=MAX_NEW_TOKENS, stop_token=stop_token
+
+    def generators() -> list[torch.Generator] | None:
+        return [torch.Generator().manual_seed(50 + index) for index in range(len(PROMPT_LENGTHS))] if sampled else None
+
+    options: dict[str, object] = {
+        "pad_mask": pad_mask,
+        "max_new_tokens": MAX_NEW_TOKENS,
+        "draft": draft,
+        "draft_tokens": 3,
+    }
+    if sampled:
+        options |= {"temperature": 1.5, "top_k": 30}
+    # Unpaged, the tokens of each sequence depend only on its prompt and generator
+    expected, expected_stopped, expected_log_probs = generate(
+        lm,
+        prompts,
+        generator=generators(),
+        return_log_probs=True,
+        **options,  # type: ignore[arg-type]
     )
     max_len = max(PROMPT_LENGTHS) + MAX_NEW_TOKENS + 3 - 1
-    # 16 positions at most, 8 blocks of 2: 12 blocks hold one of the longest sequences, or two shorter ones
-    caches = [KVCache(network, batch_size=3, max_len=max_len, block_size=2, num_blocks=12) for network in (lm, draft)]
+    # Up to 16 positions, 8 blocks of 2, for a sequence: 9 blocks hold the first rounds of two
+    # sequences, but not their later ones
+    caches = [KVCache(network, batch_size=3, max_len=max_len, block_size=2, num_blocks=9) for network in (lm, draft)]
     if compiled:
         torch._dynamo.reset()
         for cache in caches:
             cache.compile(backend="aot_eager", fullgraph=True)
+    taken_in: list[int] = []
 
-    tokens, stopped = generate(
-        lm,
-        prompts,
-        pad_mask=pad_mask,
-        max_new_tokens=MAX_NEW_TOKENS,
-        stop_token=stop_token,
-        cache=caches[0],
-        draft=draft,
-        draft_tokens=3,
-        draft_cache=caches[1],
-    )
+    def recording(cache: KVCache, rows: list[int], tokens: list[list[int]], *args: object, **kwargs: object) -> Tensor:
+        if cache is caches[0]:
+            taken_in.extend(map(len, tokens))
+        return _run_prompts(cache, rows, tokens, *args, **kwargs)  # type: ignore[arg-type]
+
+    with mock.patch("neubau.generation._run_prompts", recording):
+        tokens, stopped, log_probs = generate(
+            lm,
+            prompts,
+            generator=generators(),
+            cache=caches[0],
+            draft_cache=caches[1],
+            return_log_probs=True,
+            **options,  # type: ignore[arg-type]
+        )
     torch._dynamo.reset()
 
     assert torch.equal(tokens, expected) and torch.equal(stopped, expected_stopped)
-    assert all(cache.free_blocks >= 0 for cache in caches)
+    torch.testing.assert_close(log_probs, expected_log_probs, atol=1e-5, rtol=1e-5)
+    assert [cache.free_blocks for cache in caches] == [9, 9]
+    # Preempted sequences started again with their prompt and their tokens but the pending one
+    assert len(taken_in) > len(PROMPT_LENGTHS) and sum(taken_in) > sum(PROMPT_LENGTHS)
 
 
 def test_a_draft_that_is_the_network_has_all_its_proposals_kept() -> None:

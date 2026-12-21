@@ -359,8 +359,8 @@ def test_continuation_carries_sequences_on_in_their_rows(layout: str, paged: boo
     expected = _episodes_by_recomputation(lm, prompts, _generators() if sampled else None, **options)
     assert any(len(sequence) > MAX_NEW_TOKENS for sequence in expected)  # fed tokens come back too
     max_len = max(PROMPT_LENGTHS) + MAX_NEW_TOKENS + 2 * (TURNS - 1)
-    # 3 rows; blocks of 2 positions, 9 for each sequence, so that the 10 blocks of a paged cache
-    # hold one sequence at a time
+    # 3 rows; blocks of 2 positions, up to 9 for each sequence, so that the 10 blocks of a paged
+    # cache cannot hold two sequences at their longest and preempt some
     paging: dict[str, Any] = {"block_size": 2, "num_blocks": 10} if paged else {}
 
     for rows in (len(PROMPT_LENGTHS), 3):
@@ -381,10 +381,12 @@ def test_continuation_carries_sequences_on_in_their_rows(layout: str, paged: boo
             assert sum(map(len, segments[index])) + sum(
                 len(_observation(index, turn + 1)) for turn in range(len(segments[index]) - 1)
             ) == len(sequence)
-        # Every token went through the network once, but each sequence's last
-        assert sum(counted) == sum(PROMPT_LENGTHS) + sum(len(sequence) - 1 for sequence in expected)
+        # Every token went through the network once, but each sequence's last; in a paged cache
+        # preempted sequences take theirs in again
+        once = sum(PROMPT_LENGTHS) + sum(len(sequence) - 1 for sequence in expected)
+        assert sum(counted) > once if paged else sum(counted) == once
         if paged:
-            assert cache.free_blocks >= 0
+            assert cache.free_blocks == 10
 
 
 def test_a_compiled_cache_carries_sequences_on_in_one_step_graph() -> None:

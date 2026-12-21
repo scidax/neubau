@@ -8,6 +8,7 @@ import copy
 import dataclasses
 import math
 from typing import Any
+from unittest import mock
 
 import pytest
 import torch
@@ -200,7 +201,8 @@ def test_log_probs_with_a_draft_are_the_networks(sampled: bool, rows: int | None
     assert bool((log_probs[stopped] == 0).all())
 
 
-def test_tokens_fed_by_a_continuation_have_no_log_probability() -> None:
+@pytest.mark.parametrize("paged", [False, True], ids=["unpaged", "paged"])
+def test_tokens_fed_by_a_continuation_have_no_log_probability(paged: bool) -> None:
     lm = _lm()
     prompts, pad_mask = _prompts()
     fed = {index: [(5 * index + offset) % SPEC.vocab_size for offset in range(1 + index % 3)] for index in range(8)}
@@ -213,18 +215,32 @@ def test_tokens_fed_by_a_continuation_have_no_log_probability() -> None:
         turns[index] += 1
         return fed[index] if turns[index] == 1 else None
 
-    tokens, stopped, log_probs = generate(
-        lm,
-        prompts,
-        pad_mask=pad_mask,
-        max_new_tokens=MAX_NEW_TOKENS,
-        stop=stop,
-        continuation=continuation,
-        cache=KVCache(lm, batch_size=3, max_len=20),
-        return_log_probs=True,
-        **SAMPLING,
-        generator=_generators(),
-    )
+    # 3 rows; blocks of 2 positions, of which 9 hold fewer than three of the longest sequences, so
+    # that some are preempted, after the tokens fed to them too, and start again with all of them
+    cache = KVCache(lm, batch_size=3, max_len=20, **({"block_size": 2, "num_blocks": 9} if paged else {}))
+    taken_in: list[int] = []
+    call = type(cache.network).__call__
+
+    def counting(network: Network, **inputs: Tensor) -> object:
+        taken_in.append(int((~inputs["pad_mask"]).sum()))
+        return call(network, **inputs)
+
+    with mock.patch.object(type(cache.network), "__call__", counting):
+        tokens, stopped, log_probs = generate(
+            lm,
+            prompts,
+            pad_mask=pad_mask,
+            max_new_tokens=MAX_NEW_TOKENS,
+            stop=stop,
+            continuation=continuation,
+            cache=cache,
+            return_log_probs=True,
+            **SAMPLING,
+            generator=_generators(),
+        )
+    # Every token went through the network once, but each sequence's last, unless preempted
+    once = sum(PROMPT_LENGTHS) + int((~stopped).sum()) - len(PROMPT_LENGTHS)
+    assert sum(taken_in) > once if paged else sum(taken_in) == once
 
     for index in range(len(PROMPT_LENGTHS)):
         turn = 2 + index % 2

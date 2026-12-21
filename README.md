@@ -448,7 +448,8 @@ window, as Mistral 7B v0.1's do, keep every position unless you pass `KVCache(..
 each of them a rolling buffer of `sliding_window + 1` positions, attended to with scaled dot-product attention.
 `KVCache(..., block_size=16, num_blocks=...)` pages the cache: sequences of different lengths share pools of blocks,
 handed out as they grow, so the cache needs room for the positions they hold together rather than for `max_len` each;
-`generate` starts a sequence only once the free blocks can hold it at its longest. `KVCache(..., dtype=torch.int8)`
+where the blocks run out, `generate` preempts the sequence that started last, which starts again later with all its
+tokens and goes on as before. `KVCache(..., dtype=torch.int8)`
 keeps keys and values in 8 bits with a scale per position and head, which about halves the memory of a bfloat16 cache
 with heads of 64 dimensions or more, and moved the logits by less than 1 % of their range in the tests.
 

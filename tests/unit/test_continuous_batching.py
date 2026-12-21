@@ -215,38 +215,50 @@ def test_new_prompts_leave_the_compiled_step_as_it_is(layout: str, compile_promp
 
 
 @pytest.mark.parametrize("compiled", [False, True])
-def test_rows_wait_for_prompts_until_the_free_blocks_hold_their_sequences(compiled: bool) -> None:
+@pytest.mark.parametrize("sampled", [False, True], ids=["greedy", "sampled"])
+def test_rows_share_the_free_blocks_and_preempt_sequences_where_they_run_out(compiled: bool, sampled: bool) -> None:
     lm = _lm("sinusoidal")
     prompts, pad_mask = _prompts()
     stop_token = _stop_token(lm)
-    expected, expected_stopped = generate(
-        lm, prompts, pad_mask=pad_mask, max_new_tokens=MAX_NEW_TOKENS, stop_token=stop_token
+
+    def generators() -> list[torch.Generator] | None:
+        return [torch.Generator().manual_seed(20 + index) for index in range(len(PROMPT_LENGTHS))] if sampled else None
+
+    options: dict[str, Any] = {"pad_mask": pad_mask, "max_new_tokens": MAX_NEW_TOKENS, "stop_token": stop_token}
+    if sampled:
+        options |= {"temperature": 1.5, "top_k": 20}
+    expected, expected_stopped, expected_log_probs = generate(
+        lm, prompts, generator=generators(), return_log_probs=True, **options
     )
-    steps: dict[int, int] = {}
-    for num_blocks in (21, 13):
-        # 21 blocks of 2 positions hold 3 sequences of 13 positions; 13 blocks hold 2 of 13 or 11
-        # positions, or 3 of the shorter ones
+    taken_in: dict[int, int] = {}
+    for num_blocks in (21, 9):
+        # 21 blocks of 2 positions hold 3 sequences of 13 positions; 9 blocks fewer than 2
         cache = _cache(lm, "sinusoidal", batch_size=3, block_size=2, num_blocks=num_blocks)
         if compiled:
             torch._dynamo.reset()
             cache.compile(backend="aot_eager", fullgraph=True)
-        calls: list[int] = []
+        counted: list[int] = []
         call = type(cache.network).__call__
 
-        def recording(network: Network, **inputs: Tensor) -> object:
-            calls.append(int(inputs["input_ids"].shape[0]))
+        def counting(network: Network, **inputs: Tensor) -> object:
+            counted.append(int((~inputs["pad_mask"]).sum()))
             return call(network, **inputs)
 
-        with mock.patch.object(type(cache.network), "__call__", recording):
-            tokens, stopped = generate(
-                lm, prompts, pad_mask=pad_mask, max_new_tokens=MAX_NEW_TOKENS, stop_token=stop_token, cache=cache
+        with mock.patch.object(type(cache.network), "__call__", counting):
+            tokens, stopped, log_probs = generate(
+                lm, prompts, generator=generators(), cache=cache, return_log_probs=True, **options
             )
         torch._dynamo.reset()
         assert torch.equal(tokens, expected) and torch.equal(stopped, expected_stopped)
-        assert cache.free_blocks >= 0
-        steps[num_blocks] = calls.count(3)
-    # With fewer blocks rows wait for prompts, so it takes more steps of all rows
-    assert steps[13] > steps[21]
+        # A preempted sequence keeps the log-probabilities of its tokens, each once
+        torch.testing.assert_close(log_probs, expected_log_probs, atol=1e-5, rtol=1e-5)
+        assert cache.free_blocks == num_blocks
+        taken_in[num_blocks] = sum(counted)
+    # With blocks for 3 sequences at their longest every token goes through the network once, but
+    # each sequence's last; with fewer, preempted sequences take their tokens in again, and their
+    # tokens and log-probabilities are those they get alone
+    assert taken_in[21] == sum(PROMPT_LENGTHS) + int((~expected_stopped).sum()) - len(PROMPT_LENGTHS)
+    assert taken_in[9] > taken_in[21]
 
 
 def _logits(cache: KVCache, ids: Tensor, pad_mask: Tensor | None = None) -> Tensor:
