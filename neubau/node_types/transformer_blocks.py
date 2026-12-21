@@ -963,8 +963,10 @@ class CausalEncoderLayer(EncoderLayer):
     ``padding_side`` says: flex attention's block mask with ``"flex"`` where it runs, which skips
     the blocks between documents, and otherwise a dense boolean mask, with which PyTorch picks
     its memory-efficient kernel rather than flash attention. The port takes None as well, as from
-    an optional input left out of a call, which leaves the layer as without the port. A document
-    index cannot go with a key-value cache.
+    an optional input left out of a call, which leaves the layer as without the port. With a
+    key-value cache made with ``documents=True`` the cache keeps the documents of earlier calls,
+    and a call continues each row's last document or starts new ones (see
+    :class:`~neubau.generation.KVCache`); other caches refuse a document index.
     """
 
     RUN_SETTINGS: ClassVar[dict[str, Any]] = {
@@ -1054,10 +1056,10 @@ class CausalEncoderLayer(EncoderLayer):
         docstring).
         """
 
+        if self.kv_cache is not None:
+            return self._cached_self_attention(x, pad_mask, documents)
         if documents is not None:
             return self._document_self_attention(x, pad_mask, attn_mask, documents)
-        if self.kv_cache is not None:
-            return self._cached_self_attention(x, pad_mask)
         if self.padding_side == "any":
             if self._uses_flex_attention(x, attn_mask):
                 return self._flex_self_attention(x, pad_mask, attn_mask)
@@ -1269,14 +1271,17 @@ class CausalEncoderLayer(EncoderLayer):
             )
         return self._project_output(attended)
 
-    def _cached_self_attention(self, x: Tensor, pad_mask: Tensor | None) -> Tensor:
+    def _cached_self_attention(self, x: Tensor, pad_mask: Tensor | None, documents: Tensor | None = None) -> Tensor:
         """Attend from the new tokens ``x`` to the cached positions up to each one's own.
 
         Writes the keys and values of ``x`` into the layer's buffers of the key-value cache
         first (see :class:`~neubau.generation.KVCache`). Rotary positions are the tokens'
         positions in the cache, which continue from each sequence's length. With
         ``sliding_window`` set, each new token sees the cached positions within the window,
-        which a cache with ``rolling_windows=True`` keeps alone.
+        which a cache with ``rolling_windows=True`` keeps alone. A cache with
+        ``documents=True`` keeps where documents start, of the call's document index
+        ``documents`` or without one: each new token then sees the positions of its own
+        document only, and rotary positions count from its start.
         """
 
         if pad_mask is not None:
@@ -1287,16 +1292,35 @@ class CausalEncoderLayer(EncoderLayer):
                 seq_len=x.shape[1],
             )
         cache: KVCache = self.kv_cache
-        rotary_positions = cache.new_positions(int(x.shape[1])) if self.rotary else None
+        cache.check_documents(documents)
+        seq_len = int(x.shape[1])
+        # With documents, where each new token's document starts
+        starts = cache.document_starts(documents, seq_len) if cache.documents else None
+        rotary_positions = None
+        if self.rotary:
+            rotary_positions = cache.new_positions(seq_len)
+            if starts is not None:
+                rotary_positions = rotary_positions - starts
         query, key, value = self._project_qkv(x, rotary_positions)
         dropout_p = self.self_attn.dropout if self.self_attn.training else 0.0
+        # The decoding kernel's block mask has no document starts
         flex = (
-            cache.decode_attention == "flex" and not cache.rolls(self) and use_flex_decoding(query, dropout_p=dropout_p)
+            cache.decode_attention == "flex"
+            and not cache.rolls(self)
+            and not cache.documents
+            and use_flex_decoding(query, dropout_p=dropout_p)
         )
         flex_prompt = not flex and self._uses_flex_attention(x, None, rolling=cache.rolls(self))
         # Flex attention reads the lengths, so the last layer counts the new tokens after it
         keys, values, visible = cache.append(
-            self, key, value, pad_mask, advance=not (flex or flex_prompt), window=self.sliding_window
+            self,
+            key,
+            value,
+            pad_mask,
+            advance=not (flex or flex_prompt),
+            window=self.sliding_window,
+            documents=documents,
+            starts=starts,
         )
         if flex:
             attended = flex_decode_attention(
@@ -1309,7 +1333,7 @@ class CausalEncoderLayer(EncoderLayer):
             cache.advance(self, int(x.shape[1]), pad_mask)
         elif flex_prompt:
             block_mask = cached_block_mask(
-                cache.call_lengths(), int(x.shape[1]), int(keys.shape[2]), self.sliding_window
+                cache.call_lengths(), seq_len, int(keys.shape[2]), self.sliding_window, starts
             )
             attended = flex_sequence_attention(
                 query, keys.to(dtype=query.dtype), values.to(dtype=query.dtype), block_mask
@@ -1398,11 +1422,13 @@ class CausalEncoderLayer(EncoderLayer):
 
 
 def _check_documents(layer: CausalEncoderLayer, documents: Tensor, x: Tensor) -> None:
-    """Raise ``ValueError`` unless ``documents`` is a ``(B, T)`` integer index for ``x`` and ``layer`` runs without a cache."""
+    """Raise ``ValueError`` unless ``documents`` is a ``(B, T)`` integer index for ``x`` that ``layer``'s cache, if any, keeps."""
 
     validate_documents(documents, batch_size=x.shape[0], seq_len=x.shape[1])
-    if layer.kv_cache is not None:
-        raise ValueError(f"{type(layer).__name__} {layer.name!r}: a document index cannot go with a KVCache")
+    if layer.kv_cache is not None and not layer.kv_cache.documents:
+        raise ValueError(
+            f"{type(layer).__name__} {layer.name!r}: a document index needs a KVCache made with documents=True"
+        )
 
 
 # The reasons each network, or each layer run outside one, has warned of with FlexAttentionFallbackWarning

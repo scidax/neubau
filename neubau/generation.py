@@ -166,6 +166,24 @@ class KVCache:
     those of an unpaged cache, at the real tokens: padding attends to what other sequences'
     padding wrote.
 
+    With ``documents=True`` a row may hold several documents one after another, as packed
+    batches do (see :class:`~neubau.node_types.transformer_blocks.CausalEncoderLayer`), and calls
+    may pass a document index, an integer ``(batch, seq_len)`` tensor, to a network with the
+    ``documents`` input. The cache keeps each cached position's document and the position where
+    that document starts. A call's first token continues its row's last document if its index
+    equals that document's and the row holds positions, and starts a new document otherwise; a
+    later token starts one where its index differs from the token's before it, and a call
+    without an index continues each row's last document throughout. Each new token attends to
+    the positions of its own document up to its own, and learned, sinusoidal and rotary
+    positions count from its document's start, so each document computes what it would alone and
+    the outputs are those of the whole packed row without a cache, up to rounding. This holds for
+    paged and rolling buffers, after :meth:`truncate` and :meth:`reset` and within
+    :meth:`for_rows`. Cached prompts attend with flex attention under ``attention_kernel="flex"``
+    as without documents; compiled one-token steps attend with scaled dot-product attention,
+    not the flex decoding kernel (see :meth:`compile`). Each document's tokens must be consecutive in
+    its row, as :func:`~neubau.utils.document_positions` requires. Without ``documents=True`` a
+    call with a document index raises ``ValueError``.
+
     A cache of a sharded network (:func:`~neubau.distributed.shard_network`) runs the nodes
     through the network's FSDP units, which gather each node's weights around its call, as
     the network's own calls do, and gathers the weights the network shards itself, such as a
@@ -200,6 +218,7 @@ class KVCache:
         rolling_windows: bool = False,
         block_size: int | None = None,
         num_blocks: int | None = None,
+        documents: bool = False,
     ) -> None:
         """Allocate a cache for ``batch_size`` sequences of up to ``max_len`` positions each, paged with ``block_size``."""
 
@@ -216,6 +235,10 @@ class KVCache:
         if not isinstance(rolling_windows, bool):
             raise ValueError(f"KVCache rolling_windows must be True or False, got {rolling_windows!r}")
         self.rolling_windows = rolling_windows
+        if not isinstance(documents, bool):
+            raise ValueError(f"KVCache documents must be True or False, got {documents!r}")
+        # Whether rows may hold several documents, whose starts the cache keeps
+        self.documents = documents
         self.batch_size = _validate_count("batch_size", batch_size, minimum=1)
         self.max_len = _validate_count("max_len", max_len, minimum=1)
         # Paging: None for buffers of max_len positions per sequence
@@ -268,6 +291,11 @@ class KVCache:
         device = _projection_weight(layers[0]).device
         self.lengths = torch.zeros(self.batch_size, dtype=torch.long, device=device)
         self._key_positions = torch.arange(self.max_len, device=device)
+        # With documents: each position's document index and the position where its document
+        # starts, of which a call reads those of each row's last position; empty otherwise
+        document_shape = (self.batch_size, self.max_len) if documents else (0,)
+        self._document_ids = torch.zeros(document_shape, dtype=torch.long, device=device)
+        self._document_starts = torch.zeros(document_shape, dtype=torch.long, device=device)
         # Paging: the block of each sequence's positions from j * block_size on, num_blocks for
         # none, with a last column that takes the writes of entries without a new block; how
         # many blocks each sequence holds; and how many are free, blocks 0 to free_count - 1, as
@@ -333,9 +361,10 @@ class KVCache:
         in_8_bits = ", dtype=torch.int8" if self.quantized else ""
         rolling = ", rolling_windows=True" if self.rolling_windows else ""
         paged = "" if self.block_size is None else f", block_size={self.block_size}, num_blocks={self.num_blocks}"
+        documents = ", documents=True" if self.documents else ""
         return (
             f"KVCache(network={self.source.name!r}, batch_size={self.batch_size}, max_len={self.max_len}, "
-            f"layers={len(self._keys)}{in_8_bits}{rolling}{paged})"
+            f"layers={len(self._keys)}{in_8_bits}{rolling}{paged}{documents})"
         )
 
     @property
@@ -561,9 +590,9 @@ class KVCache:
         With ``"sdpa"`` they call ``scaled_dot_product_attention`` with a mask over all
         ``max_len`` positions, as uncompiled calls, prompts and calls on the CPU always do. The
         two give the same outputs up to rounding. Heads whose size is not a power of two of at
-        least 16, layers that apply dropout and layers with a rolling buffer (see
-        ``rolling_windows``) always take ``"sdpa"``, the last over their buffer's
-        ``sliding_window + 1`` positions.
+        least 16, layers that apply dropout, layers with a rolling buffer (see
+        ``rolling_windows``), the last over their buffer's ``sliding_window + 1`` positions, and
+        caches with ``documents=True`` always take ``"sdpa"``.
 
         ``prompts=True`` compiles the calls of more than one token per sequence as well, such
         as the prompts, which otherwise run eagerly; ``cache.compiles_prompts`` then reads
@@ -654,16 +683,69 @@ class KVCache:
         slot = self._slots.get(str(layer.object_id))
         return slot is not None and self._windows[slot] is not None
 
-    def positions(self, x: Tensor) -> Tensor:
+    def positions(self, x: Tensor, documents: Tensor | None = None) -> Tensor:
         """Return the positions, ``(batch, seq_len)``, of the new tokens of a call with input ``x``.
 
-        ``x`` holds the batch and the new tokens on its first two dimensions. Raises
-        ``ValueError`` for another batch size and, in eager mode, for a call that does not fit.
+        ``x`` holds the batch and the new tokens on its first two dimensions. With
+        ``documents=True`` the positions count from the start of each token's document, for the
+        call's document index ``documents`` or without one (see the class docstring). Raises
+        ``ValueError`` for another batch size, for a document index without ``documents=True``
+        and, in eager mode, for a call that does not fit.
         """
 
         seq_len = int(x.shape[1])
         self._check_call(int(x.shape[0]), seq_len)
-        return self.new_positions(seq_len)
+        self.check_documents(documents)
+        positions = self.new_positions(seq_len)
+        if not self.documents:
+            return positions
+        return positions - self.document_starts(documents, seq_len)
+
+    def check_documents(self, documents: Tensor | None) -> None:
+        """Raise ``ValueError`` if a call passes a document index to a cache made without ``documents=True``."""
+
+        if documents is not None and not self.documents:
+            raise ValueError(
+                "KVCache: a call with a document index needs a cache made with documents=True, which keeps where "
+                "each row's documents start"
+            )
+
+    def document_starts(self, documents: Tensor | None, seq_len: int) -> Tensor:
+        """Return the position at which the document of each of ``seq_len`` new tokens starts, ``(batch, seq_len)``.
+
+        For a cache with ``documents=True``, and the call's document index ``documents``,
+        ``(batch, seq_len)``, or None (see the class docstring). It reads the starts the cache
+        keeps for each row's last position, and checks nothing, so it reads no tensor on the
+        host.
+        """
+
+        lengths = self.call_lengths()
+        rows = self._row_index()
+        last = (lengths - 1).clamp(min=0)
+        holds = lengths > 0
+        # An empty row's first token starts a document at its position, 0
+        last_start = torch.where(holds, self._document_starts[rows, last], lengths)
+        if documents is None:
+            return last_start[:, None].expand(-1, seq_len)
+        positions = lengths[:, None] + torch.arange(seq_len, device=lengths.device)
+        continues = holds & (documents[:, 0] == self._document_ids[rows, last])
+        begins = torch.cat((~continues[:, None], documents[:, 1:] != documents[:, :-1]), dim=1)
+        # The latest start among the new tokens at or before each, -1 before the first
+        latest = torch.cummax(torch.where(begins, positions, -1), dim=1).values
+        return torch.where(latest >= 0, latest, last_start[:, None])
+
+    def _record_documents(self, documents: Tensor | None, starts: Tensor, positions: Tensor) -> None:
+        """Keep the document index and document start of a call's new tokens at their positions."""
+
+        rows = self._row_index()
+        if documents is None:
+            # The tokens continue each row's last document, of index 0 in an empty row
+            lengths = self.call_lengths()
+            last = self._document_ids[rows, (lengths - 1).clamp(min=0)]
+            documents = torch.where(lengths > 0, last, 0)[:, None].expand_as(positions)
+        index = (rows[:, None].expand_as(positions), positions)
+        self._document_ids.index_put_(index, documents.to(dtype=torch.long))
+        self._document_starts.index_put_(index, starts)
 
     def new_positions(self, seq_len: int) -> Tensor:
         """Return the positions, ``(batch, seq_len)``, that ``seq_len`` new tokens of every sequence take.
@@ -683,6 +765,8 @@ class KVCache:
         *,
         advance: bool = True,
         window: int | None = None,
+        documents: Tensor | None = None,
+        starts: Tensor | None = None,
     ) -> tuple[Tensor, Tensor, Tensor]:
         """Write a causal layer's keys and values of the new tokens; return what the layer attends to.
 
@@ -696,8 +780,10 @@ class KVCache:
         several tokens, which holds the buffer as it was followed by the new tokens, and the mask
         over them. In a paged cache (``block_size``) the keys and values are each sequence's
         blocks gathered into the layout of an unpaged buffer, a copy that writes do not reach.
-        The layers call this in the order of the network; the last one advances ``lengths`` (see
-        :meth:`advance`).
+        With ``documents=True``, ``starts`` is :meth:`document_starts` of the call's document
+        index ``documents``, which the first layer keeps, and each new token attends to the
+        positions of its own document only. The layers call this in the order of the network;
+        the last one advances ``lengths`` (see :meth:`advance`).
         """
 
         slot = self._slots.get(str(layer.object_id))
@@ -727,14 +813,23 @@ class KVCache:
 
         device = self.lengths.device
         positions = self.new_positions(seq_len)
+        if self.documents:
+            if starts is None:
+                starts = self.document_starts(documents, seq_len)
+            if slot == 0:
+                # The later layers read the starts of the positions before the call only
+                self._record_documents(documents, starts, positions)
+        else:
+            self.check_documents(documents)
+            starts = None
         rolling_window = self._windows[slot]
         if rolling_window is not None:
-            attended = self._roll(slot, key, value, pad_mask, positions, rolling_window)
+            attended = self._roll(slot, key, value, pad_mask, positions, rolling_window, starts)
             if advance:
                 self.advance(layer, seq_len, pad_mask)
             return attended
         if self.block_size is not None:
-            attended = self._write_paged(slot, key, value, positions, window)
+            attended = self._write_paged(slot, key, value, positions, window, starts)
             if advance:
                 self.advance(layer, seq_len, pad_mask)
             return attended
@@ -750,12 +845,24 @@ class KVCache:
         rows = self._call_rows
         # A call for some rows attends to theirs alone
         keys, values = self._held(slot, lambda buffer: buffer if rows is None else buffer[rows])
-        visible = self._key_positions <= positions[:, None, :, None]
-        if window is not None:
-            visible = visible & (self._key_positions > positions[:, None, :, None] - window)
+        visible = self._visible(positions, window, starts)
         if advance:
             self.advance(layer, seq_len, pad_mask)
         return keys, values, visible
+
+    def _visible(self, positions: Tensor, window: int | None, starts: Tensor | None) -> Tensor:
+        """Return the boolean ``(batch, 1, seq_len, max_len)`` mask of the positions new tokens at ``positions`` see.
+
+        Their own and the earlier ones, fewer than ``window`` before their own with a window,
+        and from their document's start, ``starts``, with documents.
+        """
+
+        visible = self._key_positions <= positions[:, None, :, None]
+        if window is not None:
+            visible = visible & (self._key_positions > positions[:, None, :, None] - window)
+        if starts is not None:
+            visible = visible & (self._key_positions >= starts[:, None, :, None])
+        return visible
 
     def _hand_out_blocks(self, seq_len: int, pad_mask: Tensor | None) -> None:
         """Give each sequence the free blocks that the real tokens of a call of ``seq_len`` tokens need.
@@ -810,7 +917,7 @@ class KVCache:
             )
 
     def _write_paged(
-        self, slot: int, key: Tensor, value: Tensor, positions: Tensor, window: int | None
+        self, slot: int, key: Tensor, value: Tensor, positions: Tensor, window: int | None, starts: Tensor | None
     ) -> tuple[Tensor, Tensor, Tensor]:
         """Write new keys and values into the blocks of a paged cache; return what :meth:`append` returns."""
 
@@ -833,13 +940,17 @@ class KVCache:
             slot,
             lambda pool: pool[table].permute(0, 2, 1, 3, 4).reshape(batch, heads, span, -1)[:, :, : self.max_len],
         )
-        visible = self._key_positions <= positions[:, None, :, None]
-        if window is not None:
-            visible = visible & (self._key_positions > positions[:, None, :, None] - window)
-        return keys, values, visible
+        return keys, values, self._visible(positions, window, starts)
 
     def _roll(
-        self, slot: int, key: Tensor, value: Tensor, pad_mask: Tensor | None, positions: Tensor, window: int
+        self,
+        slot: int,
+        key: Tensor,
+        value: Tensor,
+        pad_mask: Tensor | None,
+        positions: Tensor,
+        window: int,
+        starts: Tensor | None,
     ) -> tuple[Tensor, Tensor, Tensor]:
         """Write new keys and values into a rolling buffer of ``window + 1`` positions; return what the layer attends to.
 
@@ -847,7 +958,8 @@ class KVCache:
         ``p % window == j``, so which positions the slots hold follows from the sequence's
         length alone, and stale slots after :meth:`reset` are masked. The new tokens that a
         sequence need not keep, its padding and all but its last ``window`` real tokens, go to
-        the last slot, which no later call reads.
+        the last slot, which no later call reads. With documents, ``starts`` hides the positions
+        before each new token's document.
         """
 
         batch_size, kv_heads, seq_len, _ = key.shape
@@ -868,6 +980,8 @@ class KVCache:
             self._store(slot, index, key, value)
             held = _held_positions(positions - (~kept).long(), window)
             visible = (held >= 0) & (held > positions - window)
+            if starts is not None:
+                visible = visible & (held >= starts)
             keys, values = self._held(slot, lambda buffer: buffer if rows is None else buffer[rows])
             # A padded step, which keeps nothing, sees itself in the last slot
             return keys, values, torch.cat((visible, ~kept), dim=1)[:, None, None, :]
@@ -875,8 +989,13 @@ class KVCache:
         # see, so they attend to the buffer as it was and to themselves, and are written after
         held = _held_positions(self.call_lengths()[:, None] - 1, window)[:, None, :]
         earlier = (held >= 0) & (held > positions[:, :, None] - window)
-        among_new = (steps[None, :] <= steps[:, None]) & (steps[None, :] > steps[:, None] - window)
-        visible = torch.cat((earlier, among_new.expand(batch_size, -1, -1)), dim=2)[:, None]
+        among_new = ((steps[None, :] <= steps[:, None]) & (steps[None, :] > steps[:, None] - window)).expand(
+            batch_size, -1, -1
+        )
+        if starts is not None:
+            earlier = earlier & (held >= starts[:, :, None])
+            among_new = among_new & (positions[:, None, :] >= starts[:, :, None])
+        visible = torch.cat((earlier, among_new), dim=2)[:, None]
         held_keys, held_values = self._held(
             slot, lambda buffer: (buffer if rows is None else buffer[rows])[:, :, :window]
         )

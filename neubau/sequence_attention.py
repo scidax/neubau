@@ -129,22 +129,28 @@ def sequence_block_mask(
     )
 
 
-def cached_block_mask(lengths: Tensor, seq_len: int, max_len: int, window: int | None = None) -> BlockMask:
+def cached_block_mask(
+    lengths: Tensor, seq_len: int, max_len: int, window: int | None = None, starts: Tensor | None = None
+) -> BlockMask:
     """Return the block mask under which ``seq_len`` new tokens of each sequence see the cache's positions up to their own.
 
     ``lengths`` is ``(batch,)``: how many positions each sequence held before the call, so its
     first new token's position; the cache's buffers hold ``max_len`` positions. With ``window``
-    a new token sees only the positions fewer than ``window`` before its own. The mask reads
-    ``lengths`` itself, so the caller advances the cache's lengths after the attention.
+    a new token sees only the positions fewer than ``window`` before its own, and with
+    ``starts``, ``(batch, seq_len)``, only those from the start of its document on (see
+    :meth:`~neubau.generation.KVCache.document_starts`). The mask reads ``lengths`` itself, so
+    the caller advances the cache's lengths after the attention.
     """
 
     def visible(b: Tensor, h: Tensor, q: Tensor, kv: Tensor) -> Tensor:
-        """Return whether new token ``q`` of sequence ``b`` sees position ``kv``: up to its own, in the window."""
+        """Return whether new token ``q`` of sequence ``b`` sees position ``kv``: up to its own, in the window and its document."""
 
         position = lengths[b] + q
         seen = kv <= position
         if window is not None:
             seen = seen & (kv > position - window)
+        if starts is not None:
+            seen = seen & (kv >= starts[b, q])
         return seen
 
     return create_block_mask(

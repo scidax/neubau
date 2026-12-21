@@ -337,6 +337,11 @@ print(torch.allclose(packed[:, 6:], alone, atol=1e-5))
 True
 ```
 
+`ModelFactorySpec(documents=True)` gives the factories' language models the same input. A key-value cache made with
+`KVCache(..., documents=True)` takes a document index in its calls too: it keeps where each row's documents start,
+so a cached row can hold several documents, and a call continues each row's last document unless its index starts
+a new one.
+
 `build_gpt2_lm` builds the dense language model in GPT-2's layout, dropout included, from the values of a Hugging
 Face `GPT2Config` (the defaults are those of GPT-2's 124M model) and loads GPT-2's published weights into it. In
 evaluation mode it gives GPT-2's logits up to rounding. NEUBAU reads no weight files and depends on no Hugging Face

@@ -151,8 +151,11 @@ class PositionalEncodingNode(Node):
     one after another. Positions then start at 0 at each document's first token, so each
     document gets the positions it would get alone (see
     :func:`~neubau.utils.document_positions`). The port takes None as well, as from an
-    optional input left out of a call, which counts positions from the start of the row. A
-    document index cannot go with a key-value cache.
+    optional input left out of a call, which counts positions from the start of the row. With a
+    key-value cache made with ``documents=True``, positions count from the start of each token's
+    document across calls, the cache's last document of each row continuing unless the index
+    starts a new one (see :class:`~neubau.generation.KVCache`); other caches refuse a document
+    index.
     """
 
     RUN_SETTINGS: ClassVar[dict[str, Any]] = {"kv_cache": None}
@@ -277,16 +280,18 @@ class PositionalEncodingNode(Node):
         self._validate_length(x.shape[1])
         if documents is not None:
             validate_documents(documents, batch_size=x.shape[0], seq_len=x.shape[1])
-            if self.kv_cache is not None:
-                raise ValueError(f"PositionalEncodingNode {self.name!r}: a document index cannot go with a KVCache")
+            if self.kv_cache is not None and not self.kv_cache.documents:
+                raise ValueError(
+                    f"PositionalEncodingNode {self.name!r}: a document index needs a KVCache made with documents=True"
+                )
         if self.encoding == "none":
             return (self.model(x),)
-        # Positions (batch, seq_len): per document, or after those each sequence holds in a key-value cache
+        # Positions (batch, seq_len): after those each sequence holds in a key-value cache, or per document
         positions = None
-        if documents is not None:
+        if self.kv_cache is not None:
+            positions = self.kv_cache.positions(x, documents)
+        elif documents is not None:
             positions = document_positions(documents)
-        elif self.kv_cache is not None:
-            positions = self.kv_cache.positions(x)
         if self.encoding == "learned":
             # Look up one learned vector per position, as GPT-2 does with wpe(arange(seq_len))
             layers = cast(torch.nn.ModuleDict, self.model)

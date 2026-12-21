@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import dataclasses
 from collections.abc import Iterator
-from typing import Any
+from typing import Any, cast
 
 import pytest
 import torch
@@ -19,6 +20,16 @@ from neubau.builders import (
     build_sparse_topk_causal_encoder_population_nodes,
     build_text_input_group,
 )
+from neubau.factories import (
+    ModelFactorySpec,
+    MoeFactorySpec,
+    PopulationFactorySpec,
+    build_default_lm,
+    build_default_multi_token_lm,
+    build_moe_lm,
+    build_population_lm,
+)
+from neubau.factories.specs import spec_fingerprint
 from neubau.node_types import (
     CausalEncoderLayer,
     InputNode,
@@ -350,13 +361,213 @@ def test_generation_leaves_the_document_input_out() -> None:
     assert torch.equal(tokens, expected)
 
 
-def test_a_document_index_cannot_go_with_a_key_value_cache() -> None:
+def test_a_document_index_needs_a_cache_that_keeps_documents() -> None:
     lm = _lm("rotary_grouped").eval()
     cache = KVCache(lm, batch_size=1, max_len=MAX_LEN)
     _, inputs = _documents_and_row()
 
-    with pytest.raises(ValueError, match="document index cannot go with a KVCache"):
+    with pytest.raises(ValueError, match="needs a KVCache made with documents=True"), torch.no_grad():
         cache.network(**inputs)
+    with pytest.raises(ValueError, match="KVCache documents must be True or False"):
+        KVCache(lm, batch_size=1, max_len=MAX_LEN, documents=1)  # type: ignore[arg-type]
+    assert "documents=True" in repr(KVCache(lm, batch_size=1, max_len=MAX_LEN, documents=True))
+
+
+# Two rows of 16 positions: documents of 5, 7 and 3 tokens and one padded position, and of 4, 3
+# and 6 tokens and three; the calls split them at these positions, so that documents start both
+# within calls and at their first tokens
+PACKED_DOCUMENTS = ((5, 7, 3), (4, 3, 6))
+CALLS = ((0, 6), (6, 7), (7, 12), (12, 13), (13, 14), (14, 16))
+CACHES: dict[str, dict[str, Any]] = {
+    "unpaged": {},
+    "paged": {"block_size": 4, "num_blocks": 8},
+    "rolling": {"rolling_windows": True},
+}
+
+
+def _packed_rows(seed: int = 3) -> dict[str, Tensor]:
+    """Return the inputs of two right-padded rows that pack the documents of ``PACKED_DOCUMENTS``."""
+
+    generator = torch.Generator().manual_seed(seed)
+    input_ids = torch.randint(0, VOCAB, (2, MAX_LEN), generator=generator)
+    documents = torch.zeros(2, MAX_LEN, dtype=torch.long)
+    pad_mask = torch.ones(2, MAX_LEN, dtype=torch.bool)
+    first = 0
+    for row, lengths in enumerate(PACKED_DOCUMENTS):
+        start = 0
+        for length in lengths:
+            documents[row, start : start + length] = first
+            first, start = first + 1, start + length
+        # Padding takes the last document's index
+        documents[row, start:] = first - 1
+        pad_mask[row, :start] = False
+    return {
+        "input_ids": input_ids,
+        "pad_mask": pad_mask,
+        "causal_mask": make_causal_mask(MAX_LEN),
+        "documents": documents,
+    }
+
+
+def _cached_calls(
+    cache: KVCache, inputs: dict[str, Tensor], calls: Any = CALLS, *, with_index: int | None = None
+) -> list[Tensor]:
+    """Run the calls of ``calls`` through ``cache``; the calls from ``with_index`` on pass no document index."""
+
+    logits = []
+    with torch.no_grad():
+        for number, (start, end) in enumerate(calls):
+            call = {
+                "input_ids": inputs["input_ids"][:, start:end],
+                "pad_mask": inputs["pad_mask"][:, start:end],
+                "causal_mask": make_causal_mask(end - start),
+            }
+            if with_index is None or number < with_index:
+                call["documents"] = inputs["documents"][:, start:end]
+            logits.append(cache.network(**call)["logits"])
+    return logits
+
+
+def _assert_real_logits_close(logits: list[Tensor], expected: Tensor, inputs: dict[str, Tensor], calls: Any) -> None:
+    """Compare the logits of each call's real tokens with those of one pass over the whole rows."""
+
+    for call_logits, (start, end) in zip(logits, calls, strict=True):
+        real = ~inputs["pad_mask"][:, start:end]
+        torch.testing.assert_close(call_logits[real], expected[:, start:end][real], rtol=1e-5, atol=1e-5)
+
+
+@pytest.mark.parametrize("cache_kind", sorted(CACHES))
+@pytest.mark.parametrize("layout", ["learned", "sinusoidal", "rotary_grouped", "window", "pre_norm_window_right"])
+def test_a_cache_with_documents_gives_the_logits_of_the_whole_packed_rows(layout: str, cache_kind: str) -> None:
+    lm = _lm(layout).eval()
+    inputs = _packed_rows()
+    with torch.no_grad():
+        expected = lm(**inputs)["logits"]
+    cache = KVCache(lm, batch_size=2, max_len=MAX_LEN, documents=True, **CACHES[cache_kind])
+
+    # The last two calls continue each row's last document without an index
+    logits = _cached_calls(cache, inputs, with_index=4)
+
+    _assert_real_logits_close(logits, expected, inputs, CALLS)
+
+
+def test_population_layers_with_a_cache_attend_within_each_document() -> None:
+    lm = _lm("learned", population=True).eval()
+    inputs = _packed_rows()
+    with torch.no_grad():
+        expected = lm(**inputs)["logits"]
+    cache = KVCache(lm, batch_size=2, max_len=MAX_LEN, documents=True)
+
+    _assert_real_logits_close(_cached_calls(cache, inputs), expected, inputs, CALLS)
+
+
+def test_a_cache_keeps_the_documents_of_the_positions_truncate_and_reset_leave() -> None:
+    lm = _lm("rotary_grouped").eval()
+    inputs = _packed_rows()
+    with torch.no_grad():
+        expected = lm(**inputs)["logits"]
+    cache = KVCache(lm, batch_size=2, max_len=MAX_LEN, documents=True)
+    _cached_calls(cache, inputs, CALLS[:3])
+    held = cache.lengths.clone()
+    # Tokens that are taken back, in documents that continue the rows' last ones
+    wrong = {
+        "input_ids": torch.randint(0, VOCAB, (2, 2)),
+        "pad_mask": torch.zeros(2, 2, dtype=torch.bool),
+        "causal_mask": make_causal_mask(2),
+        "documents": inputs["documents"][:, 11:12].expand(2, 2),
+    }
+    with torch.no_grad():
+        cache.network(**wrong)
+    cache.truncate(held)
+
+    logits = _cached_calls(cache, inputs, CALLS[3:])
+
+    _assert_real_logits_close(logits, expected, inputs, CALLS[3:])
+    # Row 1's sequence in row 0, after emptying it, as continuous batching runs a new prompt
+    cache.reset([0])
+    row = {name: value[1:] if value.ndim == 2 and name != "causal_mask" else value for name, value in inputs.items()}
+    with cache.for_rows([0]):
+        logits = _cached_calls(cache, row, ((0, 9), (9, 16)))
+    _assert_real_logits_close(logits, expected[1:], row, ((0, 9), (9, 16)))
+
+
+@pytest.mark.parametrize("layout", ["learned", "window"])
+def test_cached_prompts_with_documents_attend_with_flex_attention(layout: str, flex_on_cpu: list[int]) -> None:
+    lm = _lm(layout).eval()
+    inputs = _packed_rows()
+    with torch.no_grad():
+        expected = lm(**inputs)["logits"]
+    lm.set_run_settings(attention_kernel="flex")
+    cache = KVCache(lm, batch_size=2, max_len=MAX_LEN, documents=True)
+    cache.compile(backend="aot_eager", prompts=True)
+
+    logits = _cached_calls(cache, inputs)
+
+    # The calls of several tokens per sequence attend with flex attention in each layer
+    assert len(flex_on_cpu) >= 2
+    _assert_real_logits_close(logits, expected, inputs, CALLS)
+
+
+def test_generation_with_a_cache_that_keeps_documents_gives_the_same_tokens() -> None:
+    lm = _lm("rotary_grouped").eval()
+    prompts = torch.randint(0, VOCAB, (2, 4), generator=torch.Generator().manual_seed(2))
+
+    tokens, _ = generate(lm, prompts, max_new_tokens=5, cache=KVCache(lm, batch_size=2, max_len=9, documents=True))
+
+    assert torch.equal(tokens, generate(lm, prompts, max_new_tokens=5)[0])
+
+
+FACTORY_SPEC = ModelFactorySpec(
+    vocab_size=VOCAB,
+    d_model=D_MODEL,
+    num_heads=2,
+    d_ff=32,
+    num_encoder_layers=2,
+    max_seq_len=MAX_LEN,
+    attention_dropout_p=0.0,
+    ffn_dropout_p=0.0,
+    positional_encoding="learned",
+    documents=True,
+)
+FACTORIES: dict[str, Any] = {
+    "default": lambda: build_default_lm(FACTORY_SPEC),
+    "default_multi_token": lambda: build_default_multi_token_lm(FACTORY_SPEC),
+    "moe": lambda: build_moe_lm(MoeFactorySpec(base=FACTORY_SPEC, num_experts=2, capacity_factor=0.0)),
+    "population": lambda: build_population_lm(PopulationFactorySpec(base=FACTORY_SPEC, capacity_factor=0.0)),
+}
+
+
+@pytest.mark.parametrize("family", sorted(FACTORIES))
+def test_factory_language_models_take_a_document_index_with_documents_true(family: str) -> None:
+    torch.manual_seed(0)
+    lm = FACTORIES[family]().eval()
+    documents, inputs = _documents_and_row()
+    output = "multi_token_logits_0" if "multi_token" in family else "logits"
+
+    assert cast(InputNode, lm.nodes["documents"]).optional
+    with torch.no_grad():
+        packed = lm(**inputs)[output][0]
+        for part, document in zip(_split(packed), documents, strict=True):
+            # Factory networks take rows of max_seq_len positions: the document, then padding
+            length = int(document.shape[0])
+            pad_mask = torch.arange(MAX_LEN).unsqueeze(0) >= length
+            alone = lm(
+                input_ids=torch.cat((document, torch.zeros(MAX_LEN - length, dtype=torch.long))).unsqueeze(0),
+                pad_mask=pad_mask,
+                causal_mask=make_causal_mask(MAX_LEN),
+            )[output][0, :length]
+            torch.testing.assert_close(part, alone, rtol=1e-5, atol=1e-5)
+
+
+def test_the_documents_option_counts_in_a_spec_fingerprint_only_where_set() -> None:
+    plain = dataclasses.replace(FACTORY_SPEC, documents=False)
+
+    assert spec_fingerprint(plain) != spec_fingerprint(FACTORY_SPEC)
+    # The fingerprint the default spec had in NEUBAU 0.2.0
+    assert spec_fingerprint(ModelFactorySpec()) == "21308788cebffb30ee84b83a4c33a48c2b65c56af5a118d4dccc385bcbed7088"
+    assert "documents" not in build_default_lm(plain).nodes
+    with pytest.raises(ValueError, match="ModelFactorySpec.documents must be bool"):
+        ModelFactorySpec(documents=1)  # type: ignore[arg-type]
 
 
 def test_documents_must_be_an_integer_index_of_the_rows_shape() -> None:

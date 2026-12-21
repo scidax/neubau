@@ -136,7 +136,7 @@ version is below 1.0, minor versions may change the public API and the save form
   checkpointing, statistics and `torch.compile`. The masks combine in one mask per row: flex
   attention's block mask under `attention_kernel="flex"`, which skips the blocks between
   documents, and otherwise a dense mask, with which PyTorch takes its memory-efficient kernel
-  rather than flash attention. A document index cannot go with a `KVCache`.
+  rather than flash attention.
   - `InputNode(..., optional=True)` makes an input a call may leave out or give as None; the
     ports it links to then receive None. An input that is not optional saves as before.
   - `build_text_input_group(..., documents=True)` adds an optional `documents` input, which
@@ -145,6 +145,20 @@ version is below 1.0, minor versions may change the public API and the save form
   - `neubau.utils.document_positions(documents)` gives each token's position in its document,
     and `document_mask(documents)` the `(batch, seq_len, seq_len)` mask that blocks the keys of
     other documents.
+  - `KVCache(..., documents=True)` takes a document index in its calls, so a cached row can hold
+    several documents too. It keeps each position's document and where that document starts: a
+    call's first token continues its row's last document if its index is that document's, later
+    tokens start one where the index changes, and a call without an index continues each row's
+    last document. Each new token attends within its document and its positions count from the
+    document's start, so the outputs are those of the whole packed row without a cache, with
+    paged and rolling buffers, `truncate`, `reset` and `for_rows` too. Cached prompts attend with
+    flex attention under `attention_kernel="flex"` as before; one-token steps attend with scaled
+    dot-product attention rather than the flex decoding kernel. Other caches refuse a document
+    index with a `ValueError`. `KVCache.document_starts` gives where the documents of a call's
+    new tokens start.
+  - `ModelFactorySpec(documents=True)` gives the language models of every family, multi-token
+    models included, the optional `documents` input. It counts in `spec_fingerprint` only where
+    set, and the population family, which refuses the layer options of open models, takes it.
   - A node that only one network uses takes the interface of that network's current links when
     they change, such as an optional port linked after the others. A node shared with another
     network still raises `ValueError` for an incompatible interface.

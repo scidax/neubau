@@ -345,8 +345,29 @@ elsewhere it is a dense boolean `(batch, 1, seq_len, seq_len)` mask, for which P
 memory-efficient kernel rather than flash attention. A `right_padding_check` still runs for
 `padding_side="right"`. A row with no visible key, a padded position whose document holds no
 real token before it, gets zeros, as with `padding_side="any"`. Statistics count the attention
-within each document. A document index cannot go with a key-value cache: generation leaves the
-optional input out, and the network computes as one built without it.
+within each document. Generation leaves the optional input out, and the network computes as one
+built without it.
+
+A key-value cache made with `KVCache(..., documents=True)` takes a document index too, so that a
+cached row can hold several documents, such as prompts packed into one row. A one-token step cannot
+compare its index with keys it no longer computes, so the cache keeps, for each position, its
+document's index and the position where that document starts, two `(batch, max_len)` integer
+tensors that no layer copies. A call's first token continues its row's last document if its index
+equals that document's, and the row holds positions; any later token starts a document where its
+index changes, as `document_positions` counts, and a call without an index continues each row's
+last document. From these the call works out, on the device, where each new token's document
+starts (`KVCache.document_starts`): its positions count from there, and it sees the positions
+from there up to its own, a lower bound on the keys that combines with the causal order, the
+window, the rolling buffers' slots and the paged blocks gathered into an unpaged layout as they
+are. Each document's tokens being consecutive, that bound is exactly the keys whose index equals
+its own, so the outputs are those of the whole packed row without a cache. The first layer of a
+call writes the new tokens' indices and starts at their positions; the later ones read only the
+positions before the call, so they work out the same starts, and `truncate`, `reset` and
+`for_rows` need nothing of their own. Cached prompts under `attention_kernel="flex"` add the bound
+to their block mask. One-token steps attend with scaled dot-product attention, not with the flex
+decoding kernel: its block mask lists the blocks to read from the lengths, and PyTorch lowers it
+only where it reads inputs of the graph (see `decode_block_mask`), not the starts the graph
+computes, so a mask of its own for documents would have to be built and measured on a GPU.
 
 ### Layer options of open models
 
