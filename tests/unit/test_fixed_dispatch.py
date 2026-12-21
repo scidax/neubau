@@ -82,16 +82,24 @@ def _gradients(
     return grads
 
 
-def _assert_same_gradients(fixed: Grads, reference: Grads, **tolerance: float) -> None:
-    """Assert equal gradients, where the fixed dispatch gives zeros for the reference's missing ones."""
+def _assert_same_gradients(fixed: Grads, reference: Grads, *, bfloat16_steps: int = 0, **tolerance: float) -> None:
+    """Assert equal gradients, where the fixed dispatch gives zeros for the reference's missing ones.
+
+    ``bfloat16_steps`` widens ``atol`` to that many steps of bfloat16 at each gradient's largest
+    entry: a product in bfloat16 rounds each term it sums to about 2**-7 of the term's size, so an
+    entry that sums terms as large as the largest entries can be off by that much, however small.
+    """
 
     assert fixed.keys() == reference.keys()
     for name, expected in reference.items():
         actual = fixed[name]
         assert actual is not None, name
-        torch.testing.assert_close(
-            actual, torch.zeros_like(actual) if expected is None else expected, msg=name, **tolerance
-        )
+        target = torch.zeros_like(actual) if expected is None else expected
+        widened = dict(tolerance)
+        if bfloat16_steps:
+            step = torch.finfo(torch.bfloat16).eps * float(target.abs().max())
+            widened["atol"] = max(widened["atol"], bfloat16_steps * step)
+        torch.testing.assert_close(actual, target, msg=name, **widened)
 
 
 @contextlib.contextmanager
@@ -389,12 +397,24 @@ def test_the_fixed_dispatch_on_cuda_in_bfloat16_matches_the_loop_and_compiles_to
     upstream = torch.randn(4, 100, 64, device=device)
     fixed_grads = _gradients(layers["fixed"], x, pad_mask, upstream, cuda_autocast)
     assert all(grad is not None and torch.isfinite(grad).all() for grad in fixed_grads.values())
+    # The router's gradients sum over 400 tokens and reach about 16, where one step of bfloat16 is
+    # 0.125: on an RTX 4090 the two dispatches differ by one such step
     _assert_same_gradients(
-        fixed_grads, _gradients(layers["loop"], x, pad_mask, upstream, cuda_autocast), rtol=5e-2, atol=5e-2
+        fixed_grads,
+        _gradients(layers["loop"], x, pad_mask, upstream, cuda_autocast),
+        bfloat16_steps=2,
+        rtol=5e-2,
+        atol=5e-2,
     )
     compiled = torch.compile(layers["fixed"], fullgraph=True)
     with cuda_autocast():
-        torch.testing.assert_close(compiled(x, pad_mask)[0], fixed_output, rtol=3e-2, atol=3e-2)
+        compiled_output = compiled(x, pad_mask)[0]
+    # Compiled, the router's probabilities round differently, so two tokens whose probabilities
+    # tie in bfloat16 at the capacity's cut-off may swap, which changes both of them whole (on an
+    # RTX 4090, one such pair of 400 tokens). Every other token matches, and without a capacity
+    # every token does.
+    matching = torch.isclose(compiled_output, fixed_output, rtol=3e-2, atol=3e-2).all(dim=-1)
+    assert int((~matching).sum()) <= (0 if capacity_factor == 0.0 else 4)
 
 
 def test_grouped_and_fixed_draw_the_same_input_jitter_with_padding() -> None:

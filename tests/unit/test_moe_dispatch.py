@@ -94,14 +94,29 @@ def _gradients(
 
 
 def _assert_same_gradients(
-    grouped: dict[str, torch.Tensor | None], loop: dict[str, torch.Tensor | None], **tolerance: float
+    grouped: dict[str, torch.Tensor | None],
+    loop: dict[str, torch.Tensor | None],
+    *,
+    bfloat16_steps: int = 0,
+    **tolerance: float,
 ) -> None:
+    """Assert equal gradients, with ``atol`` at least ``bfloat16_steps`` steps of bfloat16 at each one's largest entry.
+
+    A product in bfloat16 rounds each term it sums to about 2**-7 of the term's size, so an entry
+    that sums terms as large as the gradient's largest entries can be off by that much, however
+    small the entry itself is.
+    """
+
     assert grouped.keys() == loop.keys()
     for name, value in grouped.items():
         expected = loop[name]
         assert (value is None) == (expected is None), name
         if value is not None and expected is not None:
-            torch.testing.assert_close(value, expected, msg=name, **tolerance)
+            widened = dict(tolerance)
+            if bfloat16_steps:
+                step = torch.finfo(torch.bfloat16).eps * float(expected.abs().max())
+                widened["atol"] = max(widened["atol"], bfloat16_steps * step)
+            torch.testing.assert_close(value, expected, msg=name, **widened)
 
 
 @contextlib.contextmanager
@@ -503,9 +518,13 @@ def test_grouped_dispatch_on_cuda_in_bfloat16_matches_the_loop(capacity_factor: 
     assert grouped_mm.call_count == 2
     torch.testing.assert_close(grouped_output, loop_output, rtol=3e-2, atol=3e-2)
     upstream = torch.randn(4, 100, 64, device=device)
+    # The router's gradients sum over 400 tokens and reach about 20, where one step of bfloat16 is
+    # 0.125: on an RTX 4090 the two dispatches differ by one such step, and each is as far from
+    # float32 as the other
     _assert_same_gradients(
         _gradients(grouped, x, pad_mask, upstream, cuda_autocast),
         _gradients(loop, x, pad_mask, upstream, cuda_autocast),
+        bfloat16_steps=2,
         rtol=5e-2,
         atol=5e-2,
     )
