@@ -8,7 +8,17 @@ from typing import Any, cast
 import pytest
 import torch
 
-from neubau import KVCache, Network, QuantizedLinear, generate, load_network, quantization, quantize, save_network
+from neubau import (
+    KVCache,
+    Network,
+    QuantizedLinear,
+    generate,
+    load_network,
+    quantization,
+    quantize,
+    save_network,
+    shard_network,
+)
 from neubau.builders.seq2seq_model import build_seq2seq_transformer_network
 from neubau.factories import (
     ModelFactorySpec,
@@ -546,6 +556,66 @@ def test_quantize_checks_every_module_before_it_changes_any() -> None:
     ):
         quantize(lm, bits=4, group_size=32)
     assert not _modules(lm, QuantizedLinear) and len(_modules(lm, torch.nn.MultiheadAttention)) == 2
+
+
+def test_quantize_quantises_a_linear_module_that_two_nodes_share_once() -> None:
+    torch.manual_seed(0)
+    first, second = FullyConnectedNode("first", 8, 8), FullyConnectedNode("second", 8, 8)
+    second.model = first.model
+    nodes = {"x": InputNode("x", schema=[8]), "a": first, "b": second, "y": OutputNode("y")}
+    network = Network("shared", nodes=nodes)
+    network.link("x", "a")
+    network.link("a", "b")
+    network.link("b", "y")
+    weight = cast(torch.nn.Linear, first.model).weight.detach().clone()
+    inputs = torch.randn(2, 8)
+    with torch.no_grad():
+        expected = network(x=inputs)["y"]
+
+    quantize(network, bits=4, group_size=8)
+
+    assert first.model is second.model and type(first.model) is QuantizedLinear
+    # Quantised from the float weight, not again from its own integers
+    once = QuantizedLinear.from_weight(weight, bits=4, group_size=8)
+    assert torch.equal(first.model.weight, once.weight) and torch.equal(first.model.scales, once.scales)
+    with torch.no_grad():
+        torch.testing.assert_close(network(x=inputs)["y"], expected, rtol=0.0, atol=0.05)
+
+
+def test_quantize_refuses_a_multihead_attention_that_two_nodes_share_before_it_changes_any() -> None:
+    lm = _lm()
+    first, second = (cast(EncoderLayer, lm.nodes[f"text_encoder_{index}"]) for index in range(2))
+    # Quantising would give each layer an attention module of its own
+    second.self_attn = first.self_attn
+    cast(torch.nn.ModuleDict, second.model)["self_attn"] = first.self_attn
+
+    with pytest.raises(
+        ValueError,
+        match=r"'text_encoder_0' module 'self_attn' and 'text_encoder_1' module 'self_attn' share one MultiheadAttention",
+    ):
+        quantize(lm)
+    assert not _modules(lm, QuantizedLinear) and first.self_attn is second.self_attn
+
+
+@pytest.mark.skipif(
+    not (torch.distributed.is_available() and torch.distributed.is_gloo_available()),
+    reason="needs torch.distributed with gloo",
+)
+def test_quantize_refuses_a_sharded_network(tmp_path: Path) -> None:
+    from torch.distributed.device_mesh import init_device_mesh
+
+    lm = _lm()
+    # One process, as the sharding tests set it up
+    torch.distributed.init_process_group("gloo", init_method=f"file://{tmp_path / 'init'}", rank=0, world_size=1)
+    try:
+        shard_network(lm, init_device_mesh("cpu", (1,)))
+        with pytest.raises(ValueError, match="Network 'lm' is sharded, and the modules of a sharded network must not"):
+            quantize(lm)
+        with pytest.raises(ValueError, match="is sharded"):
+            quantize(lm, copy=True)
+        assert not _modules(lm, QuantizedLinear)
+    finally:
+        torch.distributed.destroy_process_group()
 
 
 def test_saved_quantization_lists_the_modules_and_schemes_that_restore_rebuilds() -> None:

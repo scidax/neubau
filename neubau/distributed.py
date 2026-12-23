@@ -26,9 +26,15 @@ def spread_experts(network: Network, devices: Sequence[torch.device | str]) -> N
     :meth:`~neubau.node_types.SparseTopKMoELayerNode.place_experts`). The mixtures may be child
     nodes, such as those of encoder layers, and nodes of composite nodes. The rest of the network
     stays on its device, which its inputs must be on. Every device is checked before any expert
-    moves, also one that no mixture has enough experts to use.
+    moves, also one that no mixture has enough experts to use. A sharded network (see
+    :func:`shard_network`) is refused: FSDP holds its experts' weights.
     """
 
+    if _is_sharded(network):
+        raise ValueError(
+            f"Network '{network.name}' is sharded, and the experts of a sharded network cannot be placed on "
+            "devices of their own (see shard_network)"
+        )
     if isinstance(devices, (str, torch.device)) or not devices:
         raise ValueError(f"devices must be a non-empty sequence of devices, got {devices!r}")
     try:
@@ -46,6 +52,18 @@ def spread_experts(network: Network, devices: Sequence[torch.device | str]) -> N
     for mixture in mixtures.values():
         num_experts = len(mixture.expert_nodes)
         mixture.place_experts([devices[index * len(devices) // num_experts] for index in range(num_experts)])
+
+
+def _is_sharded(network: Network) -> bool:
+    """Return whether :func:`shard_network` sharded ``network``, whose modules must then stay as they are."""
+
+    if network._node_runners:
+        return True
+    if not torch.distributed.is_available():
+        return False
+    from torch.distributed.fsdp import FSDPModule
+
+    return isinstance(network, FSDPModule)
 
 
 class _NodeUnit(torch.nn.Module):

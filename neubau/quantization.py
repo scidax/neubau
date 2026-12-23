@@ -18,6 +18,7 @@ import torch
 import torch._inductor.config as inductor_config
 from torch import Tensor
 
+from neubau.distributed import _is_sharded
 from neubau.network import Network
 from neubau.node_types.attention import CrossAttentionNode, MultiHeadAttentionNode, SelfAttentionNode
 from neubau.node_types.base_node import Node
@@ -718,18 +719,58 @@ def _split_attention(node: Node, prefix: str) -> SplitProjectionAttention:
     return attention
 
 
-def _attention_problems(node: Node) -> list[str]:
-    """Return why the ``MultiheadAttention`` modules that quantising ``node`` replaces cannot be replaced."""
+def _replaced_attention(node: Node) -> dict[str, torch.nn.MultiheadAttention]:
+    """Return the ``MultiheadAttention`` modules that quantising ``node`` replaces, by their paths in ``node.model``."""
 
     modules = {prefix or "model": _attention_at(node, prefix) for prefix in _split_attention_prefixes(node)}
     if isinstance(node, EncoderLayer) and getattr(node, "self_attn", None) is not None:
         modules["self_attn"] = node.self_attn
-    return [
-        f"{node.name!r} module {path!r}: {problem}"
-        for path, module in modules.items()
-        if isinstance(module, torch.nn.MultiheadAttention)
-        and (problem := _multihead_attention_problem(module)) is not None
-    ]
+    return {path: module for path, module in modules.items() if isinstance(module, torch.nn.MultiheadAttention)}
+
+
+def _attention_problems(nodes: list[Node]) -> list[str]:
+    """Return why the ``MultiheadAttention`` modules that quantising ``nodes`` replaces cannot be replaced.
+
+    Each place that holds one gets a module of its own, so one that several places share, in one
+    node or in several, cannot be.
+    """
+
+    problems = []
+    places: dict[int, list[str]] = {}
+    for node in nodes:
+        for path, module in _replaced_attention(node).items():
+            places.setdefault(id(module), []).append(f"{node.name!r} module {path!r}")
+            if (problem := _multihead_attention_problem(module)) is not None:
+                problems.append(f"{node.name!r} module {path!r}: {problem}")
+    problems.extend(
+        f"{' and '.join(shared)} share one MultiheadAttention, which quantising would replace in each with a "
+        "module of its own"
+        for shared in places.values()
+        if len(shared) > 1
+    )
+    return problems
+
+
+def _target_key(node: Node, path: str) -> tuple[int, str]:
+    """Return a key of what quantising the module at ``path`` of ``node`` changes, the same for nodes that share it.
+
+    A linear module, which quantising changes in place, is its own key, and the fused projection
+    of an encoder layer's attention is keyed by the attention. A projection that quantising
+    splits from a ``MultiheadAttention`` and a tied head, which get modules of their own, are
+    keyed by the node (see :func:`_quantizable_paths` for the paths).
+    """
+
+    if isinstance(node, EncoderLayer) and path == "self_attn.in_proj":
+        return id(node.self_attn), "in_proj"
+    module = None
+    if node.model is not None:
+        try:
+            module = node.model.get_submodule(path)
+        except AttributeError:
+            pass
+    if isinstance(module, torch.nn.Linear):
+        return id(module), ""
+    return id(node), path
 
 
 def _own_linear_paths(node: Node) -> dict[str, int]:
@@ -1052,22 +1093,32 @@ def quantize(
     fails, such as on inputs the network refuses, it gives the nodes back their modules as they
     were before it raises, so that the network stays as it was.
 
-    Attention and tied heads get new modules. ``network`` and the composite nodes in it hold
-    them afterwards; another network that shares such a node keeps registering the old module,
-    and so misses the new one in ``parameters()``, ``state_dict()`` and ``to()``, until
-    ``quantize`` is called on it too, without ``outlier_features`` and ``fit_scales``, which
-    finds the node quantised and registers its modules.
+    A linear module that several nodes share is quantised once, in place, so they all hold the
+    quantised module. Attention and tied heads get new modules, so a ``MultiheadAttention`` that
+    several nodes share cannot be quantised (the call raises a ``ValueError``). ``network`` and
+    the composite nodes in it hold the new modules afterwards; another network that shares such
+    a node keeps registering the old module, and so misses the new one in ``parameters()``,
+    ``state_dict()`` and ``to()``, until ``quantize`` is called on it too, without
+    ``outlier_features`` and ``fit_scales``, which finds the node quantised and registers its
+    modules.
 
     Quantised nodes save and load with the network. Their configuration records each quantised
     module and its scheme, so it enters their state IDs together with the integer weights; the
     nodes that stay as they are keep their state IDs. Quantise after loading weights from other
     formats, such as with :func:`~neubau.factories.build_gpt2_lm`, and after moving the network
     to its dtype: the scales take the weights' dtype (``to(dtype)`` changes them later, too).
+    Quantise before sharding, too: a sharded network (see
+    :func:`~neubau.distributed.shard_network`) is refused, since FSDP holds its weights.
     """
 
     # Validate inputs
     if not isinstance(network, Network):
         raise ValueError(f"network must be a Network, got {type(network).__name__}")
+    if _is_sharded(network):
+        raise ValueError(
+            f"Network '{network.name}' is sharded, and the modules of a sharded network must not change: "
+            "quantise it before sharding it (shard_network)"
+        )
     bits = _validate_bits(bits)
     group_size = _validate_group_size(bits, group_size)
     tied_heads = validate_flag("tied_heads", tied_heads)
@@ -1084,10 +1135,20 @@ def quantize(
 
     # Find and check every module before changing any
     selected = [visit.node for visit in walk_child_nodes(network.nodes[key] for key in node_keys)]
-    unsplittable = [problem for node in selected for problem in _attention_problems(node)]
+    unsplittable = _attention_problems(selected)
     if unsplittable:
         raise ValueError(f"Cannot quantise network '{network.name}': {'; '.join(unsplittable)}")
-    plan = [(node, _quantizable_paths(node, tied_heads=tied_heads)) for node in selected]
+    # Each module once, by identity: one that several nodes share changes in place for all of them
+    plan: list[tuple[Node, dict[str, int]]] = []
+    planned: set[tuple[int, str]] = set()
+    for node in selected:
+        paths: dict[str, int] = {}
+        for path, in_features in _quantizable_paths(node, tied_heads=tied_heads).items():
+            key = _target_key(node, path)
+            if key not in planned:
+                planned.add(key)
+                paths[path] = in_features
+        plan.append((node, paths))
     problems = [
         f"{node.name!r} module {path!r}: {problem}"
         for node, paths in plan

@@ -19,6 +19,7 @@ from neubau import (
     load_optimizer_state,
     save_optimizer_state,
     shard_network,
+    spread_experts,
 )
 from neubau.factories import (
     ModelFactorySpec,
@@ -473,6 +474,21 @@ def test_sharded_network_trains_on_a_cuda_device(tmp_path: Path) -> None:
             torch.testing.assert_close(results[f"{kind} weights"][name], weight.detach().cpu(), rtol=0.0, atol=1e-4)
         assert results[f"{kind} bf16 dtypes"] == ["torch.float32"]
         assert torch.isfinite(torch.tensor(results[f"{kind} bf16 loss"]))
+
+
+def test_spread_experts_refuses_a_sharded_network(tmp_path: Path) -> None:
+    from torch.distributed.device_mesh import init_device_mesh
+
+    # A network without mixtures where PyTorch cannot shard them: the refusal comes first
+    lm = _build("moe" if "moe" in _kinds() else "default")
+    dist.init_process_group("gloo", init_method=f"file://{tmp_path / 'init'}", rank=0, world_size=1)
+    try:
+        shard_network(lm, init_device_mesh("cpu", (1,)))
+        with pytest.raises(ValueError, match="Network 'lm' is sharded, and the experts of a sharded network cannot"):
+            spread_experts(lm, ["cpu", "cpu"])
+        assert not any(visit.node.placed_child_nodes() for visit in walk_child_nodes(lm.nodes.values()))
+    finally:
+        dist.destroy_process_group()
 
 
 def test_shard_network_needs_a_process_group() -> None:
