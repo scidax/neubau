@@ -143,8 +143,9 @@ class KVCache:
 
     With ``block_size``, the cache is paged: sequences of different lengths share the memory of
     the keys and values. Each layer without a rolling buffer keeps a pool of ``num_blocks``
-    blocks of ``block_size`` positions, ``(num_blocks, num_kv_heads, block_size, head_dim)``,
-    instead of ``max_len`` positions per sequence, and ``block_table``, ``(batch_size,
+    blocks of ``block_size`` positions instead of ``max_len`` positions per sequence, and one
+    block more for padding (below): ``(num_blocks + 1, num_kv_heads, block_size, head_dim)``,
+    as :attr:`nbytes` counts. ``block_table``, ``(batch_size,
     ceil(max_len / block_size))``, says which block of the pools holds each sequence's
     positions from ``j * block_size`` on; all layers use the same table. A call hands each
     sequence the free blocks that the positions of its real tokens need, and :meth:`reset`

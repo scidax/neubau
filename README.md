@@ -303,7 +303,8 @@ A row of a training batch can hold several documents one after another instead o
 `build_text_input_group(..., documents=True)` adds an optional `documents` input, an integer index of the document
 each token belongs to, which `build_lm_network` links to the positional encoding and the causal layers. Positions
 then start again at each document's first token, and each token attends only within its own document, so each
-document gets the logits it would get alone. Calls that leave the input out, such as `generate`'s, run as before:
+document gets the logits it would get alone, except under dynamic rotary scaling and LongRoPE, whose frequencies
+follow a call's longest document. Calls that leave the input out, such as `generate`'s, run as before:
 
 ```python
 import torch

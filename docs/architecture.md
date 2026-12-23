@@ -332,9 +332,11 @@ port of `PositionalEncodingNode`; `build_text_input_group(..., documents=True)` 
 optional input, which `build_lm_network` links. Learned, sinusoidal and rotary positions start
 again at each document's first token (`neubau.utils.document_positions`), and a token sees only
 the keys of its own document that the causal mask, the window and the padding leave visible.
-Each document therefore gets the outputs and gradients it would get alone, up to rounding. The
-documents' tokens must be consecutive in their row: the positions restart wherever the index
-changes, while attention compares the indices themselves.
+Each document therefore gets the outputs and gradients it would get alone, up to rounding, except
+under the rotary scalings `"dynamic"` and `"longrope"`, which choose a call's frequencies by its
+largest position, that of its longest document. The documents' tokens must be consecutive in
+their row: the positions restart wherever the index changes, while attention compares the
+indices themselves.
 
 With a document index the layer attends on one path, whatever `padding_side` says, which
 projects with the `self_attn` weights itself, as the `padding_side="right"` path does, so the

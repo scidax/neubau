@@ -226,10 +226,12 @@ version is below 1.0, minor versions may change the public API and the save form
   document's first token; on an optional second port of `PositionalEncodingNode` it does the same
   for learned and sinusoidal positions. Each document then gets the logits and gradients it would
   get alone, up to rounding, with either `padding_side`, sliding windows, activation
-  checkpointing, statistics and `torch.compile`. The masks combine in one mask per row: flex
-  attention's block mask under `attention_kernel="flex"`, which skips the blocks between
-  documents, and otherwise a dense mask, with which PyTorch takes its memory-efficient kernel
-  rather than flash attention.
+  checkpointing, statistics and `torch.compile`, except under the rotary scalings `"dynamic"` and
+  `"longrope"`, whose frequencies follow a call's longest document once it passes
+  `original_max_position_embeddings` (see "Layers of open models" below). The masks combine in
+  one mask per row: flex attention's block mask under `attention_kernel="flex"`, which skips the
+  blocks between documents, and otherwise a dense mask, with which PyTorch takes its
+  memory-efficient kernel rather than flash attention.
   - `InputNode(..., optional=True)` makes an input a call may leave out or give as None; the
     ports it links to then receive None. An input that is not optional saves as before.
   - `build_text_input_group(..., documents=True)` adds an optional `documents` input, which
