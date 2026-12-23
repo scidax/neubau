@@ -756,9 +756,10 @@ def post_norm_to_pre_norm(layers: Sequence[LayerT]) -> list[Transformation[Layer
     normalises what the feed-forward layers read and ``norm2`` what the next layer's attention
     reads, so each copy's ``norm2`` takes the weights of its layer's ``norm1``, and its
     ``norm1`` those of the previous layer's ``norm2``. The first copy's ``norm1`` starts as a
-    plain norm (weight 1, bias 0), and the last layer's ``norm2`` has no counterpart. A pre-norm
-    stack needs one norm after its last layer; the encoder builders add one for both norm
-    placements (``encoder_ln``).
+    plain norm (weight 1, bias 0), and the last layer's ``norm2`` has no counterpart. Each norm's
+    weights take the ``requires_grad`` of the weights they come from, the first copy's ``norm1``
+    that of its layer's ``norm1``. A pre-norm stack needs one norm after its last layer; the
+    encoder builders add one for both norm placements (``encoder_ln``).
 
     The conversion is approximate: the residual stream is no longer normalised after every
     layer, so the outputs move and need a short repair by training. On a briefly trained
@@ -796,6 +797,10 @@ def post_norm_to_pre_norm(layers: Sequence[LayerT]) -> list[Transformation[Layer
                 cast(torch.nn.LayerNorm | torch.nn.RMSNorm, copied.norm1).reset_parameters()
             else:
                 copied.norm1.load_state_dict(layers[index - 1].norm2.state_dict())
+        # The weights move with their flags, so that frozen ones stay frozen
+        _keep_requires_grad(layer.norm1, copied.norm2)
+        if index > 0:
+            _keep_requires_grad(layers[index - 1].norm2, copied.norm1)
         results.append(
             Transformation(
                 copied,
@@ -1092,12 +1097,8 @@ def _set_training_mode(node: Node, training: bool) -> None:
             visit.node.model.train(training)
 
 
-def _restructure(network: Network, nodes: dict[str, Node], connections: dict[str, list[Connection]]) -> None:
-    """Give ``network`` new nodes and connections, or raise and leave it unchanged if they do not fit.
-
-    A sharded network (see :func:`~neubau.distributed.shard_network`) is refused: its FSDP units
-    would keep running the old nodes.
-    """
+def _refuse_sharded(network: Network) -> None:
+    """Raise ``ValueError`` if ``network`` is sharded (see :func:`~neubau.distributed.shard_network`), whose nodes must not change."""
 
     sharded = bool(network._node_runners)
     if not sharded and torch.distributed.is_available():
@@ -1109,6 +1110,16 @@ def _restructure(network: Network, nodes: dict[str, Node], connections: dict[str
             f"Network '{network.name}' is sharded, and the nodes of a sharded network must not change: "
             "change them before sharding it (shard_network)"
         )
+
+
+def _restructure(network: Network, nodes: dict[str, Node], connections: dict[str, list[Connection]]) -> None:
+    """Give ``network`` new nodes and connections, or raise and leave it unchanged if they do not fit.
+
+    A sharded network (see :func:`~neubau.distributed.shard_network`) is refused: its FSDP units
+    would keep running the old nodes.
+    """
+
+    _refuse_sharded(network)
     network._validate_unique_node_names(nodes)
     previous = (
         network.nodes,

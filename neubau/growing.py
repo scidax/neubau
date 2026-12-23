@@ -52,6 +52,7 @@ from neubau.transformations import (
     _place_like,
     _rebuild_model,
     _refuse_quantized,
+    _refuse_sharded,
     _replace_nodes,
     _validate_capacity_factor,
     _validate_count,
@@ -124,6 +125,7 @@ def widen_network(
         raise ValueError("widen_network needs d_ff, num_heads or both")
     if num_kv_heads is not None and num_heads is None:
         raise ValueError(f"widen_network takes num_kv_heads only with num_heads, got num_kv_heads={num_kv_heads!r}")
+    _refuse_sharded(network)
     before = _parameter_count(network)
     layers = stack_layers(network)
     if not layers:
@@ -247,6 +249,7 @@ def widen_residual(
         raise ValueError(f"factor must be an integer >= 2, got {factor!r}")
     if split_std is not None:
         split_std = _validate_non_negative("split_std", split_std)
+    _refuse_sharded(network)
 
     def split(weight: Tensor) -> Tensor:
         """Return ``factor`` parts of ``weight``'s columns, side by side, that add up to them."""
@@ -620,8 +623,9 @@ def merge_networks(
     ``networks`` are two or more trained networks of one structure, such as branches trained
     from one base on different data: they differ in their weights alone, and have the same nodes
     under the same keys, of the same types and saved options, such as ``norm_first`` or a
-    layer's activation, with the same child nodes, connections and parameter shapes. A
-    ``ValueError`` names the first other difference, before anything changes. The result has
+    layer's activation, with the same child nodes, connections and parameter shapes, each
+    parameter of the same dtype and on the same device. A ``ValueError`` names the first other
+    difference, before anything changes. The result has
     their structure and, for every parameter outside the stack layers' feed-forward layers, the
     mean of theirs. Each layer of the stack (see :func:`stack_layers`), which must have
     feed-forward layers of its own, gets a
@@ -642,6 +646,8 @@ def merge_networks(
     networks = list(networks)
     if len(networks) < 2 or not all(isinstance(network, Network) for network in networks):
         raise ValueError("merge_networks needs two or more Networks")
+    for network in networks:
+        _refuse_sharded(network)
     top_k = _validate_count("top_k", top_k)
     capacity_factor = _validate_capacity_factor(capacity_factor)
     for network in networks:
@@ -705,7 +711,8 @@ def _structure_difference(network: Network, first: Network) -> str | None:
 
     Networks of one structure have the same nodes under the same keys, each of the same type and
     saved options (see :meth:`~neubau.node_types.base_node.Node.to_persisted_config`) and with
-    the same child nodes, and the same connections and parameter names and shapes.
+    the same child nodes, and the same connections, and parameters of the same names, shapes,
+    dtypes and devices.
     """
 
     def option(payload: dict[str, Any], name: str) -> str:
@@ -759,6 +766,15 @@ def _structure_difference(network: Network, first: Network) -> str | None:
     for name in dict.fromkeys([*wanted_shapes, *shapes]):
         if shapes.get(name) != wanted_shapes.get(name):
             return f"it has {parameter(shapes, name)}, where networks[0] has {parameter(wanted_shapes, name)}"
+    # The weights are averaged, and each expert is placed as its source's weights are
+    wanted_parameters = dict(first.named_parameters())
+    for name, found in network.named_parameters():
+        expected_parameter = wanted_parameters[name]
+        if (found.dtype, found.device) != (expected_parameter.dtype, expected_parameter.device):
+            return (
+                f"its parameter {name!r} is {found.dtype} on {found.device}, where networks[0] has "
+                f"{expected_parameter.dtype} on {expected_parameter.device}"
+            )
     return None
 
 

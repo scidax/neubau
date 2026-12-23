@@ -17,12 +17,14 @@ from neubau import (
     SoftmaxGatingNode,
     SparseTopKCausalEncoderPopulationLayerNode,
     SparseTopKMoELayerNode,
+    deepen_network,
     dense_to_moe,
     dense_to_shared_moe,
     insert_node,
     learned_to_rotary,
     load_network,
     load_node,
+    merge_networks,
     output_drift,
     post_norm_to_pre_norm,
     prune_feed_forward,
@@ -33,6 +35,8 @@ from neubau import (
     shard_network,
     split_expert,
     widen_feed_forward,
+    widen_network,
+    widen_residual,
     zero_output_layer,
 )
 from neubau.factories import ModelFactorySpec, MoeFactorySpec, build_default_lm, build_moe_lm
@@ -282,6 +286,15 @@ def test_a_sharded_network_refuses_to_change_its_nodes(tmp_path: Path) -> None:
             replace_node(network, "text_encoder_0", pruned)
         with pytest.raises(ValueError, match="is sharded"):
             insert_node(network, "new", layer, after="text_encoder_0")
+        # The growth steps refuse it before they copy any sharded weight
+        for grow_step in (
+            lambda: widen_network(network, d_ff=48),
+            lambda: widen_residual(network),
+            lambda: deepen_network(network),
+            lambda: merge_networks([network, network]),
+        ):
+            with pytest.raises(ValueError, match="Network 'lm' is sharded"):
+                grow_step()
 
         assert network.nodes == nodes and network.connections == connections
     finally:

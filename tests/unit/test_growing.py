@@ -284,6 +284,30 @@ def test_merging_refuses_networks_that_differ_in_more_than_their_weights(
         merge_networks([_lm(), _lm(**options)])
 
 
+@pytest.mark.parametrize(
+    ("dtype", "device"),
+    [
+        (torch.bfloat16, "cpu"),
+        pytest.param(
+            torch.float32,
+            "mps",
+            marks=pytest.mark.skipif(not torch.backends.mps.is_available(), reason="needs an MPS device"),
+        ),
+    ],
+)
+def test_merging_refuses_networks_whose_weights_have_another_dtype_or_device(dtype: torch.dtype, device: str) -> None:
+    lm = _lm()
+    other = deepcopy_network(lm).to(dtype=dtype, device=device)
+    found = next(other.parameters())
+    message = (
+        f"differs from networks[0] ('lm'): its parameter '{next(iter(dict(other.named_parameters())))}' is "
+        f"{found.dtype} on {found.device}, where networks[0] has torch.float32 on cpu"
+    )
+
+    with pytest.raises(ValueError, match=re.escape(message)):
+        merge_networks([lm, other])
+
+
 def test_merging_takes_a_network_saved_and_loaded_whose_nodes_come_in_another_order(tmp_path: Path) -> None:
     lm, inputs = _lm(), _inputs()
     loaded = Network.load(lm.save(parts_dir=tmp_path), parts_dir=tmp_path)

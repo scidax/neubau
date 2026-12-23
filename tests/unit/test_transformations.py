@@ -1251,3 +1251,20 @@ def test_rotary_attention_keeps_each_frozen_weight_of_the_learned_one_frozen(fro
     _, (result,) = learned_to_rotary(positions, [layer])
 
     assert {name for name, parameter in result.node.model.named_parameters() if not parameter.requires_grad} == {frozen}
+
+
+def test_pre_norm_copies_keep_the_flags_of_the_norm_weights_they_take() -> None:
+    torch.manual_seed(0)
+    layers = [CausalEncoderLayer(f"layer_{index}", d_model=16, num_heads=4, d_ff=32) for index in range(2)]
+    for layer in layers:
+        layer.norm1.weight.requires_grad_(False)
+    layers[0].norm2.bias.requires_grad_(False)
+
+    first, second = (result.node for result in post_norm_to_pre_norm(layers))
+
+    frozen = {
+        index: {name for name, parameter in copy.model.named_parameters() if not parameter.requires_grad}
+        for index, copy in enumerate((first, second))
+    }
+    # norm1 moves to norm2; the previous layer's norm2 to norm1; the first norm1 keeps its own flags
+    assert frozen == {0: {"norm1.weight", "norm2.weight"}, 1: {"norm1.bias", "norm2.weight"}}
