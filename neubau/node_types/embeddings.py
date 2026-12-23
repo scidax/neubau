@@ -6,8 +6,16 @@ from numbers import Integral
 import torch
 from torch import Tensor
 
-from neubau.node_types.base_node import Node, Schema, run_setting, validate_kv_cache
-from neubau.utils import ensure_int_list
+from neubau.node_types.base_node import (
+    Node,
+    Schema,
+    Schemas,
+    run_setting,
+    validate_documents,
+    validate_documents_schema,
+    validate_kv_cache,
+)
+from neubau.utils import document_positions, ensure_int_list
 
 PositionalEncodingKind = Literal["sinusoidal", "learned", "none"]
 POSITIONAL_ENCODING_KINDS: tuple[PositionalEncodingKind, ...] = get_args(PositionalEncodingKind)
@@ -137,6 +145,17 @@ class PositionalEncodingNode(Node):
     While a network runs the node with a :class:`~neubau.generation.KVCache` (the run setting
     ``kv_cache``), the positions of each sequence continue from the number of positions the
     cache holds for it, instead of starting at 0.
+
+    An optional second input port takes a document index, an integer ``(batch, seq_len)``
+    tensor that gives the document each token belongs to, for rows that hold several documents
+    one after another. Positions then start at 0 at each document's first token, so each
+    document gets the positions it would get alone (see
+    :func:`~neubau.utils.document_positions`). The port takes None as well, as from an
+    optional input left out of a call, which counts positions from the start of the row. With a
+    key-value cache made with ``documents=True``, positions count from the start of each token's
+    document across calls, the cache's last document of each row continuing unless the index
+    starts a new one (see :class:`~neubau.generation.KVCache`); other caches refuse a document
+    index.
     """
 
     RUN_SETTINGS: ClassVar[dict[str, Any]] = {"kv_cache": None}
@@ -229,6 +248,20 @@ class PositionalEncodingNode(Node):
         self._validate_length(schema[0])
         return super().configure_from_schema(schema)
 
+    def configure_from_schemas(self, input_schemas: Schemas) -> Schemas:
+        """Configure from the embeddings' schema and, on the optional second port, the document index's ``[seq_len]``."""
+
+        if len(input_schemas) not in {1, 2}:
+            raise ValueError(
+                f"PositionalEncodingNode {self.name!r} expected 1 or 2 input schemas, got {len(input_schemas)}"
+            )
+        schemas = [ensure_int_list(schema) for schema in input_schemas]
+        output_schema = self.configure_from_schema(schemas[0])
+        if len(schemas) == 2:
+            validate_documents_schema(self, schemas[1], schemas[0][0])
+            self.input_schemas = schemas
+        return [output_schema]
+
     def _validate_length(self, seq_len: int) -> None:
         """Raise if an input has more positions than the encoding holds (``max_len``)."""
 
@@ -238,25 +271,36 @@ class PositionalEncodingNode(Node):
                 f"got an input of length {seq_len}"
             )
 
-    def __call__(self, x: Tensor) -> tuple[Tensor, ...]:
-        """Add positional encodings to `x` shaped `(batch, seq_len, d_model)`."""
+    def __call__(self, x: Tensor, documents: Tensor | None = None) -> tuple[Tensor, ...]:
+        """Add positional encodings to `x` shaped `(batch, seq_len, d_model)`, counted per document with ``documents``."""
 
         if self.model is None:
             raise ValueError(f"PositionalEncodingNode {self.name!r} has no model")
         # A plain comparison, so torch.compile guards on the length instead of specialising it
         self._validate_length(x.shape[1])
+        if documents is not None:
+            validate_documents(documents, batch_size=x.shape[0], seq_len=x.shape[1])
+            if self.kv_cache is not None and not self.kv_cache.documents:
+                raise ValueError(
+                    f"PositionalEncodingNode {self.name!r}: a document index needs a KVCache made with documents=True"
+                )
         if self.encoding == "none":
             return (self.model(x),)
-        # With a key-value cache, positions (batch, seq_len) after those each sequence holds
-        cached_positions = None if self.kv_cache is None else self.kv_cache.positions(x)
+        # Positions (batch, seq_len): after those each sequence holds in a key-value cache, or per document
+        positions = None
+        if self.kv_cache is not None:
+            positions = self.kv_cache.positions(x, documents)
+        elif documents is not None:
+            positions = document_positions(documents)
         if self.encoding == "learned":
             # Look up one learned vector per position, as GPT-2 does with wpe(arange(seq_len))
             layers = cast(torch.nn.ModuleDict, self.model)
-            positions = torch.arange(x.shape[1], device=x.device) if cached_positions is None else cached_positions
+            if positions is None:
+                positions = torch.arange(x.shape[1], device=x.device)
             position_embeddings = layers["position_embedding"](positions).to(dtype=x.dtype)
             return (layers["dropout"](x + position_embeddings),)
         pe = getattr(self.model, "pe")
-        table = pe[:, : x.shape[1], :] if cached_positions is None else pe[0][cached_positions]
+        table = pe[:, : x.shape[1], :] if positions is None else pe[0][positions]
         return (self.model(x + table.to(device=x.device, dtype=x.dtype)),)
 
 

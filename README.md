@@ -240,7 +240,8 @@ torch.save(network.state_dict(), "image_classifier.pt")
   accepts a tensor of shape `(16,)` or `(batch, 16)`. Images are `[channels, height, width]`, token IDs
   `[seq_len]` and hidden states `[seq_len, d_model]`.
 - **Inputs by name.** Call `network(**inputs)` with one keyword argument per `InputNode`, named by
-  `InputNode.name`. A missing input raises `ValueError`.
+  `InputNode.name`. A missing input raises `ValueError`, unless its node was made with `optional=True`: then the ports
+  it links to receive None.
 - **Outputs as a dict.** `network(...)` returns a dict keyed by `OutputNode.name`.
 - **Keys and names.** `link(source, target)` takes the keys of the `nodes` mapping. Names identify inputs and
   outputs and appear in error messages; they must be unique within a network. Most code uses the same string for
@@ -297,6 +298,49 @@ multi_token_lm: 15 nodes
 
 A `FactoryState` is bound to the first spec it is used with; passing it to a factory with a different spec raises
 `ValueError`.
+
+A row of a training batch can hold several documents one after another instead of one and its padding.
+`build_text_input_group(..., documents=True)` adds an optional `documents` input, an integer index of the document
+each token belongs to, which `build_lm_network` links to the positional encoding and the causal layers. Positions
+then start again at each document's first token, and each token attends only within its own document, so each
+document gets the logits it would get alone. Calls that leave the input out, such as `generate`'s, run as before:
+
+```python
+import torch
+
+from neubau.builders import build_causal_body, build_lm_network, build_text_input_group
+from neubau.node_types import WILDCARD_DIM, OutputNode, TiedTokenProjectionNode
+from neubau.utils import make_causal_mask
+
+inputs = build_text_input_group(
+    vocab_size=100, d_model=32, max_seq_len=16, seq_len=WILDCARD_DIM, positional_encoding="learned", documents=True
+)
+body = build_causal_body(d_model=32, num_heads=4, d_ff=64, num_encoder_layers=2)
+head = {
+    "lm_head": TiedTokenProjectionNode(name="lm_head", embedding_node=inputs["text_embed"], d_model=32),
+    "logits": OutputNode(name="logits"),
+}
+lm = build_lm_network(input_nodes=inputs, body_nodes=body, output_head_nodes=head).eval()
+
+first, second = torch.randint(0, 100, (1, 6)), torch.randint(0, 100, (1, 10))
+packed = lm(
+    input_ids=torch.cat([first, second], dim=1),
+    pad_mask=torch.zeros(1, 16, dtype=torch.bool),
+    causal_mask=make_causal_mask(16),
+    documents=torch.tensor([[0] * 6 + [1] * 10]),
+)["logits"]
+alone = lm(input_ids=second, pad_mask=torch.zeros(1, 10, dtype=torch.bool), causal_mask=make_causal_mask(10))["logits"]
+print(torch.allclose(packed[:, 6:], alone, atol=1e-5))
+```
+
+```text
+True
+```
+
+`ModelFactorySpec(documents=True)` gives the factories' language models the same input. A key-value cache made with
+`KVCache(..., documents=True)` takes a document index in its calls too: it keeps where each row's documents start,
+so a cached row can hold several documents, and a call continues each row's last document unless its index starts
+a new one.
 
 `build_gpt2_lm` builds the dense language model in GPT-2's layout, dropout included, from the values of a Hugging
 Face `GPT2Config` (the defaults are those of GPT-2's 124M model) and loads GPT-2's published weights into it. In
@@ -362,8 +406,8 @@ torch.Size([1, 4])
 
 `generate` extends a batch of prompts with a causal language model, such as one from `build_default_lm`,
 `build_moe_lm` or `build_population_lm`. Prompts of different lengths are right-padded, with a pad mask that marks
-the padding. It picks the most likely token, or samples with `temperature` and `top_k`, and ends a sequence at an
-optional `stop_token`:
+the padding. It picks the most likely token, or samples with `temperature`, `top_k` and `top_p`, and ends a sequence at
+an optional `stop_token`:
 
 ```python
 import torch
@@ -408,7 +452,79 @@ one runs faster: GPT-2's 64-token prompts took 1.9 instead of 6.9 ms on an RTX 4
 window, as Mistral 7B v0.1's do, keep every position unless you pass `KVCache(..., rolling_windows=True)`, which gives
 each of them a rolling buffer of `sliding_window + 1` positions, attended to with scaled dot-product attention.
 `KVCache(..., block_size=16, num_blocks=...)` pages the cache: sequences of different lengths share pools of blocks,
-handed out as they grow, so the cache needs room for the positions they hold together rather than for `max_len` each.
+handed out as they grow, so the cache needs room for the positions they hold together rather than for `max_len` each;
+where the blocks run out, `generate` preempts the sequence that started last, which starts again later with all its
+tokens and goes on as before. `KVCache(..., dtype=torch.int8)`
+keeps keys and values in 8 bits with a scale per position and head, which about halves the memory of a bfloat16 cache
+with heads of 64 dimensions or more, and moved the logits by less than 1 % of their range in the tests.
+
+With more prompts than rows, `generate` batches continuously: `generate(lm, prompts, ..., max_batch_size=32)`, or a
+cache with fewer rows than prompts, extends 32 sequences at a time, and a row whose sequence stops takes the next prompt
+at once instead of feeding padding until the longest sequence ends. Greedy tokens are those of one batch of all
+prompts, and a compiled cache of one size serves any number of prompts. With a generator per prompt,
+`generator=[torch.Generator().manual_seed(seed) for seed in seeds]`, sampled tokens are too: each sequence draws from
+its own generator, so its tokens depend on its prompt and its generator alone, whatever the batch and the rows.
+
+`max_new_tokens` may give each prompt its own number of tokens, and two callbacks let the caller end sequences and carry
+them on, as the turns of an agent with an environment need. `stop(index, segment)` sees the tokens a sequence generated
+since its prompt, or since it last went on, and ends it by returning True. `continuation(index, segment)`, called
+whenever a sequence stops, returns None to end it, or tokens to feed it, such as an environment's answer: the sequence
+takes them in, in its own row of the cache, and goes on generating without the other rows waiting for it and without
+computing its context again. The returned tokens are those that follow each prompt, generated and fed:
+
+```python
+import torch
+
+from neubau import KVCache, generate
+from neubau.factories import ModelFactorySpec, build_default_lm
+
+lm = build_default_lm(ModelFactorySpec(vocab_size=100, d_model=32, num_heads=4, d_ff=64, max_seq_len=16)).eval()
+prompts = torch.tensor([[5, 8, 13, 21], [3, 4, 0, 0]])
+pad_mask = torch.tensor([[False, False, False, False], [False, False, True, True]])
+turns = [0, 0]
+
+
+def turn_ends(index: int, segment: list[int]) -> bool:
+    return len(segment) == 3  # or a test of the decoded text
+
+
+def answer(index: int, segment: list[int]) -> list[int] | None:
+    turns[index] += 1
+    return [1, 2] if turns[index] == 1 else None  # an answer after the first turn, then the end
+
+
+tokens, stopped = generate(
+    lm,
+    prompts,
+    pad_mask=pad_mask,
+    max_new_tokens=[6, 4],  # tokens generated, not those fed
+    temperature=0.8,
+    top_p=0.9,
+    generator=[torch.Generator().manual_seed(seed) for seed in (0, 1)],
+    stop=turn_ends,
+    continuation=answer,
+    cache=KVCache(lm, batch_size=2, max_len=16),  # max_len bounds each sequence, prompt and all
+)
+print(tokens[:, 3:5].tolist(), (~stopped).sum(dim=1).tolist())  # the answer fed after 3 tokens; 3 + 2 + 3 and 3 + 2 + 1
+```
+
+```text
+[[1, 2], [1, 2]] [8, 6]
+```
+
+`generate(..., return_log_probs=True)` returns `(tokens, stopped, log_probs)`, with the log-probability of each new
+token under the network's distribution after the temperature, before `top_k` and `top_p`, as policy-gradient objectives
+need: 0 where `stopped` is True and NaN at the tokens a continuation fed. `generate(..., use_cache=False)` decodes
+without a cache, running each context again for every token: for networks a cache cannot run, and for contexts longer
+than the network takes, which keep their last `window` tokens.
+
+With a smaller `draft` network of the same vocabulary, `generate(lm, prompts, ..., draft=small_lm, draft_tokens=4)`
+decodes speculatively: the draft proposes 4 tokens per sequence and the network checks them in one call, keeping those
+it would have chosen itself. Greedy tokens are those of `generate` without a draft, and sampled tokens follow the
+network's distribution, so only the number of the network's calls changes: from one per token to as few as one per 5
+tokens when the draft agrees with it. It batches continuously with `max_batch_size` as well, takes a generator and a
+number of tokens per prompt, but neither `stop` nor `continuation`, and `generate(...,
+draft_statistics=DraftStatistics())` counts the proposals checked and kept.
 
 `quantize` stores the linear weights of a trained network in fewer bits, for inference: in 8 bits with a scale per
 output feature, or in 4 bits with a scale and zero point per group of input features (128 by default). The network then

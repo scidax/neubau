@@ -815,17 +815,23 @@ class Network(torch.nn.Module):
                     elif previous is None:
                         node.configured_schema = configured
                     elif previous != configured:
-                        if not _schemas_match_with_wildcards(previous, configured):
+                        if _schemas_match_with_wildcards(previous, configured):
+                            # The schemas differ only where one side has a wildcard length. The
+                            # node and its children keep the interface of their first
+                            # configuration, so the node persists with one state id in every
+                            # network; this network's schemas flow on in output_schemas_by_node.
+                            for reused_node, state in states_before_reuse:
+                                reused_node._restore_schema_state(state)
+                        elif node.used_in_networks - {self.name}:
                             raise ValueError(
                                 f"Node {node.name!r} was reused with incompatible schemas: "
                                 f"previous={previous}, current={configured}"
                             )
-                        # The schemas differ only where one side has a wildcard length. The
-                        # node and its children keep the interface of their first
-                        # configuration, so the node persists with one state id in every
-                        # network; this network's schemas flow on in output_schemas_by_node.
-                        for reused_node, state in states_before_reuse:
-                            reused_node._restore_schema_state(state)
+                        else:
+                            # Only this network uses the node, and its links changed, such as
+                            # an optional port linked after the others: the node takes the
+                            # interface of its current links
+                            node.configured_schema = configured
                 node.used_in_networks.add(self.name)
         except ValueError:
             for schema_node, state in schema_states.values():
@@ -841,13 +847,21 @@ class Network(torch.nn.Module):
         return True
 
     def _required_input_names(self) -> set[str]:
+        """Return the names of the input nodes a call must give: all but the optional ones."""
+
         if self.execution_order is None:
             return set()
         return {
-            self.nodes[node_key].name
+            node.name
             for node_key in self.execution_order
-            if isinstance(self.nodes[node_key], InputNode)
+            if isinstance(node := self.nodes[node_key], InputNode) and not node.optional
         }
+
+    def _is_optional_input(self, node_key: str) -> bool:
+        """Return whether ``node_key`` is an optional input node, which a call may leave out."""
+
+        node = self.nodes[node_key]
+        return isinstance(node, InputNode) and node.optional
 
     def __call__(self, *args: Any, **kwargs: Any) -> Any:
         """Run the network; the outermost running network first prepares the forward pass.
@@ -940,13 +954,16 @@ class Network(torch.nn.Module):
             node = self.nodes[node_key]
             parents = self.reverse_connections.get(node_key, [])
             if isinstance(node, InputNode):
-                if node.name not in required_inputs:
+                if node.optional and kwargs.get(node.name) is None:
+                    # Left out: the ports the input links to receive None
+                    data_buffer[node_key] = (None,)
                     continue
                 value = node(kwargs[node.name])
                 data_buffer[node_key] = value if isinstance(value, tuple) else (value,)
                 continue
 
             args: list[Any] = [None] * len(parents)
+            assigned = [False] * len(parents)
             for connection in sorted(parents, key=lambda item: item.input_index):
                 parent_outputs = data_buffer[connection.source]
                 if connection.output_index >= len(parent_outputs):
@@ -954,7 +971,11 @@ class Network(torch.nn.Module):
                         f"Network '{self.name}': {connection.source}[{connection.output_index}] " f"is out of range"
                     )
                 args[connection.input_index] = parent_outputs[connection.output_index]
-            if any(arg is None for arg in args):
+                # None reaches a port only from an optional input left out of the call
+                assigned[connection.input_index] = args[connection.input_index] is not None or (
+                    self._is_optional_input(connection.source)
+                )
+            if not all(assigned):
                 raise ValueError(f"Network '{self.name}': unassigned inputs for {node_key!r}")
             # Release consumed activations no longer needed by later nodes.
             for connection in parents:

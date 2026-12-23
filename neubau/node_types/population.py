@@ -11,6 +11,7 @@ from neubau.node_types.base_node import (
     validate_batch_sequence_hidden,
     validate_batch_sequence_mask,
     validate_causal_mask,
+    validate_documents_schema,
 )
 from neubau.node_types.moe import (
     ROUTING_STATISTICS,
@@ -22,7 +23,13 @@ from neubau.node_types.moe import (
     _count_routing,
     _describe_routing,
 )
-from neubau.node_types.transformer_blocks import CausalEncoderLayer, EncoderLayer, PaddingSide, RightPaddingCheck
+from neubau.node_types.transformer_blocks import (
+    CausalEncoderLayer,
+    EncoderLayer,
+    PaddingSide,
+    RightPaddingCheck,
+    _check_documents,
+)
 from neubau.utils import (
     ActivationName,
     ensure_int_list,
@@ -410,7 +417,9 @@ class SparseTopKCausalEncoderPopulationLayerNode(CausalEncoderLayer):
     ``activation_checkpointing`` recomputes attention, routing and experts in backward.
     ``dispatch`` selects how a mixture the layer builds itself sends tokens to its experts (see
     :class:`SparseTopKMoELayerNode`); a given ``moe_node`` keeps its own. The mixture, ``moe_node``,
-    counts the routing statistics, with ``statistics_enabled`` set on it.
+    counts the routing statistics, with ``statistics_enabled`` set on it. An optional fourth input
+    takes a document index, with which the shared attention attends within each document, as in
+    :class:`CausalEncoderLayer`; routing is per token, so documents do not change it.
     """
 
     def __init__(
@@ -645,15 +654,15 @@ class SparseTopKCausalEncoderPopulationLayerNode(CausalEncoderLayer):
         )
 
     def configure_from_schemas(self, input_schemas: Schemas) -> Schemas:
-        """Configure hidden-state, pad-mask, and causal-mask schemas."""
+        """Configure hidden-state, pad-mask, causal-mask and optional document-index schemas."""
 
         schemas = [ensure_int_list(schema) for schema in input_schemas]
-        if len(schemas) != 3:
+        if len(schemas) not in {3, 4}:
             raise ValueError(
-                f"{self.__class__.__name__} '{self.name}' expects 3 inputs: x, "
-                f"src_pad_mask, causal_mask. Got {len(schemas)}"
+                f"{self.__class__.__name__} '{self.name}' expects 3 or 4 inputs: x, "
+                f"src_pad_mask, causal_mask and optionally documents. Got {len(schemas)}"
             )
-        x_schema, mask_schema, causal_schema = schemas
+        x_schema, mask_schema, causal_schema = schemas[:3]
         if len(x_schema) != 2:
             raise ValueError(
                 f"{self.__class__.__name__} '{self.name}' expects x schema " f"[seq_len, d_model], got {x_schema}"
@@ -673,6 +682,8 @@ class SparseTopKCausalEncoderPopulationLayerNode(CausalEncoderLayer):
                 f"{self.__class__.__name__} '{self.name}' expects causal_mask "
                 f"schema {[seq_len, seq_len]} but got {causal_schema}"
             )
+        if len(schemas) == 4:
+            validate_documents_schema(self, schemas[3], seq_len)
 
         # Router and experts operate on flattened token vectors [tokens, d_model]
         self.gating_node.configure_from_schema([seq_len, self.d_model])
@@ -692,8 +703,9 @@ class SparseTopKCausalEncoderPopulationLayerNode(CausalEncoderLayer):
         x: Tensor,
         src_pad_mask: Tensor,
         causal_mask: Tensor,
+        documents: Tensor | None = None,
     ) -> tuple[Tensor, ...]:
-        """Run shared causal attention then route tokens through FFN experts."""
+        """Run shared causal attention, within each document of ``documents`` if given, then route tokens through FFN experts."""
 
         # Validate inputs
         batch_size, seq_len, _hidden = validate_batch_sequence_hidden(x, name="x", d_model=self.d_model)
@@ -705,14 +717,19 @@ class SparseTopKCausalEncoderPopulationLayerNode(CausalEncoderLayer):
         )
         exact = self.padding_side == "right" or self.kv_cache is not None
         validate_causal_mask(causal_mask, tgt_len=seq_len, exact=exact)
-        return self._run_sublayers(self._encode_with_router_stats, x, src_pad_mask, causal_mask)
+        if documents is None:
+            return self._run_sublayers(self._encode_with_router_stats, x, src_pad_mask, causal_mask)
+        _check_documents(self, documents, x)
+        return self._run_sublayers(self._encode_with_router_stats, x, src_pad_mask, causal_mask, documents)
 
-    def _encode_with_router_stats(self, x: Tensor, src_pad_mask: Tensor, causal_mask: Tensor) -> tuple[Tensor, ...]:
+    def _encode_with_router_stats(
+        self, x: Tensor, src_pad_mask: Tensor, causal_mask: Tensor, documents: Tensor | None = None
+    ) -> tuple[Tensor, ...]:
         """Apply the attention and routed FFN sub-layers; return output and router statistics."""
 
         # Shared dense causal self-attention (run once over all tokens)
         attention_input = self.norm1(x) if self.norm_first else x
-        attended = self._self_attention(attention_input, src_pad_mask, causal_mask)
+        attended = self._self_attention(attention_input, src_pad_mask, causal_mask, documents)
         if self.norm_first:
             hidden = x + self.dropout(attended)
             ffn_input = self.norm2(hidden)
@@ -728,7 +745,9 @@ class SparseTopKCausalEncoderPopulationLayerNode(CausalEncoderLayer):
         if not self.norm_first:
             output = self.norm2(output)
         if self._counts_statistics():
-            self._count_layer_statistics(attention_input, attended, moe_output, src_pad_mask, causal_mask)
+            self._count_layer_statistics(
+                attention_input, attended, moe_output, src_pad_mask, causal_mask, documents=documents
+            )
         # Zero padded positions so padding never contributes to downstream state
         output = output.masked_fill(src_pad_mask.unsqueeze(-1), 0.0)
         return output.to(dtype=x.dtype), importance, selected, z_loss, entropy

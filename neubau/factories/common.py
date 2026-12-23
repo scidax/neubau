@@ -58,6 +58,7 @@ def get_or_build_text_inputs(spec: ModelFactorySpec, state: FactoryState) -> dic
             positional_encoding=spec.token_positional_encoding(),
             embedding_scale=spec.embedding_scale,
             padding_idx=spec.padding_idx,
+            documents=spec.documents,
         )
         state.shared_nodes[cache_key] = shared_text
     return shared_text

@@ -71,6 +71,11 @@ These defaults apply repo-wide unless a task explicitly says otherwise.
 
 - Preserve unrelated user changes in dirty worktrees
 
+### Development Alongside neubau-lm
+
+- NEUBAU and neubau-lm, the language-model project built on it, are developed in parallel. A capability neubau-lm needs is built here on a feature branch and used from a neubau-lm branch straight away. It reaches `main` and a release in due course, and neither side waits for the release
+- Build such a capability for NEUBAU's own users too: general, documented and tested here, not shaped around one neubau-lm call site
+
 ### Known Project Priorities
 
 - Keep the graph core reliable and PyTorch-native

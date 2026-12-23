@@ -6,7 +6,7 @@ from neubau.distributed import (
     shard_network,
     spread_experts,
 )
-from neubau.generation import KVCache, generate
+from neubau.generation import DraftStatistics, KVCache, generate
 from neubau.history import NodeHistory, StateRef, TrainingRecord
 from neubau.network import Connection, Network
 from neubau.node_types import (
@@ -66,6 +66,7 @@ from neubau.persistence import (
 )
 from neubau.export import export_network
 from neubau.quantization import QuantizedLinear, quantize
+from neubau.sequence_attention import FlexAttentionFallbackWarning
 from neubau.growing import (
     GrowthRecord,
     deepen_network,
@@ -141,6 +142,8 @@ __all__ = [
     "StateRef",
     "TiedTokenProjectionNode",
     "TrainingRecord",
+    "DraftStatistics",
+    "FlexAttentionFallbackWarning",
     "KVCache",
     "LoadedCheckpoint",
     "Transformation",
