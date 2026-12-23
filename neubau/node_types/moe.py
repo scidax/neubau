@@ -1081,7 +1081,10 @@ class SparseTopKMoELayerNode(MoELayerNode):
         if _is_traced() and torch.compiler.is_exporting():
             # torch.arange's strides depend on whether it makes one row, so torch.export would fix
             # that; exported blocks hold at least two rows, filler beyond the block_size pairs kept
-            rows, limits = torch.sym_max(block_size, 2), kept.clamp(max=block_size)
+            # (torch.sym_max for a symbolic size alone: PyTorch 2.10's Dynamo, which takes this
+            # branch under torch.compile too, cannot trace it returning an int)
+            rows = torch.sym_max(block_size, 2) if isinstance(block_size, torch.SymInt) else max(block_size, 2)
+            limits = kept.clamp(max=block_size)
         block_rows = torch.arange(rows, device=expert_ids.device)
         slot_used = (block_rows < limits.unsqueeze(-1)).reshape(-1)
         sorted_positions = (block_starts.unsqueeze(-1) + block_rows).reshape(-1).clamp(max=order.numel() - 1)
