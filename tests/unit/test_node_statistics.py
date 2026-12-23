@@ -9,7 +9,12 @@ import torch
 
 from neubau import Network, generate, load_node, load_node_history, save_node
 from neubau.factories import ModelFactorySpec, MoeFactorySpec, PopulationFactorySpec, build_moe_lm, build_population_lm
+from neubau.builders.language_inputs import build_text_input_group
+from neubau.builders.language_model import build_lm_network
+from neubau.factories.common import build_lm_head
 from neubau.node_types import (
+    CausalEncoderLayer,
+    FeedForwardBlock,
     FFNExpertNode,
     FullyConnectedNode,
     SoftmaxGatingNode,
@@ -190,17 +195,31 @@ def test_the_sequence_routed_population_counts_the_tokens_of_its_sequences() -> 
     assert layer.statistics() == {"tokens": 26, "expert_tokens": expected, "dropped_tokens": [0, 0, 0]}
 
 
-@pytest.mark.parametrize("family", ["moe", "population"])
-def test_calls_with_a_key_value_cache_count_nothing(family: str) -> None:
-    lm = _mixture_lm(family, "grouped")
+def _lm_with_a_feed_forward_block() -> Network:
+    # A causal layer, then a feed-forward block, which takes no key-value cache of its own
+    torch.manual_seed(0)
+    spec = ModelFactorySpec()
+    inputs = build_text_input_group(vocab_size=spec.vocab_size, d_model=spec.d_model, max_seq_len=spec.max_seq_len)
+    layer = CausalEncoderLayer(name="layer", d_model=spec.d_model, num_heads=spec.num_heads, d_ff=spec.d_ff)
+    block = FeedForwardBlock(name="block", d_model=spec.d_model, d_ff=spec.d_ff)
+    network = build_lm_network(
+        input_nodes=inputs, body_nodes=[layer, block], output_head_nodes=build_lm_head(spec, inputs)
+    )
+    network.train()
+    return network
+
+
+@pytest.mark.parametrize("use_cache", [True, False])
+@pytest.mark.parametrize("family", ["moe", "population", "feed_forward_block"])
+def test_generation_counts_nothing_with_or_without_a_key_value_cache(family: str, use_cache: bool) -> None:
+    lm = _lm_with_a_feed_forward_block() if family == "feed_forward_block" else _mixture_lm(family, "grouped")
     lm.enable_statistics()
-    generate(lm, torch.randint(0, 32, (2, 4)), max_new_tokens=3)
-    # The layers and their mixtures alike
+    generate(lm, torch.randint(0, 32, (2, 4)), max_new_tokens=3, use_cache=use_cache)
+    # The layers, their mixtures and other nodes alike
     statistics = lm.statistics()
-    assert any("expert_tokens" in entry for entry in statistics.values())
     assert any("attention_entropy" in entry for entry in statistics.values())
     assert all(entry["tokens"] == 0 for entry in statistics.values())
-    # The same network counts without a cache
+    # The same network counts in its own calls
     lm(**_lm_inputs(ModelFactorySpec()))
     assert all(entry["tokens"] > 0 for entry in lm.statistics().values())
 

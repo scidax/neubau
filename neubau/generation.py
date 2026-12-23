@@ -29,6 +29,7 @@ from neubau.node_types.base_node import (
     Node,
     _PassRunSettings,
     _record_run_settings,
+    counting_no_statistics,
     validate_right_padded,
 )
 from neubau.node_types.composite import CompositeNode
@@ -2175,7 +2176,7 @@ def _generate_recomputing(
     # The prompts of the sequences that go on, one per row of the next call
     active = list(range(min(rows, num_prompts)))
     queued = len(active)
-    with torch.no_grad(), _without_capacity_limit(network):
+    with torch.no_grad(), _without_capacity_limit(network), counting_no_statistics():
         while active:
             windows = [contexts[prompt][-window:] for prompt in active]
             lengths = [len(tokens) for tokens in windows]

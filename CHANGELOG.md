@@ -599,7 +599,8 @@ version is below 1.0, minor versions may change the public API and the save form
     types. Counting runs in training mode only and adds in place on the device, without a copy to
     the host or a graph break, also with `fullgraph=True`, unless a feed-forward stack has hooks or
     a replaced `forward`: such a stack is called as a module, so that its hooks run and the counts
-    follow what it computes, which breaks the graph; calls with a key-value cache count nothing. The
+    follow what it computes, which breaks the graph; calls with a key-value cache and the calls of
+    `generate`, with a cache or without one, count nothing. The
     counters are made on the node's device when counting is enabled, so enable it after moving the
     network. They are no part of the weights, the state dict or the state ID.
   - Mixtures count the tokens they route (`tokens`), and per expert the tokens kept

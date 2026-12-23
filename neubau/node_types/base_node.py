@@ -104,6 +104,8 @@ class _RunState(threading.local):
     networks can keep per-network records such as the right-padding check's, keyed by the
     network's ``_run_key``. ``settings`` holds the run settings of the forward pass, which the
     properties made with ``run_setting`` read, or None outside a forward pass.
+    ``counts_statistics`` is False while the nodes count no statistics (see
+    ``counting_no_statistics``).
 
     The state belongs to the thread, so networks that share nodes run with their own settings in
     several threads at once. It is a ``threading.local`` rather than a context variable because
@@ -118,6 +120,21 @@ class _RunState(threading.local):
         # Set on the first use in each thread; torch.compile needs the attributes on the instance
         self.network: Any = None
         self.settings: _PassRunSettings | None = None
+        # False while generate runs the network, whose calls count no statistics
+        self.counts_statistics = True
+
+
+@contextlib.contextmanager
+def counting_no_statistics() -> Iterator[None]:
+    """Have the nodes count no statistics in this thread inside the block, as in generation."""
+
+    state = _RUN_STATE
+    before = state.counts_statistics
+    state.counts_statistics = False
+    try:
+        yield
+    finally:
+        state.counts_statistics = before
 
 
 def _record_run_settings(signature: Any, members: list[tuple[Any, dict[str, Any]]]) -> str:
@@ -943,7 +960,8 @@ class Node:
         Node types that count statistics list them in ``STATISTICS``, such as the tokens each expert
         of a :class:`~neubau.node_types.moe.SparseTopKMoELayerNode` received; for the others this is
         empty. A node counts while ``statistics_enabled`` is set and its module is in training mode,
-        so evaluation and generation leave the counts unchanged. It adds to counters on its device in
+        so evaluation leaves the counts unchanged, and so do calls with a key-value cache and
+        :func:`~neubau.generation.generate`, also in training mode. It adds to counters on its device in
         place, so counting copies nothing to the host and adds no graph break under
         ``torch.compile``; reading the statistics copies the counters to the host, which waits for
         the device. Enabling the statistics makes the counters on the node's device, and a call on
@@ -977,10 +995,16 @@ class Node:
 
         A call that backward runs, as activation checkpointing recomputes a forward pass, counts
         nothing, since its forward pass counted already. Compiled code recomputes inside the compiled
-        backward pass, which leaves the counters alone.
+        backward pass, which leaves the counters alone. Calls with a key-value cache and the calls
+        of :func:`~neubau.generation.generate` count nothing either.
         """
 
         if not (self._statistics_enabled and self.model is not None and self.model.training):
+            return False
+        state = _RUN_STATE
+        if not state.counts_statistics or (
+            state.settings is not None and state.settings[0].get("kv_cache") is not None
+        ):
             return False
         return _is_traced() or torch._C._current_graph_task_id() == -1
 
