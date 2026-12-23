@@ -241,7 +241,9 @@ class RotaryScaling:
         inverse_frequencies = 1.0 / (base**exponents)
         if self.kind == "dynamic":
             original = cast(int, original)
-            ratio = (self.factor * seq_len.clamp(min=original) / original) - (self.factor - 1)
+            # In float32 under any default dtype, which the integer length would otherwise take
+            longest = seq_len.clamp(min=original).to(torch.float32)
+            ratio = (self.factor * longest / original) - (self.factor - 1)
             scaled_base = base * ratio ** (head_dim / (head_dim - 2))
             return torch.where(seq_len > original, 1.0 / (scaled_base**exponents), inverse_frequencies)
         if self.kind == "linear":

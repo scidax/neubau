@@ -442,6 +442,32 @@ def test_dynamic_yarn_and_longrope_scaling_give_their_frequencies_and_attention_
     check(replace(longrope, factor=1.0), list(range(8)), 0, [f / s for f, s in zip(frequencies, short, strict=True)])
 
 
+@pytest.mark.parametrize("default_dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("kind", ["dynamic", "llama3", "linear", "yarn", "longrope"])
+def test_scaled_rotary_frequencies_are_float32_under_another_default_dtype(
+    kind: str, default_dtype: torch.dtype
+) -> None:
+    # Dynamic scaling at 300 positions raises the base past float16's largest number
+    head_dim, positions = 64, torch.arange(300)
+    fields: dict[str, Any] = {"kind": kind, "factor": 4.0}
+    if kind != "linear":
+        fields["original_max_position_embeddings"] = 64
+    if kind == "llama3":
+        fields |= {"low_freq_factor": 1.0, "high_freq_factor": 4.0}
+    if kind == "longrope":
+        fields |= {"short_factor": [1.0] * (head_dim // 2), "long_factor": [4.0] * (head_dim // 2)}
+    scaling = RotaryScaling.from_value(fields)
+    expected = rotary_angles(positions, head_dim=head_dim, base=10000.0, dtype=torch.float32, scaling=scaling)
+    previous = torch.get_default_dtype()
+    torch.set_default_dtype(default_dtype)
+    try:
+        angles = rotary_angles(positions, head_dim=head_dim, base=10000.0, dtype=torch.float32, scaling=scaling)
+    finally:
+        torch.set_default_dtype(previous)
+    for given, wanted in zip(angles, expected, strict=True):
+        assert torch.equal(given, wanted)
+
+
 def test_scalings_with_lists_of_factors_are_saved_as_lists(tmp_path: Path) -> None:
     longrope = RotaryScaling(
         "longrope", 2.0, original_max_position_embeddings=8, short_factor=[1.0, 1.5], long_factor=(2, 3.0)
