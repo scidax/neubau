@@ -97,6 +97,18 @@ def test_quantize_vectors_keeps_each_vector_within_half_a_step() -> None:
     assert bool(((quantized * scale - vectors).abs() <= scale / 2 * (1 + 1e-5)).all())
 
 
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+def test_quantize_vectors_keeps_the_half_step_of_a_scale_kept_in_a_half_precision_dtype(dtype: torch.dtype) -> None:
+    torch.manual_seed(0)
+    # Magnitudes from 1e-7, where float16 scales are subnormal, to 400.
+    vectors = (torch.randn(4000, 64) * torch.logspace(-7, 2, 4000)[:, None]).to(dtype=dtype).float()
+    quantized, scale = _quantize_vectors(vectors, dtype)
+
+    assert scale.dtype == dtype and bool((quantized.abs() <= 127).all())
+    steps = (quantized.float() * scale.float() - vectors).abs() / scale.float().clamp(min=1e-30)
+    assert float(steps.max()) <= 0.5 + 1e-6
+
+
 @pytest.mark.parametrize("layout", sorted(LAYOUTS))
 @pytest.mark.parametrize("paged", [False, True], ids=["unpaged", "paged"])
 def test_8_bit_cache_gives_the_float_logits_within_a_tolerance(layout: str, paged: bool) -> None:

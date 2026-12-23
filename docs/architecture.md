@@ -1025,7 +1025,9 @@ position per layer, so the cache stays the default.
 sequences into the same memory. Each vector of `head_dim` keys or values of one position and
 head has its own symmetric scale, its largest magnitude over 127, kept in the dtype of the
 layer's weights in a buffer of the same shape with a last dimension of 1; the values are
-`round(x / scale)`, within half a step of the vector. Scales per position follow the tokens
+`round(x / scale)` against the scale as kept (rounded up to that dtype, so the largest magnitude
+stays within 127 steps), within half a step of the vector. Multiplied back, the product is rounded
+to the weights' dtype, as the keys and values were. Scales per position follow the tokens
 wherever the cache moves them, since every write and read of a buffer applies the same index to
 its scales: rows of a call for some rows, blocks of a paged cache and slots of a rolling buffer.
 `KVCache.truncate` and `reset` only change lengths and block tables, so they need nothing more.

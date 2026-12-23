@@ -110,12 +110,13 @@ class KVCache:
 
     With ``dtype=torch.int8`` (``cache.quantized``) the cache keeps keys and values in 8 bits:
     each vector of ``head_dim`` keys or values of a position and head is stored as ``int8``
-    values with one scale in the dtype of the layer's weights, its largest magnitude over 127,
-    and multiplied back by it when a layer attends. A vector then takes ``head_dim + s`` bytes
+    values with one scale in the dtype of the layer's weights, its largest magnitude over 127
+    rounded up to that dtype, and multiplied back by it when a layer attends. A vector then takes ``head_dim + s`` bytes
     for scales of ``s`` bytes instead of ``head_dim * e`` in a dtype of ``e`` bytes: 51.6 % of
     bfloat16 with heads of 64 dimensions, as GPT-2's, and 26.6 % of float32 (:attr:`nbytes`
-    gives the total). Rounding moves each key and value by at most half a step of its scale,
-    and the logits by less than 1 % of their range in the tests. The layers attend to the
+    gives the total). Rounding moves each key and value by at most half a step of its scale
+    (the product is then rounded to the weights' dtype, as the keys and values were), and the
+    logits by less than 1 % of their range in the tests. The layers attend to the
     keys and values multiplied back, a copy of the whole buffer in each call, so the cache saves
     memory, not time.
 
@@ -1020,9 +1021,9 @@ class KVCache:
             (self._keys[slot], self._key_scales[slot], key),
             (self._values[slot], self._value_scales[slot], value),
         ):
-            quantized, scale = _quantize_vectors(new)
+            quantized, scale = _quantize_vectors(new, scales.dtype)
             buffer.index_put_(index, quantized)
-            scales.index_put_(index, scale.to(dtype=scales.dtype))
+            scales.index_put_(index, scale)
 
     def _held(self, slot: int, select: Callable[[Tensor], Tensor]) -> tuple[Tensor, Tensor]:
         """Return ``select`` of the key and value buffers of ``slot``, in 8 bits multiplied by ``select`` of their scales.
@@ -1044,11 +1045,11 @@ class KVCache:
         if not self.quantized:
             return key.to(dtype=self._keys[slot].dtype), value.to(dtype=self._values[slot].dtype)
         dtype = self._key_scales[slot].dtype
-        (key_quantized, key_scale), (value_quantized, value_scale) = _quantize_vectors(key), _quantize_vectors(value)
-        return (
-            key_quantized.to(dtype=dtype) * key_scale.to(dtype=dtype),
-            value_quantized.to(dtype=dtype) * value_scale.to(dtype=dtype),
+        (key_quantized, key_scale), (value_quantized, value_scale) = (
+            _quantize_vectors(key, dtype),
+            _quantize_vectors(value, dtype),
         )
+        return key_quantized.to(dtype=dtype) * key_scale, value_quantized.to(dtype=dtype) * value_scale
 
     def advance(self, layer: Node, seq_len: int, pad_mask: Tensor | None) -> None:
         """Count a call's new tokens in ``lengths`` if ``layer`` is the network's last causal layer.
@@ -1085,16 +1086,22 @@ class KVCache:
             )
 
 
-def _quantize_vectors(tensor: Tensor) -> tuple[Tensor, Tensor]:
-    """Return ``tensor`` in 8 bits, ``torch.int8``, and the float32 scale of each vector along its last dimension.
+def _quantize_vectors(tensor: Tensor, scale_dtype: torch.dtype = torch.float32) -> tuple[Tensor, Tensor]:
+    """Return ``tensor`` in 8 bits, ``torch.int8``, and the scale of each vector along its last dimension.
 
-    Symmetric: each vector's largest magnitude becomes 127, and ``quantized * scale`` gives it
-    back, up to half a step of ``scale``. A vector of zeros has a scale of 0.
+    Symmetric: each vector's largest magnitude becomes at most 127 steps of its scale, and
+    ``quantized * scale`` gives it back up to half a step of ``scale``. The scale is the one kept,
+    in ``scale_dtype``: its largest magnitude over 127, rounded up to that dtype, and the vector is
+    rounded against it, so the half step holds in any dtype (rounded to the nearest value instead,
+    a bfloat16 scale moved values by up to a whole step, and a subnormal float16 one by three).
+    A vector of zeros has a scale of 0.
     """
 
     values = tensor.float()
-    scale = values.abs().amax(dim=-1, keepdim=True) / 127.0
-    quantized = torch.round(values / scale.clamp(min=torch.finfo(torch.float32).tiny)).clamp(-127, 127)
+    exact = values.abs().amax(dim=-1, keepdim=True) / 127.0
+    scale = exact.to(dtype=scale_dtype)
+    scale = torch.where(scale.float() < exact, torch.nextafter(scale, torch.full_like(scale, math.inf)), scale)
+    quantized = torch.round(values / scale.float().clamp(min=torch.finfo(torch.float32).tiny)).clamp(-127, 127)
     return quantized.to(dtype=torch.int8), scale
 
 
