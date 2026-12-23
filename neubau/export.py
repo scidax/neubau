@@ -26,6 +26,7 @@ from neubau.network import Network
 from neubau.node_types.embeddings import PositionalEncodingNode
 from neubau.node_types.io import InputNode
 from neubau.node_types.moe import SparseTopKMoELayerNode
+from neubau.node_types.population import SparseTopKEncoderPopulationLayerNode
 from neubau.utils import keeping_training_modes, validate_flag, walk_child_nodes
 
 # The oldest PyTorch whose torch.export takes a sequence length of any size through the
@@ -69,10 +70,14 @@ def export_network(
     The program holds no key-value cache, so each call computes whole sequences. Mixtures of
     experts need ``dispatch="fixed"`` (``network.set_run_settings(dispatch="fixed")``), the
     dispatch that compiles into one graph: the others read how many tokens each expert gets
-    on the host. The training modes of the network's modules, its nodes' included, are restored
-    afterwards. Attention is traced through PyTorch's math kernel, chosen with
-    ``torch.nn.attention.sdpa_kernel``, whose choice holds in every thread while the export runs:
-    attention computed meanwhile in other threads runs through that kernel too.
+    on the host. Population layers that route whole sequences
+    (:class:`~neubau.node_types.population.SparseTopKEncoderPopulationLayerNode`), which pick
+    each expert's sequences on the host, are refused. The training modes of the network's
+    modules, its nodes' included, are restored afterwards. Attention is traced through
+    PyTorch's math kernel, chosen with ``torch.nn.attention.sdpa_kernel``, whose choice holds in
+    every thread while the export runs: attention computed meanwhile in other threads runs
+    through that kernel too. Call the network in no other thread while it exports, as
+    ``torch.export`` swaps its modules' calls for the trace's while it traces.
     """
 
     # Validate inputs
@@ -100,6 +105,17 @@ def export_network(
         raise ValueError(
             f"export_network needs mixtures with dispatch='fixed', which compiles into one graph, but {dispatched} "
             "dispatch otherwise: network.set_run_settings(dispatch='fixed')"
+        )
+    # Population layers that route whole sequences pick each expert's sequences on the host
+    sequence_routed = sorted(
+        visit.node.name
+        for visit in walk_child_nodes(network.nodes.values())
+        if type(visit.node) is SparseTopKEncoderPopulationLayerNode
+    )
+    if sequence_routed:
+        raise ValueError(
+            f"export_network cannot export population layers that route whole sequences, {sequence_routed}, "
+            "which pick each expert's sequences on the host"
         )
     length = _sequence_length(network) if any_length else None
     wildcard_sequences = length == WILDCARD_DIM

@@ -20,6 +20,7 @@ from neubau.factories import (
     build_gpt2_lm,
     build_llama_lm,
     build_moe_lm,
+    build_population_image_classifier,
     build_population_lm,
 )
 from neubau.generation import _any_length_network
@@ -148,6 +149,17 @@ def test_export_traces_evaluation_mode_and_restores_the_modes_and_needs_the_fixe
         export_network(lm, {"input_ids": [1, 2]})  # type: ignore[dict-item]
     with pytest.raises(ValueError, match="network must be a Network"):
         export_network(torch.nn.Linear(2, 2), _inputs())  # type: ignore[arg-type]
+
+
+def test_export_refuses_population_layers_that_route_whole_sequences() -> None:
+    torch.manual_seed(0)
+    network = build_population_image_classifier(PopulationFactorySpec(base=SPEC)).eval()
+    network.set_run_settings(dispatch="fixed")
+    inputs = {"image": torch.randn(2, 3, 8, 8), "pad_mask": torch.zeros(2, 4, dtype=torch.bool)}
+    network(**inputs)
+
+    with pytest.raises(ValueError, match="cannot export population layers that route whole sequences"):
+        export_network(network, inputs)
 
 
 def test_export_refuses_inputs_the_network_does_not_have() -> None:
