@@ -242,16 +242,19 @@ def save_optimizer_state(network: Network, optimizer: torch.optim.Optimizer, pat
     unsharded network in one process saves the same way. :func:`load_optimizer_state` loads the
     state into the optimiser of the same network on any number of processes, sharded or not. Save
     the weights alongside, inside :func:`gathered_weights`; a learning-rate scheduler's state is
-    small enough for ``torch.save``.
+    small enough for ``torch.save``. The optimiser and the weights' gradients stay as they are; for
+    an optimiser that has not stepped yet, the state saved is that of one step with zero gradients
+    and a learning rate of zero (see ``torch.distributed.checkpoint.state_dict``).
     """
 
     import torch.distributed.checkpoint as dcp
     from torch.distributed.checkpoint.state_dict import get_optimizer_state_dict
 
     _check_trains(network, optimizer, "save_optimizer_state")
-    state = {"optimizer": get_optimizer_state_dict(network, optimizer)}
-    with _one_process_intended():
-        dcp.save(state, checkpoint_id=os.fspath(path), no_dist=not _in_process_group())
+    with _state_filled_in(optimizer, keep=False):
+        state = {"optimizer": get_optimizer_state_dict(network, optimizer)}
+        with _one_process_intended():
+            dcp.save(state, checkpoint_id=os.fspath(path), no_dist=not _in_process_group())
 
 
 def load_optimizer_state(network: Network, optimizer: torch.optim.Optimizer, path: str | os.PathLike[str]) -> None:
@@ -262,18 +265,48 @@ def load_optimizer_state(network: Network, optimizer: torch.optim.Optimizer, pat
     this on every process. Each reads the shards of the state that its weights need. The state
     replaces the optimiser's settings, such as its learning rate, with the saved ones. An optimiser
     without state takes one step first, with zero gradients and a learning rate of zero (see
-    ``torch.distributed.checkpoint.state_dict``), which leaves the weights as they are and their
-    gradients at zero.
+    ``torch.distributed.checkpoint.state_dict``), which leaves the weights as they are. The weights'
+    gradients stay as they are, and a load that fails leaves an optimiser without state without it.
     """
 
     import torch.distributed.checkpoint as dcp
     from torch.distributed.checkpoint.state_dict import get_optimizer_state_dict, set_optimizer_state_dict
 
     _check_trains(network, optimizer, "load_optimizer_state")
-    state = {"optimizer": get_optimizer_state_dict(network, optimizer)}
-    with _one_process_intended():
-        dcp.load(state, checkpoint_id=os.fspath(path), no_dist=not _in_process_group())
-    set_optimizer_state_dict(network, optimizer, state["optimizer"])
+    with _state_filled_in(optimizer, keep=True):
+        state = {"optimizer": get_optimizer_state_dict(network, optimizer)}
+        with _one_process_intended():
+            dcp.load(state, checkpoint_id=os.fspath(path), no_dist=not _in_process_group())
+        set_optimizer_state_dict(network, optimizer, state["optimizer"])
+
+
+@contextlib.contextmanager
+def _state_filled_in(optimizer: torch.optim.Optimizer, *, keep: bool) -> Iterator[None]:
+    """Let ``torch.distributed.checkpoint`` fill in the state of ``optimizer``, and keep its weights' gradients.
+
+    ``get_optimizer_state_dict`` gives an optimiser without state its state by a step with zero
+    gradients, but skips that step while a weight holds a gradient, which leaves no state to save or
+    load into. The gradients are set aside meanwhile and put back on exit. An optimiser that had no
+    state loses the state filled in on exit, and with ``keep`` only when the block raises.
+    """
+
+    weights = [weight for group in optimizer.param_groups for weight in group["params"]]
+    gradients = [weight.grad for weight in weights]
+    had_state = bool(optimizer.state)
+    for weight in weights:
+        weight.grad = None
+    try:
+        yield
+    except BaseException:
+        if not had_state:
+            optimizer.state.clear()
+        raise
+    else:
+        if not had_state and not keep:
+            optimizer.state.clear()
+    finally:
+        for weight, gradient in zip(weights, gradients, strict=True):
+            weight.grad = gradient
 
 
 @contextlib.contextmanager

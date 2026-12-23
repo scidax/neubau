@@ -8,6 +8,7 @@ from typing import Any
 import pytest
 import torch
 import torch.distributed as dist
+from torch.distributed.checkpoint import CheckpointException
 from torch.distributed.checkpoint.state_dict import StateDictOptions, get_optimizer_state_dict
 import torch.multiprocessing as mp
 
@@ -401,6 +402,41 @@ def test_an_unsharded_optimisers_state_resumes_training(tmp_path: Path) -> None:
     # Without the saved state the steps differ
     restarted = Network.load(lm.object_id, parts_dir=tmp_path).train()
     assert _steps(restarted, _adamw(restarted), LATER_STEPS) != continued
+
+
+def test_an_optimisers_state_loads_while_the_weights_hold_gradients(tmp_path: Path) -> None:
+    lm = _build("default")
+    optimiser = _adamw(lm)
+    _steps(lm, optimiser, SAVED_STEPS)
+    save_optimizer_state(lm, optimiser, tmp_path / "optimiser")
+    resumed = copy.deepcopy(lm)
+    continued = _steps(lm, optimiser, LATER_STEPS)
+
+    # A backward pass before loading leaves gradients, which the load keeps
+    _loss(resumed, _batch(0)).backward()
+    gradients = {name: weight.grad.clone() for name, weight in resumed.named_parameters()}
+    fresh = _adamw(resumed)
+    load_optimizer_state(resumed, fresh, tmp_path / "optimiser")
+    assert len(fresh.state) == len(optimiser.state)
+    assert fresh.state_dict()["state"][0]["step"] == float(len(SAVED_STEPS))
+    for name, weight in resumed.named_parameters():
+        assert torch.equal(weight.grad, gradients[name])
+    fresh.zero_grad()
+    assert _steps(resumed, fresh, LATER_STEPS) == continued
+
+
+def test_saving_or_failing_to_load_leaves_an_optimiser_without_state_as_it_was(tmp_path: Path) -> None:
+    lm = _build("default")
+    untouched = copy.deepcopy(lm)
+    expected = _steps(untouched, _adamw(untouched), SAVED_STEPS)
+
+    optimiser = _adamw(lm)
+    save_optimizer_state(lm, optimiser, tmp_path / "optimiser")
+    with pytest.raises(CheckpointException):
+        load_optimizer_state(lm, optimiser, tmp_path / "missing")
+    assert not optimiser.state
+    assert all(weight.grad is None for weight in lm.parameters())
+    assert _steps(lm, optimiser, SAVED_STEPS) == expected
 
 
 def test_optimiser_state_needs_an_optimiser_of_the_networks_weights(tmp_path: Path) -> None:

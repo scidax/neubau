@@ -572,8 +572,9 @@ version is below 1.0, minor versions may change the public API and the save form
     leaves as they are; each process writes its own shards.
     `neubau.load_optimizer_state(network, optimizer, path)` loads it into the optimiser of the same
     network on any number of processes, sharded or not. Both raise a `ValueError` for an optimiser
-    that trains weights the network does not hold. A learning-rate scheduler's state is not part of
-    it.
+    that trains weights the network does not hold, and leave the weights' gradients as they are;
+    saving, or a load that fails, leaves an optimiser that has not stepped yet without state. A
+    learning-rate scheduler's state is not part of it.
   - These are tested with gloo on two CPU processes, compiled with PyTorch's `aot_eager` backend,
     not yet with NCCL on GPUs or with Inductor.
 - **Training history and statistics.**
