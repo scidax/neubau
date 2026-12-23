@@ -6,6 +6,7 @@ from collections.abc import Callable
 import copy
 import dataclasses
 import itertools
+import math
 from unittest import mock
 
 import pytest
@@ -21,7 +22,7 @@ from neubau.factories import (
     build_moe_lm,
     build_population_lm,
 )
-from neubau.generation import _check_proposals, _probabilities, _run_prompts
+from neubau.generation import _check_proposals, _probabilities, _run_prompts, _Sampling
 from neubau.utils import make_causal_mask
 
 SPEC = ModelFactorySpec(
@@ -492,6 +493,25 @@ def test_sampled_tokens_with_a_draft_follow_the_networks_distribution(
         assert _chi_square(counts, drafted)[0] > 10 * freedom
 
 
+@pytest.mark.parametrize("per_prompt", [False, True], ids=["one_generator", "generator_per_prompt"])
+def test_proposals_are_kept_with_probability_p_over_q_under_another_default_dtype(per_prompt: bool) -> None:
+    # The draft gives the proposed token 0.5 and the network 0.499, so it stays with probability
+    # 0.998, which uniform numbers in bfloat16, at most 1 - 2**-8 below 1, would always exceed
+    rows = 20000
+    proposed = torch.zeros(rows, 1, dtype=torch.long)
+    proposal_logits = torch.zeros(rows, 1, 2)
+    logits = torch.tensor([math.log(0.499), math.log(0.501)]).expand(rows, 2, 2)
+    generators = [torch.Generator().manual_seed(index) for index in range(rows)]
+    previous = torch.get_default_dtype()
+    torch.set_default_dtype(torch.bfloat16)
+    try:
+        sampling = _Sampling.of(1.0, None, None, generators if per_prompt else generators[0], rows)
+        kept, _ = _check_proposals(proposed, proposal_logits, logits, sampling=sampling, prompts=range(rows))
+    finally:
+        torch.set_default_dtype(previous)
+    assert abs(kept.double().mean().item() - 0.998) < 0.001
+
+
 def test_sampling_with_a_draft_is_reproducible_with_a_generator() -> None:
     lm = _lm("sinusoidal")
     prompts, pad_mask = _prompts()
@@ -655,6 +675,10 @@ def test_generate_checks_its_draft_arguments() -> None:
         run(draft=draft, draft_statistics={})
     with pytest.raises(ValueError, match="got a draft_cache made from another network than draft"):
         run(draft=draft, draft_cache=KVCache(lm, batch_size=batch, max_len=13))
+    # A network may draft for itself, but each needs a cache of its own
+    both = KVCache(lm, batch_size=batch, max_len=13)
+    with pytest.raises(ValueError, match="needs a draft_cache of its own, and got the cache as draft_cache"):
+        run(draft=lm, cache=both, draft_cache=both)
     with pytest.raises(ValueError, match="only with caches without rolling buffers"):
         windowed = build_default_lm(dataclasses.replace(SPEC, sliding_window=3)).eval()
         generate(

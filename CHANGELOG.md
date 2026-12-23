@@ -157,7 +157,8 @@ version is below 1.0, minor versions may change the public API and the save form
   keeps a proposal with probability `min(1, p / q)` and draws the next token from `max(0, p - q)`,
   so the tokens follow the network's distribution. A compiled cache runs the checks as steps of
   that length, in a graph of their own with the fixed dispatch, rather than as prompts. Both caches
-  need `draft_tokens` more positions and no rolling buffers. With fewer rows than prompts
+  need `draft_tokens` more positions and no rolling buffers, and `draft_cache` must be another
+  cache than `cache`, also when the network drafts for itself. With fewer rows than prompts
   (`max_batch_size`, or caches with fewer rows) it batches continuously, a row taking the next
   prompt in both caches once its sequence stops. With `draft_statistics=DraftStatistics()`,
   `generate` adds up the rounds, the proposals checked and those kept (`acceptance_rate`). On a

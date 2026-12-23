@@ -1683,11 +1683,12 @@ def generate(
     tokens as for one where reading the weights takes most of a step. Both caches then drop the
     positions of the proposals not kept (see :meth:`KVCache.truncate`), so they need ``prompt_len +
     max_new_tokens + draft_tokens - 1`` positions and no rolling buffers. ``draft_cache`` is the
-    draft's cache, made as ``cache`` is otherwise. ``network``'s calls of ``draft_tokens + 1``
-    tokens run as steps of that length: compiled, in a graph of their own with the fixed dispatch
-    (see :meth:`KVCache.compile`). The draft's, of one or two tokens, are steps too. With fewer
-    rows than prompts, decoding with a draft batches continuously as above, in both caches: the
-    rows of the sequences that stopped in a round take the next prompts before the next round.
+    draft's cache, made as ``cache`` is otherwise, and another than ``cache``. ``network``'s calls
+    of ``draft_tokens + 1`` tokens run as steps of that length: compiled, in a graph of their own
+    with the fixed dispatch (see :meth:`KVCache.compile`). The draft's, of one or two tokens, are
+    steps too. With fewer rows than prompts, decoding with a draft batches continuously as above,
+    in both caches: the rows of the sequences that stopped in a round take the next prompts before
+    the next round.
     ``draft_statistics``, a :class:`DraftStatistics`, adds up the rounds and the proposals that
     ``network`` checked and kept. How many rounds it takes depends on the proposals kept, so
     processes that share the weights of a sharded network (see :class:`KVCache`) would call it
@@ -1868,6 +1869,8 @@ def generate(
             draft_cache = KVCache(draft, batch_size=cache.batch_size, max_len=needed)
         elif draft_cache.source is not draft:
             raise ValueError("generate got a draft_cache made from another network than draft")
+        elif draft_cache is cache:
+            raise ValueError("generate needs a draft_cache of its own, and got the cache as draft_cache")
         elif draft_cache.batch_size != cache.batch_size or draft_cache.max_len < needed:
             raise ValueError(
                 f"generate needs a draft_cache of the cache's {cache.batch_size} rows and {needed} positions, got "
@@ -2062,16 +2065,19 @@ class _Sampling:
         return torch.cat(drawn)
 
     def uniform(self, shape: tuple[int, int], prompts: Sequence[int | None], device: torch.device) -> Tensor:
-        """Return numbers drawn uniformly from [0, 1), ``(rows, n)``: a row of them from each row's generator, or all from one."""
+        """Return numbers drawn uniformly from [0, 1), ``(rows, n)``: a row of them from each row's generator, or all from one.
+
+        In float32 under any default dtype, as the probabilities they are compared with.
+        """
 
         if self.generators is None:
-            return torch.rand(shape, generator=self.generator, device=device)
+            return torch.rand(shape, generator=self.generator, dtype=torch.float32, device=device)
         rows = [
-            torch.ones(shape[1], device=device)
+            torch.ones(shape[1], dtype=torch.float32, device=device)
             if prompt is None
-            else torch.rand(shape[1], generator=self.generators[prompt], device=self.generators[prompt].device).to(
-                device
-            )
+            else torch.rand(
+                shape[1], generator=self.generators[prompt], dtype=torch.float32, device=self.generators[prompt].device
+            ).to(device)
             for prompt in prompts
         ]
         return torch.stack(rows)
