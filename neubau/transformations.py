@@ -428,7 +428,7 @@ def dense_to_moe(
     transformed: Node
     if layer is None:
         _adopt_settings(node, mixture)
-        mixture.description, mixture.metadata = node.description, copy.deepcopy(node.metadata)
+        _keep_state(node, mixture)
         transformed = mixture
     else:
         copied = cast(EncoderLayer, layer.clone())

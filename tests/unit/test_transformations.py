@@ -1224,6 +1224,23 @@ def test_expert_copies_of_frozen_feed_forward_weights_stay_frozen() -> None:
     assert all(parameter.requires_grad for parameter in mixture.gating_node.model.parameters())
 
 
+@pytest.mark.parametrize("kind", ["feed_forward_block", "ffn_expert"])
+def test_a_mixture_made_from_a_feed_forward_node_keeps_its_description_and_history(kind: str, tmp_path: Path) -> None:
+    node = _node(kind)
+    node.description, node.metadata = "trained", {"source": "test"}
+    node.record_training(1000, sources="web")
+    node.save(parts_dir=tmp_path)
+    node.record_training(50, sources="code")
+
+    mixture = dense_to_moe(node, num_experts=2).node
+
+    assert (mixture.description, mixture.metadata) == ("trained", {"source": "test"})
+    assert mixture.metadata is not node.metadata
+    assert mixture.history.parent == node.history.parent is not None
+    assert mixture.history.training == node.history.training
+    assert mixture.history.total_tokens == 1050
+
+
 @pytest.mark.parametrize("frozen", ["self_attn.out_proj.weight", "self_attn.in_proj_weight"])
 def test_rotary_attention_keeps_each_frozen_weight_of_the_learned_one_frozen(frozen: str) -> None:
     torch.manual_seed(0)
