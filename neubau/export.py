@@ -102,7 +102,9 @@ def export_network(
             f"{sorted(inputs)}"
         )
 
-    # Trace the network in evaluation mode, through a copy with inputs of any length if asked
+    # Trace the network in evaluation mode, through a copy with inputs of any length if asked. A
+    # slice of a longer tensor would have torch.export guard against the length it was cut from
+    inputs = {name: value.contiguous() for name, value in inputs.items()}
     traced = _any_length_network(network) if any_length else network
     shapes = _dynamic_shapes(network, traced, inputs, any_batch=any_batch, length=length) if named else None
     single = sorted(

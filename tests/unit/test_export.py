@@ -256,6 +256,23 @@ def test_a_program_for_any_length_gives_shorter_sequences_what_the_network_gives
             program(**_shaped(3, 5))
 
 
+@ANY_LENGTH
+def test_a_program_for_any_length_takes_an_example_cut_from_longer_inputs() -> None:
+    lm = _lm("dense").eval()
+    full = _shaped(2, SPEC.max_seq_len)
+    cut = {
+        "input_ids": full["input_ids"][:, :5],
+        "pad_mask": full["pad_mask"][:, :5],
+        "causal_mask": make_causal_mask(5),
+    }
+
+    program = export_network(lm, cut, any_length=True).module()
+
+    # It takes the length the example was cut from too
+    with torch.no_grad():
+        torch.testing.assert_close(program(**full)["logits"], _logits(lm, full), rtol=0, atol=1e-5)
+
+
 def test_a_program_for_any_batch_keeps_the_length() -> None:
     lm = _lm("8-bit")
 
