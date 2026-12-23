@@ -848,8 +848,9 @@ class Node:
     def shared_node_attribute_names(self) -> list[str]:
         """Return node-reference attributes that remain shared during cloning.
 
-        Clone logic temporarily detaches these attributes before deep-copying and
-        then restores either a clone in the same group or the external reference.
+        Cloning leaves their targets shared rather than copying them, unless the cloned group
+        reaches a target otherwise, such as a tied embedding cloned with its head, which then
+        gets the target's copy. It changes no original node.
         """
 
         return []

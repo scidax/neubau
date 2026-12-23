@@ -35,6 +35,7 @@ from neubau.node_types import (
 from neubau.node_types.embeddings import EmbeddingNode
 from neubau.utils import (
     _is_traced,
+    clone_node_mapping,
     collect_parameter_sources,
     collect_unique_nodes,
     collect_unique_parameters,
@@ -422,3 +423,40 @@ def test_is_traced_holds_under_each_tracer_in_the_tracing_thread_only() -> None:
     assert torch.equal(compiled, x + 1)
     assert torch.equal(exported, x + 1)
     assert torch.equal(Branch()(x), x - 1)
+
+
+class _SharedTargetProbe:
+    """Records the targets of the owners' shared attributes when deepcopy reaches it."""
+
+    def __init__(self, owners: list[tuple[Node, str]]) -> None:
+        """Watch the attribute ``name`` of each ``(owner, name)``."""
+
+        self.owners = owners
+        self.seen: list[list[object]] = []
+
+    def __deepcopy__(self, memo: dict[int, object]) -> _SharedTargetProbe:
+        """Record what the owners hold now, while their copy is under way."""
+
+        self.seen.append([getattr(owner, name) for owner, name in self.owners])
+        return self
+
+
+def test_cloning_leaves_the_originals_shared_attributes_as_they_are_while_it_copies() -> None:
+    mixture = build_sparse_top2_moe_ffn_node(name="moe", d_model=16, d_ff=32, num_experts=3)
+    layer = EncoderLayer(name="layer", d_model=16, num_heads=4, d_ff=32, ffn_node=mixture)
+    embedding = EmbeddingNode(name="embedding", vocab_size=20, d_model=16)
+    head = TiedTokenProjectionNode(name="head", embedding_node=embedding, d_model=16)
+    probe = _SharedTargetProbe([(layer, "ffn_node"), (head, "embedding_node")])
+    # Attributes set last, so that deepcopy reaches them after the attributes it shares
+    layer.probe = probe  # type: ignore[attr-defined]
+    head.probe = probe  # type: ignore[attr-defined]
+
+    layer_copy = layer.clone()
+    head_copy = head.clone()
+    group = clone_node_mapping({"embedding": embedding, "head": head})
+
+    assert probe.seen and all(seen == [mixture, embedding] for seen in probe.seen)
+    assert layer.ffn_node is mixture and head.embedding_node is embedding
+    # A target outside the group stays shared; one inside it is copied with the group
+    assert layer_copy.ffn_node is mixture and head_copy.embedding_node is embedding
+    assert group["head"].embedding_node is group["embedding"] and group["embedding"] is not embedding
