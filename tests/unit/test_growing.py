@@ -5,6 +5,7 @@ from __future__ import annotations
 import dataclasses
 import functools
 import re
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -287,6 +288,17 @@ def test_merging_refuses_networks_that_differ_in_more_than_their_weights(
     message = f"networks[1] ('lm') differs from networks[0] ('lm'): {difference}"
     with pytest.raises(ValueError, match=re.escape(message)):
         merge_networks([_lm(), _lm(**options)])
+
+
+def test_merging_takes_a_network_saved_and_loaded_whose_nodes_come_in_another_order(tmp_path: Path) -> None:
+    lm, inputs = _lm(), _inputs()
+    loaded = Network.load(lm.save(parts_dir=tmp_path), parts_dir=tmp_path)
+    assert list(loaded.nodes) != list(lm.nodes)
+
+    merged = merge_networks([lm, loaded], top_k=1)
+
+    real = ~inputs["pad_mask"]
+    torch.testing.assert_close(_logits(merged, inputs)[real], _logits(lm, inputs)[real])
 
 
 def test_merging_refuses_networks_whose_nodes_are_connected_otherwise() -> None:

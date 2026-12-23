@@ -711,14 +711,16 @@ def _structure_difference(network: Network, first: Network) -> str | None:
         return f"the parameter {name!r} of shape {shapes[name]}" if name in shapes else f"no parameter {name!r}"
 
     def links(of: Network, source: str) -> list[tuple[str, int, int]]:
-        """Return the target, output port and input port of each connection from ``source`` in ``of``."""
+        """Return the target, output port and input port of each connection from ``source`` in ``of``, sorted."""
 
-        return [(link.target, link.output_index, link.input_index) for link in of.connections.get(source, [])]
+        return sorted((link.target, link.output_index, link.input_index) for link in of.connections.get(source, []))
 
-    # The nodes, their types and saved options, and their child nodes
-    if list(network.nodes) != list(first.nodes):
-        return f"it has the nodes {list(network.nodes)}, where networks[0] has {list(first.nodes)}"
-    for key, node in network.nodes.items():
+    # The nodes, their types and saved options, and their child nodes. The order in which a network
+    # lists them does not count: a loaded network lists them by key, a built one as they were added
+    if set(network.nodes) != set(first.nodes):
+        return f"it has the nodes {sorted(network.nodes)}, where networks[0] has {sorted(first.nodes)}"
+    for key in first.nodes:
+        node = network.nodes[key]
         if type(node) is not type(first.nodes[key]):
             return f"node {key!r} is a {type(node).__name__}, where networks[0] has a {type(first.nodes[key]).__name__}"
         visits = list(walk_child_nodes([node]))
