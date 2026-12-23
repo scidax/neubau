@@ -1791,7 +1791,9 @@ def generate(
         )
     validate_right_padded(pad_mask)
     if longest == 0:
-        no_log_probs = torch.zeros((batch_size, 0), device=input_ids.device) if return_log_probs else None
+        no_log_probs = (
+            torch.zeros((batch_size, 0), dtype=torch.float32, device=input_ids.device) if return_log_probs else None
+        )
         return _results(input_ids.new_empty((batch_size, 0)), pad_mask.new_empty((batch_size, 0)), no_log_probs)
     if not use_cache:
         width, window = _recomputed_widths(network, window)
@@ -2494,7 +2496,10 @@ class _Sequences:
             return tokens, stopped, None
         # Padding takes the 0 after the recorded values, and fed tokens the NaN after it
         values = torch.cat(
-            [*(each.to(device) for each in self._recorded), torch.tensor([0.0, math.nan], device=device)]
+            [
+                *(each.to(device) for each in self._recorded),
+                torch.tensor([0.0, math.nan], dtype=torch.float32, device=device),
+            ]
         )
         padding, fed = self._count, self._count + 1
         index = [
@@ -2569,7 +2574,7 @@ def _generate_speculatively(
     )
     counts = torch.zeros(num_prompts + 1, dtype=torch.long, device=device)
     # With log_probs, the network's log-probability of each of those tokens, written where they are
-    scores = torch.zeros((num_prompts + 1, width), device=device) if log_probs else None
+    scores = torch.zeros((num_prompts + 1, width), dtype=torch.float32, device=device) if log_probs else None
     # Each prompt's max_new_tokens, and one for idle rows
     prompt_budgets = torch.tensor([*budgets, 1], dtype=torch.long, device=device)
     # Each row's prompt (num_prompts while idle), its tokens so far, whether it generates, and its

@@ -270,3 +270,31 @@ def test_generate_returns_log_probs_only_when_asked() -> None:
     # A greedy token is the most likely, with the largest log-probability
     _, _, log_probs = generate(lm, prompts, pad_mask=pad_mask, max_new_tokens=3, return_log_probs=True)
     assert bool((log_probs <= 0).all()) and not math.isnan(float(log_probs.sum()))
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"max_new_tokens": 3},
+        {"max_new_tokens": [3, 2]},
+        {"max_new_tokens": 0},
+        {"max_new_tokens": 3, "draft": "draft"},
+    ],
+    ids=["one-batch", "continuous", "none", "draft"],
+)
+def test_log_probs_are_float32_under_another_default_dtype(options: dict[str, Any]) -> None:
+    previous = torch.get_default_dtype()
+    torch.set_default_dtype(torch.float64)
+    try:
+        torch.manual_seed(0)
+        spec = ModelFactorySpec(vocab_size=20, d_model=16, num_heads=4, d_ff=32, max_seq_len=16)
+        lm = build_default_lm(spec).eval()
+        if options.get("draft") == "draft":
+            options = {**options, "draft": build_default_lm(spec).eval()}
+        prompts = torch.tensor([[1, 2, 3], [4, 5, 6]])
+
+        _, _, log_probs = generate(lm, prompts, return_log_probs=True, **options)
+    finally:
+        torch.set_default_dtype(previous)
+
+    assert log_probs.dtype == torch.float32
