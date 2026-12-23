@@ -657,7 +657,8 @@ class KVCache:
         # compiled step, which CUDA graphs record again for its addresses
         paging = (self._block_table, self._held_blocks, self._free_count, self._free_stack)
         buffers = (*self._keys, *self._values, *self._key_scales, *self._value_scales)
-        for tensor in (*buffers, self.lengths, self._key_positions, *paging):
+        documents = (self._document_ids, self._document_starts)
+        for tensor in (*buffers, self.lengths, self._key_positions, *paging, *documents):
             torch._dynamo.mark_static_address(tensor, guard=False)
         self.network.compile(**options)
         cast(_CachedNetwork, self.network).compile_prompts(prompt_options)
