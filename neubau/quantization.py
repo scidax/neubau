@@ -140,7 +140,9 @@ class QuantizedLinear(torch.nn.Module):
     With ``bits=4`` each run of ``group_size`` input features of an output feature has a scale and
     a zero point, ``scales`` and ``zeros``, ``(out_features, in_features // group_size)``, and its
     values ``q`` from 0 to 15 give the weight ``(q - 8) * scale + zero``: asymmetric, with the
-    smallest and largest value of the group at 0 and 15. ``weight`` holds two values per byte,
+    smallest and largest value of the group at 0 and 15. (A group far from zero, whose zero point
+    its dtype rounds by more than half a scale, as bfloat16 can, gets a larger scale instead, so
+    that the 16 values still reach both ends.) ``weight`` holds two values per byte,
     ``torch.uint8``, ``(out_features, in_features // 2)``, that of the even input feature in the
     high four bits. This is the layout of PyTorch's int4 matrix multiplication
     (``torch.ops.aten._weight_int4pack_mm``, tinygemm). The forward pass dequantises the weight
@@ -502,11 +504,19 @@ def _round_weight(
     """Return the integers, scales and zero points (None for 8 bits) of ``values``, ``(out, in)``, rounded to nearest.
 
     8 bits without ``group_size``, 4 bits with it; ``clip`` clips the ranges (see
-    :meth:`QuantizedLinear.from_weight`). The integers are in the dtype of ``values``.
+    :meth:`QuantizedLinear.from_weight`). The integers are in the dtype of ``values``. A 4-bit
+    group's zero point is rounded to ``scale_dtype`` before its integers; where that leaves an end
+    of the group more than half a scale beyond the 16 values, as a bfloat16 zero point of a group
+    far from zero can, the group's scale grows until the values reach both ends.
     """
 
     compute_dtype = values.dtype
-    smallest = torch.finfo(scale_dtype).tiny
+    # The smallest scale. Float16 scales may be subnormal, from 128 of its smallest steps up:
+    # rounding moves them by at most 1/256, so a row's largest weights still round to within half
+    # a scale, and they are normal numbers in float32. Other dtypes keep their smallest normal
+    # number, below which a scale would be subnormal in the computation too.
+    info = torch.finfo(scale_dtype)
+    smallest = max(128 * info.tiny * info.eps, torch.finfo(compute_dtype).tiny)
     if group_size is None:
         largest = values.abs().amax(dim=1)
         if clip is not None:
@@ -521,6 +531,13 @@ def _round_weight(
     low, high = groups.amin(dim=-1), groups.amax(dim=-1)
     scales = ((high - low) / 15).to(scale_dtype).clamp(min=smallest)
     zeros = (low + 8 * scales.to(compute_dtype)).to(scale_dtype)
+    # The 16 values of a group reach from 8 scales below its zero point to 7 above. Where the
+    # rounded zero point leaves an end of the group more than half a scale beyond them, the scale
+    # grows until they reach both ends.
+    scale, zero = scales.to(compute_dtype), zeros.to(compute_dtype)
+    short = (low < zero - 8.5 * scale) | (high > zero + 7.5 * scale)
+    reaching = torch.maximum(torch.maximum((zero - low) / 8, (high - zero) / 7), scale)
+    scales = torch.where(short, reaching.to(scale_dtype), scales)
     shifted = (groups - zeros.to(compute_dtype)[..., None]) / scales.to(compute_dtype)[..., None]
     integers = torch.round(shifted + 8).clamp(0, 15).reshape(int(values.shape[0]), -1)
     return integers, scales, zeros

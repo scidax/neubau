@@ -94,6 +94,46 @@ def test_4_bit_weights_lie_within_half_a_scale_of_the_weights(dtype: torch.dtype
     assert torch.all(error <= scales / 2 * slack)
 
 
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+def test_4_bit_groups_far_from_zero_lie_within_half_a_scale_of_the_weights(dtype: torch.dtype) -> None:
+    # Groups far from zero, whose zero points round by more than half a scale: 1.0 and the next
+    # bfloat16 value, and weights near 0.5. Rows 4 to 7 are centred on zero.
+    torch.manual_seed(0)
+    narrow = torch.tensor([1.0, 1.0078125]).repeat(2, 16)
+    near_half = 0.5 + torch.randn(2, 32) / 1000
+    centred = torch.randn(4, 32) / 4
+    weight = torch.cat([narrow, near_half, centred]).to(dtype)
+    layer = QuantizedLinear.from_weight(weight, bits=4, group_size=16)
+
+    scales = layer.scales.float().repeat_interleave(16, dim=1)
+    error = (layer.dequantized_weight(torch.float32) - weight.float()).abs()
+    assert torch.all(error <= scales / 2 * (1 + 1e-5))
+    # The scales of groups centred on zero stay a fifteenth of their range
+    groups = weight[4:].float().reshape(4, 2, 16)
+    expected = ((groups.amax(dim=-1) - groups.amin(dim=-1)) / 15).to(dtype)
+    assert torch.equal(layer.scales[4:], expected)
+
+
+@pytest.mark.parametrize("bits", [8, 4])
+def test_small_float16_weights_keep_scales_below_its_smallest_normal_number(bits: int) -> None:
+    # The largest weights of a row are near 0.003 and the groups span near 0.0004, so the scales
+    # fall below 6.1e-5, float16's smallest normal number
+    weight = _weight(48, 96, torch.float16) / (100 if bits == 8 else 1000)
+    layer = QuantizedLinear.from_weight(weight, bits=bits, group_size=None if bits == 8 else 16)  # type: ignore[arg-type]
+
+    assert torch.all(layer.scales.float() < torch.finfo(torch.float16).tiny)
+    if bits == 8:
+        assert torch.all(layer.weight.abs().amax(dim=1) == 127)
+        scales = layer.scales.float()[:, None]
+    else:
+        groups = weight.float().reshape(48, 6, 16)
+        expected = ((groups.amax(dim=-1) - groups.amin(dim=-1)) / 15).to(torch.float16)
+        assert torch.equal(layer.scales, expected)
+        scales = layer.scales.float().repeat_interleave(16, dim=1)
+    error = (layer.dequantized_weight(torch.float32) - weight.float()).abs()
+    assert torch.all(error <= scales / 2 * (1 + 1e-5))
+
+
 def test_4_bit_weights_hold_two_values_a_byte_the_even_feature_in_the_high_bits() -> None:
     # Each group of 16 holds 0 to 15, so its scale is 1, its zero point 8 and its values the weights
     weight = torch.arange(16.0).repeat(3, 2)
