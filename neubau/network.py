@@ -397,6 +397,8 @@ class Network(torch.nn.Module):
                     if safe_key in modules:
                         safe_key = f"{safe_key}_{len(modules)}"
                     modules[safe_key] = model
+        # A new container, in the network's mode, as its modules are
+        modules.training = self.training
         self._node_modules = modules
         # The nodes may have changed, so the network works out anew which run settings it sets,
         # now rather than in a call that torch.compile may trace

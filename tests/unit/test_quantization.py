@@ -793,6 +793,15 @@ def test_quantize_keeps_the_features_calibration_finds_largest_unquantised() -> 
     assert errors[None, 2] < errors[None, 0]
 
 
+@pytest.mark.parametrize("training", [False, True])
+def test_the_modules_quantize_makes_take_the_networks_mode(training: bool) -> None:
+    lm = _lm().train(training)
+
+    quantize(lm, tied_heads=True)
+
+    assert {module.training for module in lm.modules()} == {training}
+
+
 def test_calibration_restores_the_training_mode_of_modules_the_network_does_not_register() -> None:
     torch.manual_seed(0)
     moe = build_moe_lm(MoeFactorySpec(base=SPEC, capacity_factor=0.0)).train()

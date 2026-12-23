@@ -248,8 +248,13 @@ class MoELayerNode(Node):
                 raise ValueError(f"expert {expert_index} d_model {expert_d_model!r} does not match " f"{int(d_model)}")
 
     def rebuild_model(self) -> None:
-        """Rebuild the aggregate `ModuleDict` from live child modules."""
+        """Rebuild the aggregate `ModuleDict` from live child modules, in the training mode of the one it replaces.
 
+        Computing a state ID, saving and copying rebuild it, and the mixture reads its mode for
+        input jitter and statistics, so a mixture in evaluation mode stays in it.
+        """
+
+        previous = self.model
         self.model = torch.nn.ModuleDict(
             {
                 "gate": self.gating_node.model or torch.nn.Identity(),
@@ -259,6 +264,8 @@ class MoELayerNode(Node):
                 },
             }
         )
+        if previous is not None:
+            self.model.training = previous.training
 
     def child_nodes(self) -> list[Node]:
         """Return router and expert child nodes."""

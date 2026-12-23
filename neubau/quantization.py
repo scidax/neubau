@@ -905,7 +905,8 @@ def _quantize_module(
             if originals is not None:
                 originals[head] = table.detach()
         if adapter is None:
-            node.model = head
+            # In the mode of the embedding it copies, as the node had no module of its own
+            node.model = head.train(embedding.model.training)
         else:
             with_head = AdapterWithTiedHead(OrderedDict(adapter.named_children()))
             with_head.add_module("head", head)
@@ -941,7 +942,7 @@ def _quantize_module(
             in_proj._quantize_from(weight)
             if originals is not None:
                 originals[in_proj] = weight.detach()
-        attention.in_proj = in_proj
+        attention.in_proj = in_proj.train(attention.training)
         setattr(attention, "in_proj_weight", None)
         setattr(attention, "in_proj_bias", None)
         return

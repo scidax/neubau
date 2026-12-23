@@ -194,14 +194,21 @@ class SparseTopKEncoderPopulationLayerNode(EncoderLayer):
                 raise ValueError(f"expert {expert_index} d_model {expert_d_model} does not match {self.d_model}")
 
     def rebuild_model(self) -> None:
-        """Expose child trainables as an aggregate module for checkpoints."""
+        """Expose child trainables as an aggregate module for checkpoints, in the training mode of the one it replaces.
 
+        Computing a state ID, saving and copying rebuild it, and the layer reads its mode for
+        statistics, so a layer in evaluation mode stays in it.
+        """
+
+        previous = self.model
         modules = torch.nn.ModuleDict()
         if self.gating_node.model is not None:
             modules["gate"] = self.gating_node.model
         for expert_index, expert_node in enumerate(self.expert_nodes):
             if expert_node.model is not None:
                 modules[f"expert_{expert_index}"] = expert_node.model
+        if previous is not None:
+            modules.training = previous.training
         self.model = modules
 
     def child_nodes(self) -> list[Node]:

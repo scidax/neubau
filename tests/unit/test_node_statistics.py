@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from pathlib import Path
 from typing import Any
 
@@ -24,7 +24,7 @@ from neubau.node_types import (
 )
 from neubau.node_types.moe import DISPATCH_NAMES
 from neubau.persistence.nodes import compute_node_state_id
-from neubau.utils import make_causal_mask
+from neubau.utils import deepcopy_network, make_causal_mask, walk_child_nodes
 
 
 @pytest.fixture(autouse=True)
@@ -222,6 +222,32 @@ def test_generation_counts_nothing_with_or_without_a_key_value_cache(family: str
     # The same network counts in its own calls
     lm(**_lm_inputs(ModelFactorySpec()))
     assert all(entry["tokens"] > 0 for entry in lm.statistics().values())
+
+
+def _modes(nodes: Iterable[Any]) -> list[bool]:
+    return [visit.node.model.training for visit in walk_child_nodes(nodes) if visit.node.model is not None]
+
+
+@pytest.mark.parametrize("family", ["moe", "population"])
+def test_a_mixture_in_evaluation_mode_stays_in_it_when_saved_copied_or_given_a_state_id(
+    family: str, tmp_path: Path
+) -> None:
+    lm = _mixture_lm(family, "grouped")
+    lm.enable_statistics()
+    lm.eval()
+    assert not any(_modes(lm.nodes.values()))
+
+    # Each of these rebuilds the mixtures' aggregate modules
+    _ = lm.state_id
+    lm.save(parts_dir=tmp_path)
+    copy = deepcopy_network(lm)
+    clones = [node.clone() for node in lm.nodes.values()]
+
+    assert not any(_modes(clones))
+    for network in (lm, copy):
+        assert not any(_modes(network.nodes.values()))
+        network(**_lm_inputs(ModelFactorySpec()))
+        assert all(entry["tokens"] == 0 for entry in network.statistics().values())
 
 
 def test_only_nodes_that_count_statistics_take_the_switch() -> None:
