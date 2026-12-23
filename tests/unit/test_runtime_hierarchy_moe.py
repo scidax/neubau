@@ -53,7 +53,7 @@ def test_composite_reaches_disconnected_parameters_and_training_mode() -> None:
     outer.link("x", "composite")
     outer.link("composite", "out")
 
-    assert composite.child_nodes() == list(inner.nodes.values())
+    assert composite.child_nodes() == [inner.nodes[key] for key in sorted(inner.nodes)]
     assert disconnected.model is not None
     disconnected_parameter_ids = {id(parameter) for parameter in disconnected.model.parameters()}
     outer_parameter_ids = [id(parameter) for parameter in outer.parameters()]

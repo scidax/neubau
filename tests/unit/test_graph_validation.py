@@ -1,12 +1,16 @@
 from __future__ import annotations
 
+import dataclasses
+from pathlib import Path
 import re
+from typing import Any
 import weakref
 
 import pytest
 import torch
 
-from neubau import Network
+from neubau import Network, load_network
+from neubau.factories import ModelFactorySpec, build_default_lm
 from neubau.node_types import (
     WILDCARD_DIM,
     FullyConnectedNode,
@@ -18,6 +22,7 @@ from neubau.node_types import (
     base_node,
 )
 from neubau.node_types.base_node import validate_causal_mask
+from neubau.node_types.transformer_blocks import CausalEncoderLayer
 from neubau.utils import make_causal_mask
 
 
@@ -455,6 +460,79 @@ def test_lock_uses_this_networks_schemas_downstream_of_a_wildcard_reused_node() 
 
     assert composite.input_schemas == [[WILDCARD_DIM, 4]]
     assert any_length(any_length_x=torch.randn(2, 3, 4))["any_length_out"].shape == (2, 3, 4)
+
+
+def _lm_to_lock(**options: Any) -> tuple[Network, dict[str, torch.Tensor]]:
+    torch.manual_seed(0)
+    spec = ModelFactorySpec(vocab_size=40, d_model=16, num_heads=4, d_ff=32, max_seq_len=8, num_encoder_layers=3)
+    lm = build_default_lm(dataclasses.replace(spec, **options)).eval()
+    inputs = {
+        "input_ids": torch.randint(0, 40, (2, 8)),
+        "pad_mask": torch.zeros(2, 8, dtype=torch.bool),
+        "causal_mask": make_causal_mask(8),
+    }
+    return lm, inputs
+
+
+def _layer_keys(network: Network) -> list[str]:
+    return [key for key, node in network.nodes.items() if isinstance(node, CausalEncoderLayer)]
+
+
+def test_lock_takes_consecutive_layers_whose_ports_come_from_inside_and_outside() -> None:
+    lm, inputs = _lm_to_lock()
+    with torch.no_grad():
+        expected = lm(**inputs)["logits"]
+    layers = _layer_keys(lm)
+    assert len(layers) == 3
+
+    # The second layer's port 0 comes from the first, its masks from outside the block
+    composite = lm.lock("block", layers[:2])
+
+    # Three inputs of the first layer, the masks of the second, and the second's output
+    assert sorted(composite.network.nodes) == sorted([*layers[:2], *(f"__in_{index}" for index in range(5)), "__out_0"])
+    assert layers[2] in lm.nodes and not set(layers[:2]) & set(lm.nodes)
+    with torch.no_grad():
+        assert torch.equal(lm(**inputs)["logits"], expected)
+
+
+def test_lock_refuses_a_selection_that_a_path_leaves_and_comes_back_into_before_changing_anything() -> None:
+    lm, inputs = _lm_to_lock()
+    with torch.no_grad():
+        expected = lm(**inputs)["logits"]
+    layers = _layer_keys(lm)
+    nodes = dict(lm.nodes)
+    connections = {source: list(connections) for source, connections in lm.connections.items()}
+
+    with pytest.raises(ValueError, match=f"the path through '{layers[1]}' leaves the selection"):
+        lm.lock("block", [layers[0], layers[2]])
+
+    assert lm.nodes == nodes and lm.connections == connections
+    with torch.no_grad():
+        assert torch.equal(lm(**inputs)["logits"], expected)
+
+
+def test_a_locked_optional_input_may_be_left_out_before_and_after_loading(tmp_path: Path) -> None:
+    lm, inputs = _lm_to_lock(documents=True)
+    with torch.no_grad():
+        expected = lm(**inputs)["logits"]
+
+    lm.lock("block", _layer_keys(lm))
+    loaded = load_network(lm.save(parts_dir=tmp_path), parts_dir=tmp_path).eval()
+
+    with torch.no_grad():
+        assert torch.equal(lm(**inputs)["logits"], expected)
+        assert torch.equal(loaded(**inputs)["logits"], expected)
+
+
+def test_a_locked_network_keeps_its_parameter_names_when_loaded(tmp_path: Path) -> None:
+    lm, _ = _lm_to_lock()
+    lm.lock("block", _layer_keys(lm)[:2])
+
+    loaded = load_network(lm.save(parts_dir=tmp_path), parts_dir=tmp_path)
+
+    expected, actual = lm.state_dict(), loaded.state_dict()
+    assert list(actual) == list(expected)
+    assert all(torch.equal(actual[name], expected[name]) for name in expected)
 
 
 @pytest.mark.parametrize("selection", [[], ["x"], ["out"], ["x", "fc"]])

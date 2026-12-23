@@ -567,6 +567,9 @@ class Network(torch.nn.Module):
         so any child module shared with unlocked outer nodes keeps its identity.
         The locked nodes are replaced by one composite node named `name` wired
         into their former neighbours. Returns the new composite.
+
+        Inputs that were optional stay optional. A selection that a path leaves
+        and comes back into raises ``ValueError`` before the network changes.
         """
 
         from neubau.node_types import CompositeNode, InputNode, OutputNode
@@ -605,6 +608,25 @@ class Network(torch.nn.Module):
             key=lambda c: (c.source, c.output_index),
         )
         internal = [c for c in all_connections if c.source in locked and c.target in locked]
+        # A path that leaves the selection and comes back into it would run through the composite
+        # in a cycle; refuse it before anything changes
+        successors: dict[str, list[str]] = {}
+        for connection in all_connections:
+            successors.setdefault(connection.source, []).append(connection.target)
+        pending = [connection.target for connection in boundary_out]
+        outside: set[str] = set()
+        while pending:
+            node_key = pending.pop()
+            if node_key in outside:
+                continue
+            outside.add(node_key)
+            for target in successors.get(node_key, []):
+                if target in locked:
+                    raise ValueError(
+                        f"Network '{self.name}': cannot lock {sorted(locked)}: the path through {node_key!r} "
+                        f"leaves the selection and comes back into it at {target!r}"
+                    )
+                pending.append(target)
 
         # Move (do not clone) the locked node objects into the composite's
         # internal network so any parameter/expert shared with unlocked outer
@@ -612,8 +634,6 @@ class Network(torch.nn.Module):
         internal_nodes: dict[str, BaseNode] = {
             node_key: self.nodes[node_key] for node_key in self.nodes if node_key in locked
         }
-        for moved_node in internal_nodes.values():
-            reset_node_graph_state(moved_node)
         input_node_names: list[str] = []
         output_node_names: list[str] = []
         for index, connection in enumerate(boundary_in):
@@ -627,24 +647,41 @@ class Network(torch.nn.Module):
                     f"Network '{self.name}': cannot infer schema for locked input from "
                     f"{connection.source!r}[{connection.output_index}]"
                 )
-            internal_nodes[in_name] = InputNode(name=in_name, schema=list(parent_schemas[connection.output_index]))
+            # Optional where an optional input feeds it, so that a call may leave that input out
+            internal_nodes[in_name] = InputNode(
+                name=in_name,
+                schema=list(parent_schemas[connection.output_index]),
+                optional=self._is_optional_input(connection.source),
+            )
+        # Only once every check has passed
+        for node_key in locked:
+            reset_node_graph_state(internal_nodes[node_key])
         for index, _connection in enumerate(boundary_out):
             out_name = f"__out_{index}"
             output_node_names.append(out_name)
             internal_nodes[out_name] = OutputNode(name=out_name)
 
         internal_network = Network(name=f"{self.name}::{name}", nodes=internal_nodes)
-        for index, connection in enumerate(boundary_in):
-            internal_network.link(input_node_names[index], connection.target, input_index=connection.input_index)
-        for connection in internal:
+        internal_links = [
+            *(Connection(input_node_names[index], c.target, 0, c.input_index) for index, c in enumerate(boundary_in)),
+            *internal,
+            *(
+                Connection(c.source, output_node_names[index], c.output_index, 0)
+                for index, c in enumerate(boundary_out)
+            ),
+        ]
+        # Node by node in the order they run, the outputs last, and each node's ports in order, so
+        # that a node's sources are linked before it and its ports linked so far are always 0..n-1
+        position = {node_key: index for index, node_key in enumerate(self.execution_order or [])}
+        for connection in sorted(
+            internal_links, key=lambda c: (position.get(c.target, len(position)), c.target, c.input_index)
+        ):
             internal_network.link(
                 connection.source,
                 connection.target,
                 output_index=connection.output_index,
                 input_index=connection.input_index,
             )
-        for index, connection in enumerate(boundary_out):
-            internal_network.link(connection.source, output_node_names[index], output_index=connection.output_index)
         internal_network._update_graph_state(strict=True)
 
         composite = CompositeNode(

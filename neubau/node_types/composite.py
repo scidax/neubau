@@ -133,9 +133,13 @@ class CompositeNode(Node):
         return self
 
     def child_nodes(self) -> list[Node]:
-        """Return all internal nodes in deterministic mapping order."""
+        """Return all internal nodes, sorted by key.
 
-        return list(self.network.nodes.values())
+        A loaded network lists its nodes by key, so the order, and with it the names of the
+        parameters that a network holding the composite registers, stays the same after loading.
+        """
+
+        return [self.network.nodes[key] for key in sorted(self.network.nodes)]
 
     def include_own_parameters_with_children(self) -> bool:
         """Avoid double-counting the wrapper ModuleDict."""
