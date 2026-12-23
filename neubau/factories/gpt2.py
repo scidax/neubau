@@ -185,8 +185,8 @@ def _gpt2_parameters(network: Network) -> dict[str, tuple[Tensor, bool]]:
     if not isinstance(head, TiedTokenProjectionNode) or head.embedding_node is not embedding:
         raise layout_error("'lm_head' must be a TiedTokenProjectionNode tied to 'text_embed'")
     final_norm = nodes.get("text_encoder_ln")
-    if not isinstance(final_norm, LayerNormNode):
-        raise layout_error("'text_encoder_ln' must be a LayerNormNode")
+    if not isinstance(final_norm, LayerNormNode) or final_norm.eps != _LAYER_NORM_EPSILON:
+        raise layout_error(f"'text_encoder_ln' must be a LayerNormNode with eps={_LAYER_NORM_EPSILON}")
     layers: list[CausalEncoderLayer] = []
     while f"text_encoder_{len(layers)}" in nodes:
         layer = nodes[f"text_encoder_{len(layers)}"]
@@ -197,12 +197,15 @@ def _gpt2_parameters(network: Network) -> dict[str, tuple[Tensor, bool]]:
             or not isinstance(layer.self_attn, torch.nn.MultiheadAttention)
             or not layer.attention_bias
             or layer.norm != "layer"
+            or layer.norm_eps != _LAYER_NORM_EPSILON
+            or layer.sliding_window is not None
             or layer.gated_ffn
             or not layer.ffn_bias
         ):
             raise layout_error(
-                f"{layer.name!r} must be a pre-norm CausalEncoderLayer with layer norms, multi-head attention with "
-                "biases and dense feed-forward layers of its own with biases"
+                f"{layer.name!r} must be a pre-norm CausalEncoderLayer with layer norms of eps={_LAYER_NORM_EPSILON}, "
+                "multi-head attention with biases and without a sliding window, and dense feed-forward layers of "
+                "its own with biases"
             )
         layers.append(layer)
     if not layers:

@@ -324,3 +324,27 @@ def test_gpt2_state_dict_refuses_networks_in_another_layout() -> None:
     post_norm = ModelFactorySpec(positional_encoding="learned", embedding_scale=False)
     with pytest.raises(ValueError, match="'text_encoder_0' must be a pre-norm CausalEncoderLayer"):
         gpt2_state_dict(build_default_lm(post_norm))
+
+
+@pytest.mark.parametrize(
+    ("options", "message"),
+    [
+        ({"sliding_window": 4}, "'text_encoder_0' must be a pre-norm CausalEncoderLayer"),
+        ({"norm_eps": 1e-3}, "'text_encoder_ln' must be a LayerNormNode with eps=1e-05"),
+    ],
+)
+def test_gpt2_state_dict_refuses_layer_options_gpt2_does_not_compute(options: dict[str, Any], message: str) -> None:
+    spec = ModelFactorySpec(
+        vocab_size=11,
+        d_model=8,
+        num_heads=2,
+        d_ff=32,
+        num_encoder_layers=2,
+        max_seq_len=16,
+        norm_first=True,
+        positional_encoding="learned",
+        embedding_scale=False,
+        **options,
+    )
+    with pytest.raises(ValueError, match=message):
+        gpt2_state_dict(build_default_lm(spec))
