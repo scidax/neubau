@@ -434,3 +434,15 @@ def test_networks_grow_on_their_device_and_keep_their_function(device: str) -> N
     merged.train()
     merged(**inputs)["logits"].sum().backward()
     assert all(parameter.grad is not None for parameter in merged.parameters())
+
+
+def test_a_population_layer_records_the_width_of_its_widened_pool() -> None:
+    torch.manual_seed(0)
+    lm = build_population_lm(PopulationFactorySpec(base=SPEC))
+
+    widen_network(lm, d_ff=2 * SPEC.d_ff)
+
+    for key in stack_layers(lm):
+        layer = lm.nodes[key]
+        assert {expert.d_ff for expert in layer.ffn_node.expert_nodes} == {2 * SPEC.d_ff}
+        assert layer.d_ff == 2 * SPEC.d_ff

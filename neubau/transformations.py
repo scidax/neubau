@@ -1192,7 +1192,7 @@ def _edit_mixture(node: Node, edit: Callable[[MoELayerNode], MoELayerNode], oper
 
 
 def _with_ffn_node(layer: EncoderLayer, ffn_node: Node) -> EncoderLayer:
-    """Return a copy of ``layer`` that holds ``ffn_node``; a causal population layer's ``num_experts`` follows it.
+    """Return a copy of ``layer`` that holds ``ffn_node``; a causal population layer's ``num_experts`` and ``d_ff`` follow it.
 
     The copy is in the training mode of ``layer``; ``ffn_node`` keeps its own.
     """
@@ -1212,7 +1212,12 @@ def _with_ffn_node(layer: EncoderLayer, ffn_node: Node) -> EncoderLayer:
     copied = cast(EncoderLayer, layer.clone())
     copied.ffn_node = ffn_node
     if isinstance(copied, SparseTopKCausalEncoderPopulationLayerNode):
-        copied.num_experts = len(cast(SparseTopKMoELayerNode, ffn_node).expert_nodes)
+        experts = cast(SparseTopKMoELayerNode, ffn_node).expert_nodes
+        copied.num_experts = len(experts)
+        # The saved d_ff builds the pool when the layer is made without one: that of its experts
+        widths = {int(width) for width in (getattr(expert, "d_ff", None) for expert in experts) if width is not None}
+        if len(widths) == 1:
+            copied.d_ff = widths.pop()
     _rebuild_model(copied, layer)
     return copied
 
