@@ -38,3 +38,24 @@ forward pass (`moe_fixed`), which was 16.3 % slower relative to plain PyTorch: 3
 slowdown lies within the noise between two runs of the same code. In the check of `4579eb1` on
 another rented RTX 4090 the first CPU run of this time was the slow one as well: 65.3 ms, against
 47.4 ms in the second run and 46.8 ms at `edbd2d2`.
+
+`0.3.0-d114e34-cuda-medium-bfloat16.json` and `0.3.0-d114e34-cpu-small.json` measure the release
+candidate on another rented RTX 4090 and its CPU, an AMD EPYC 7642 on one thread, on 23 December
+2026, again with `edbd2d2` and a second run of the candidate on the same machine.
+
+On the CPU every time lies within 4 % of `edbd2d2`'s relative to plain PyTorch, except the fixed
+dispatch's forward pass in the candidate's second run, 28 % slower than in its first: the noise of
+the earlier checks again.
+
+The GPU's times varied far more than on the earlier machines. Plain PyTorch's own training step took
+11.8 to 14.9 ms for the dense model and 58 to 82 ms for the mixture across the three runs, where in
+the check of `fdc32d1` every time lay within 2 %. Relative to plain PyTorch the candidate's dense
+model and grouped mixture lie within 8 % of `edbd2d2`'s. The fixed dispatch's forward pass was 9 %
+and 12 % slower, its training step 19 % and 3 %; without the plain models, its own times lie within
+3 % of `edbd2d2`'s. The population model has no plain counterpart: its forward pass lies within 5 %
+of `edbd2d2`'s, but its training step took 56.2 and 51.2 ms against 39.4 ms, 43 % and 30 % longer.
+That was not seen elsewhere. On the same machine's CPU the population model's training step lies
+within 0.4 % of `edbd2d2`'s, and in the check of `fdc32d1` it lay within 0.2 % on the GPU. On an
+Apple M1 Pro's GPU (MPS), at the `medium` size and at a batch of one sequence of 16 positions, where
+the host's work dominates a step, and on its CPU at that batch, `d114e34`'s training step lies
+within 2 % of `edbd2d2`'s; those runs are not recorded here.

@@ -736,8 +736,9 @@ version is below 1.0, minor versions may change the public API and the save form
   `--threshold` (10 % by default) allows, relative to the plain models, used more memory, broke the
   graph more often or failed to compile. `--compile` also times both implementations compiled; it
   takes minutes per model on a CPU and is off by default. `benchmarks/results/` holds runs on one
-  CPU thread and on an RTX 4070: on the CPU, NEUBAU's dense model took 1.5 % longer for a forward
-  pass than plain PyTorch, and the fixed mixture 60 % longer.
+  CPU thread, on an RTX 4070 and on rented RTX 4090s and their CPUs (see its README). In the first
+  CPU run NEUBAU's dense model took 1.5 % longer for a forward pass than plain PyTorch, and the
+  fixed mixture 60 % longer; in the release candidate's, on another CPU, 2.6 % and 74 %.
 - The README shows how to load the weights of GPT-2, Llama and the other open models, generate text,
   quantise a model for generation and record training history, and says how to export a network. The
   architecture notes describe the new parts, map GPT-2's and Llama's parameter names to NEUBAU's

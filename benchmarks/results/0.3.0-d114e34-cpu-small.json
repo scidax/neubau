@@ -1,0 +1,138 @@
+{
+  "format": "neubau-speed/1",
+  "created": "2026-12-23T16:14:15+00:00",
+  "neubau": {
+    "version": "0.3.0",
+    "commit": "d114e34c0ed5777fb1e22b1effa50baba09b16e1",
+    "uncommitted_changes": false
+  },
+  "environment": {
+    "python": "3.14.10",
+    "torch": "2.13.0+cu130",
+    "cuda": "13.0",
+    "platform": "Linux-5.15.0-198-generic-x86_64-with-glibc2.39",
+    "cpu": "AMD EPYC 7642 48-Core Processor",
+    "cpu_count": 192,
+    "threads": 1,
+    "device": "cpu",
+    "device_name": "AMD EPYC 7642 48-Core Processor"
+  },
+  "settings": {
+    "size": "small",
+    "dtype": "float32",
+    "rounds": 10,
+    "round_time": 0.2,
+    "compile": null,
+    "vocab_size": 2048,
+    "d_model": 128,
+    "num_heads": 4,
+    "d_ff": 512,
+    "num_layers": 4,
+    "moe_layers": [
+      1,
+      2,
+      1
+    ],
+    "num_experts": 4,
+    "batch_size": 4,
+    "seq_len": 128
+  },
+  "models": {
+    "dense": {
+      "parameters": 1071872,
+      "run_settings": {
+        "activation_checkpointing": "False",
+        "padding_side": "right",
+        "right_padding_check": "first"
+      },
+      "max_abs_diff": 0.0,
+      "neubau": {
+        "forward_ms": 24.1261,
+        "train_step_ms": 85.5092,
+        "train_step_peak_mb": 28.567,
+        "graph_count": 1,
+        "graph_breaks": 0,
+        "break_reasons": []
+      },
+      "plain": {
+        "forward_ms": 23.5161,
+        "train_step_ms": 84.5655,
+        "train_step_peak_mb": 28.567
+      },
+      "forward_vs_plain": 1.0259,
+      "train_step_vs_plain": 1.0112
+    },
+    "moe": {
+      "parameters": 2654992,
+      "run_settings": {
+        "activation_checkpointing": "False",
+        "dispatch": "grouped",
+        "padding_side": "right",
+        "right_padding_check": "first"
+      },
+      "max_abs_diff": 0.0,
+      "neubau": {
+        "forward_ms": 40.3259,
+        "train_step_ms": 132.8934,
+        "train_step_peak_mb": 43.249,
+        "graph_count": 9,
+        "graph_breaks": 8,
+        "break_reasons": [
+          "Skip inlining `torch.compiler.disable()`d function"
+        ]
+      },
+      "plain": {
+        "forward_ms": 39.0165,
+        "train_step_ms": 128.1959,
+        "train_step_peak_mb": 43.247
+      },
+      "forward_vs_plain": 1.0336,
+      "train_step_vs_plain": 1.0366
+    },
+    "moe_fixed": {
+      "parameters": 2654992,
+      "run_settings": {
+        "activation_checkpointing": "False",
+        "dispatch": "fixed",
+        "padding_side": "right",
+        "right_padding_check": "first"
+      },
+      "max_abs_diff": 0.0,
+      "neubau": {
+        "forward_ms": 68.1659,
+        "train_step_ms": 229.2086,
+        "train_step_peak_mb": 73.335,
+        "graph_count": 1,
+        "graph_breaks": 0,
+        "break_reasons": []
+      },
+      "plain": {
+        "forward_ms": 39.0947,
+        "train_step_ms": 118.0759,
+        "train_step_peak_mb": 43.247
+      },
+      "forward_vs_plain": 1.7436,
+      "train_step_vs_plain": 1.9412
+    },
+    "population": {
+      "parameters": 1072388,
+      "run_settings": {
+        "activation_checkpointing": "False",
+        "dispatch": "grouped",
+        "padding_side": "right",
+        "right_padding_check": "first"
+      },
+      "neubau": {
+        "forward_ms": 41.7979,
+        "train_step_ms": 125.3645,
+        "train_step_peak_mb": 41.755,
+        "graph_count": 9,
+        "graph_breaks": 8,
+        "break_reasons": [
+          "Skip inlining `torch.compiler.disable()`d function"
+        ]
+      }
+    }
+  },
+  "seconds": 57.4
+}
