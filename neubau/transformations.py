@@ -1540,6 +1540,8 @@ def _units_add_nothing(
     """
 
     def bias(rows: Tensor) -> Tensor:
+        """Return the input projection's bias at ``rows``, or zeros where it has none."""
+
         return first.bias[rows] if first.bias is not None else first.weight.new_zeros(len(rows))
 
     silent = (second.weight[:, units] == 0).all(dim=0)

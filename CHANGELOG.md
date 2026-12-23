@@ -443,6 +443,8 @@ version is below 1.0, minor versions may change the public API and the save form
     new modules, which `network` and the composite nodes in it hold afterwards, through the new
     `CompositeNode.refresh_model()`; another network that shares such a node keeps registering the
     old module, in `parameters()`, `state_dict()` and `to()`, until `quantize` is called on it too.
+    A linear module that several nodes share is quantised once, and a `MultiheadAttention` that
+    several nodes share is refused.
     The weights cannot be trained, `gpt2_state_dict`, `llama_state_dict` and `phi3_state_dict`
     refuse quantised networks with a `ValueError`, and the node transformations other than
     `post_norm_to_pre_norm` refuse quantised nodes: load weights and transform first, and quantise
@@ -556,7 +558,8 @@ version is below 1.0, minor versions may change the public API and the save form
     on each process, so sharding a network with sparse mixtures needs PyTorch 2.13 or newer, whose
     `FSDPModule.set_reduce_scatter_unused_params` has every process reduce every expert's weights;
     older versions raise a `ValueError` for such networks and shard dense ones. A network with
-    placed experts cannot be sharded.
+    placed experts cannot be sharded, and `spread_experts` and `quantize` refuse a sharded network:
+    place experts and quantise before sharding.
   - Saving a node or network, or working out a state ID, while its weights are sharded raises a
     `ValueError`; inside `neubau.gathered_weights(network)` the nodes hold their full weights and
     save as usual, on one process. To continue, load the network on every process and shard it

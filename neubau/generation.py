@@ -193,10 +193,10 @@ class KVCache:
     equally often, since each call gathers weights from all of them. :func:`generate` stops
     early on a process whose sequences have all stopped, so give the processes the same
     ``max_new_tokens`` and no ``stop_token``, or prompts that stop together. Continuous
-    batching (fewer rows than prompts) and a paged cache too small for every sequence at its
-    longest also make the number of calls depend on each process's prompts, so give a sharded
-    network's cache a row for every prompt and, when paged, blocks for every sequence at its
-    longest.
+    batching (fewer rows than prompts), a paged cache too small for every sequence at its longest
+    and ``continuation`` also make the number of calls depend on each process's prompts, so give a
+    sharded network's cache a row for every prompt and, when paged, blocks for every sequence at
+    its longest, and no ``continuation``.
 
     A row can start a new sequence while the others go on: :meth:`reset` with ``rows`` empties
     some rows, and calls inside :meth:`for_rows` run for some rows only, such as the prompts

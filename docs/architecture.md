@@ -1053,7 +1053,11 @@ feature, and the forward pass is `linear(x, weight.to(x.dtype)) * scales + bias`
 under autocast the scales multiply the weight instead, where the product could overflow. With
 4 bits two values share a byte, the even input feature in the high half, and each output
 feature has a scale and a zero point per `group_size` input features, `(q - 8) * scale + zero`,
-the layout of PyTorch's own int4 kernel. On CUDA in bfloat16 with compute capability 8.0 or
+the layout of PyTorch's own int4 kernel. A group's zero point is rounded to the scales' dtype
+first; where that moves it by more than half a scale, as bfloat16 can for a group far from zero,
+the group's scale grows until the 16 values reach both ends of the group. Float16 scales may be
+subnormal, down to 2^-17, so that small weights are not rounded more coarsely than their range
+needs. On CUDA in bfloat16 with compute capability 8.0 or
 newer, layers whose sizes it takes multiply with that kernel (`aten._weight_int4pack_mm`); its
 packed copy of the weights depends on the device, so it lives in buffers that are not saved and
 are built again on every move and load. Other 4-bit layers dequantise and then multiply.
@@ -1064,10 +1068,12 @@ dense and gated feed-forward layers, experts, fully connected nodes such as an u
 adapters. Routers, embeddings, norms, convolutions and biases keep their weights. A module
 changes its class in place, as `torch.nn.utils.parametrize` does, so the aggregate modules of
 mixtures, populations and composites, the nodes' attributes and the network's module
-registration keep referring to the same objects. `MultiheadAttention` reads its weights itself
+registration keep referring to the same objects. A linear module that several nodes share is
+quantised once, so that they all hold the quantised module. `MultiheadAttention` reads its weights itself
 and cannot use a quantised module, so an encoder layer that has one gets an equivalent
 `GroupedQueryAttention` over the same parameters, whose `in_proj` module then holds the
-quantised fused projection. Decoder layers and attention nodes get a `SplitProjectionAttention`
+quantised fused projection; a `MultiheadAttention` that several nodes share is refused, since
+each would get a module of its own. Decoder layers and attention nodes get a `SplitProjectionAttention`
 instead, with a module for each of the query, key, value and output projections, since their
 cross-attention projects the queries and the keys of different inputs; it computes what
 `MultiheadAttention` computes, masks and dropout included, through scaled dot-product attention,
@@ -1351,7 +1357,9 @@ sharded weight for a full one, once per weight so that ties stay tied; the nodes
 digests go by each weight's storage as well as its shape, dtype and version, so they tell a gathered
 weight from the one before. Saving, or working out a state ID, with sharded weights outside it
 raises. To load, every process loads the network and shards it again. A network has either placed
-experts or sharded weights, not both.
+experts or sharded weights, not both: `shard_network` refuses placed experts, and
+`spread_experts` and `quantize` refuse a sharded network, so place experts and quantise before
+sharding.
 
 A key-value cache's network shares the source network's nodes but is a network of its own, which
 FSDP does not know. It calls the nodes through the source's `_node_runners`, so each node's unit
