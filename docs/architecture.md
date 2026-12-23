@@ -1545,6 +1545,12 @@ adopt persisted tensors rather than copying them into constructor-default tensor
 floating dtype and requested placement survive reload. Tensors that a node does not save, such
 as the table of sinusoidal positions, move to `map_location` with them.
 
+A node's configuration lists, under `frozen`, the names of its saved parameters that do not
+train, only when there are any, and loading freezes them again. The list enters the state ID, so
+freezing a weight gives its node a new state, while nodes without frozen weights keep theirs.
+NEUBAU 0.2.0 passes over the key and loads every weight trainable, as it always did; the weights
+compute the same, so the list needs no requirement (below).
+
 ### What a node file requires
 
 A node rebuilds from the configuration keys its class reads, and NEUBAU 0.2.0's classes pass

@@ -1078,6 +1078,30 @@ def test_a_network_loads_to_another_device_with_the_tensors_it_does_not_save(tmp
     torch.testing.assert_close(loaded(x=inputs.to(device))["out"].cpu(), expected)
 
 
+def test_frozen_weights_stay_frozen_through_saving_and_loading(tmp_path: Path) -> None:
+    spec = ModelFactorySpec(vocab_size=20, d_model=8, num_heads=2, d_ff=16, max_seq_len=6, num_encoder_layers=2)
+    lm = build_default_lm(spec)
+    state_ids = {key: compute_node_state_id(node) for key, node in lm.nodes.items()}
+    lm.nodes["text_embed"].model.requires_grad_(False)
+    for name, parameter in lm.nodes["text_encoder_1"].model.named_parameters():
+        parameter.requires_grad_("norm" not in name)
+
+    save_network(lm, parts_dir=tmp_path)
+    loaded = load_network(lm.object_id, parts_dir=tmp_path)
+
+    def flags(network: Network) -> dict[str, bool]:
+        """Return whether each parameter of ``network`` trains, by name."""
+
+        return {name: parameter.requires_grad for name, parameter in network.named_parameters()}
+
+    assert flags(loaded) == flags(lm)
+    assert not all(flags(loaded).values()) and any(flags(loaded).values())
+    # Nodes without frozen weights save as before; freezing gives a node a new state, also the
+    # head that saves the tied embedding weight
+    changed = {key for key, node in lm.nodes.items() if compute_node_state_id(node) != state_ids[key]}
+    assert changed == {"text_embed", "lm_head", "text_encoder_1"}
+
+
 def test_positional_encodings_saved_without_encoding_load_as_sinusoidal(
     tmp_path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

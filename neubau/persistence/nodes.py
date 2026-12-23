@@ -317,6 +317,10 @@ def _build_node_spec(
     if _uses_child_storage(node):
         config["child_node_refs"] = _child_node_refs(node)
     weight_state = _weight_state(node, save_context=save_context)
+    # The saved weights that do not train, which loading freezes again
+    frozen = _frozen_parameters(node, weight_state)
+    if frozen:
+        config["frozen"] = frozen
     weights_digest = _cached_weight_digest(node, weight_state)
     interfaces = _interfaces(node)
     state_payload = {
@@ -360,6 +364,30 @@ def _build_node_spec(
         "written_at": datetime.now(UTC).isoformat(),
     }
     return spec, weight_state
+
+
+def _frozen_parameters(node: Any, weight_state: dict[str, torch.Tensor]) -> list[str]:
+    """Return, sorted, the names of the parameters in ``weight_state`` that do not train."""
+
+    model = getattr(node, "model", None)
+    if model is None:
+        return []
+    return sorted(
+        name
+        for name, parameter in model.named_parameters(remove_duplicate=False)
+        if not parameter.requires_grad and name in weight_state
+    )
+
+
+def _freeze_saved_parameters(node: Any, frozen: Any, context: str) -> None:
+    """Freeze the parameters of ``node`` that the saved list ``frozen`` names."""
+
+    model = getattr(node, "model", None)
+    parameters = dict(model.named_parameters(remove_duplicate=False)) if model is not None else {}
+    if not isinstance(frozen, list) or not all(isinstance(name, str) and name in parameters for name in frozen):
+        raise ValueError(f"{context} freezes {frozen!r}, which are not all parameters of the node")
+    for name in frozen:
+        parameters[name].requires_grad_(False)
 
 
 def build_node_spec(node: Any, *, metadata: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -616,6 +644,7 @@ def _load_node(
     node_cls = _import_class(str(spec["node_class"]))
     config = dict(spec.get("config") or {})
     quantization = config.pop("quantization", None)
+    frozen = config.pop("frozen", None)
     callable_id = spec.get("callable_id")
     class_name = str(spec["node_class"])
     child_ref_list = config.get("child_node_refs")
@@ -687,6 +716,8 @@ def _load_node(
     if map_location is not None and getattr(node, "model", None) is not None:
         # The tensors the state does not hold, such as sinusoidal positions, were made on the CPU
         node.model.to(map_location)
+    if frozen is not None:
+        _freeze_saved_parameters(node, frozen, f"Node state {object_id}:{resolved_state_id}")
     node_cache[cache_key] = node
     return node
 

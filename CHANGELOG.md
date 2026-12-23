@@ -663,6 +663,11 @@ version is below 1.0, minor versions may change the public API and the save form
   left the tensors that saving leaves out, the table of sinusoidal positions, on the CPU, so the
   network's first call raised a `ValueError` for nodes on several devices. They now move to
   `map_location` with the weights.
+- Saving did not record which weights were frozen, so they trained again after loading. A node now
+  saves the names of its frozen parameters in its configuration, under `frozen` and only when there
+  are any, and loading freezes them again. The list enters the state ID, so freezing a weight gives
+  its node a new state; nodes without frozen weights keep theirs. NEUBAU 0.2.0 loads such files with
+  every weight trainable.
 
 ### Packaging, CI and documentation
 
