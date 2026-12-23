@@ -3,166 +3,6 @@
 Notable changes to NEUBAU. Versions follow [semantic versioning](https://semver.org/); while the
 version is below 1.0, minor versions may change the public API and the save format.
 
-## Unreleased
-
-### Upgrading from 0.3.0
-
-- `KVCache` refuses a `dtype` that is neither floating nor `torch.int8`. It used to accept one
-  and wrote the keys and values into it, converted to integers.
-- A paged cache hands out blocks for the real tokens of a call only, not for its padding, which
-  goes to the block that no sequence holds. A short prompt in a batch of longer ones, or a sequence
-  that stopped and feeds padding, no longer takes blocks it does not fill, and the outputs at
-  padding positions are no longer those of an unpaged cache; at real tokens they are.
-- With a paged cache too small for every sequence at its longest, its prompt and
-  `max_new_tokens - 1` positions more (`draft_tokens` more with a draft), `generate` batches
-  continuously, also with a row for every prompt, and counts the blocks on the host, where it used
-  to raise a `ValueError` once the blocks ran out, or after compiled steps that had run out and
-  given wrong tokens. A sequence starts once the free blocks hold its prompt and its next call,
-  and takes blocks as it grows; where a call's new positions do not fit, `generate` preempts the
-  sequence that started last, as vLLM does: its blocks go back, and it starts again later with its
-  prompt and all its tokens so far in one call and goes on as before, with the tokens it would
-  have had otherwise, greedily and with a generator per prompt. So a sequence that stops early
-  never holds blocks for positions it does not reach, and only a sequence that alone needs more
-  blocks than the cache has raises a `ValueError`, when it needs them. Compiled steps never run
-  out of blocks. On a CPU, 64 prompts with replies of 1 to 32 tokens that a `stop` ended, in 8
-  rows with 24 blocks of 16 positions, took 137 steps instead of the 200 that admitting each
-  sequence at its longest took, and computed 7.9 % more positions, those of preempted sequences
-  again.
-- A causal layer under `attention_kernel="flex"` that attends with scaled dot-product attention
-  in a call of several tokens says so with the new `FlexAttentionFallbackWarning`, where it used
-  to fall back silently. The warning names the layer and the reasons: not compiled, a device
-  other than CUDA, attention dropout in training, heads that are not a power of two of at least
-  16 dimensions, a causal mask that is not a boolean `(T, T)` mask, or a cache's rolling
-  buffers. A network warns once per reasons, a layer run on its own too, and while
-  `torch.compile` traces a layer the warning comes as it traces, without breaking the graph.
-  One-token steps never warn. `warnings.filterwarnings("ignore",
-  category=neubau.FlexAttentionFallbackWarning)` silences it, and
-  `neubau.sequence_attention.flex_attention_obstacles` lists the reasons for a call.
-
-### New
-
-- **Continuous batching.** `generate(..., max_batch_size=...)`, or a cache with fewer rows than
-  prompts, extends that many sequences at a time, and a row whose sequence stops takes the next
-  prompt at once, instead of feeding padding until the longest sequence of its batch ends. Greedy
-  tokens are those of one batch of all prompts; sampling stays reproducible with a generator but
-  draws in another order. A cache with more rows than prompts leaves the extra rows idle, so a
-  compiled cache of one size serves any number of prompts. On a CPU, 64 prompts with replies of 1
-  to 32 tokens (12.6 on average) in rows of 8 left 9.8 % of the row-steps idle instead of 60.5 %
-  in batches of 8, with 111 instead of 248 one-token calls. The architecture notes describe it
-  ("Continuous batching").
-  - `KVCache.reset(rows=...)` empties some rows: their lengths become 0, and a paged cache takes
-    back their blocks, onto a stack of free blocks from which the next calls take them.
-  - `KVCache.for_rows(rows)` runs the calls of `cache.network` inside it for those rows only,
-    such as the prompts of new sequences while the others go on. These calls run as prompts do,
-    eagerly or with the compiled prompts, so a compiled step keeps its shape; compiled prompts take
-    one more graph for calls for several rows and one for a single row.
-  - `KVCache.call_lengths()` gives the lengths of the rows a call runs for, which the causal
-    layers' flex attention masks now read instead of `lengths`.
-- **Speculative decoding.** `generate(..., draft=small_lm, draft_tokens=4, draft_cache=None)` lets
-  a draft network with the same inputs and vocabulary propose `draft_tokens` tokens per sequence in
-  as many calls, which the network checks in one call of `draft_tokens + 1` tokens (Leviathan et
-  al., 2023; Chen et al., 2023). Greedy tokens are those of `generate` without a draft; sampling
-  keeps a proposal with probability `min(1, p / q)` and draws the next token from `max(0, p - q)`,
-  so the tokens follow the network's distribution. A compiled cache runs the checks as steps of
-  that length, in a graph of their own with the fixed dispatch, rather than as prompts. Both caches
-  need `draft_tokens` more positions and no rolling buffers. With fewer rows than prompts
-  (`max_batch_size`, or caches with fewer rows) it batches continuously, a row taking the next
-  prompt in both caches once its sequence stops. With `draft_statistics=DraftStatistics()`,
-  `generate` adds up the rounds, the proposals checked and those kept (`acceptance_rate`). On a
-  CPU, a network of 4 layers with a copy of itself as draft generated 48 tokens for 16 prompts in
-  17, 11 and 7 of its calls instead of 48 with 2, 4 and 8 proposals per round; with noise of 2 % of
-  each weight's standard deviation on the draft in 19, 16 and 12, and with 5 % in 39, 37 and 37. In
-  rows of 8, 64 prompts with replies of 1 to 32 tokens (16.7 on average) took 73 rounds instead of
-  165 in batches of 8, with 17.0 % of the row-rounds idle instead of 63.3 %, for a draft proposing
-  2 tokens of which the network kept 57.6 %. The architecture notes describe it ("Speculative
-  decoding").
-  - `KVCache.truncate(lengths)` shortens the sequences to the given lengths, which drops the
-    proposals the network does not keep; a paged cache keeps their blocks for the sequence.
-- **Control over each sequence.** `generate` takes options for each sequence that reinforcement
-  learning with environments needs. The architecture notes describe them ("Sequences that stop and
-  go on").
-  - `generator` may be a sequence of generators, one per prompt: each sequence draws its tokens
-    from its own, so that they depend only on its prompt and its generator, whatever the batch, the
-    rows and continuous batching, with a draft too.
-  - `top_p` samples from the nucleus, the most likely tokens whose probabilities add up to it,
-    after `top_k`, with a draft too.
-  - `max_new_tokens` may be one number per prompt. A cache then needs as many positions as the
-    longest sequence, its prompt and `max_new_tokens - 1` positions more, and at least as many as
-    the padded prompts, which `generate` now asks for whatever the numbers of tokens: for prompts
-    of different lengths that is fewer than `prompt_len + max_new_tokens - 1` where the longest
-    prompts take fewer tokens.
-  - `stop(index, segment)` sees the tokens a sequence generated since its prompt, or since it last
-    went on, and ends the sequence where it returns True, such as where its text ends a turn.
-  - `continuation(index, segment)`, called whenever a sequence stops, may return tokens to feed
-    it, such as an environment's answer: the sequence takes them in, in its own row, and goes on
-    generating, without the other rows waiting for it and without its context computed again. The
-    returned tokens are those that follow each prompt, generated and fed; `max_new_tokens` counts
-    the generated ones. It needs a given cache, whose `max_len` bounds each sequence; in a paged
-    cache the fed tokens take blocks as they run, as other tokens do. On a CPU, 32
-    episodes of 4 turns in 8 rows computed 2,456 positions instead of 6,436 with a call per turn
-    that runs each context again, and took 1.00 instead of 1.23 s with a network of 4 layers of
-    width 256. A draft takes neither `stop` nor `continuation`.
-  - `return_log_probs=True` makes `generate` return `(tokens, pad_mask, log_probs)`: the
-    log-probability of each new token under the network's distribution at its position, the
-    log-softmax of the logits over `temperature` (1 when greedy), before `top_k` and `top_p`, which
-    objectives that weigh a sample by the probability of the policy that drew it, such as PPO's,
-    need. With a draft it is the network's, not the draft's. It is 0 where `pad_mask` is True and
-    NaN at the tokens a continuation fed, and is worked out on the device, without reading more on
-    the host.
-- **Generation without a cache.** `generate(..., use_cache=False)` runs the network over each
-  context again for every new token, for networks a cache cannot run and for contexts longer than
-  the network takes, which keep their last `window` tokens: by default as many as an `input_ids`
-  input of fixed length holds, or the positional encodings. Sampling, `max_new_tokens`, `stop`,
-  `continuation` (without a cache and without `max_len`), `max_batch_size`, which batches
-  continuously, and `return_log_probs` work as with a cache, whose tokens it gives up to rounding
-  while the contexts fit, and mixtures of experts run without their capacity limit here too. Where
-  `generate` cannot make a cache, its error now points to `use_cache=False`. The architecture notes
-  describe it ("Generation without a cache").
-- **Keys and values in 8 bits.** `KVCache(..., dtype=torch.int8)` stores keys and values as
-  `int8` with a symmetric scale per position and head in the weights' dtype, for paged, rolling
-  and unpaged buffers, compiled or not. A vector of `head_dim` values takes `head_dim + 2` bytes
-  instead of `2 * head_dim` in bfloat16: a GPT-2-sized cache of 8 sequences of 1024 positions
-  takes 148.5 instead of 288 MiB. The logits move by less than 1 % of their range in the tests.
-  Layers attend to a copy multiplied back by the scales, so the cache saves memory, not time.
-  `KVCache.nbytes` gives the bytes of a cache's keys and values, and `cache.quantized` whether it
-  keeps them in 8 bits.
-- **Packed documents.** A row can hold several documents one after another, as packed training
-  batches do, instead of one and its padding. An integer document index, `(batch, seq_len)`, on
-  an optional fourth port of `CausalEncoderLayer` and `SparseTopKCausalEncoderPopulationLayerNode`
-  keeps each token's attention within its own document and starts rotary positions again at each
-  document's first token; on an optional second port of `PositionalEncodingNode` it does the same
-  for learned and sinusoidal positions. Each document then gets the logits and gradients it would
-  get alone, up to rounding, with either `padding_side`, sliding windows, activation
-  checkpointing, statistics and `torch.compile`. The masks combine in one mask per row: flex
-  attention's block mask under `attention_kernel="flex"`, which skips the blocks between
-  documents, and otherwise a dense mask, with which PyTorch takes its memory-efficient kernel
-  rather than flash attention.
-  - `InputNode(..., optional=True)` makes an input a call may leave out or give as None; the
-    ports it links to then receive None. An input that is not optional saves as before.
-  - `build_text_input_group(..., documents=True)` adds an optional `documents` input, which
-    `build_lm_network` and `build_multi_token_lm_network` link to the positional encoding and the
-    causal layers. A network built with it and called without it computes as one built without.
-  - `neubau.utils.document_positions(documents)` gives each token's position in its document,
-    and `document_mask(documents)` the `(batch, seq_len, seq_len)` mask that blocks the keys of
-    other documents.
-  - `KVCache(..., documents=True)` takes a document index in its calls, so a cached row can hold
-    several documents too. It keeps each position's document and where that document starts: a
-    call's first token continues its row's last document if its index is that document's, later
-    tokens start one where the index changes, and a call without an index continues each row's
-    last document. Each new token attends within its document and its positions count from the
-    document's start, so the outputs are those of the whole packed row without a cache, with
-    paged and rolling buffers, `truncate`, `reset` and `for_rows` too. Cached prompts attend with
-    flex attention under `attention_kernel="flex"` as before; one-token steps attend with scaled
-    dot-product attention rather than the flex decoding kernel. Other caches refuse a document
-    index with a `ValueError`. `KVCache.document_starts` gives where the documents of a call's
-    new tokens start.
-  - `ModelFactorySpec(documents=True)` gives the language models of every family, multi-token
-    models included, the optional `documents` input. It counts in `spec_fingerprint` only where
-    set, and the population family, which refuses the layer options of open models, takes it.
-  - A node that only one network uses takes the interface of that network's current links when
-    they change, such as an optional port linked after the others. A node shared with another
-    network still raises `ValueError` for an incompatible interface.
-
 ## 0.3.0 (2026-12-20)
 
 ### Upgrading from 0.2.0
@@ -209,13 +49,15 @@ version is below 1.0, minor versions may change the public API and the save form
   every token. The architecture notes describe the cache ("Key-value cache").
   - `KVCache(network, batch_size=..., max_len=..., dtype=None)` allocates at full size a key and a
     value buffer of `(batch_size, num_kv_heads, max_len, head_dim)` per `CausalEncoderLayer`,
-    population layers included, in the layers' dtype unless `dtype` is given. `cache.network` runs
-    the network's nodes with the cache, with inputs of any length, and gives the outputs of the
-    whole sequence up to rounding, for the language models of every factory family. Prompts of
-    different lengths form one right-padded batch; each sequence's positions continue from its own
-    length, and a sequence that has stopped keeps its row and feeds padding, so every call keeps its
-    shapes. On a CPU, a 4-layer `build_default_lm` with `d_model=128` extended 4 prompts of 32
-    tokens by 128 tokens each in 0.13 s, against 2.9 s computing the whole sequence for every token.
+    population layers included, in the layers' dtype unless `dtype` is given: a floating dtype, or
+    `torch.int8` (see "Keys and values in 8 bits"), and any other raises a `ValueError`.
+    `cache.network` runs the network's nodes with the cache, with inputs of any length, and gives
+    the outputs of the whole sequence up to rounding, for the language models of every factory
+    family. Prompts of different lengths form one right-padded batch; each sequence's positions
+    continue from its own length, and a sequence that has stopped keeps its row and feeds padding,
+    so every call keeps its shapes. On a CPU, a 4-layer `build_default_lm` with `d_model=128`
+    extended 4 prompts of 32 tokens by 128 tokens each in 0.13 s, against 2.9 s computing the whole
+    sequence for every token.
   - The cache is a run setting, `kv_cache`, of `CausalEncoderLayer`,
     `SparseTopKCausalEncoderPopulationLayerNode`, `PositionalEncodingNode` and
     `SparseTopKMoELayerNode`. No network saves it (`neubau.run_settings.UNSAVED_RUN_SETTINGS`), so
@@ -260,14 +102,17 @@ version is below 1.0, minor versions may change the public API and the save form
   - `KVCache(..., block_size=..., num_blocks=None)` pages the cache: every layer without a rolling
     buffer keeps a pool of `num_blocks` blocks of `block_size` positions, by default as many as
     `batch_size` sequences of `max_len` positions need, which the sequences share. A call hands each
-    sequence the free blocks it needs, on the device, so compiled steps keep their shapes, and
+    sequence the free blocks its real tokens need, on the device, so compiled steps keep their
+    shapes; its padding goes to a block that no sequence holds, so a short prompt in a batch of
+    longer ones, or a sequence that stopped and feeds padding, takes no blocks it does not fill.
     `reset` takes them all back (`cache.block_table`, `cache.free_blocks`). In eager mode a call for
     which too few blocks are free raises a `ValueError` before any layer writes. A compiled call is
     not checked: one that runs out of blocks overwrites blocks of other sequences and leaves
-    `free_blocks` negative, after which `generate` raises a `ValueError` at its end, and so does the
-    next eager call until `reset`. The outputs are those of an unpaged cache, but each layer gathers
-    its sequences' blocks into an unpaged buffer in every step: on an RTX 4070 paging cost 3 to 5 %
-    of the tokens per second for one sequence and 24 to 28 % for sixteen.
+    `free_blocks` negative, and the next eager call raises a `ValueError` until `reset`; `generate`
+    counts the blocks on the host, so its steps never run out (see "Continuous batching"). The
+    outputs at real tokens are those of an unpaged cache, but each layer gathers its sequences'
+    blocks into an unpaged buffer in every step: on an RTX 4070 paging cost 3 to 5 % of the tokens
+    per second for one sequence and 24 to 28 % for sixteen.
   - Cached calls must run without gradients, and padding must be on the right. `cache.network`
     called inside another network's forward pass raises a `ValueError`, and
     `torch.compile(cache.network)` raises a `ValueError` that points to `cache.compile()` while
@@ -275,6 +120,141 @@ version is below 1.0, minor versions may change the public API and the save form
     uncompiled. A cache refuses networks without a causal layer, with another node that combines
     positions, such as a non-causal encoder layer, a decoder layer or an attention node, with a
     causal layer that runs twice, or with a `PositionalEncodingNode` shorter than `max_len`.
+- **Continuous batching.** `generate(..., max_batch_size=...)`, or a cache with fewer rows than
+  prompts, extends that many sequences at a time, and a row whose sequence stops takes the next
+  prompt at once, instead of feeding padding until the longest sequence of its batch ends. Greedy
+  tokens are those of one batch of all prompts; sampling stays reproducible with a generator but
+  draws in another order. A cache with more rows than prompts leaves the extra rows idle, so a
+  compiled cache of one size serves any number of prompts. On a CPU, 64 prompts with replies of 1
+  to 32 tokens (12.6 on average) in rows of 8 left 9.8 % of the row-steps idle instead of 60.5 %
+  in batches of 8, with 111 instead of 248 one-token calls. The architecture notes describe it
+  ("Continuous batching").
+  - `KVCache.reset(rows=...)` empties some rows: their lengths become 0, and a paged cache takes
+    back their blocks, onto a stack of free blocks from which the next calls take them.
+  - `KVCache.for_rows(rows)` runs the calls of `cache.network` inside it for those rows only,
+    such as the prompts of new sequences while the others go on. These calls run as prompts do,
+    eagerly or with the compiled prompts, so a compiled step keeps its shape; compiled prompts take
+    one more graph for calls for several rows and one for a single row.
+  - `KVCache.call_lengths()` gives the lengths of the rows a call runs for, which the causal
+    layers' flex attention masks read.
+  - With a paged cache too small for every sequence at its longest, its prompt and `max_new_tokens -
+    1` positions more (`draft_tokens` more with a draft), `generate` batches continuously, also with
+    a row for every prompt, and counts the blocks on the host. A sequence starts once the free
+    blocks hold its prompt and its next call, and takes blocks as it grows; where a call's new
+    positions do not fit, `generate` preempts the sequence that started last, as vLLM does: its
+    blocks go back, and it starts again later with its prompt and all its tokens so far in one call
+    and goes on as before, with the tokens it would have had otherwise, greedily and with a
+    generator per prompt. So a sequence that stops early never holds blocks for positions it does
+    not reach, and only a sequence that alone needs more blocks than the cache has raises a
+    `ValueError`, when it needs them. Compiled steps never run out of blocks. On a CPU, 64 prompts
+    with replies of 1 to 32 tokens that a `stop` ended, in 8 rows with 24 blocks of 16 positions,
+    took 137 steps instead of the 200 that admitting each sequence at its longest took, and computed
+    7.9 % more positions, those of preempted sequences again.
+- **Speculative decoding.** `generate(..., draft=small_lm, draft_tokens=4, draft_cache=None)` lets
+  a draft network with the same inputs and vocabulary propose `draft_tokens` tokens per sequence in
+  as many calls, which the network checks in one call of `draft_tokens + 1` tokens (Leviathan et
+  al., 2023; Chen et al., 2023). Greedy tokens are those of `generate` without a draft; sampling
+  keeps a proposal with probability `min(1, p / q)` and draws the next token from `max(0, p - q)`,
+  so the tokens follow the network's distribution. A compiled cache runs the checks as steps of
+  that length, in a graph of their own with the fixed dispatch, rather than as prompts. Both caches
+  need `draft_tokens` more positions and no rolling buffers. With fewer rows than prompts
+  (`max_batch_size`, or caches with fewer rows) it batches continuously, a row taking the next
+  prompt in both caches once its sequence stops. With `draft_statistics=DraftStatistics()`,
+  `generate` adds up the rounds, the proposals checked and those kept (`acceptance_rate`). On a
+  CPU, a network of 4 layers with a copy of itself as draft generated 48 tokens for 16 prompts in
+  17, 11 and 7 of its calls instead of 48 with 2, 4 and 8 proposals per round; with noise of 2 % of
+  each weight's standard deviation on the draft in 19, 16 and 12, and with 5 % in 39, 37 and 37. In
+  rows of 8, 64 prompts with replies of 1 to 32 tokens (16.7 on average) took 73 rounds instead of
+  165 in batches of 8, with 17.0 % of the row-rounds idle instead of 63.3 %, for a draft proposing
+  2 tokens of which the network kept 57.6 %. The architecture notes describe it ("Speculative
+  decoding").
+  - `KVCache.truncate(lengths)` shortens the sequences to the given lengths, which drops the
+    proposals the network does not keep; a paged cache keeps their blocks for the sequence.
+- **Control over each sequence.** `generate` takes options for each sequence that reinforcement
+  learning with environments needs. The architecture notes describe them ("Sequences that stop and
+  go on").
+  - `generator` may be a sequence of generators, one per prompt: each sequence draws its tokens
+    from its own, so that they depend only on its prompt and its generator, whatever the batch, the
+    rows and continuous batching, with a draft too.
+  - `top_p` samples from the nucleus, the most likely tokens whose probabilities add up to it,
+    after `top_k`, with a draft too.
+  - `max_new_tokens` may be one number per prompt. A cache then needs as many positions as the
+    longest sequence, its prompt and `max_new_tokens - 1` positions more, and at least as many as
+    the padded prompts, which `generate` asks for whatever the numbers of tokens: for prompts
+    of different lengths that is fewer than `prompt_len + max_new_tokens - 1` where the longest
+    prompts take fewer tokens.
+  - `stop(index, segment)` sees the tokens a sequence generated since its prompt, or since it last
+    went on, and ends the sequence where it returns True, such as where its text ends a turn.
+  - `continuation(index, segment)`, called whenever a sequence stops, may return tokens to feed
+    it, such as an environment's answer: the sequence takes them in, in its own row, and goes on
+    generating, without the other rows waiting for it and without its context computed again. The
+    returned tokens are those that follow each prompt, generated and fed; `max_new_tokens` counts
+    the generated ones. It needs a given cache, whose `max_len` bounds each sequence; in a paged
+    cache the fed tokens take blocks as they run, as other tokens do. On a CPU, 32
+    episodes of 4 turns in 8 rows computed 2,456 positions instead of 6,436 with a call per turn
+    that runs each context again, and took 1.00 instead of 1.23 s with a network of 4 layers of
+    width 256. A draft takes neither `stop` nor `continuation`.
+  - `return_log_probs=True` makes `generate` return `(tokens, pad_mask, log_probs)`: the
+    log-probability of each new token under the network's distribution at its position, the
+    log-softmax of the logits over `temperature` (1 when greedy), before `top_k` and `top_p`, which
+    objectives that weigh a sample by the probability of the policy that drew it, such as PPO's,
+    need. With a draft it is the network's, not the draft's. It is 0 where `pad_mask` is True and
+    NaN at the tokens a continuation fed, and is worked out on the device, without reading more on
+    the host.
+- **Generation without a cache.** `generate(..., use_cache=False)` runs the network over each
+  context again for every new token, for networks a cache cannot run and for contexts longer than
+  the network takes, which keep their last `window` tokens: by default as many as an `input_ids`
+  input of fixed length holds, or the positional encodings. Sampling, `max_new_tokens`, `stop`,
+  `continuation` (without a cache and without `max_len`), `max_batch_size`, which batches
+  continuously, and `return_log_probs` work as with a cache, whose tokens it gives up to rounding
+  while the contexts fit, and mixtures of experts run without their capacity limit here too. Where
+  `generate` cannot make a cache, its error points to `use_cache=False`. The architecture notes
+  describe it ("Generation without a cache").
+- **Keys and values in 8 bits.** `KVCache(..., dtype=torch.int8)` stores keys and values as
+  `int8` with a symmetric scale per position and head in the weights' dtype, for paged, rolling
+  and unpaged buffers, compiled or not. A vector of `head_dim` values takes `head_dim + 2` bytes
+  instead of `2 * head_dim` in bfloat16: a GPT-2-sized cache of 8 sequences of 1024 positions
+  takes 148.5 instead of 288 MiB. The logits move by less than 1 % of their range in the tests.
+  Layers attend to a copy multiplied back by the scales, so the cache saves memory, not time.
+  `KVCache.nbytes` gives the bytes of a cache's keys and values, and `cache.quantized` whether it
+  keeps them in 8 bits.
+- **Packed documents.** A row can hold several documents one after another, as packed training
+  batches do, instead of one and its padding. An integer document index, `(batch, seq_len)`, on
+  an optional fourth port of `CausalEncoderLayer` and `SparseTopKCausalEncoderPopulationLayerNode`
+  keeps each token's attention within its own document and starts rotary positions again at each
+  document's first token; on an optional second port of `PositionalEncodingNode` it does the same
+  for learned and sinusoidal positions. Each document then gets the logits and gradients it would
+  get alone, up to rounding, with either `padding_side`, sliding windows, activation
+  checkpointing, statistics and `torch.compile`. The masks combine in one mask per row: flex
+  attention's block mask under `attention_kernel="flex"`, which skips the blocks between
+  documents, and otherwise a dense mask, with which PyTorch takes its memory-efficient kernel
+  rather than flash attention.
+  - `InputNode(..., optional=True)` makes an input a call may leave out or give as None; the
+    ports it links to then receive None. An input that is not optional saves as before.
+  - `build_text_input_group(..., documents=True)` adds an optional `documents` input, which
+    `build_lm_network` and `build_multi_token_lm_network` link to the positional encoding and the
+    causal layers. A network built with it and called without it computes as one built without.
+  - `neubau.utils.document_positions(documents)` gives each token's position in its document,
+    and `document_mask(documents)` the `(batch, seq_len, seq_len)` mask that blocks the keys of
+    other documents.
+  - `KVCache(..., documents=True)` takes a document index in its calls, so a cached row can hold
+    several documents too. It keeps each position's document and where that document starts: a
+    call's first token continues its row's last document if its index is that document's, later
+    tokens start one where the index changes, and a call without an index continues each row's
+    last document. Each new token attends within its document and its positions count from the
+    document's start, so the outputs are those of the whole packed row without a cache, with
+    paged and rolling buffers, `truncate`, `reset` and `for_rows` too. Cached prompts attend with
+    flex attention under `attention_kernel="flex"` as before; one-token steps attend with scaled
+    dot-product attention rather than the flex decoding kernel. Other caches refuse a document
+    index with a `ValueError`. `KVCache.document_starts` gives where the documents of a call's
+    new tokens start.
+  - `ModelFactorySpec(documents=True)` gives the language models of every family, multi-token
+    models included, the optional `documents` input. It counts in `spec_fingerprint` only where
+    set, and the population family, which refuses the layer options of open models, takes it.
+  - A node that only one network uses takes the interface of that network's current links when
+    they change, such as an optional port linked after the others. A node shared with another
+    network still raises `ValueError` for an incompatible interface.
+
 - **Layers of open models, and their published weights.**
   - `EncoderLayer` and `CausalEncoderLayer` take the layer options of open models such as Llama,
     Mistral, Qwen and Phi, each off by default: `num_kv_heads`, grouped-query attention, in which
@@ -322,6 +302,15 @@ version is below 1.0, minor versions may change the public API and the save form
     those of `"sdpa"` up to rounding, but on an RTX 4070, in training steps of GPT-2 small's shape
     at 1,024 positions in bfloat16, flex attention ran at 22,200 tokens per second against 38,300
     with left padding, so `"sdpa"` stays the default.
+  - A causal layer under `attention_kernel="flex"` that attends with scaled dot-product attention in
+    a call of several tokens says so with the new `FlexAttentionFallbackWarning`, instead of falling
+    back silently. The warning names the layer and the reasons: not compiled, a device other than
+    CUDA, attention dropout in training, heads that are not a power of two of at least 16
+    dimensions, a causal mask that is not a boolean `(T, T)` mask, or a cache's rolling buffers. A
+    network warns once per reasons, a layer run on its own too, and while `torch.compile` traces a
+    layer the warning comes as it traces, without breaking the graph. One-token steps never warn.
+    `warnings.filterwarnings("ignore", category=neubau.FlexAttentionFallbackWarning)` silences it,
+    and `neubau.sequence_attention.flex_attention_obstacles` lists the reasons for a call.
   - The RMS norms of the layers, QK-norm and the new `RMSNormNode` are
     `neubau.node_types.layer_modules.LlamaRMSNorm`, a `torch.nn.RMSNorm` that casts back to the
     input's dtype before it multiplies by its weight, as Transformers' `LlamaRMSNorm` does: in
