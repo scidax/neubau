@@ -8,6 +8,7 @@ from pathlib import Path
 import contextlib
 import copy
 import threading
+from typing import Any
 from unittest import mock
 
 import pytest
@@ -26,6 +27,7 @@ from neubau.factories import (
     build_population_lm,
 )
 from neubau.generation import _output
+from neubau.growing import deepen_network
 from neubau.node_types import (
     CausalEncoderLayer,
     CompositeNode,
@@ -38,7 +40,9 @@ from neubau.node_types import (
 )
 from neubau.node_types.base_node import validate_right_padded
 from neubau.persistence.nodes import compute_node_state_id
+from neubau.quantization import quantize
 from neubau.run_settings import RUN_SETTING_NAMES, UNSAVED_RUN_SETTINGS, validate_run_setting, validate_run_settings
+from neubau.transformations import replace_node
 from neubau.utils import deepcopy_network, make_causal_mask, walk_child_nodes
 from neubau.visualization import render_network_summary, summarize_network
 
@@ -981,6 +985,56 @@ def test_generate_samples_with_temperature_and_top_k() -> None:
     for seed in range(8):
         first = sample(seed, temperature=5.0, top_k=3)[:, 0]
         assert (top3 == first[:, None]).any(dim=1).all()
+
+
+def test_generate_refuses_a_cache_made_before_the_network_changed_its_nodes() -> None:
+    lm, draft = _lm(), _lm()
+    input_ids = torch.randint(0, VOCAB, (2, 4))
+    cache = KVCache(lm, batch_size=2, max_len=MAX_SEQ_LEN)
+    draft_cache = KVCache(draft, batch_size=2, max_len=MAX_SEQ_LEN)
+    # Weights and modules may change: the cache runs the same nodes
+    quantize(lm)
+    expected, _ = generate(lm, input_ids, max_new_tokens=3)
+    assert torch.equal(generate(lm, input_ids, max_new_tokens=3, cache=cache)[0], expected)
+
+    deepen_network(lm, init="copy")
+    with pytest.raises(ValueError, match="generate got a cache made before network 'lm' changed its nodes"):
+        generate(lm, input_ids, max_new_tokens=3, cache=cache)
+    replace_node(draft, "text_encoder_0", draft.nodes["text_encoder_0"].clone())
+    with pytest.raises(ValueError, match="generate got a draft_cache made before network 'lm' changed its nodes"):
+        generate(lm, input_ids, max_new_tokens=3, draft=draft, draft_cache=draft_cache)
+    # New caches run the network as it is now
+    expected, _ = generate(lm, input_ids, max_new_tokens=3, use_cache=False)
+    assert torch.equal(
+        generate(lm, input_ids, max_new_tokens=3, cache=KVCache(lm, batch_size=2, max_len=12))[0], expected
+    )
+
+
+@pytest.mark.skipif(not torch.backends.mps.is_available(), reason="needs an MPS device")
+@pytest.mark.parametrize("options", [{}, {"max_batch_size": 1}, {"use_cache": False}])
+def test_generate_takes_prompts_on_the_cpu_for_a_network_on_another_device(options: dict[str, Any]) -> None:
+    lm = _lm().to("mps")
+    input_ids = torch.randint(0, VOCAB, (2, 4))
+    expected, _ = generate(lm, input_ids.to("mps"), max_new_tokens=3, **options)
+
+    tokens, _ = generate(lm, input_ids, max_new_tokens=3, **options)
+
+    assert tokens.device.type == "mps" and torch.equal(tokens, expected)
+
+
+def test_a_cache_refuses_a_network_with_a_layer_and_its_deep_copy() -> None:
+    lm = _lm()
+    twin = copy.deepcopy(lm.nodes["text_encoder_0"])
+    twin.name = "text_encoder_1"
+    replace_node(lm, "text_encoder_1", twin)
+
+    with pytest.raises(ValueError, match="'text_encoder_0' and 'text_encoder_1' of network 'lm' have one object ID"):
+        KVCache(lm, batch_size=1, max_len=MAX_SEQ_LEN)
+    # A clone has an ID of its own
+    clone = lm.nodes["text_encoder_0"].clone()
+    clone.name = "text_encoder_1"
+    replace_node(lm, "text_encoder_1", clone)
+    assert len(KVCache(lm, batch_size=1, max_len=MAX_SEQ_LEN)._keys) == 2
 
 
 def test_generate_reuses_a_given_cache() -> None:

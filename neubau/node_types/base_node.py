@@ -105,7 +105,8 @@ class _RunState(threading.local):
     network's ``_run_key``. ``settings`` holds the run settings of the forward pass, which the
     properties made with ``run_setting`` read, or None outside a forward pass.
     ``counts_statistics`` is False while the nodes count no statistics (see
-    ``counting_no_statistics``).
+    ``counting_no_statistics``), and ``capacity_limits`` while mixtures of experts apply no
+    capacity limit (see ``applying_no_capacity_limits``).
 
     The state belongs to the thread, so networks that share nodes run with their own settings in
     several threads at once. It is a ``threading.local`` rather than a context variable because
@@ -122,6 +123,8 @@ class _RunState(threading.local):
         self.settings: _PassRunSettings | None = None
         # False while generate runs the network, whose calls count no statistics
         self.counts_statistics = True
+        # False while generate runs the network without a cache, whose mixtures apply no capacity limit
+        self.capacity_limits = True
 
 
 @contextlib.contextmanager
@@ -135,6 +138,23 @@ def counting_no_statistics() -> Iterator[None]:
         yield
     finally:
         state.counts_statistics = before
+
+
+@contextlib.contextmanager
+def applying_no_capacity_limits() -> Iterator[None]:
+    """Have the mixtures of experts apply no capacity limit in this thread inside the block, as under a cache.
+
+    Generation without a cache runs its calls in such a block. It changes no node, so other threads,
+    and the networks that share the mixtures there, keep their limits.
+    """
+
+    state = _RUN_STATE
+    before = state.capacity_limits
+    state.capacity_limits = False
+    try:
+        yield
+    finally:
+        state.capacity_limits = before
 
 
 def _record_run_settings(signature: Any, members: list[tuple[Any, dict[str, Any]]]) -> str:

@@ -10,6 +10,7 @@ from torch import Tensor
 
 from neubau.node_types.base_node import (
     _FORWARD_PASS,
+    _RUN_STATE,
     Node,
     Schema,
     _device_exists,
@@ -708,10 +709,11 @@ class SparseTopKMoELayerNode(MoELayerNode):
     def _capacity(self, num_tokens: int, k: int, num_experts: int) -> int | None:
         """Return each expert's capacity for ``num_tokens`` tokens routed to ``k`` experts each, or None.
 
-        None means no limit: a ``capacity_factor`` of 0 or less, or a key-value cache.
+        None means no limit: a ``capacity_factor`` of 0 or less, a key-value cache, or generation
+        without one (see ``applying_no_capacity_limits``).
         """
 
-        if self.capacity_factor <= 0 or self.kv_cache is not None:
+        if self.capacity_factor <= 0 or self.kv_cache is not None or not _RUN_STATE.capacity_limits:
             return None
         # is_exporting() reads a process-wide flag, which an export in another thread sets too
         if _is_traced() and torch.compiler.is_exporting():

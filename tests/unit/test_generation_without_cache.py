@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 import dataclasses
+import threading
 from typing import Any
 
 import pytest
@@ -20,6 +21,7 @@ from neubau.factories import (
     build_population_lm,
 )
 from neubau.generation import _any_length_network
+from neubau.node_types.base_node import applying_no_capacity_limits
 from neubau.node_types.moe import SparseTopKMoELayerNode
 from neubau.utils import make_causal_mask, walk_child_nodes
 
@@ -194,19 +196,80 @@ def test_contexts_longer_than_the_window_keep_their_most_recent_tokens(layout: s
         assert tokens[row].tolist() == expected
 
 
+def _full_length_logits(lm: Network) -> Tensor:
+    ids = torch.randint(0, SPEC.vocab_size, (3, SPEC.max_seq_len), generator=torch.Generator().manual_seed(5))
+    with torch.no_grad():
+        outputs = lm(
+            input_ids=ids,
+            pad_mask=torch.zeros_like(ids, dtype=torch.bool),
+            causal_mask=make_causal_mask(SPEC.max_seq_len),
+        )
+    return next(iter(outputs.values()))
+
+
+def test_other_threads_keep_the_capacity_limit_while_generating_without_a_cache() -> None:
+    lm = _lm("mixture")
+    prompts, pad_mask = _prompts()
+    factors = _capacity_factors(lm)
+    limited = _full_length_logits(lm)
+    with applying_no_capacity_limits():
+        # The limit drops tokens of these inputs
+        assert not torch.allclose(_full_length_logits(lm), limited)
+    inside, release = threading.Event(), threading.Event()
+    in_callback: list[Tensor] = []
+    errors: list[BaseException] = []
+
+    def stop(index: int, segment: list[int]) -> bool:
+        """Run the network in the callback, between calls, then hold generation until the main thread has run it."""
+
+        in_callback.append(_full_length_logits(lm))
+        inside.set()
+        release.wait(30)
+        return True
+
+    def run() -> None:
+        """Generate without a cache, keeping any error for the main thread."""
+
+        try:
+            generate(lm, prompts[:1], pad_mask=pad_mask[:1], max_new_tokens=2, use_cache=False, stop=stop)
+        except BaseException as error:
+            errors.append(error)
+
+    thread = threading.Thread(target=run)
+    thread.start()
+    try:
+        assert inside.wait(30)
+        during = _full_length_logits(lm)
+        assert _capacity_factors(lm) == factors
+    finally:
+        release.set()
+        thread.join(30)
+    assert not errors
+    assert torch.equal(during, limited)
+    assert torch.equal(in_callback[0], limited)
+    assert torch.equal(_full_length_logits(lm), limited)
+
+
 def test_the_capacity_limit_comes_back_after_an_error() -> None:
     lm = _lm("mixture")
     prompts, pad_mask = _prompts()
     factors = _capacity_factors(lm)
     assert factors and all(factor > 0 for factor in factors)
+    limited = _full_length_logits(lm)
 
-    def stop(index: int, segment: list[int]) -> bool:
-        assert _capacity_factors(lm) == [0.0] * len(factors)
-        raise RuntimeError("stop")
+    def fail(module: torch.nn.Module, args: Any, kwargs: Any) -> None:
+        """Raise in the network's call, inside the block that lifts the limits."""
 
-    with pytest.raises(RuntimeError, match="stop"):
-        generate(lm, prompts, pad_mask=pad_mask, max_new_tokens=4, use_cache=False, stop=stop)
+        raise RuntimeError("call")
+
+    handle = lm.register_forward_pre_hook(fail, with_kwargs=True)
+    try:
+        with pytest.raises(RuntimeError, match="call"):
+            generate(lm, prompts, pad_mask=pad_mask, max_new_tokens=4, use_cache=False)
+    finally:
+        handle.remove()
     assert _capacity_factors(lm) == factors
+    assert torch.equal(_full_length_logits(lm), limited)
 
 
 def test_generate_checks_its_options_without_a_cache() -> None:

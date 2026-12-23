@@ -29,13 +29,13 @@ from neubau.node_types.base_node import (
     Node,
     _PassRunSettings,
     _record_run_settings,
+    applying_no_capacity_limits,
     counting_no_statistics,
     validate_right_padded,
 )
 from neubau.node_types.composite import CompositeNode
 from neubau.node_types.embeddings import PositionalEncodingNode
 from neubau.node_types.io import InputNode
-from neubau.node_types.moe import SparseTopKMoELayerNode
 from neubau.node_types.pooling import MaskedTokenMeanPoolNode
 from neubau.node_types.transformer_blocks import CausalEncoderLayer, DecoderLayer, EncoderLayer
 from neubau.quantization import QuantizedLinear
@@ -105,9 +105,13 @@ class KVCache:
     first unless it is wanted. ``cache.network`` runs its nodes with the run settings that
     ``network`` had when the cache was made, and ``kv_cache``, and leaves the values the nodes
     hold as they are, so the nodes run as before outside its calls. ``network`` itself is not
-    changed, and the cache is never saved. The buffers are on the devices of the layers'
-    weights when the cache is made, in their dtype or in ``dtype``, for example
-    ``torch.bfloat16`` under autocast.
+    changed, and the cache is never saved. The cache runs the nodes and connections ``network``
+    has when it is made: after a change of them, such as by
+    :func:`~neubau.growing.deepen_network` or :func:`~neubau.transformations.replace_node`,
+    make a new cache, as :func:`generate` refuses the old one. Changes of the nodes' weights or
+    modules, such as by :func:`~neubau.quantization.quantize`, need none. The buffers are on
+    the devices of the layers' weights when the cache is made, in their dtype or in ``dtype``,
+    for example ``torch.bfloat16`` under autocast.
 
     With ``dtype=torch.int8`` (``cache.quantized``) the cache keeps keys and values in 8 bits:
     each vector of ``head_dim`` keys or values of a position and head is stored as ``int8``
@@ -207,12 +211,18 @@ class KVCache:
     network proposed and the network did not keep.
 
     Copying a node or network does not copy its cache: the copy holds the same cache, which
-    has buffers for the original layers only, so a copy of ``cache.network`` or of a layer
-    raises ``ValueError`` when it runs with it. Make a new cache from a copied network.
+    has buffers for the original layers only, so a copy of ``cache.network`` raises
+    ``ValueError`` when it runs. Make a new cache from a copied network, and give no copy the
+    original's cache: the buffers go by the layers' object IDs, which ``copy.deepcopy`` keeps.
+    For the same reason a cache refuses a network that holds a layer and its deep copy; copy
+    layers with ``Node.clone()``, which gives them new IDs.
 
     ``network`` may contain no other node that combines positions, such as a non-causal
     encoder layer or an attention node, and it may run each causal layer once only. Every
-    :class:`~neubau.node_types.embeddings.PositionalEncodingNode` needs ``max_len >= L``.
+    :class:`~neubau.node_types.embeddings.PositionalEncodingNode` needs ``max_len >= L``. A
+    composite node needs an inner network whose inputs take any length; the inner inputs of
+    one that :meth:`~neubau.network.Network.lock` made in a network of fixed length have that
+    length, so a cache refuses it, and ``generate(..., use_cache=False)`` runs such a network.
     """
 
     def __init__(
@@ -261,6 +271,8 @@ class KVCache:
         self.source = network
         if network._structure_dirty:
             network._update_graph_state(strict=True)
+        # The nodes and connections the cache serves, which generate checks the network still has
+        self._source_graph = _graph_of(network)
         layers = self._cached_layers()
         self._layers = layers
         self.network: Network = _CachedNetwork(network, self)
@@ -360,6 +372,16 @@ class KVCache:
                     )
         if not layers:
             raise ValueError(f"KVCache: network {self.source.name!r} has no causal encoder layer to cache")
+        # The buffers go by object ID, which copy.deepcopy keeps and Node.clone renews
+        names: dict[str, str] = {}
+        for layer in layers:
+            if str(layer.object_id) in names:
+                raise ValueError(
+                    f"KVCache: the causal layers {names[str(layer.object_id)]!r} and {layer.name!r} of network "
+                    f"{self.source.name!r} have one object ID, as a deep copy of a layer has; copy layers with "
+                    "Node.clone(), which gives a new one"
+                )
+            names[str(layer.object_id)] = str(layer.name)
         return layers
 
     def __repr__(self) -> str:
@@ -1354,6 +1376,33 @@ def _sequence_length(network: Network) -> int | None:
     return None
 
 
+def _graph_of(network: Network) -> tuple[Any, ...]:
+    """Return the nodes of ``network`` and their child nodes, by identity, and its connections.
+
+    A cache holds the nodes it was made from, so their IDs stay unique while it lives.
+    """
+
+    nodes = sorted(
+        (key, tuple(id(visit.node) for visit in walk_child_nodes([node]))) for key, node in network.nodes.items()
+    )
+    connections = sorted(
+        (link.source, link.target, link.output_index, link.input_index)
+        for links in network.connections.values()
+        for link in links
+    )
+    return tuple(nodes), tuple(connections)
+
+
+def _check_graph(cache: KVCache, argument: str) -> None:
+    """Raise ``ValueError`` if the network of ``cache`` changed its nodes or connections since the cache was made."""
+
+    if _graph_of(cache.source) != cache._source_graph:
+        raise ValueError(
+            f"generate got a {argument} made before network {cache.source.name!r} changed its nodes or connections, "
+            "as deepen_network or replace_node change them; it would run the network as it was, so make a new KVCache"
+        )
+
+
 def _causal_mask_inputs(network: Network) -> set[str]:
     """Return the keys of the input nodes that give a causal layer its causal mask.
 
@@ -1627,7 +1676,7 @@ def generate(
     number of tokens. It has a row for every prompt, or for at most ``max_batch_size`` of them.
     A cache made from ``network`` with that many positions is reset and reused instead, with its
     compiled network if :meth:`KVCache.compile` was called, so that later calls do not compile
-    again. A paged cache also needs blocks for the positions its sequences hold together, which
+    again; one made before ``network`` changed its nodes or connections raises ``ValueError``. A paged cache also needs blocks for the positions its sequences hold together, which
     it hands out as they grow. With blocks for every sequence at its longest, its prompt and its
     ``max_new_tokens - 1`` positions more (``draft_tokens`` more with a draft), the prompts run
     as in an unpaged cache. With fewer, ``generate`` batches continuously as below, also with a
@@ -1719,8 +1768,9 @@ def generate(
     continuously, a sequence that stops making room for the next prompt in the next call. While
     the contexts fit into the window, the tokens are those of a cache, up to rounding, but for
     sampling with one generator for all prompts, which gives its numbers out in another order.
-    Mixtures of experts apply no capacity limit in these calls either: ``generate`` sets their
-    ``capacity_factor`` to 0 and gives it back at the end. Each step reads its tokens on the host.
+    Mixtures of experts apply no capacity limit in these calls either, in this thread only:
+    ``capacity_factor`` stays as it is, so other threads, and other networks that share the
+    mixtures, run with their limits meanwhile. Each step reads its tokens on the host.
     It takes neither ``cache`` nor a draft.
 
     With ``return_log_probs=True``, ``generate`` returns ``(tokens, pad_mask, log_probs)``:
@@ -1865,6 +1915,7 @@ def generate(
     else:
         if cache.source is not network:
             raise ValueError("generate got a KVCache made from another network")
+        _check_graph(cache, "cache")
         if max_batch_size is not None and max_batch_size != cache.batch_size:
             raise ValueError(
                 f"generate got max_batch_size={max_batch_size} and a KVCache of batch_size={cache.batch_size}; "
@@ -1887,6 +1938,7 @@ def generate(
                 f"generate needs a draft_cache of the cache's {cache.batch_size} rows and {needed} positions, got "
                 f"{draft_cache!r}"
             )
+        _check_graph(draft_cache, "draft_cache")
         draft_cache.reset()
         for role, held in (("cache", cache), ("draft_cache", draft_cache)):
             if any(window is not None for window in held._windows):
@@ -1944,9 +1996,10 @@ def generate(
     with torch.no_grad():
         # A compiled cache network runs the prompts eagerly, so that it compiles only the
         # one-token step, unless the cache compiles prompts apart, with dynamic shapes
+        # On the cache's device, as the other paths build their calls
         outputs = cache.network(
-            input_ids=input_ids,
-            pad_mask=pad_mask,
+            input_ids=input_ids.to(device),
+            pad_mask=pad_mask.to(device),
             causal_mask=make_causal_mask(prompt_len, device=device),
         )
         rows = torch.arange(batch_size, device=device)
@@ -2123,28 +2176,6 @@ def _recomputed_widths(network: Network, window: int | None) -> tuple[int | None
     return width, window
 
 
-@contextlib.contextmanager
-def _without_capacity_limit(network: Network) -> Iterator[None]:
-    """Run the mixtures of experts of ``network`` without their capacity limit inside the block, as a cache does.
-
-    Sets ``capacity_factor`` to 0 on each :class:`~neubau.node_types.moe.SparseTopKMoELayerNode`
-    with a limit, child nodes included, and gives each its own value back at the end.
-    """
-
-    limited = [
-        (visit.node, visit.node.capacity_factor)
-        for visit in walk_child_nodes(network.nodes.values())
-        if isinstance(visit.node, SparseTopKMoELayerNode) and visit.node.capacity_factor > 0
-    ]
-    for layer, _ in limited:
-        layer.capacity_factor = 0.0
-    try:
-        yield
-    finally:
-        for layer, factor in limited:
-            layer.capacity_factor = factor
-
-
 def _generate_recomputing(
     network: Network,
     prompts: list[list[int]],
@@ -2176,19 +2207,23 @@ def _generate_recomputing(
     # The prompts of the sequences that go on, one per row of the next call
     active = list(range(min(rows, num_prompts)))
     queued = len(active)
-    with torch.no_grad(), _without_capacity_limit(network), counting_no_statistics():
+    with torch.no_grad():
         while active:
             windows = [contexts[prompt][-window:] for prompt in active]
             lengths = [len(tokens) for tokens in windows]
             call_width = max(lengths) if width is None else width
             last = torch.tensor(lengths, dtype=torch.long, device=device)
-            outputs = network(
-                input_ids=torch.tensor(
-                    [tokens + [0] * (call_width - len(tokens)) for tokens in windows], dtype=torch.long, device=device
-                ),
-                pad_mask=torch.arange(call_width, device=device)[None, :] >= last[:, None],
-                causal_mask=make_causal_mask(call_width, device=device),
-            )
+            # The call alone, not the callbacks, runs without the capacity limits and statistics, as with a cache
+            with applying_no_capacity_limits(), counting_no_statistics():
+                outputs = network(
+                    input_ids=torch.tensor(
+                        [tokens + [0] * (call_width - len(tokens)) for tokens in windows],
+                        dtype=torch.long,
+                        device=device,
+                    ),
+                    pad_mask=torch.arange(call_width, device=device)[None, :] >= last[:, None],
+                    causal_mask=make_causal_mask(call_width, device=device),
+                )
             logits = _output(outputs, output_name)
             next_logits = logits[torch.arange(len(active), device=logits.device), last.to(logits.device) - 1]
             chosen = sampling.choose(next_logits, active)
