@@ -32,7 +32,7 @@ from neubau.node_types.layer_modules import (
 from neubau.node_types.moe import SoftmaxGatingNode
 from neubau.node_types.transformer_blocks import DecoderLayer, EncoderLayer
 from neubau.node_types.transformer_heads import AdapterWithTiedHead, MultiTokenPredictionHeadNode
-from neubau.utils import _is_traced, deepcopy_network, validate_flag, walk_child_nodes
+from neubau.utils import _is_traced, deepcopy_network, keeping_training_modes, validate_flag, walk_child_nodes
 
 QuantizationBits = Literal[8, 4]
 QUANTIZATION_BITS: tuple[QuantizationBits, ...] = (8, 4)
@@ -1296,17 +1296,14 @@ def _calibration_inputs(
             samples.setdefault(layer, []).append(flat[_spread(int(flat.shape[0]), per_call, flat.device)].clone())
 
     handles = [module.register_forward_pre_hook(record) for module in modules]
-    modes = {module: module.training for module in network.modules()}
     try:
-        network.eval()
-        with torch.no_grad():
+        with keeping_training_modes(network), torch.no_grad():
+            network.eval()
             for batch in batches:
                 network(**batch)
     finally:
         for handle in handles:
             handle.remove()
-        for module, training in modes.items():
-            module.training = training
     kept = {}
     for layer, parts in samples.items():
         joined = torch.cat(parts)

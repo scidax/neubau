@@ -17,12 +17,14 @@ from neubau.factories import (
     MoeFactorySpec,
     PopulationFactorySpec,
     build_default_lm,
+    build_gpt2_lm,
+    build_llama_lm,
     build_moe_lm,
     build_population_lm,
 )
 from neubau.generation import _any_length_network
-from neubau.node_types import FullyConnectedNode, InputNode, OutputNode
-from neubau.utils import make_causal_mask
+from neubau.node_types import FullyConnectedNode, InputNode, OutputNode, SparseTopKMoELayerNode
+from neubau.utils import make_causal_mask, walk_child_nodes
 
 # Older PyTorch cannot export sequences of any length; export_network refuses them there
 ANY_LENGTH = pytest.mark.skipif(
@@ -148,6 +150,50 @@ def test_export_traces_evaluation_mode_and_restores_the_modes_and_needs_the_fixe
         export_network(torch.nn.Linear(2, 2), _inputs())  # type: ignore[arg-type]
 
 
+def test_export_refuses_inputs_the_network_does_not_have() -> None:
+    lm = _lm("dense")
+    # A network without documents would ignore them, and the program would take them
+    with_documents = {**_inputs(), "documents": torch.zeros(2, SPEC.max_seq_len, dtype=torch.long)}
+    with pytest.raises(ValueError, match=r"Network 'lm' has no inputs \['documents'\]"):
+        export_network(lm, with_documents, any_batch=True)
+
+
+def test_export_restores_the_training_mode_of_modules_the_network_does_not_register() -> None:
+    torch.manual_seed(0)
+    lms = [
+        build_moe_lm(MoeFactorySpec(base=SPEC, capacity_factor=0.0)),
+        build_population_lm(PopulationFactorySpec(base=SPEC, capacity_factor=0.0)),
+    ]
+    for lm in lms:
+        lm.set_run_settings(dispatch="fixed")
+        lm.train()
+        export_network(lm, _inputs())
+        # A mixture's own module, which the network does not register, trains on too
+        models = [visit.node.model for visit in walk_child_nodes(lm.nodes.values()) if visit.node.model is not None]
+        assert all(module.training for model in models for module in model.modules())
+
+
+def test_export_checks_the_dispatch_the_mixtures_run_with_not_the_one_they_hold() -> None:
+    torch.manual_seed(0)
+    moe = build_moe_lm(MoeFactorySpec(base=SPEC, capacity_factor=0.0)).eval()
+    mixtures = [
+        visit.node for visit in walk_child_nodes(moe.nodes.values()) if isinstance(visit.node, SparseTopKMoELayerNode)
+    ]
+    # The network's value overrides the mixtures' own values, which they hold after the assignment
+    moe.set_run_settings(dispatch="fixed")
+    for mixture in mixtures:
+        mixture.dispatch = "grouped"
+    program = export_network(moe, _inputs())
+    with torch.no_grad():
+        torch.testing.assert_close(program.module()(**_inputs())["logits"], _logits(moe, _inputs()), rtol=0, atol=1e-5)
+
+    moe.set_run_settings(dispatch="grouped")
+    for mixture in mixtures:
+        mixture.dispatch = "fixed"
+    with pytest.raises(ValueError, match="needs mixtures with dispatch='fixed'"):
+        export_network(moe, _inputs())
+
+
 def _shaped(batch: int, length: int) -> dict[str, torch.Tensor]:
     """Return inputs of ``batch`` sequences of ``length`` positions, the first one padded on the left."""
 
@@ -184,6 +230,10 @@ LAYOUTS = {
     ),
     "mixture_with_capacity": lambda: _fixed(
         build_moe_lm(MoeFactorySpec(base=SPEC, num_experts=3, capacity_factor=1.25))
+    ),
+    # A capacity of 1 pair per expert for the fewest tokens
+    "mixture_with_many_experts": lambda: _fixed(
+        build_moe_lm(MoeFactorySpec(base=SPEC, num_experts=16, capacity_factor=1.25))
     ),
     "population": lambda: _fixed(build_population_lm(PopulationFactorySpec(base=SPEC))),
     "4-bit": lambda: quantize(build_default_lm(SPEC), bits=4, group_size=8, tied_heads=True),
@@ -271,6 +321,49 @@ def test_a_program_for_any_length_takes_an_example_cut_from_longer_inputs() -> N
     # It takes the length the example was cut from too
     with torch.no_grad():
         torch.testing.assert_close(program(**full)["logits"], _logits(lm, full), rtol=0, atol=1e-5)
+
+
+@ANY_LENGTH
+@pytest.mark.parametrize("family", ["llama", "gpt2"])
+def test_a_network_of_an_open_model_builder_exports_for_any_length_up_to_its_positions(family: str) -> None:
+    torch.manual_seed(0)
+    if family == "llama":
+        lm = build_llama_lm(
+            vocab_size=SPEC.vocab_size,
+            hidden_size=16,
+            intermediate_size=32,
+            num_hidden_layers=2,
+            num_attention_heads=4,
+            max_position_embeddings=SPEC.max_seq_len,
+        )
+    else:
+        lm = build_gpt2_lm(n_layer=2, n_head=4, n_embd=16, n_positions=SPEC.max_seq_len, vocab_size=SPEC.vocab_size)
+    lm.eval()
+
+    # Its inputs take any length already, up to the positions its positional encoding reaches
+    program = export_network(lm, _shaped(3, 7), any_batch=True, any_length=True).module()
+
+    for batch, length in ((3, 7), (1, 1), (2, SPEC.max_seq_len)):
+        inputs = _shaped(batch, length)
+        torch.testing.assert_close(program(**inputs)["logits"], _logits(lm, inputs), rtol=0, atol=1e-5)
+    with pytest.raises(AssertionError, match=f"<= {SPEC.max_seq_len}"):
+        program(**_shaped(2, SPEC.max_seq_len + 1))
+
+
+@ANY_LENGTH
+@pytest.mark.filterwarnings("ignore::neubau.FlexAttentionFallbackWarning")
+def test_a_network_that_runs_the_flex_kernel_exports_for_any_length() -> None:
+    lm = _lm("dense").eval()
+    lm.set_run_settings(attention_kernel="flex")
+
+    program = export_network(lm, _shaped(3, 7), any_length=True).module()
+
+    # Off CUDA the layers attend with scaled dot-product attention, as the network does
+    reference = _any_length_network(lm).eval()
+    for length in (1, 2, 7, SPEC.max_seq_len):
+        inputs = _shaped(3, length)
+        with torch.no_grad():
+            torch.testing.assert_close(program(**inputs)["logits"], reference(**inputs)["logits"], rtol=0, atol=1e-5)
 
 
 def test_a_program_for_any_batch_keeps_the_length() -> None:

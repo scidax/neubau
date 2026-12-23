@@ -23,9 +23,10 @@ from torch.nn.attention import SDPBackend, sdpa_kernel
 from neubau.constants import WILDCARD_DIM
 from neubau.generation import _any_length_network, _sequence_length
 from neubau.network import Network
+from neubau.node_types.embeddings import PositionalEncodingNode
 from neubau.node_types.io import InputNode
 from neubau.node_types.moe import SparseTopKMoELayerNode
-from neubau.utils import validate_flag, walk_child_nodes
+from neubau.utils import keeping_training_modes, validate_flag, walk_child_nodes
 
 # The oldest PyTorch whose torch.export takes a sequence length of any size through the
 # layers' attention: older releases cannot prove a guard on the merged attention masks.
@@ -42,7 +43,8 @@ def export_network(
 ) -> torch.export.ExportedProgram:
     """Return ``network`` exported by ``torch.export`` for inputs shaped like ``inputs``, and save it to ``path`` if given.
 
-    ``inputs`` maps the network's input names to example tensors, as the network takes them.
+    ``inputs`` maps the network's input names to example tensors, as the network takes them;
+    a name the network has no input of raises ``ValueError``.
     The program holds the network's computation in evaluation mode as a graph of PyTorch
     operators, with its weights, quantised ones included as their integers and scales, so it
     runs where PyTorch runs, without NEUBAU: ``torch.export.load(path).module()(**inputs)``
@@ -56,7 +58,9 @@ def export_network(
     built for (``max_seq_len`` for the factories' networks), as a network does that runs with
     a key-value cache: both dimensions of a causal mask, and the sequence dimension of every
     other input of that length, may then have any size in that range, and ``inputs`` may be
-    shorter. That needs a network with causal layers, whose input gives the length. The
+    shorter. That needs a network with causal layers, whose input gives the length; where its
+    inputs take any length already, as those of the open models' builders such as
+    :func:`~neubau.factories.build_llama_lm` do, its positional encodings give it. The
     example must then have at least 2 sequences, or positions, as ``torch.export`` fixes the
     sizes of 1 it traces with, and the input names must be Python identifiers. ``any_length``
     needs PyTorch 2.13 or newer. A program that takes several shapes checks its inputs'
@@ -65,7 +69,10 @@ def export_network(
     The program holds no key-value cache, so each call computes whole sequences. Mixtures of
     experts need ``dispatch="fixed"`` (``network.set_run_settings(dispatch="fixed")``), the
     dispatch that compiles into one graph: the others read how many tokens each expert gets
-    on the host. The modes of the network's modules are restored afterwards.
+    on the host. The training modes of the network's modules, its nodes' included, are restored
+    afterwards. Attention is traced through PyTorch's math kernel, chosen with
+    ``torch.nn.attention.sdpa_kernel``, whose choice holds in every thread while the export runs:
+    attention computed meanwhile in other threads runs through that kernel too.
     """
 
     # Validate inputs
@@ -77,11 +84,16 @@ def export_network(
         raise ValueError("inputs must map the network's input names to tensors")
     any_batch = validate_flag("any_batch", any_batch)
     any_length = validate_flag("any_length", any_length)
+    # The dispatch each mixture runs with in this network, whatever value it holds now
+    if network._run_settings_plan is None:
+        network._plan_run_settings()
     dispatched = sorted(
         {
-            visit.node.name
-            for visit in walk_child_nodes(network.nodes.values())
-            if isinstance(visit.node, SparseTopKMoELayerNode) and visit.node.dispatch != "fixed"
+            node.name
+            for node, name, value in network._run_settings_plan or []
+            if isinstance(node, SparseTopKMoELayerNode)
+            and name == "dispatch"
+            and (node._own_run_setting(name) if value is None else value) != "fixed"
         }
     )
     if dispatched:
@@ -90,10 +102,22 @@ def export_network(
             "dispatch otherwise: network.set_run_settings(dispatch='fixed')"
         )
     length = _sequence_length(network) if any_length else None
-    if any_length and (length is None or length == WILDCARD_DIM):
+    wildcard_sequences = length == WILDCARD_DIM
+    if wildcard_sequences:
+        # Inputs of any length already, as the open models' builders make them: as long as the
+        # positional encodings reach
+        length = min(
+            (
+                visit.node.max_len
+                for visit in walk_child_nodes(network.nodes.values())
+                if isinstance(visit.node, PositionalEncodingNode)
+            ),
+            default=None,
+        )
+    if any_length and length is None:
         raise ValueError(
-            f"export_network with any_length needs a network with causal layers, whose input gives the length of "
-            f"its sequences; network '{network.name}' has none that does"
+            f"export_network with any_length needs a network with causal layers, whose input or positional "
+            f"encoding gives the length of its sequences; network '{network.name}' has none that does"
         )
     named = any_batch or any_length
     if named and not all(name.isidentifier() for name in inputs):
@@ -101,12 +125,23 @@ def export_network(
             f"export_network with any_batch or any_length needs input names that are Python identifiers, got "
             f"{sorted(inputs)}"
         )
+    # The network would ignore an input it does not have, and the program take it
+    input_names = {node.name for node in network.nodes.values() if isinstance(node, InputNode)}
+    unknown = sorted(set(inputs) - input_names)
+    if unknown:
+        raise ValueError(f"Network '{network.name}' has no inputs {unknown}; its inputs are {sorted(input_names)}")
 
     # Trace the network in evaluation mode, through a copy with inputs of any length if asked. A
     # slice of a longer tensor would have torch.export guard against the length it was cut from
     inputs = {name: value.contiguous() for name, value in inputs.items()}
     traced = _any_length_network(network) if any_length else network
-    shapes = _dynamic_shapes(network, traced, inputs, any_batch=any_batch, length=length) if named else None
+    shapes = (
+        _dynamic_shapes(
+            network, traced, inputs, any_batch=any_batch, length=length, wildcard_sequences=wildcard_sequences
+        )
+        if named
+        else None
+    )
     single = sorted(
         f"{name}.shape[{dim}]"
         for name, dims in (shapes or {}).items()
@@ -124,8 +159,7 @@ def export_network(
             f"whose torch.export takes sequences of any length through attention; this is PyTorch "
             f"{torch.__version__}"
         )
-    modes = {module: module.training for module in network.modules()}
-    try:
+    with keeping_training_modes(network):
         # The copy shares the network's modules, so this puts it in evaluation mode too
         network.eval()
         # Trace attention through PyTorch's math kernel. The program keeps
@@ -143,9 +177,6 @@ def export_network(
                     dynamic_shapes=shapes,
                     strict=False,
                 )
-    finally:
-        for module, training in modes.items():
-            module.training = training
     if path is not None:
         torch.export.save(program, Path(path))
     return program
@@ -161,13 +192,20 @@ def _torch_release() -> tuple[int, int]:
 
 
 def _dynamic_shapes(
-    network: Network, traced: Network, inputs: Mapping[str, Tensor], *, any_batch: bool, length: int | None
+    network: Network,
+    traced: Network,
+    inputs: Mapping[str, Tensor],
+    *,
+    any_batch: bool,
+    length: int | None,
+    wildcard_sequences: bool = False,
 ) -> dict[str, dict[int, Any] | None]:
     """Return the ``dynamic_shapes`` of ``torch.export`` for ``inputs``: which of their dimensions take any size.
 
     The batch dimension, the first of an input with one more dimension than its node's schema,
     with ``any_batch``; with a ``length``, the dimensions that ``traced``, the network with inputs
-    of any length, has wildcards in where ``network`` has sizes.
+    of any length, has wildcards in where ``network`` has sizes, or where ``network`` has
+    wildcards too with ``wildcard_sequences``, for a network whose inputs take any length.
     """
 
     batch = Dim("batch", min=1) if any_batch else None
@@ -176,17 +214,13 @@ def _dynamic_shapes(
     wide = {node.name: node for node in traced.nodes.values() if isinstance(node, InputNode)}
     shapes: dict[str, dict[int, Any] | None] = {}
     for name, value in inputs.items():
-        if name not in own:
-            # The network raises for inputs it does not have
-            shapes[name] = None
-            continue
         offset = 1 if value.ndim == len(own[name].schema) + 1 else 0
         dims: dict[int, Any] = {}
         if offset and batch is not None:
             dims[0] = batch
         if sequence is not None:
             for index, (size, any_size) in enumerate(zip(own[name].schema, wide[name].schema, strict=True)):
-                if size != any_size:
+                if size != any_size or (size == WILDCARD_DIM and wildcard_sequences):
                     dims[index + offset] = sequence
         shapes[name] = dims or None
     return shapes

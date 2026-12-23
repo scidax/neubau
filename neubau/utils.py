@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import copy
 import uuid
 from collections.abc import Iterable, Iterator, Sequence
@@ -330,6 +331,27 @@ def prepare_for_inference(nodes: Iterable[Any]) -> None:
     """Switch node modules to evaluation mode."""
 
     set_modules_training_mode(nodes, train=False)
+
+
+@contextlib.contextmanager
+def keeping_training_modes(network: Any) -> Iterator[None]:
+    """Give every module that ``network.train()`` switches its training mode back after the block.
+
+    That is every module of the network, and of its nodes' models and nested networks, child
+    nodes included, also those the network does not register, such as a mixture's own module.
+    """
+
+    roots: list[torch.nn.Module] = [network]
+    for visit in walk_child_nodes(network.nodes.values()):
+        for root in (getattr(visit.node, "model", None), getattr(visit.node, "network", None)):
+            if isinstance(root, torch.nn.Module):
+                roots.append(root)
+    modes = {id(module): (module, module.training) for root in roots for module in root.modules()}
+    try:
+        yield
+    finally:
+        for module, training in modes.values():
+            module.training = training
 
 
 def freeze_network(network: Any) -> Any:

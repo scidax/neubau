@@ -10,6 +10,7 @@ import torch._guards
 import torch.utils.checkpoint
 from torch import Tensor
 from torch._dynamo.comptime import comptime
+from torch.fx.experimental.symbolic_shapes import statically_known_true
 
 from neubau.decode_attention import flex_decode_attention, use_flex_decoding
 from neubau.sequence_attention import (
@@ -1089,7 +1090,8 @@ class CausalEncoderLayer(EncoderLayer):
         ``"flex"`` that cannot run it warns (see the class docstring).
         """
 
-        if self.attention_kernel != "flex" or int(x.shape[1]) < 2:
+        # Without int(), which would fix a length that torch.export takes as any length
+        if self.attention_kernel != "flex" or statically_known_true(x.shape[1] < 2):
             return False
         attention = self.self_attn
         dropout_p = float(attention.dropout) if attention.training else 0.0

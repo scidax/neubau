@@ -1175,11 +1175,15 @@ or size read as a Python value is fixed at the example's. For programs of severa
 input checks compare sizes as they are, which records that two inputs' sizes are equal rather than
 what they are, and the program checks the shapes of each call against the ranges `torch.export`
 derives. Sequences of any length run through the network that a key-value cache runs: the same nodes
-behind inputs whose sequence dimensions take any size. Three things in PyTorch 2.13 needed working
-around. `torch.export` cannot match dynamic shapes to a `forward` that takes only keyword arguments,
+behind inputs whose sequence dimensions take any size, up to the length the network's inputs
+were built for, or, where they take any length already, as the open models' builders make them,
+the length its positional encodings reach. Three things in PyTorch 2.13 needed working around.
+`torch.export` cannot match dynamic shapes to a `forward` that takes only keyword arguments,
 as a network's does, so it traces a module whose `forward` names the inputs. Merging two dimensions
 of which one is symbolic branches on whether that one is 1, which would fix the block size of the
-fixed dispatch, so while exporting the dispatch concatenates its blocks instead. And a program
+fixed dispatch, so while exporting the dispatch concatenates its blocks instead; `torch.arange`
+branches on a size of 1 too, so there each block has at least two rows, the second filler where an
+expert's capacity is one pair. And a program
 cannot store the floor of a division of floats, so while exporting a mixture computes its capacity
 by truncating the quotient, which gives the same for these positive values unless rounding puts the
 exact quotient just below a whole number. An example size of 1 would be fixed too, so the examples

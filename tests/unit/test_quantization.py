@@ -793,6 +793,16 @@ def test_quantize_keeps_the_features_calibration_finds_largest_unquantised() -> 
     assert errors[None, 2] < errors[None, 0]
 
 
+def test_calibration_restores_the_training_mode_of_modules_the_network_does_not_register() -> None:
+    torch.manual_seed(0)
+    moe = build_moe_lm(MoeFactorySpec(base=SPEC, capacity_factor=0.0)).train()
+    _, inputs = _lm_with_outliers()
+    quantize(moe, outlier_features=2, calibration=inputs)
+    # A mixture's own module, which the network does not register, trains on too
+    models = [visit.node.model for visit in walk_child_nodes(moe.nodes.values()) if visit.node.model is not None]
+    assert all(module.training for model in models for module in model.modules())
+
+
 def test_quantize_restores_the_modes_and_saves_the_outlier_features(tmp_path: Path) -> None:
     lm, inputs = _lm_with_outliers()
     lm.train()

@@ -1076,26 +1076,31 @@ class SparseTopKMoELayerNode(MoELayerNode):
             return self._run_kept_pairs(routed_x, expert_ids, order, counts, limits, pair_weights, k, dtype)
 
         # Fill each expert's block with the first pairs it keeps, then with filler
-        block_rows = torch.arange(block_size, device=expert_ids.device)
-        slot_used = (block_rows < kept.unsqueeze(-1)).reshape(-1)
+        rows, limits = block_size, kept
+        # (is_exporting() reads a process-wide flag, which an export in another thread sets too)
+        if _is_traced() and torch.compiler.is_exporting():
+            # torch.arange's strides depend on whether it makes one row, so torch.export would fix
+            # that; exported blocks hold at least two rows, filler beyond the block_size pairs kept
+            rows, limits = torch.sym_max(block_size, 2), kept.clamp(max=block_size)
+        block_rows = torch.arange(rows, device=expert_ids.device)
+        slot_used = (block_rows < limits.unsqueeze(-1)).reshape(-1)
         sorted_positions = (block_starts.unsqueeze(-1) + block_rows).reshape(-1).clamp(max=order.numel() - 1)
         slot_pairs = order.index_select(0, sorted_positions)
         slot_tokens = torch.div(slot_pairs, k, rounding_mode="floor")
         expert_input = torch.where(slot_used.unsqueeze(-1), routed_x.index_select(0, slot_tokens), 0)
 
         # Core computation
-        expert_output = self._run_fixed_blocks(expert_input.view(num_experts, block_size, -1))
+        expert_output = self._run_fixed_blocks(expert_input.view(num_experts, rows, -1))
 
         # Combine the weighted expert outputs per token; filler adds zeros, also where an expert's
         # output for it is not finite, which a combine weight of 0 would turn into NaN
         slot_weights = torch.where(slot_used, pair_weights.index_select(0, slot_pairs), 0).to(expert_output.dtype)
         # Merging the blocks' dimensions branches on whether a block holds one row, which would fix
         # that under torch.export; there the blocks are concatenated instead, at the cost of a copy
-        # (is_exporting() reads a process-wide flag, which an export in another thread sets too)
         if _is_traced() and torch.compiler.is_exporting():
             flat_output = torch.cat(expert_output.unbind(0))
         else:
-            flat_output = expert_output.reshape(num_experts * block_size, -1)
+            flat_output = expert_output.reshape(num_experts * rows, -1)
         weighted = torch.where(slot_used.unsqueeze(-1), flat_output * slot_weights.unsqueeze(-1), 0)
         routed_output = torch.zeros_like(routed_x)
         routed_output.index_add_(0, slot_tokens, weighted.to(routed_output.dtype))
