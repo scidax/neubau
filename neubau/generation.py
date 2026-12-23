@@ -558,7 +558,8 @@ class KVCache:
         bypass the compiled call of ``cache.network`` alone, so other compiled code, in other
         threads too, runs compiled meanwhile. Other options, such as ``backend``, ``mode`` and
         ``fullgraph``, go to ``torch.compile``. The cache's buffers are marked as static
-        inputs, so with ``mode="reduce-overhead"`` the steps run as CUDA graphs.
+        inputs, so with ``mode="reduce-overhead"`` the steps run as CUDA graphs. Options that
+        ``torch.compile`` refuses raise its error and leave the cache compiled as before.
 
         Once compiled, ``cache.network`` runs every call of one token per sequence with the
         run setting ``dispatch="fixed"`` on every node that takes it: the mixtures, those of
@@ -653,7 +654,6 @@ class KVCache:
             if "backend" in options:
                 prompt_options.setdefault("backend", options["backend"])
             prompt_options.setdefault("dynamic", True)
-        self.decode_attention = decode_attention
         options.setdefault("dynamic", False)
         # The cache's tensors keep their addresses for its life. Marked so, the step that writes
         # into them can run as a CUDA graph (mode="reduce-overhead"), which an input that
@@ -664,11 +664,20 @@ class KVCache:
         documents = (self._document_ids, self._document_starts)
         for tensor in (*buffers, self.lengths, self._key_positions, *paging, *documents):
             torch._dynamo.mark_static_address(tensor, guard=False)
-        self.network.compile(**options)
-        cast(_CachedNetwork, self.network).compile_prompts(prompt_options)
+        # torch.compile checks its options when called: compile the prompts first and give them
+        # back their call if the steps' options fail, so that the cache is changed only if both pass
+        network = cast(_CachedNetwork, self.network)
+        prompt_call = network._prompt_call
+        network.compile_prompts(prompt_options)
+        try:
+            network.compile(**options)
+        except BaseException:
+            network._prompt_call = prompt_call
+            raise
+        self.decode_attention = decode_attention
         self.compiles_prompts = prompt_options is not None
         self.tunes_steps = self._tunes_with(options)
-        cast(_CachedNetwork, self.network)._tunes_steps = self.tunes_steps
+        network._tunes_steps = self.tunes_steps
 
     def _tunes_with(self, options: Mapping[str, Any]) -> bool:
         """Return whether steps compiled with ``options`` run with coordinate-descent tuning: with 8-bit layers in Inductor, unless set."""

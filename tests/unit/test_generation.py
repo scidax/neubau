@@ -701,6 +701,12 @@ def test_a_cache_runs_prompts_eagerly_unless_it_compiles_them() -> None:
     with pytest.raises(ValueError, match="prompts must be a bool or a mapping of torch.compile options"):
         cache.compile(prompts="yes")
     assert not cache.compiles_prompts
+    # Options that torch.compile refuses, for the prompts or the steps, leave the cache as it was
+    for options in ({"prompts": {"mode": "unknown"}}, {"prompts": True, "mode": "unknown"}):
+        with pytest.raises(RuntimeError, match="Unrecognized mode=unknown"):
+            cache.compile(decode_attention="sdpa", **options)  # type: ignore[arg-type]
+        assert cache.decode_attention == "flex" and not cache.compiles_prompts
+        assert cache.network._compiled_call_impl is None
     # The prompts take the steps' backend
     cache.compile(backend=_counting_backend(graphs, "first"), prompts=True)
     generate(lm, prompts, max_new_tokens=3, cache=cache)
