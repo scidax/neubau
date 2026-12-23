@@ -214,6 +214,27 @@ def test_a_program_for_any_batch_and_length_gives_the_networks_outputs_at_each(l
 
 
 @ANY_LENGTH
+@pytest.mark.parametrize("positions", ["rotary", "learned"])
+def test_a_program_for_any_batch_and_length_takes_packed_documents(positions: str) -> None:
+    torch.manual_seed(0)
+    spec = dataclasses.replace(SPEC, documents=True, positional_encoding=positions)
+    lm = build_default_lm(spec).eval()
+
+    def packed(batch: int, length: int) -> dict[str, torch.Tensor]:
+        # Two documents per row, the second from the middle on
+        documents = (torch.arange(length) >= length // 2).long().expand(batch, length).clone()
+        return {**_shaped(batch, length), "documents": documents}
+
+    program = export_network(lm, packed(3, 7), any_batch=True, any_length=True).module()
+
+    reference = _any_length_network(lm).eval()
+    for batch, length in ((3, 7), (1, 1), (2, 5), (5, SPEC.max_seq_len), (1, 2)):
+        inputs = packed(batch, length)
+        with torch.no_grad():
+            torch.testing.assert_close(program(**inputs)["logits"], reference(**inputs)["logits"], rtol=0, atol=1e-5)
+
+
+@ANY_LENGTH
 def test_a_program_for_any_length_gives_shorter_sequences_what_the_network_gives_them_padded() -> None:
     lm = _lm("dense").train()
     inputs = _shaped(2, 5)

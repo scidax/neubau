@@ -1165,7 +1165,8 @@ class CausalEncoderLayer(EncoderLayer):
             return empty
 
         # One mask per row: other documents, the causal mask, the window and padding block a key
-        batch_size, seq_len = int(x.shape[0]), int(x.shape[1])
+        # Sizes as they are (symbolic when exported for any batch or length), not int()
+        batch_size, seq_len = x.shape[0], x.shape[1]
         blocked = document_mask(documents)  # (B, T, T)
         if attn_mask is not None:
             blocked = blocked | attn_mask

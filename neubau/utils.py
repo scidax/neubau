@@ -134,10 +134,11 @@ def document_positions(documents: Tensor) -> Tensor:
     count from 0 at each token whose index differs from the token's before it.
     """
 
-    seq_len = int(documents.shape[-1])
+    seq_len = documents.shape[-1]  # symbolic when exported for any length
     steps = torch.arange(seq_len, device=documents.device).expand_as(documents)
-    starts = torch.ones_like(documents, dtype=torch.bool)
-    starts[..., 1:] = documents[..., 1:] != documents[..., :-1]
+    # Each token against the one before it, rolled rather than sliced: slices of length T - 1
+    # would fix the length when exported for any length
+    starts = (documents != torch.roll(documents, shifts=1, dims=-1)) | (steps == 0)
     # The position of the latest start at or before each token
     latest_start = torch.cummax(torch.where(starts, steps, 0), dim=-1).values
     return steps - latest_start
