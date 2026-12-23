@@ -59,3 +59,12 @@ within 0.4 % of `edbd2d2`'s, and in the check of `fdc32d1` it lay within 0.2 % o
 Apple M1 Pro's GPU (MPS), at the `medium` size and at a batch of one sequence of 16 positions, where
 the host's work dominates a step, and on its CPU at that batch, `d114e34`'s training step lies
 within 2 % of `edbd2d2`'s; those runs are not recorded here.
+
+A rerun on another rented RTX 4090, with an AMD EPYC 7C13 host, timed the dense model, the grouped
+mixture and the population model again on the same day: four runs at each commit, in the order ABBA
+ABBA with `d114e34` as A and `edbd2d2` as B. The population model's training step took 31.6 to 33.6
+ms at `d114e34`, 32.8 ms on average, and 32.7 to 34.5 ms at `edbd2d2`, 33.7 ms on average. Its
+forward pass took 15.5 and 15.3 ms on average. The profiler counted the same calls per step at both
+commits, the ones that wait for the GPU included, and the same GPU time, 28.5 ms. The slower
+training steps of the check above came from its host, not from the code. The rerun's runs are not
+recorded here.
