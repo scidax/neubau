@@ -2753,7 +2753,9 @@ def _generate_speculatively(
                     outputs = draft_cache.network(
                         input_ids=fed[:, None], pad_mask=idle[:, None], causal_mask=step_causal_mask
                     )
-                    step_logits = _output(outputs, output_name)[:, -1]
+                    # A copy: the logits are read after the draft's next calls, and a step compiled
+                    # as a CUDA graph (mode="reduce-overhead") overwrites its outputs in the next run.
+                    step_logits = _output(outputs, output_name)[:, -1].clone()
                 fed = sampling.choose(step_logits, row_prompts)
                 proposals.append(fed)
                 proposal_logits.append(step_logits)
