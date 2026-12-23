@@ -192,7 +192,11 @@ class KVCache:
     each process extends its own prompts, and all of them must call the cache's network
     equally often, since each call gathers weights from all of them. :func:`generate` stops
     early on a process whose sequences have all stopped, so give the processes the same
-    ``max_new_tokens`` and no ``stop_token``, or prompts that stop together.
+    ``max_new_tokens`` and no ``stop_token``, or prompts that stop together. Continuous
+    batching (fewer rows than prompts) and a paged cache too small for every sequence at its
+    longest also make the number of calls depend on each process's prompts, so give a sharded
+    network's cache a row for every prompt and, when paged, blocks for every sequence at its
+    longest.
 
     A row can start a new sequence while the others go on: :meth:`reset` with ``rows`` empties
     some rows, and calls inside :meth:`for_rows` run for some rows only, such as the prompts
@@ -1576,8 +1580,9 @@ def generate(
     each sequence then draws every token from its own, on that generator's device, so that its
     tokens depend only on its prompt and its generator, whatever the other prompts, the cache's
     rows and the order in which rows take prompts. A sequence stops after it produces
-    ``stop_token``, or after ``max_new_tokens`` tokens, which may be one number for all prompts or
-    one per prompt, and generation ends when every sequence has stopped.
+    ``stop_token``, or after ``max_new_tokens`` tokens, which may be one number for all prompts
+    (0 returns no tokens) or one per prompt (each at least 1), and generation ends when every
+    sequence has stopped.
 
     Returns ``(tokens, pad_mask)``, both ``(batch, n)`` with ``n`` at most the largest
     ``max_new_tokens`` (more with ``continuation``, see below): the new tokens, and True where a
