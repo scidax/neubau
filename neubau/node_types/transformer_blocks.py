@@ -327,7 +327,7 @@ class EncoderLayer(Node):
     The entropy needs the attention weights, which the fused attention kernels never hold, so
     counting computes them once more, without gradients, in chunks of at most 2**24 scores:
     about as much work again as the attention's scores, and memory for one chunk. Calls with a
-    key-value cache count nothing.
+    key-value cache and the calls of :func:`~neubau.generation.generate` count nothing.
     """
 
     RUN_SETTINGS: ClassVar[dict[str, Any]] = {"activation_checkpointing": False}

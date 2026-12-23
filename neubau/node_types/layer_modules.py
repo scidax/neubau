@@ -86,7 +86,8 @@ class RotaryScaling:
       whose ends are rounded outwards to whole frequencies unless ``truncate`` is False. The
       queries and keys are multiplied by ``attention_factor``, by default
       ``0.1 * log(factor) + 1``, or with ``mscale`` and ``mscale_all_dim`` the ratio of that
-      expression with ``mscale`` and with ``mscale_all_dim`` in front of the logarithm.
+      expression with ``mscale`` and with ``mscale_all_dim`` in front of the logarithm; either
+      is 1 for a ``factor`` of 1 or less.
     - ``"longrope"`` divides each frequency by its own factor: those of ``short_factor`` while a
       call's positions stay within ``original_max_position_embeddings``, those of
       ``long_factor`` beyond it, one per pair of features. The queries and keys are multiplied by
@@ -118,6 +119,8 @@ class RotaryScaling:
     long_factor: tuple[float, ...] | None = None
 
     def __post_init__(self) -> None:
+        """Validate the kind and its fields, and normalise the numbers."""
+
         if not isinstance(self.kind, str) or self.kind not in ROTARY_SCALING_KINDS:
             raise ValueError(f"rotary_scaling kind must be one of {list(ROTARY_SCALING_KINDS)}, got {self.kind!r}")
         object.__setattr__(self, "factor", validate_positive_number("rotary_scaling factor", self.factor))
@@ -752,6 +755,8 @@ class GatedFeedForward(torch.nn.Module):
     def __init__(
         self, d_model: int, d_ff: int, *, activation: ActivationName, dropout_p: float = 0.0, bias: bool = True
     ) -> None:
+        """Create the fused gate and up projection, ``(2 * d_ff, d_model)``, and the down projection."""
+
         super().__init__()
         self.d_ff = int(d_ff)
         self.gate_up_proj = torch.nn.Linear(int(d_model), 2 * self.d_ff, bias=bias)

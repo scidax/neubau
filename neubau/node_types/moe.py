@@ -408,14 +408,16 @@ class SparseTopKMoELayerNode(MoELayerNode):
     other tokens than the whole sequence does, and the cached keys and values of earlier
     positions would no longer match. Cached generation therefore computes what the whole
     sequence computes with ``capacity_factor=0``, for every batch and prompt length.
+    :func:`~neubau.generation.generate` without a cache (``use_cache=False``) applies no limit
+    either, in its own thread only.
 
     With ``statistics_enabled`` set, the layer counts in training mode how its tokens were routed
     (see :meth:`~neubau.node_types.base_node.Node.statistics`): ``tokens``, the tokens it routed, and
     for each expert ``expert_tokens``, the tokens it received, and ``dropped_tokens``, those routed to
     it that it dropped over the capacity limit. Each token counts once per expert it was routed to,
     so the counts of the experts add up to ``top_k`` times ``tokens``; padding counts nowhere. The
-    three dispatches count the same, and calls with a key-value cache count nothing, as in the
-    encoder layers.
+    three dispatches count the same, and calls with a key-value cache and the calls of
+    :func:`~neubau.generation.generate` count nothing, as in the encoder layers.
 
     :meth:`place_experts` places experts on devices of their own, such as other GPUs. The layer
     then sends each expert's rows to the device that holds it and the outputs back to the

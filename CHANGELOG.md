@@ -34,18 +34,18 @@ version is below 1.0, minor versions may change the public API and the save form
   from it before saving and loading has other names. Files saved with `save` are unaffected.
 - Files saved by 0.2.0 load, and their networks and nodes keep their state IDs. A node that uses
   something 0.2.0 does not have is saved with the format marker `neubau.node.v3` and a list of what
-  it requires (see "Node requirements" under "New"): a layer with an option of open models, a layer
-  or expert with the activation `"silu"`, a positional encoding `"none"` (the token positions of
-  factory networks with rotary positions) and a quantised node. NEUBAU 0.2.0 refuses these files
-  with a format mismatch; it used to load a layer whose only such options were `rotary=True` or a
-  `norm_eps` of its own as a layer without them, which computes something else there. Every other
-  node keeps the marker `neubau.node.v2`, which 0.2.0 loads; it ignores the history that node states
-  now carry. Networks keep `neubau.network.v2` unless they save experts placed on devices of their
-  own (`neubau.network.v3`, which 0.2.0 refuses). Networks saved with `dispatch="fixed"` or with the
-  run setting `attention_kernel` keep `neubau.network.v2`, but 0.2.0 refuses them with a
-  `ValueError` for the unknown setting or value. Checked with 0.2.0 itself: language models in
-  GPT-2's layout saved with this version, dense or with mixtures of experts, load there and give the
-  same logits.
+  it requires (see "Node requirements" under "New"): a layer or expert with an option of open
+  models, a layer or expert with the activation `"silu"`, a positional encoding `"none"` (the token
+  positions of factory networks with rotary positions) and a quantised node. NEUBAU 0.2.0 refuses
+  these files with a format mismatch; it used to load a layer whose only such options were
+  `rotary=True` or a `norm_eps` of its own as a layer without them, which computes something else
+  there. Every other node keeps the marker `neubau.node.v2`, which 0.2.0 loads; it ignores the
+  history that node states now carry. Networks keep `neubau.network.v2` unless they save experts
+  placed on devices of their own (`neubau.network.v3`, which 0.2.0 refuses). Networks saved with
+  `dispatch="fixed"` or with the run setting `attention_kernel` keep `neubau.network.v2`, but 0.2.0
+  refuses them with a `ValueError` for the unknown setting or value. Checked with 0.2.0 itself:
+  language models in GPT-2's layout saved with this version, dense or with mixtures of experts, load
+  there and give the same logits.
 
 ### New
 
@@ -127,7 +127,8 @@ version is below 1.0, minor versions may change the public API and the save form
     PyTorch traces it: with `fullgraph=True` PyTorch reports it, and otherwise it runs those frames
     uncompiled. A cache refuses networks without a causal layer, with another node that combines
     positions, such as a non-causal encoder layer, a decoder layer or an attention node, with a
-    causal layer that runs twice, or with a `PositionalEncodingNode` shorter than `max_len`.
+    causal layer that runs twice, with two causal layers of one object ID, as a layer and its deep
+    copy have, or with a `PositionalEncodingNode` shorter than `max_len`.
 - **Continuous batching.** `generate(..., max_batch_size=...)`, or a cache with fewer rows than
   prompts, extends that many sequences at a time, and a row whose sequence stops takes the next
   prompt at once, instead of feeding padding until the longest sequence of its batch ends. Greedy
@@ -364,15 +365,15 @@ version is below 1.0, minor versions may change the public API and the save form
     Hugging Face package.
   - `build_llama_lm`, `build_mistral_lm`, `build_qwen2_lm`, `build_qwen3_lm` and `build_phi3_lm`
     build language models in Llama's layout from the values of Transformers' `LlamaConfig` (by
-    default Llama 2 7B's), `MistralConfig` (Mistral 7B v0.1's, which attends within windows of 4,096
-    positions), `Qwen2Config`, `Qwen3Config` and `Phi3Config` (Phi-3-mini's), and load the weights
-    of Transformers' matching models, such as `LlamaForCausalLM`, into them. Llama takes optional
-    attention and MLP biases, Qwen2's query, key and value projections alone have biases, Qwen3 adds
-    QK-norm, and Phi-3's fused projections load as they are. `build_qwen2_lm` and `build_qwen3_lm`
-    take `use_sliding_window`, `sliding_window`, `max_window_layers` and `layer_types`, and
-    `build_phi3_lm` a `sliding_window` for every layer. `build_phi3_lm` turns
-    `partial_rotary_factor` into the layers' `rotary_dim`, so that Phi-4-mini, with 0.75, turns
-    three quarters of each head. `max_seq_len`, NEUBAU's own and by default
+    default of Llama 2 7B's sizes), `MistralConfig` (of Mistral 7B v0.1's, which attends within
+    windows of 4,096 positions), `Qwen2Config`, `Qwen3Config` and `Phi3Config` (of Phi-3-mini's),
+    and load the weights of Transformers' matching models, such as `LlamaForCausalLM`, into them.
+    Llama takes optional attention and MLP biases, Qwen2's query, key and value projections alone
+    have biases, Qwen3 adds QK-norm, and Phi-3's fused projections load as they are.
+    `build_qwen2_lm` and `build_qwen3_lm` take `use_sliding_window`, `sliding_window`,
+    `max_window_layers` and `layer_types`, and `build_phi3_lm` a `sliding_window` for every layer.
+    `build_phi3_lm` turns `partial_rotary_factor` into the layers' `rotary_dim`, so that Phi-4-mini,
+    with 0.75, turns three quarters of each head. `max_seq_len`, NEUBAU's own and by default
     `max_position_embeddings`, is the longest input, so that a model can run past the context its
     configuration names. `llama_state_dict` and `phi3_state_dict` return a network's weights under
     these names; `llama_state_dict` refuses layers whose heads turn only in part, which
@@ -648,10 +649,10 @@ version is below 1.0, minor versions may change the public API and the save form
   against once and keeps it, where 0.2.0 walked every parameter and buffer of every node on every
   call. It works the device out again after any move or change of nodes that NEUBAU notices (`to`,
   `cuda`, `cpu`, `half` and the other `Module._apply` moves, `Node.to`, a change of a network's
-  nodes, copying and unpickling), and before it reports an input on another device, so a kept device
-  never gives a false error. Error messages are unchanged, and `Network.device` still walks on every
-  read. On one CPU thread, the forward pass without gradients of a 12-layer tiny language model
-  takes 1.65 ms instead of 2.00 ms.
+  nodes, `place_experts`, `shard_network`, copying and unpickling), and before it reports an input
+  on another device, so a kept device never gives a false error. Error messages are unchanged, and
+  `Network.device` still walks on every read. On one CPU thread, the forward pass without gradients
+  of a 12-layer tiny language model takes 1.65 ms instead of 2.00 ms.
 - **Node requirements.** A node whose configuration holds an option or a value that NEUBAU 0.2.0
   does not have is saved in the format `neubau.node.v3`, with a sorted `requires` list such as
   `["activation:silu", "layer_option:rotary"]`
@@ -674,8 +675,12 @@ version is below 1.0, minor versions may change the public API and the save form
   other thread skipped their checks of masks and devices and took the forms meant for traced code.
   NEUBAU now reads the calling thread's own state, Dynamo's `torch.compiler.is_dynamo_compiling()`
   and the fake and proxy dispatch modes, and mixtures take their forms for `torch.export` only in
-  the exporting thread. Eager code run under a `FakeTensorMode` of the caller's own counts as traced
-  as well, so its forward passes skip the checks that read values, where they failed before.
+  traced code. `is_exporting()` stays process-wide, so a graph that `torch.compile` traces while
+  another thread exports may take them too, and under PyTorch 2.10, whose `is_exporting()` is True
+  wherever Dynamo traces, every compiled graph does; they compute the same but for the rounding of
+  an expert's capacity where the exact quotient lies just below a whole number. Eager code run under
+  a `FakeTensorMode` of the caller's own counts as traced as well, so its forward passes skip the
+  checks that read values, where they failed before.
 - Loading a network or node with `map_location` on another device than the CPU, such as `"mps"`,
   left the tensors that saving leaves out, the table of sinusoidal positions, on the CPU, so the
   network's first call raised a `ValueError` for nodes on several devices. They now move to
@@ -692,11 +697,11 @@ version is below 1.0, minor versions may change the public API and the save form
   back into it, and then raised with the network half locked. It now raises the `ValueError` before
   any change. A locked node's inputs that were optional, such as `documents`, became required, and
   after saving and loading, the parameters of a composite took other names, which an optimiser's
-  state and `state_dict` keys go by; both now stay as they were. A locked node keyed or named like
-  one of the composite's ports, such as `__in_0`, raised an unrelated `ValueError` after its schemas
-  were cleared, and now raises one that names it before any change. The composite's inner network
-  started in training mode whatever the network's mode, so a node `insert_node` put into it trained
-  in an evaluated network; it now takes the network's mode.
+  state and `state_dict` keys go by (see "Upgrading from 0.2.0"); both now stay as they were. A
+  locked node keyed or named like one of the composite's ports, such as `__in_0`, raised an
+  unrelated `ValueError` after its schemas were cleared, and now raises one that names it before any
+  change. The composite's inner network started in training mode whatever the network's mode, so a
+  node `insert_node` put into it trained in an evaluated network; it now takes the network's mode.
 - `state_id`, saving, `Node.clone` and `deepcopy_network` put mixtures of experts and population
   layers in evaluation mode back into training mode, as each rebuilt its container of experts, so
   routers jittered their inputs and statistics were counted. The container now keeps its mode.
@@ -737,7 +742,8 @@ version is below 1.0, minor versions may change the public API and the save form
   quantise a model for generation and record training history, and says how to export a network. The
   architecture notes describe the new parts, map GPT-2's and Llama's parameter names to NEUBAU's
   nodes, and give a measurement of GPT-2 in bfloat16 against float32 (see "Published weights"
-  there). `llms.txt` names the new models, transformations and training history, and
+  there). `llms.txt` names the new models, text generation, quantisation and export,
+  transformations, sharding and training history, and
   `docs/roadmap.md` lists the work planned after this release.
 
 ## 0.2.0 (2026-12-15)

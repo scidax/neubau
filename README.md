@@ -228,7 +228,8 @@ torch.save(network.state_dict(), "image_classifier.pt")
   an optimiser's state with `save_optimizer_state`, sharded or not, outside its own files. Use plain PyTorch or a
   training library for loops, mixed precision and distributed training. NEUBAU's own parts there are
   `neubau.shard_network`, which shards a network's weights node by node with PyTorch's FSDP, and `place_experts`, which
-  puts the experts of a mixture on devices of their own. Both are new and so far tested only on one machine: sharding
+  puts the experts of a mixture on devices of their own (`neubau.spread_experts` spreads those of every mixture of a
+  network over several devices). Both are new and so far tested only on one machine: sharding
   with gloo on CPU processes, placed experts on a GPU and the CPU. A `Network` takes keyword inputs and returns a dict,
   so a tool that expects positional inputs or a single output tensor needs a small wrapper.
 - **A stable file format:** the save format may still change before 1.0. Files saved by one version may not load
@@ -298,6 +299,16 @@ multi_token_lm: 15 nodes
 
 A `FactoryState` is bound to the first spec it is used with; passing it to a factory with a different spec raises
 `ValueError`.
+
+`ModelFactorySpec` also takes the layer options of open models, such as grouped-query attention (`num_kv_heads`),
+rotary positions (`positional_encoding="rotary"`), RMS norms (`norm="rms"`), gated feed-forward layers (`gated_ffn`)
+and sliding windows (`sliding_window`). The dense and mixture-of-experts families build their layers with them; the
+population family refuses them. Mixtures route with `dispatch="grouped"` by default, which reads on the host how many
+tokens each expert gets and so breaks a compiled graph there. With `dispatch="fixed"`, which `MoeFactorySpec`, the
+builders and `network.set_run_settings` take, each expert runs on a block of a fixed size filled up with zero rows, so
+`torch.compile(network, fullgraph=True)` traces a language model with mixtures into one graph, at the cost of computing
+the filler (see the
+[architecture notes](https://github.com/scidax/neubau/blob/main/docs/architecture.md#attention-expert-and-memory-options)).
 
 A row of a training batch can hold several documents one after another instead of one and its padding.
 `build_text_input_group(..., documents=True)` adds an optional `documents` input, an integer index of the document
@@ -564,6 +575,7 @@ tokens, _ = generate(lm, prompts, pad_mask=torch.zeros_like(prompts, dtype=torch
 `export_network(lm, inputs, "lm.pt2")` exports a network, quantised or not, with `torch.export` for inputs of the shapes
 of `inputs`, or with `any_batch=True` and `any_length=True` for any number of sequences of any length up to the
 network's, so that it runs where PyTorch runs, without NEUBAU: `torch.export.load("lm.pt2").module()(**inputs)`.
+Mixtures of experts export with `dispatch="fixed"`.
 
 ## Persistence
 

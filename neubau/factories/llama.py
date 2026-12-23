@@ -95,7 +95,7 @@ def build_llama_lm(
     """Build a language model in Llama's layout and load Llama's weights into it.
 
     The keyword arguments are the values of the same names in Hugging Face Transformers'
-    ``LlamaConfig``, with its defaults (those of Llama 2 7B), and the network is the one
+    ``LlamaConfig``, with its defaults (the sizes of Llama 2 7B), and the network is the one
     :func:`~neubau.factories.build_default_lm` builds in Llama's layout: pre-norm layers with
     RMSNorm of epsilon ``rms_norm_eps``, rotary positions of base ``rope_theta``, grouped-query
     attention with ``num_key_value_heads`` key and value heads (default
@@ -197,7 +197,7 @@ def build_mistral_lm(
     attends within a sliding window: each position sees itself and the ``sliding_window - 1``
     positions before it, in every layer. Later versions set ``sliding_window`` to None and
     attend to every earlier position. The keyword arguments are the values of the same names in
-    Transformers' ``MistralConfig``, with its defaults, those of Mistral 7B v0.1, besides
+    Transformers' ``MistralConfig``, with its defaults, the sizes of Mistral 7B v0.1, besides
     ``max_seq_len`` as in :func:`build_llama_lm`, and ``state_dict`` holds the weights of
     ``MistralForCausalLM``, whose names are Llama's.
     :func:`llama_state_dict` returns the weights of the network under these names. A key-value
@@ -419,7 +419,7 @@ def build_phi3_lm(
     ``embd_pdrop`` changes nothing, as Transformers applies no dropout to the embeddings.
 
     The keyword arguments are the values of the same names in Transformers' ``Phi3Config``, with
-    its defaults (those of Phi-3-mini), besides ``max_seq_len`` as in :func:`build_llama_lm`.
+    its defaults (the sizes of Phi-3-mini), besides ``max_seq_len`` as in :func:`build_llama_lm`.
     ``state_dict`` holds the weights of ``Phi3ForCausalLM`` under its names, which are Llama's
     with the query, key and value projections fused into ``self_attn.qkv_proj.weight`` and the
     gate and up projections into ``mlp.gate_up_proj.weight``, in NEUBAU's order, so they load
@@ -430,7 +430,7 @@ def build_phi3_lm(
 
     Raises ``ValueError`` as :func:`build_llama_lm` does, but for a ``rope_type`` other than
     ``"default"`` and ``"longrope"``, as Transformers does, and for a ``partial_rotary_factor``
-    that turns an odd number of features, or fewer than 2.
+    that turns an odd number of features, fewer than 2 or more than a head has.
     """
 
     rope_theta, rotary_scaling, rotary_dim = _phi3_rope_settings(

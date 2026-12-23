@@ -596,7 +596,8 @@ def load_node(
 
     The weights, and the tensors that saving leaves out, load to ``map_location``; with None
     each saved tensor loads to the device it was saved from, and those left out stay on the CPU
-    (see :func:`~neubau.persistence.networks.load_network`).
+    (see :func:`~neubau.persistence.networks.load_network`). Weights saved frozen, with
+    ``requires_grad=False``, load frozen again.
     """
 
     parts_dir = Path(parts_dir)

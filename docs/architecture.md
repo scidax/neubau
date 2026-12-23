@@ -522,9 +522,10 @@ key-value cache's call would refuse to run. Eager code run under a `FakeTensorMo
 caller's own counts as traced as well, so it skips the checks that read values its fake tensors
 do not hold, as a traced call does. Only `torch.compiler.is_exporting()`, which mixtures read
 while traced to choose forms that `torch.export` can save, stays process-wide: a graph that
-`torch.compile` traces while another thread exports may take those forms, which compute the
-same but for the rounding of an expert's capacity where the exact quotient lies just below a
-whole number.
+`torch.compile` traces while another thread exports may take those forms, and under PyTorch 2.10,
+whose `is_exporting()` is true in every frame Dynamo traces, every graph it traces takes them.
+They compute the same but for the rounding of an expert's capacity where the exact quotient lies
+just below a whole number.
 
 Outside forward passes a node runs with, and its properties return, the values it holds. A
 network sets them when its settings are set, when nodes are added, on loading and when it runs
@@ -756,8 +757,9 @@ than it does for the whole sequence, the keys and values cached from earlier cal
 longer match the outputs the model computes for them, and a sequence's tokens would depend on
 its neighbours in the batch. With a cache the mixture therefore applies no limit, in the prompt
 call and in every step, and cached generation equals the whole sequence computed with
-`capacity_factor=0`, whatever the batch. A model trained with a limit generates without one;
-called without a cache, it still drops tokens at capacity, also in evaluation mode.
+`capacity_factor=0`, whatever the batch. A model trained with a limit generates without one, also
+without a cache (see "Generation without a cache"); called outside `generate` without a cache, it
+still drops tokens at capacity, also in evaluation mode.
 
 `cache.network` is a second network over the source network's node objects, with the same
 connections and new input nodes whose sequence dimensions are wildcards. It copies the source's
@@ -781,7 +783,10 @@ in the order their networks run their nodes. That order can differ from the orde
 `nodes`: a network saved and loaded lists them sorted by key. The cache refuses networks it
 cannot run: without a causal layer, with another node that combines positions (a non-causal
 encoder layer, a decoder layer, an attention or pooling node), with a causal layer that runs
-twice, or with a `PositionalEncodingNode` shorter than the cache.
+twice, with two causal layers of one object ID, as a layer and its deep copy have, whose buffers
+would be keyed alike, or with a `PositionalEncodingNode` shorter than the cache. A cache made
+before its network changed its nodes or connections, such as with `replace_node`, still holds the
+old ones, and `generate` refuses it.
 
 `generate` is the loop on top: one eager call for the prompts, then greedy or sampled steps
 with temperature, top-k and top-p, a stop token and a token limit, and the per-sequence control
@@ -899,20 +904,22 @@ and an environment's answer. `generate` takes options for each sequence that ser
   logits in the call that checks the proposals. Padding gets 0 and fed tokens NaN, which tells
   them from the generated ones.
 
-The callbacks need the tokens on the host, so with any of these options, or with fewer rows than
-prompts, `generate` takes the loop of continuous batching, which reads them once per step; the
-one batch without them reads nothing on the host but whether every sequence has stopped at a stop
-token. `max_new_tokens` counts the tokens a sequence generates, not those fed to it, and
-`continuation` may not carry on a sequence that has none left, so that the caller decides what
-happens at the budget, as at any other stop. The output holds the tokens that follow each
-prompt, generated and fed, in order; the caller, who returned the fed ones, knows where they are.
-Fed tokens make the positions a sequence needs depend on the callbacks, so `continuation` needs a
-given cache, whose `max_len` bounds each sequence: a sequence stops once its row holds `max_len`
-positions, which leaves no room for its last token, and tokens that would not fit raise
-`ValueError`. The step of all rows runs before the calls for rows that take tokens in, so that a
-row filled by its tokens never makes the step overflow, and these calls run together where the
-longest fits after the fullest of their rows, and otherwise one per row. In a paged cache the fed
-tokens take blocks when they run, as other tokens do, and count in the check before each call, and
+The callbacks, numbers of tokens that differ between prompts and, in sampling, generators per
+prompt need the tokens on the host, so with any of them, or with fewer rows than prompts,
+`generate` takes the loop of continuous batching, which reads them once per step; the one batch
+without them, also with `top_p` or `return_log_probs`, reads nothing on the host but whether
+every sequence has stopped at a stop token. `max_new_tokens` counts the tokens a sequence
+generates, not those fed to it, and `continuation` may not carry on a sequence that has none
+left, so that the caller decides what happens at the budget, as at any other stop. The output
+holds the tokens that follow each prompt, generated and fed, in order; the caller, who returned
+the fed ones, knows where they are. Fed tokens make the positions a sequence needs depend on
+the callbacks, so `continuation` needs a given cache, whose `max_len` bounds each sequence: a
+sequence stops once its row holds `max_len` positions, which leaves no room for its last token,
+and tokens that would not fit raise `ValueError`. The step of all rows runs before the calls for
+rows that take tokens in, so that a row filled by its tokens never makes the step overflow, and
+these calls run together where the longest fits after the fullest of their rows, and otherwise
+one per row. In a paged cache the fed tokens take blocks when they run, as other tokens do, and
+count in the check before each call, and
 a sequence preempted after it took them in starts again with them. A draft takes neither callback: a round adds several
 tokens at once, after which a stop could not take back the positions that the draft and the
 network wrote for the tokens after it, and the rounds of all rows run together.
@@ -1313,7 +1320,8 @@ so the network keeps the device it worked out together with a mark (`_input_devi
 The mark is one object for the whole process (`base_node._DEVICE_MARKER`), replaced whenever
 tensors of nodes may have moved: by `Network._apply` (`to`, `cuda`, `cpu`, `half`, `to_empty`
 and the others), by `Node.to`, also after a move that failed part of the way, by
-`Network._refresh_modules` on any change of a network's nodes, and by `place_experts`. It covers
+`Network._refresh_modules` on any change of a network's nodes, by `place_experts` and by
+`shard_network`, which moves the weights to the mesh's device. It covers
 the whole process rather than one network, since nodes are shared between networks and nested
 in composite nodes: a move anywhere makes every network work its device out again on its next
 call, which costs one walk. Copies and unpickled networks hold a mark that is no longer
@@ -1602,10 +1610,12 @@ with an empty one, and 0.2.0 ignores the history of newer files.
 Statistics are counters that a node type names in `STATISTICS`. They are tensors outside the module
 tree, so they never enter the state dict, made on the node's device when counting is enabled and
 added to in place, in training mode only, so counting reads nothing on the host and breaks no graph.
+Calls with a key-value cache, and `generate`'s calls without one, count nothing.
 A mixture counts in one `(2, experts)` tensor the pairs routed to each expert and those it kept,
 from which `statistics()` gives `tokens`, `expert_tokens` and `dropped_tokens`. An encoder layer
-counts the real tokens in a whole-count counter and, in a counter of sums in double precision, each
-query head's entropies and the mean squares of the two sub-layers' outputs, from which
+counts the real tokens in a whole-count counter and, in a counter of sums in double precision
+(single on Apple's MPS, which has no double), each query head's entropies and the mean squares of
+the two sub-layers' outputs, from which
 `statistics()` gives means and root mean squares. The entropy needs the attention weights, which
 `scaled_dot_product_attention` never returns, so the layer projects the queries and keys once more,
 without gradients and under the autocast of its call, as the attention itself does, and takes the

@@ -17,7 +17,9 @@ among its top-level nodes, in place:
   mixtures of the branches' ones, with the mean of their other weights.
 
 A step replaces parameters, so an optimiser made before it holds parameters the network no
-longer has: a repair makes its own.
+longer has: a repair makes its own. :func:`widen_network`, :func:`widen_residual`,
+:func:`deepen_network` and :func:`merge_networks` refuse sharded networks (see
+:func:`~neubau.distributed.shard_network`), whose nodes must not change: grow before sharding.
 """
 
 from __future__ import annotations

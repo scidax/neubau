@@ -100,9 +100,10 @@ it. While the version is below 1.0, planned work may change the API and the save
 - **Fewer host synchronisations with callbacks.** With `stop`, `continuation`, `max_new_tokens`
   per prompt or a generator per prompt, each step copies its new tokens to the host, so the host
   waits for every step instead of queueing the next; a generator per prompt also samples row by
-  row. Without them `generate` makes no such copy. How much of a GPU decoding step this costs has
-  to be measured first; then stop sequences matched on the GPU, callbacks every few steps, or all
-  rows drawn at once from a seed per row could remove it.
+  row. Without them `generate` makes no such copy, unless it batches continuously, as with fewer
+  rows than prompts. How much of a GPU decoding step this costs has to be measured first; then
+  stop sequences matched on the GPU, callbacks every few steps, or all rows drawn at once from a
+  seed per row could remove it.
 - **Continuous batching, timed.** A row that takes the next prompt runs its prompt in a call of
   its own, so continuous batching makes more calls than one batch of all prompts: 294 against 128
   in a CPU test of neubau-lm's rollouts. Every call reads all the weights, so on a GPU it may pay

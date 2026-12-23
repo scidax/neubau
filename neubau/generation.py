@@ -1659,12 +1659,12 @@ def generate(
     ``top_k`` is given, and from the nucleus if ``top_p`` is: the fewest most likely tokens whose
     probabilities add up to ``top_p`` or more (Holtzman et al., 2020), after ``top_k``. It draws
     with ``generator``, which must be on ``network``'s device, or with one generator per prompt
-    if ``generator`` is a sequence of them: each sequence then draws every token from its own,
-    on that generator's device, so that its tokens depend only on its prompt and its generator,
-    whatever the other prompts, the cache's rows and the order in which rows take prompts. A
-    sequence stops after it produces ``stop_token``, or after ``max_new_tokens`` tokens, which
-    may be one number for all prompts (0 returns no tokens) or one per prompt (each at least 1),
-    and generation ends when every sequence has stopped.
+    if ``generator`` is a sequence of them, all on one device: each sequence then draws every
+    token from its own, on that device, so that its tokens depend only on its prompt and its
+    generator, whatever the other prompts, the cache's rows and the order in which rows take
+    prompts. A sequence stops after it produces ``stop_token``, or after ``max_new_tokens``
+    tokens, which may be one number for all prompts (0 returns no tokens) or one per prompt
+    (each at least 1), and generation ends when every sequence has stopped.
 
     Returns ``(tokens, pad_mask)``, both ``(batch, n)`` with ``n`` at most the largest
     ``max_new_tokens`` (more with ``continuation``, see below): the new tokens, and True where a
