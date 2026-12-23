@@ -163,11 +163,12 @@ def test_transformer_layers_enforce_runtime_port_counts() -> None:
 
     assert causal_encoder.configure_from_schemas([[4, 8], [4], [4, 4]]) == [[4, 8]]
     assert causal_encoder.input_schemas == [[4, 8], [4], [4, 4]]
+    assert causal_encoder.configure_from_schemas([[4, 8], [4], [4, 4], [4]]) == [[4, 8]]
     for incomplete in ([[4, 8]], [[4, 8], [4]]):
-        with pytest.raises(ValueError, match="expected 3 input schemas"):
+        with pytest.raises(ValueError, match="expected 3 or 4 input schemas"):
             causal_encoder.configure_from_schemas(incomplete)
-    with pytest.raises(ValueError, match="expected 3 input schemas"):
-        causal_encoder.configure_from_schemas([[4, 8], [4], [4, 4], [4]])
+    with pytest.raises(ValueError, match="expected 3 or 4 input schemas"):
+        causal_encoder.configure_from_schemas([[4, 8], [4], [4, 4], [4], [4]])
 
     x = torch.randn(2, 4, 8)
     padding = torch.zeros(2, 4, dtype=torch.bool)

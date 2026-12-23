@@ -197,8 +197,12 @@ def load_checkpoint(
     parts_dir: str | os.PathLike[str] = Path(".parts"),
     state_id: str | None = None,
     map_location: torch.device | str | None = "cpu",
+    place_experts: bool = True,
 ) -> LoadedCheckpoint:
-    """Load a checkpoint while preventing concurrent pruning of referenced state."""
+    """Load a checkpoint while preventing concurrent pruning of referenced state.
+
+    ``map_location`` and ``place_experts`` apply to every network (see ``load_network``).
+    """
 
     parts_dir = Path(parts_dir)
     with persistence_transaction(parts_dir, read_only=True):
@@ -206,6 +210,7 @@ def load_checkpoint(
             object_id,
             parts_dir=parts_dir,
             state_id=state_id,
+            place_experts=place_experts,
             map_location=map_location,
         )
 
@@ -216,6 +221,7 @@ def _load_checkpoint(
     parts_dir: Path = Path(".parts"),
     state_id: str | None = None,
     map_location: torch.device | str | None = "cpu",
+    place_experts: bool = True,
 ) -> LoadedCheckpoint:
     """Load a checkpoint, restoring its networks plus name/phase/metadata."""
 
@@ -243,6 +249,7 @@ def _load_checkpoint(
             state_id=str(ref["state_id"]),
             map_location=map_location,
             node_cache=node_cache,
+            place_experts=place_experts,
             _within_transaction=True,
         )
     return LoadedCheckpoint(

@@ -5,6 +5,7 @@ import torch
 from torch import Tensor
 
 from neubau.node_types.base_node import Node, Schema
+from neubau.node_types.layer_modules import LlamaRMSNorm, validate_positive_number
 from neubau.utils import ensure_int_list
 
 
@@ -148,6 +149,57 @@ class LayerNormNode(Node):
         return (self.model(x),)
 
 
+class RMSNormNode(Node):
+    """Apply RMS normalisation over the last dimension, with learned scales and no bias.
+
+    The model, a :class:`~neubau.node_types.layer_modules.LlamaRMSNorm`, divides by the root
+    mean square of the features plus ``eps`` under the square root, computing in float32 for
+    lower-precision inputs, casts back and then multiplies by its weight, as Llama's final norm
+    does.
+    """
+
+    def __init__(self, name: str, *, normalized_shape: int, eps: float = 1e-5) -> None:
+        """Create an RMS normalisation node."""
+
+        super().__init__(name=name)
+        self.type = "rms_norm"
+        # Like layer norm, RMS norm depends only on the last dim
+        self.schema_reuse = "tolerant"
+        self.normalized_shape = int(normalized_shape)
+        self.eps = validate_positive_number("eps", eps)
+        self.model = LlamaRMSNorm(self.normalized_shape, eps=self.eps)
+        self.trainable = True
+
+    def to_persisted_config(self) -> dict[str, Any]:
+        """Return persisted RMS norm configuration."""
+
+        return {"normalized_shape": self.normalized_shape, "eps": self.eps}
+
+    @classmethod
+    def from_persisted_config(cls, *, name: str, payload: dict[str, Any]) -> RMSNormNode:
+        """Create an RMS norm from persisted configuration."""
+
+        for key in ("normalized_shape", "eps"):
+            if key not in payload:
+                raise ValueError(f"RMSNormNode payload missing {key!r}: {payload}")
+        return cls(name=name, normalized_shape=int(payload["normalized_shape"]), eps=float(payload["eps"]))
+
+    def configure_from_schema(self, input_schema: Schema) -> Schema:
+        """Validate and preserve schema."""
+
+        schema = ensure_int_list(input_schema)
+        if not schema or schema[-1] != self.normalized_shape:
+            raise ValueError(f"RMSNormNode {self.name!r} expected last dim {self.normalized_shape}, got {schema}")
+        return super().configure_from_schema(schema)
+
+    def __call__(self, x: Tensor) -> tuple[Tensor, ...]:
+        """Apply RMS normalisation."""
+
+        if self.model is None:
+            raise ValueError(f"RMSNormNode {self.name!r} has no model")
+        return (self.model(x),)
+
+
 class ReshapePatchesToImageNode(Node):
     """Reshape per-patch predictions back into a CHW image."""
 
@@ -244,4 +296,4 @@ class ReshapePatchesToImageNode(Node):
         return (image,)
 
 
-__all__ = ["LayerNormNode", "PatchEmbeddingNode", "ReshapePatchesToImageNode"]
+__all__ = ["LayerNormNode", "PatchEmbeddingNode", "RMSNormNode", "ReshapePatchesToImageNode"]

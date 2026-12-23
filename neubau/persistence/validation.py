@@ -9,17 +9,20 @@ import torch
 from neubau.constants import (
     CHECKPOINT_PART_FORMAT,
     CHECKPOINT_STATE_PAYLOAD_FORMAT,
+    NETWORK_PART_FORMAT_WITH_PLACEMENT,
     READABLE_NETWORK_PART_FORMATS,
     NETWORK_STATE_PAYLOAD_FORMAT,
     READABLE_NODE_PART_FORMATS,
     NODE_STATE_PAYLOAD_FORMAT,
     NODE_WEIGHTS_BACKEND_FORMAT,
 )
+from neubau.history import NodeHistory
 from neubau.persistence.backend import (
     content_state_id,
     validate_object_id,
     validate_state_id,
 )
+from neubau.persistence.requirements import check_node_requirements
 
 
 StateRef = tuple[str, str]
@@ -163,6 +166,7 @@ def validate_node_manifest(
         expected_state_id=expected_state_id,
         context=context,
     )
+    check_node_requirements(manifest, context=context)
     node_class = _require_str(manifest.get("node_class"), field="node_class", context=context)
     name = _require_str(manifest.get("name"), field="name", context=context)
     node_type = manifest.get("node_type")
@@ -178,6 +182,8 @@ def validate_node_manifest(
         raise ValueError(f"{context} field 'callable_id' must be a string or null")
     metadata = _require_dict(manifest.get("metadata"), field="metadata", context=context)
     _, weights_digest = node_weights_identity(manifest, context=context)
+    # The history is no part of the state ID, but must be well formed
+    NodeHistory.from_manifest(manifest.get("history"), context=context)
     state_payload = {
         "format": NODE_STATE_PAYLOAD_FORMAT,
         "node_class": node_class,
@@ -260,8 +266,44 @@ def validate_network_manifest(
             validate_object_id(object_id)
             validate_run_settings(values, context=f"{context} node {object_id!r}")
         payload["node_run_settings"] = node_run_settings
+    with_placement = manifest.get("format") == NETWORK_PART_FORMAT_WITH_PLACEMENT
+    if with_placement or "expert_placement" in manifest:
+        if not with_placement:
+            raise ValueError(
+                f"{context} has an 'expert_placement', which format {manifest.get('format')!r} does not take"
+            )
+        payload["expert_placement"] = _validate_expert_placement(manifest.get("expert_placement"), context=context)
     _validate_content_identity(payload, expected_state_id=expected_state_id, context=context)
     return refs
+
+
+def _validate_expert_placement(placement: Any, *, context: str) -> dict[str, Any]:
+    """Return a network's saved expert placement if it maps mixture object IDs to the devices of their experts.
+
+    Each list names a device, or null for an expert with its router, per expert, and at least one device.
+    """
+
+    if not isinstance(placement, dict) or not placement:
+        raise ValueError(
+            f"{context} field 'expert_placement' must map mixtures to the devices of their experts, got {placement!r}"
+        )
+    for object_id, devices in placement.items():
+        validate_object_id(object_id)
+        if (
+            not isinstance(devices, list)
+            or not all(device is None or isinstance(device, str) for device in devices)
+            or all(device is None for device in devices)
+        ):
+            raise ValueError(
+                f"{context} expert placement of {object_id!r} must list a device name or null per expert, "
+                f"with at least one device, got {devices!r}"
+            )
+        for device in devices:
+            try:
+                _ = device is None or torch.device(device)
+            except RuntimeError as error:
+                raise ValueError(f"{context} expert placement of {object_id!r}: {device!r} is not a device") from error
+    return placement
 
 
 def validate_checkpoint_manifest(

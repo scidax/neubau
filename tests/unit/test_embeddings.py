@@ -140,7 +140,7 @@ def test_encoding_is_persisted_config_and_defaults_to_sinusoidal_for_old_payload
 
 
 def test_unknown_positional_encoding_is_rejected() -> None:
-    expected = r"encoding must be one of \['sinusoidal', 'learned'\], got 'rotary'"
+    expected = r"encoding must be one of \['sinusoidal', 'learned', 'none'\], got 'rotary'"
     with pytest.raises(ValueError, match=expected):
         PositionalEncodingNode(name="pos", d_model=D_MODEL, max_len=MAX_LEN, encoding="rotary")
 

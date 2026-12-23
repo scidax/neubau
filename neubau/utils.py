@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import copy
 import uuid
 from collections.abc import Iterable, Iterator, Sequence
@@ -10,8 +11,9 @@ from typing import Any, Literal, cast, get_args
 import torch
 from torch import Tensor
 
-# Feed-forward activations: "gelu" is exact GELU, "gelu_tanh" its tanh approximation (GPT-2).
-ActivationName = Literal["relu", "gelu", "gelu_tanh"]
+# Feed-forward activations: "gelu" is exact GELU, "gelu_tanh" its tanh approximation (GPT-2),
+# "silu" the sigmoid-weighted linear unit (SwiGLU's gate in Llama).
+ActivationName = Literal["relu", "gelu", "gelu_tanh", "silu"]
 ACTIVATION_NAMES: tuple[ActivationName, ...] = get_args(ActivationName)
 
 
@@ -32,6 +34,8 @@ def get_activation_module(name: str) -> torch.nn.Module:
         return torch.nn.GELU()
     if name == "gelu_tanh":
         return torch.nn.GELU(approximate="tanh")
+    if name == "silu":
+        return torch.nn.SiLU()
     raise ValueError(f"activation must be one of {list(ACTIVATION_NAMES)}, got {name!r}")
 
 
@@ -121,6 +125,55 @@ def make_causal_mask(tgt_len: int, *, device: torch.device | str | None = None) 
     if length < 0:
         raise ValueError(f"tgt_len must be >= 0, got {tgt_len}")
     return torch.triu(torch.ones((length, length), dtype=torch.bool, device=device), diagonal=1)
+
+
+def document_positions(documents: Tensor) -> Tensor:
+    """Return each token's position in its document, ``(B, T)``, for the document index ``documents``, ``(B, T)``.
+
+    ``documents`` holds the index of the document each token belongs to, with each document's
+    tokens consecutive in their row, as several documents packed into one row are. Positions
+    count from 0 at each token whose index differs from the token's before it.
+    """
+
+    seq_len = documents.shape[-1]  # symbolic when exported for any length
+    steps = torch.arange(seq_len, device=documents.device).expand_as(documents)
+    # Each token against the one before it, rolled rather than sliced: slices of length T - 1
+    # would fix the length when exported for any length
+    starts = (documents != torch.roll(documents, shifts=1, dims=-1)) | (steps == 0)
+    # The position of the latest start at or before each token
+    latest_start = torch.cummax(torch.where(starts, steps, 0), dim=-1).values
+    return steps - latest_start
+
+
+def document_mask(documents: Tensor) -> Tensor:
+    """Return a boolean ``(B, T, T)`` mask that blocks each token's keys in other documents (True blocks).
+
+    ``documents``, ``(B, T)``, holds the index of the document each token belongs to (see
+    :func:`document_positions`).
+    """
+
+    return documents.unsqueeze(-1) != documents.unsqueeze(-2)
+
+
+def _is_traced() -> bool:
+    """Return whether the calling thread's code is being traced, as by ``torch.compile`` or ``torch.export``.
+
+    ``torch.compiler.is_compiling()`` and ``is_exporting()`` read process-wide flags, which
+    ``torch.export`` and, in newer releases such as PyTorch 2.13, ``torch.compile`` set while
+    they trace in any thread, so they would skip the checks of eager code in every other thread.
+    The signals read here belong to the calling thread: ``is_dynamo_compiling()``, which Dynamo
+    folds to True in the frames it traces (``torch.compile``, strict ``torch.export``) and is
+    False elsewhere; the fake tensor mode, under which non-strict ``torch.export``, AOTAutograd
+    and ``make_fx`` with fake tensors run Python code; and the proxy mode of ``make_fx`` with
+    real tensors. Eager code run under a ``FakeTensorMode`` of the caller's own counts as traced
+    as well.
+    """
+
+    return (
+        torch.compiler.is_dynamo_compiling()
+        or torch._C._get_dispatch_mode(torch._C._TorchDispatchModeKey.FAKE) is not None
+        or torch._C._get_dispatch_mode(torch._C._TorchDispatchModeKey.PROXY) is not None
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -280,6 +333,27 @@ def prepare_for_inference(nodes: Iterable[Any]) -> None:
     set_modules_training_mode(nodes, train=False)
 
 
+@contextlib.contextmanager
+def keeping_training_modes(network: Any) -> Iterator[None]:
+    """Give every module that ``network.train()`` switches its training mode back after the block.
+
+    That is every module of the network, and of its nodes' models and nested networks, child
+    nodes included, also those the network does not register, such as a mixture's own module.
+    """
+
+    roots: list[torch.nn.Module] = [network]
+    for visit in walk_child_nodes(network.nodes.values()):
+        for root in (getattr(visit.node, "model", None), getattr(visit.node, "network", None)):
+            if isinstance(root, torch.nn.Module):
+                roots.append(root)
+    modes = {id(module): (module, module.training) for root in roots for module in root.modules()}
+    try:
+        yield
+    finally:
+        for module, training in modes.values():
+            module.training = training
+
+
 def freeze_network(network: Any) -> Any:
     """Set all model-bearing nodes to eval mode and freeze parameters."""
 
@@ -362,7 +436,7 @@ def _rename_node_run_settings(network: Any, new_object_ids: dict[str, str]) -> N
     records = getattr(network, "_node_run_settings", None)
     if records:
         network._node_run_settings = {new_object_ids.get(key, key): values for key, values in records.items()}
-        network._run_settings_plan = None
+        network._plan_run_settings()
 
 
 def duplicate_loaded_checkpoint_objects(networks: Iterable[Any]) -> None:
@@ -391,36 +465,27 @@ def clone_node_mapping(nodes: dict[str, Any]) -> dict[str, Any]:
 
     roots = list(nodes.values())
     original_node_ids = {id(visit.node) for visit in walk_child_nodes(roots)}
-    detached: list[tuple[Any, str, Any]] = []
-    for visit in walk_child_nodes(roots):
-        node = visit.node
-        shared_names = (
-            list(node.shared_node_attribute_names())
-            if callable(getattr(node, "shared_node_attribute_names", None))
-            else []
-        )
-        for attr_name in shared_names:
-            if not hasattr(node, attr_name):
-                continue
-            value = getattr(node, attr_name)
-            detached.append((node, attr_name, value))
-            setattr(node, attr_name, None)
-
-    memo: dict[int, Any] = {}
-    try:
-        cloned_nodes = copy.deepcopy(nodes, memo)
-    finally:
-        for owner, attr_name, value in detached:
-            setattr(owner, attr_name, value)
-
-    for owner, attr_name, value in detached:
-        cloned_owner = memo.get(id(owner))
-        if cloned_owner is None:
+    # The nodes the copy reaches other than through shared attributes, which it copies, and the
+    # targets of those attributes. Copying changes no original, so that other threads can run them.
+    reached: set[int] = set()
+    shared_targets: list[Any] = []
+    pending = list(roots)
+    while pending:
+        node = pending.pop()
+        if id(node) in reached:
             continue
-        # A shared target included as another root adopts that root's clone.
-        # Targets outside the group remain shared with the outer graph.
-        cloned_value = memo.get(id(value), value)
-        setattr(cloned_owner, attr_name, cloned_value)
+        reached.add(id(node))
+        names = (
+            node.shared_node_attribute_names() if callable(getattr(node, "shared_node_attribute_names", None)) else []
+        )
+        shared = [value for name in names if (value := getattr(node, name, None)) is not None]
+        shared_targets.extend(shared)
+        children = node.child_nodes() if hasattr(node, "child_nodes") else []
+        pending.extend(child for child in children if not any(child is value for value in shared))
+    # A target the group reaches otherwise, such as a tied embedding among the roots, gets its
+    # copy; one outside the group stays shared, since deepcopy finds it in the memo
+    memo: dict[int, Any] = {id(target): target for target in shared_targets if id(target) not in reached}
+    cloned_nodes = copy.deepcopy(nodes, memo)
 
     visits = list(walk_child_nodes(cloned_nodes.values()))
     new_object_ids: dict[str, str] = {}

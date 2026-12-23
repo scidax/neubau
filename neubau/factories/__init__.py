@@ -7,6 +7,16 @@ from neubau.factories.default import (
     build_default_networks,
     build_default_rl_policy,
 )
+from neubau.factories.gpt2 import build_gpt2_lm, gpt2_state_dict
+from neubau.factories.llama import (
+    build_llama_lm,
+    build_mistral_lm,
+    build_phi3_lm,
+    build_qwen2_lm,
+    build_qwen3_lm,
+    llama_state_dict,
+    phi3_state_dict,
+)
 from neubau.factories.moe import (
     build_moe_image_classifier,
     build_moe_image_reconstruction,
@@ -44,6 +54,8 @@ __all__ = [
     "build_default_multi_token_lm",
     "build_default_networks",
     "build_default_rl_policy",
+    "build_gpt2_lm",
+    "build_llama_lm",
     "build_moe_image_classifier",
     "build_moe_image_reconstruction",
     "build_moe_image_text_contrastive",
@@ -58,4 +70,11 @@ __all__ = [
     "build_population_multi_token_lm",
     "build_population_networks",
     "build_population_rl_policy",
+    "build_mistral_lm",
+    "build_qwen2_lm",
+    "build_phi3_lm",
+    "build_qwen3_lm",
+    "gpt2_state_dict",
+    "llama_state_dict",
+    "phi3_state_dict",
 ]

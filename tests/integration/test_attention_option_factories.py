@@ -165,7 +165,7 @@ def test_networks_sharing_right_padded_layers_each_check_their_first_batches(fac
     with torch.no_grad():
         # The language model's right-padded batch passes the shared causal layers' check ...
         networks["lm"](**_lm_inputs(spec))
-        assert base_node._RUNNING_NETWORK.get() is None
+        assert base_node._RUN_STATE.network is None and base_node._RUN_STATE.settings is None
 
         # ... and the contrastive network's left-padded batch is still checked.
         seq_len = spec.max_seq_len - 1
@@ -180,7 +180,7 @@ def test_networks_sharing_right_padded_layers_each_check_their_first_batches(fac
         }
         with pytest.raises(ValueError, match="pad_mask must be right-padded"):
             networks["image_text_contrastive"](**contrastive_inputs)
-        assert base_node._RUNNING_NETWORK.get() is None
+        assert base_node._RUN_STATE.network is None and base_node._RUN_STATE.settings is None
 
 
 @pytest.mark.parametrize("factory", sorted(LM_BUILDERS))
@@ -258,7 +258,7 @@ def test_causal_population_layers_use_the_spec_attention_dropout() -> None:
     [(build_moe_lm, MoeFactorySpec), (build_population_lm, PopulationFactorySpec)],
     ids=["moe", "population"],
 )
-@pytest.mark.parametrize("dispatch", ["grouped", "loop"])
+@pytest.mark.parametrize("dispatch", ["grouped", "loop", "fixed"])
 def test_moe_and_population_factories_pass_dispatch_to_their_mixtures(build, family_spec, dispatch) -> None:
     network = build(family_spec(dispatch=dispatch))
     mixtures = [

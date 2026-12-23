@@ -1,15 +1,23 @@
 from __future__ import annotations
 
-from typing import Any, Literal, cast, get_args
+from typing import Any, ClassVar, Literal, cast, get_args
 import math
 from numbers import Integral
 import torch
 from torch import Tensor
 
-from neubau.node_types.base_node import Node, Schema
-from neubau.utils import ensure_int_list
+from neubau.node_types.base_node import (
+    Node,
+    Schema,
+    Schemas,
+    run_setting,
+    validate_documents,
+    validate_documents_schema,
+    validate_kv_cache,
+)
+from neubau.utils import document_positions, ensure_int_list
 
-PositionalEncodingKind = Literal["sinusoidal", "learned"]
+PositionalEncodingKind = Literal["sinusoidal", "learned", "none"]
 POSITIONAL_ENCODING_KINDS: tuple[PositionalEncodingKind, ...] = get_args(PositionalEncodingKind)
 
 
@@ -125,13 +133,35 @@ class PositionalEncodingNode(Node):
     Transformer. It has no parameters, and its table is a non-persistent buffer, so the node
     saves no weights. ``encoding="learned"`` adds a trainable ``(max_len, d_model)`` table,
     looked up by position like GPT-2's ``wpe`` and initialised as GPT-2 does, from a normal
-    distribution with std 0.02; its weights are saved with the node. In both cases dropout
-    with ``dropout_p`` follows the addition (GPT-2's ``embd_pdrop``).
+    distribution with std 0.02; its weights are saved with the node. ``encoding="none"`` adds
+    nothing, for models whose positions enter elsewhere, such as the rotary positions of their
+    attention layers (Llama), or nowhere. In every case dropout with ``dropout_p`` follows the
+    addition (GPT-2's ``embd_pdrop``).
 
     An input longer than ``max_len`` raises a ``ValueError``. Under
     ``torch.compile(..., fullgraph=True)`` PyTorch raises ``torch._dynamo.exc.Unsupported``
     with that error inside instead.
+
+    While a network runs the node with a :class:`~neubau.generation.KVCache` (the run setting
+    ``kv_cache``), the positions of each sequence continue from the number of positions the
+    cache holds for it, instead of starting at 0.
+
+    An optional second input port takes a document index, an integer ``(batch, seq_len)``
+    tensor that gives the document each token belongs to, for rows that hold several documents
+    one after another. Positions then start at 0 at each document's first token, so each
+    document gets the positions it would get alone (see
+    :func:`~neubau.utils.document_positions`). The port takes None as well, as from an
+    optional input left out of a call, which counts positions from the start of the row. With a
+    key-value cache made with ``documents=True``, positions count from the start of each token's
+    document across calls, the cache's last document of each row continuing unless the index
+    starts a new one (see :class:`~neubau.generation.KVCache`); other caches refuse a document
+    index.
     """
+
+    RUN_SETTINGS: ClassVar[dict[str, Any]] = {"kv_cache": None}
+    kv_cache = run_setting(
+        "kv_cache", validate_kv_cache, "The key-value cache whose lengths the positions continue from, or None."
+    )
 
     def __init__(
         self,
@@ -156,6 +186,9 @@ class PositionalEncodingNode(Node):
             )
         self.encoding: PositionalEncodingKind = encoding
 
+        if self.encoding == "none":
+            self.model = torch.nn.Dropout(p=self.dropout_p)
+            return
         if self.encoding == "learned":
             position_embedding = torch.nn.Embedding(self.max_len, self.d_model)
             torch.nn.init.normal_(position_embedding.weight, mean=0.0, std=0.02)
@@ -215,6 +248,20 @@ class PositionalEncodingNode(Node):
         self._validate_length(schema[0])
         return super().configure_from_schema(schema)
 
+    def configure_from_schemas(self, input_schemas: Schemas) -> Schemas:
+        """Configure from the embeddings' schema and, on the optional second port, the document index's ``[seq_len]``."""
+
+        if len(input_schemas) not in {1, 2}:
+            raise ValueError(
+                f"PositionalEncodingNode {self.name!r} expected 1 or 2 input schemas, got {len(input_schemas)}"
+            )
+        schemas = [ensure_int_list(schema) for schema in input_schemas]
+        output_schema = self.configure_from_schema(schemas[0])
+        if len(schemas) == 2:
+            validate_documents_schema(self, schemas[1], schemas[0][0])
+            self.input_schemas = schemas
+        return [output_schema]
+
     def _validate_length(self, seq_len: int) -> None:
         """Raise if an input has more positions than the encoding holds (``max_len``)."""
 
@@ -224,21 +271,37 @@ class PositionalEncodingNode(Node):
                 f"got an input of length {seq_len}"
             )
 
-    def __call__(self, x: Tensor) -> tuple[Tensor, ...]:
-        """Add positional encodings to `x` shaped `(batch, seq_len, d_model)`."""
+    def __call__(self, x: Tensor, documents: Tensor | None = None) -> tuple[Tensor, ...]:
+        """Add positional encodings to `x` shaped `(batch, seq_len, d_model)`, counted per document with ``documents``."""
 
         if self.model is None:
             raise ValueError(f"PositionalEncodingNode {self.name!r} has no model")
         # A plain comparison, so torch.compile guards on the length instead of specialising it
         self._validate_length(x.shape[1])
+        if documents is not None:
+            validate_documents(documents, batch_size=x.shape[0], seq_len=x.shape[1])
+            if self.kv_cache is not None and not self.kv_cache.documents:
+                raise ValueError(
+                    f"PositionalEncodingNode {self.name!r}: a document index needs a KVCache made with documents=True"
+                )
+        if self.encoding == "none":
+            return (self.model(x),)
+        # Positions (batch, seq_len): after those each sequence holds in a key-value cache, or per document
+        positions = None
+        if self.kv_cache is not None:
+            positions = self.kv_cache.positions(x, documents)
+        elif documents is not None:
+            positions = document_positions(documents)
         if self.encoding == "learned":
             # Look up one learned vector per position, as GPT-2 does with wpe(arange(seq_len))
             layers = cast(torch.nn.ModuleDict, self.model)
-            positions = torch.arange(x.shape[1], device=x.device)
+            if positions is None:
+                positions = torch.arange(x.shape[1], device=x.device)
             position_embeddings = layers["position_embedding"](positions).to(dtype=x.dtype)
             return (layers["dropout"](x + position_embeddings),)
         pe = getattr(self.model, "pe")
-        return (self.model(x + pe[:, : x.shape[1], :].to(device=x.device, dtype=x.dtype)),)
+        table = pe[:, : x.shape[1], :] if positions is None else pe[0][positions]
+        return (self.model(x + table.to(device=x.device, dtype=x.dtype)),)
 
 
 class TiedTokenProjectionNode(Node):
@@ -264,9 +327,13 @@ class TiedTokenProjectionNode(Node):
         return [self.embedding_node] if self.embedding_node is not None else []
 
     def include_own_parameters_with_children(self) -> bool:
-        """The projection reuses the embedding weight and owns no parameters."""
+        """The projection reuses the embedding weight and owns no parameters, unless it is quantised.
 
-        return False
+        :func:`~neubau.quantization.quantize` with ``tied_heads=True`` gives it a quantised copy of
+        the embedding weight as its ``model``.
+        """
+
+        return self.model is not None
 
     def shared_node_attribute_names(self) -> list[str]:
         """Keep the tied embedding node shared (by reference) when cloning."""
@@ -322,8 +389,10 @@ class TiedTokenProjectionNode(Node):
         return list(output_schema)
 
     def __call__(self, x: Tensor) -> tuple[Tensor, ...]:
-        """Apply tied vocabulary projection."""
+        """Apply tied vocabulary projection, or the quantised copy of the embedding weight that quantisation gave it."""
 
+        if self.model is not None:
+            return (self.model(x),)
         if self.embedding_node is None or self.embedding_node.model is None:
             raise ValueError(f"TiedTokenProjectionNode {self.name!r} has no embedding model")
         embedding = cast(torch.nn.Embedding, self.embedding_node.model)

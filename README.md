@@ -74,7 +74,9 @@ NEUBAU is pre-alpha: the API and the save format may still change between versio
 pip install neubau
 ```
 
-NEUBAU supports Python 3.12, 3.13 and 3.14 and needs PyTorch 2.10 or newer, below 3.0. pip installs PyTorch
+NEUBAU supports Python 3.12, 3.13 and 3.14 and needs PyTorch 2.10 or newer, below 3.0. Two features need
+PyTorch 2.13 or newer and raise a `ValueError` with older versions: exporting a network for sequences of any length
+(`export_network(..., any_length=True)`) and sharding a network with sparse mixtures of experts. pip installs PyTorch
 from PyPI if it is missing; for a CPU-only or a specific CUDA build, install PyTorch first with the command from
 [pytorch.org](https://pytorch.org/get-started/locally/). With Poetry or uv, run `poetry add neubau` or
 `uv add neubau`.
@@ -136,6 +138,16 @@ The graph is data: `network.nodes`, `network.connections`, `network.execution_or
 `network.export_graph_json()` expose it, and `link`, `unlink`, `add_node` and `lock` change it. `lock` collapses
 connected nodes into one `CompositeNode`. Per-sample shapes are propagated along the edges before a forward pass
 runs any node, so a shape mismatch raises a `ValueError` that names the node and both shapes.
+
+Trained nodes can change too. `neubau.transformations` widens or prunes a feed-forward layer, adds a layer that starts
+at zero output, turns a feed-forward layer into a mixture of experts, or those of several layers into one expert pool
+that they share, splits an expert or converts post-norm layers to pre-norm and learned positions to rotary ones. Each
+operation returns a new node and says whether it computes exactly what the old one did; `replace_node` and `insert_node`
+put it into the network, `replace_ffn_node` gives every layer that shares a transformed pool the new one, and
+`output_drift` measures how far the outputs moved. `neubau.growing` applies them to whole stacks: `widen_network` adds
+hidden units or attention heads, `widen_residual` widens the residual stream, `deepen_network` adds layers, `grow` runs
+such steps with repairs by training in between, and `merge_networks` turns trained branches of one model into the
+experts of a larger one.
 
 ### Parts shared across networks and saved once
 
@@ -208,11 +220,18 @@ torch.save(network.state_dict(), "image_classifier.pt")
 - **One model whose parts you will not share or save separately:** a plain `torch.nn.Module` subclass needs less
   code. NEUBAU's names, ports and schemas help once parts are shared, swapped or saved on their own.
 - **Pretrained models:** use [Hugging Face Transformers](https://github.com/huggingface/transformers). NEUBAU ships
-  no pretrained weights and does not load Hugging Face checkpoints.
-- **Training infrastructure:** NEUBAU has no training loop and does not save optimiser or scheduler state. Use
-  plain PyTorch or a training library for loops, mixed precision and distributed training. A `Network` takes
-  keyword inputs and returns a dict, so a tool that expects positional inputs or a single output tensor needs a
-  small wrapper.
+  no pretrained weights; it loads the published weights of GPT-2, and of Llama, Mistral, Qwen2, Qwen3, Phi-3 and
+  other models in Llama's layout (see
+  [Builders and factories](https://github.com/scidax/neubau/blob/main/README.md#builders-and-factories)), but no
+  other checkpoints yet.
+- **Training infrastructure:** NEUBAU has no training loop and does not save a learning-rate scheduler's state; it saves
+  an optimiser's state with `save_optimizer_state`, sharded or not, outside its own files. Use plain PyTorch or a
+  training library for loops, mixed precision and distributed training. NEUBAU's own parts there are
+  `neubau.shard_network`, which shards a network's weights node by node with PyTorch's FSDP, and `place_experts`, which
+  puts the experts of a mixture on devices of their own (`neubau.spread_experts` spreads those of every mixture of a
+  network over several devices). Both are new and so far tested only on one machine: sharding
+  with gloo on CPU processes, placed experts on a GPU and the CPU. A `Network` takes keyword inputs and returns a dict,
+  so a tool that expects positional inputs or a single output tensor needs a small wrapper.
 - **A stable file format:** the save format may still change before 1.0. Files saved by one version may not load
   with the next.
 
@@ -222,7 +241,8 @@ torch.save(network.state_dict(), "image_classifier.pt")
   accepts a tensor of shape `(16,)` or `(batch, 16)`. Images are `[channels, height, width]`, token IDs
   `[seq_len]` and hidden states `[seq_len, d_model]`.
 - **Inputs by name.** Call `network(**inputs)` with one keyword argument per `InputNode`, named by
-  `InputNode.name`. A missing input raises `ValueError`.
+  `InputNode.name`. A missing input raises `ValueError`, unless its node was made with `optional=True`: then the ports
+  it links to receive None.
 - **Outputs as a dict.** `network(...)` returns a dict keyed by `OutputNode.name`.
 - **Keys and names.** `link(source, target)` takes the keys of the `nodes` mapping. Names identify inputs and
   outputs and appear in error messages; they must be unique within a network. Most code uses the same string for
@@ -238,7 +258,9 @@ torch.save(network.state_dict(), "image_classifier.pt")
   `register_callable("stable.id", func)` before saving and before loading; saving a node with an unregistered
   function raises `ValueError`.
 - **Devices.** Inputs must be on the network's device, otherwise `ValueError` (checked in eager mode, not while
-  `torch.compile` traces). Loading puts tensors on the CPU unless you pass `map_location`.
+  `torch.compile` traces). Experts placed on devices of their own with `place_experts` do not count, and stay there when
+  the network moves. Loading puts tensors on the CPU unless you pass `map_location`, except placed experts, which a
+  network saves and loading places again (`place_experts=False` keeps them with the rest).
 - **Load only trusted parts.** Weights are read with `torch.load(..., weights_only=True)` and loading accepts only
   `Node` subclasses, but a saved node names the module its class lives in, and loading imports that module.
 
@@ -277,6 +299,283 @@ multi_token_lm: 15 nodes
 
 A `FactoryState` is bound to the first spec it is used with; passing it to a factory with a different spec raises
 `ValueError`.
+
+`ModelFactorySpec` also takes the layer options of open models, such as grouped-query attention (`num_kv_heads`),
+rotary positions (`positional_encoding="rotary"`), RMS norms (`norm="rms"`), gated feed-forward layers (`gated_ffn`)
+and sliding windows (`sliding_window`). The dense and mixture-of-experts families build their layers with them; the
+population family refuses them. Mixtures route with `dispatch="grouped"` by default, which reads on the host how many
+tokens each expert gets and so breaks a compiled graph there. With `dispatch="fixed"`, which `MoeFactorySpec`, the
+builders and `network.set_run_settings` take, each expert runs on a block of a fixed size filled up with zero rows, so
+`torch.compile(network, fullgraph=True)` traces a language model with mixtures into one graph, at the cost of computing
+the filler (see the
+[architecture notes](https://github.com/scidax/neubau/blob/main/docs/architecture.md#attention-expert-and-memory-options)).
+
+A row of a training batch can hold several documents one after another instead of one and its padding.
+`build_text_input_group(..., documents=True)` adds an optional `documents` input, an integer index of the document
+each token belongs to, which `build_lm_network` links to the positional encoding and the causal layers. Positions
+then start again at each document's first token, and each token attends only within its own document, so each
+document gets the logits it would get alone, except under dynamic rotary scaling and LongRoPE, whose frequencies
+follow a call's longest document. Calls that leave the input out, such as `generate`'s, run as before:
+
+```python
+import torch
+
+from neubau.builders import build_causal_body, build_lm_network, build_text_input_group
+from neubau.node_types import WILDCARD_DIM, OutputNode, TiedTokenProjectionNode
+from neubau.utils import make_causal_mask
+
+inputs = build_text_input_group(
+    vocab_size=100, d_model=32, max_seq_len=16, seq_len=WILDCARD_DIM, positional_encoding="learned", documents=True
+)
+body = build_causal_body(d_model=32, num_heads=4, d_ff=64, num_encoder_layers=2)
+head = {
+    "lm_head": TiedTokenProjectionNode(name="lm_head", embedding_node=inputs["text_embed"], d_model=32),
+    "logits": OutputNode(name="logits"),
+}
+lm = build_lm_network(input_nodes=inputs, body_nodes=body, output_head_nodes=head).eval()
+
+first, second = torch.randint(0, 100, (1, 6)), torch.randint(0, 100, (1, 10))
+packed = lm(
+    input_ids=torch.cat([first, second], dim=1),
+    pad_mask=torch.zeros(1, 16, dtype=torch.bool),
+    causal_mask=make_causal_mask(16),
+    documents=torch.tensor([[0] * 6 + [1] * 10]),
+)["logits"]
+alone = lm(input_ids=second, pad_mask=torch.zeros(1, 10, dtype=torch.bool), causal_mask=make_causal_mask(10))["logits"]
+print(torch.allclose(packed[:, 6:], alone, atol=1e-5))
+```
+
+```text
+True
+```
+
+`ModelFactorySpec(documents=True)` gives the factories' language models the same input. A key-value cache made with
+`KVCache(..., documents=True)` takes a document index in its calls too: it keeps where each row's documents start,
+so a cached row can hold several documents, and a call continues each row's last document unless its index starts
+a new one.
+
+`build_gpt2_lm` builds the dense language model in GPT-2's layout, dropout included, from the values of a Hugging
+Face `GPT2Config` (the defaults are those of GPT-2's 124M model) and loads GPT-2's published weights into it. In
+evaluation mode it gives GPT-2's logits up to rounding. NEUBAU reads no weight files and depends on no Hugging Face
+package, so read them yourself, for example with `safetensors`:
+
+```python no-run
+import torch
+from safetensors.torch import load_file  # pip install safetensors
+
+from neubau.factories import build_gpt2_lm, gpt2_state_dict
+from neubau.utils import make_causal_mask
+
+# model.safetensors from https://huggingface.co/openai-community/gpt2. For a larger GPT-2, pass its configuration,
+# such as n_layer=24, n_head=16, n_embd=1024 for GPT-2 medium. With Transformers installed,
+# GPT2LMHeadModel.from_pretrained("gpt2").state_dict() works too.
+gpt2 = build_gpt2_lm(load_file("model.safetensors")).eval()
+
+input_ids = torch.tensor([[15496, 11, 616, 3290, 318]])  # "Hello, my dog is"; any length up to 1024 tokens
+pad_mask = torch.zeros_like(input_ids, dtype=torch.bool)  # True marks padding
+with torch.no_grad():
+    logits = gpt2(input_ids=input_ids, pad_mask=pad_mask, causal_mask=make_causal_mask(5))["logits"]
+print(logits.shape)  # torch.Size([1, 5, 50257])
+
+weights = gpt2_state_dict(gpt2)  # back under GPT-2's names, for GPT2LMHeadModel.load_state_dict
+```
+
+`build_llama_lm`, `build_mistral_lm`, `build_qwen2_lm`, `build_qwen3_lm` and `build_phi3_lm` do the same for the weights
+of Transformers' `LlamaForCausalLM`, `MistralForCausalLM`, `Qwen2ForCausalLM`, `Qwen3ForCausalLM` and `Phi3ForCausalLM`,
+from the values of their configurations: the default language model with the layer options of these models, RMS norms,
+rotary positions, grouped-query attention, SwiGLU feed-forward layers, for Mistral 7B v0.1 and windowed Qwen layers
+attention within a sliding window, for Qwen2 biases in the query, key and value projections, for Qwen3 QK-norm, and for
+Phi-3 fused projections under names of their own and, in Phi-4-mini, rotary positions on three quarters of each head.
+Rotary positions scaled as in Llama 3.1 and later (`rope_type` `"llama3"`), linearly, by dynamic NTK scaling, YaRN or
+LongRoPE are scaled as Transformers scales them, dynamic scaling from each call's positions alone; other scalings are
+refused. `max_seq_len`, NEUBAU's own keyword, lets inputs run past `max_position_embeddings`, as dynamic scaling and
+Qwen2.5's YaRN do. Read their weights as GPT-2's above; here a model with random weights stands in for the file:
+
+```python
+import torch
+
+from neubau import generate
+from neubau.factories import build_llama_lm, llama_state_dict
+
+# The values of a LlamaConfig, as in a published model's config.json; these describe a tiny model
+config = dict(vocab_size=100, hidden_size=64, intermediate_size=128, num_hidden_layers=2, num_attention_heads=4,
+              num_key_value_heads=2, max_position_embeddings=64, rms_norm_eps=1e-5)
+weights = llama_state_dict(build_llama_lm(**config))  # stands in for load_file("model.safetensors")
+llama = build_llama_lm(weights, **config).eval()
+print(sorted(weights)[:3])
+
+prompts = torch.tensor([[1, 15, 27]])
+tokens, _ = generate(llama, prompts, pad_mask=torch.zeros_like(prompts, dtype=torch.bool), max_new_tokens=4)
+print(tokens.shape)  # 4 new tokens; the cache holds 2 key and value heads per layer, not 4
+```
+
+```text
+['lm_head.weight', 'model.embed_tokens.weight', 'model.layers.0.input_layernorm.weight']
+torch.Size([1, 4])
+```
+
+## Text generation
+
+`generate` extends a batch of prompts with a causal language model, such as one from `build_default_lm`,
+`build_moe_lm` or `build_population_lm`. Prompts of different lengths are right-padded, with a pad mask that marks
+the padding. It picks the most likely token, or samples with `temperature`, `top_k` and `top_p`, and ends a sequence at
+an optional `stop_token`:
+
+```python
+import torch
+
+from neubau import generate
+from neubau.factories import ModelFactorySpec, build_default_lm
+
+lm = build_default_lm(ModelFactorySpec(vocab_size=100, d_model=32, num_heads=4, d_ff=64, max_seq_len=16)).eval()
+prompts = torch.tensor([[5, 8, 13, 21], [3, 4, 0, 0]])
+pad_mask = torch.tensor([[False, False, False, False], [False, False, True, True]])  # the second prompt is 2 tokens
+
+tokens, stopped = generate(lm, prompts, pad_mask=pad_mask, max_new_tokens=8, temperature=0.8, top_k=20)
+print(tokens.shape)  # 8 new tokens per prompt; stopped marks those after a stop_token
+```
+
+```text
+torch.Size([2, 8])
+```
+
+`generate` runs the model with a `KVCache`, which keeps the keys and values of every causal attention layer, so
+each step computes one new token per sequence instead of the whole sequence again. The cache has a fixed size, so
+every step has the same shapes: compile it once and pass it to each call, which then reuses the compiled step. The
+cache is a run setting of the network that runs with it and is never saved. Mixtures of experts apply no capacity
+limit while they generate; the
+[architecture notes](https://github.com/scidax/neubau/blob/main/docs/architecture.md#key-value-cache) explain why
+and how the cache works.
+
+```python no-run
+from neubau import KVCache
+
+cache = KVCache(lm, batch_size=2, max_len=16)  # room for prompt_len + max_new_tokens - 1 positions
+cache.compile()  # torch.compile, once for every step
+tokens, stopped = generate(lm, prompts, pad_mask=pad_mask, max_new_tokens=8, cache=cache)
+```
+
+On a CUDA device the compiled steps attend with flex attention's decoding kernel, which reads only the blocks of
+positions that each sequence holds. On an RTX 4070 it generated faster than PyTorch's scaled dot-product attention over
+the whole cache in every case measured, more so in longer caches; `cache.compile(decode_attention="sdpa")` keeps the
+latter. `generate` runs the prompts eagerly; `cache.compile(prompts=True)` compiles them as well, with dynamic shapes so
+that prompts of every length share one graph. The first prompt then waits seconds for the compilation, and each later
+one runs faster: GPT-2's 64-token prompts took 1.9 instead of 6.9 ms on an RTX 4070. Layers that attend within a sliding
+window, as Mistral 7B v0.1's do, keep every position unless you pass `KVCache(..., rolling_windows=True)`, which gives
+each of them a rolling buffer of `sliding_window + 1` positions, attended to with scaled dot-product attention.
+`KVCache(..., block_size=16, num_blocks=...)` pages the cache: sequences of different lengths share pools of blocks,
+handed out as they grow, so the cache needs room for the positions they hold together rather than for `max_len` each;
+where the blocks run out, `generate` preempts the sequence that started last, which starts again later with all its
+tokens and goes on as before. `KVCache(..., dtype=torch.int8)`
+keeps keys and values in 8 bits with a scale per position and head, which about halves the memory of a bfloat16 cache
+with heads of 64 dimensions or more, and moved the logits by less than 1 % of their range in the tests.
+
+With more prompts than rows, `generate` batches continuously: `generate(lm, prompts, ..., max_batch_size=32)`, or a
+cache with fewer rows than prompts, extends 32 sequences at a time, and a row whose sequence stops takes the next prompt
+at once instead of feeding padding until the longest sequence ends. Greedy tokens are those of one batch of all
+prompts, and a compiled cache of one size serves any number of prompts. With a generator per prompt,
+`generator=[torch.Generator().manual_seed(seed) for seed in seeds]`, sampled tokens are too: each sequence draws from
+its own generator, so its tokens depend on its prompt and its generator alone, whatever the batch and the rows.
+
+`max_new_tokens` may give each prompt its own number of tokens, and two callbacks let the caller end sequences and carry
+them on, as the turns of an agent with an environment need. `stop(index, segment)` sees the tokens a sequence generated
+since its prompt, or since it last went on, and ends it by returning True. `continuation(index, segment)`, called
+whenever a sequence stops, returns None to end it, or tokens to feed it, such as an environment's answer: the sequence
+takes them in, in its own row of the cache, and goes on generating without the other rows waiting for it and without
+computing its context again. The returned tokens are those that follow each prompt, generated and fed:
+
+```python
+import torch
+
+from neubau import KVCache, generate
+from neubau.factories import ModelFactorySpec, build_default_lm
+
+lm = build_default_lm(ModelFactorySpec(vocab_size=100, d_model=32, num_heads=4, d_ff=64, max_seq_len=16)).eval()
+prompts = torch.tensor([[5, 8, 13, 21], [3, 4, 0, 0]])
+pad_mask = torch.tensor([[False, False, False, False], [False, False, True, True]])
+turns = [0, 0]
+
+
+def turn_ends(index: int, segment: list[int]) -> bool:
+    return len(segment) == 3  # or a test of the decoded text
+
+
+def answer(index: int, segment: list[int]) -> list[int] | None:
+    turns[index] += 1
+    return [1, 2] if turns[index] == 1 else None  # an answer after the first turn, then the end
+
+
+tokens, stopped = generate(
+    lm,
+    prompts,
+    pad_mask=pad_mask,
+    max_new_tokens=[6, 4],  # tokens generated, not those fed
+    temperature=0.8,
+    top_p=0.9,
+    generator=[torch.Generator().manual_seed(seed) for seed in (0, 1)],
+    stop=turn_ends,
+    continuation=answer,
+    cache=KVCache(lm, batch_size=2, max_len=16),  # max_len bounds each sequence, prompt and all
+)
+print(tokens[:, 3:5].tolist(), (~stopped).sum(dim=1).tolist())  # the answer fed after 3 tokens; 3 + 2 + 3 and 3 + 2 + 1
+```
+
+```text
+[[1, 2], [1, 2]] [8, 6]
+```
+
+`generate(..., return_log_probs=True)` returns `(tokens, stopped, log_probs)`, with the log-probability of each new
+token under the network's distribution after the temperature, before `top_k` and `top_p`, as policy-gradient objectives
+need: 0 where `stopped` is True and NaN at the tokens a continuation fed. `generate(..., use_cache=False)` decodes
+without a cache, running each context again for every token: for networks a cache cannot run, and for contexts longer
+than the network takes, which keep their last `window` tokens.
+
+With a smaller `draft` network of the same vocabulary, `generate(lm, prompts, ..., draft=small_lm, draft_tokens=4)`
+decodes speculatively: the draft proposes 4 tokens per sequence and the network checks them in one call, keeping those
+it would have chosen itself. Greedy tokens are those of `generate` without a draft, and sampled tokens follow the
+network's distribution, so only the number of the network's calls changes: from one per token to as few as one per 5
+tokens when the draft agrees with it. It batches continuously with `max_batch_size` as well, takes a generator and a
+number of tokens per prompt, but neither `stop` nor `continuation`, and `generate(...,
+draft_statistics=DraftStatistics())` counts the proposals checked and kept.
+
+`quantize` stores the linear weights of a trained network in fewer bits, for inference: in 8 bits with a scale per
+output feature, or in 4 bits with a scale and zero point per group of input features (128 by default). The network then
+generates, compiles, saves and loads as before. Embeddings, norms and routers keep their weights, and so do output and
+multi-token heads tied to the embedding unless you pass `tied_heads=True`. On an RTX 4070, GPT-2 with 8-bit weights, its
+head included, generated one sequence about 1.5 times as fast as in bfloat16, with Inductor's coordinate-descent tuning,
+which `KVCache.compile` turns on for networks with 8-bit layers (`cache.tunes_steps`); compiled without it, 8-bit layers
+multiply with their dequantised weight, a little slower than bfloat16. Sixteen sequences generate about as fast
+quantised as in bfloat16. In larger models, where reading the weights takes most of each step, the tuning matters more:
+one sequence of Qwen3 4B with 8-bit layers generated 72.7 tokens per second with it and 26.8 without it, against 54.4 in
+bfloat16, and with 4-bit layers, which PyTorch's int4 kernel multiplies without a dequantised copy, 139. Rounding to the
+nearest 4-bit step costs small models much of their accuracy; the
+[architecture notes](https://github.com/scidax/neubau/blob/main/docs/architecture.md#weight-only-quantisation) give the numbers. `outlier_features`, with
+calibration inputs, keeps the few input features with the largest values unquantised, such as those of GPT-2's final
+hidden states that magnify the rounding of its head, and `fit_scales` clips each scale's range where that lowers the
+error of the layer's outputs on the calibration inputs. Quantising a network:
+
+```python
+import torch
+
+from neubau import QuantizedLinear, generate, quantize
+from neubau.factories import ModelFactorySpec, build_default_lm
+
+lm = build_default_lm(ModelFactorySpec(vocab_size=100, d_model=32, num_heads=4, d_ff=64, max_seq_len=16)).eval()
+quantize(lm, bits=8)  # in place; bits=4 needs layer inputs in multiples of group_size
+print(sum(isinstance(module, QuantizedLinear) for module in lm.modules()), "linear layers in 8 bits")
+
+prompts = torch.tensor([[5, 8, 13, 21]])
+tokens, _ = generate(lm, prompts, pad_mask=torch.zeros_like(prompts, dtype=torch.bool), max_new_tokens=8)
+```
+
+```text
+4 linear layers in 8 bits
+```
+
+`export_network(lm, inputs, "lm.pt2")` exports a network, quantised or not, with `torch.export` for inputs of the shapes
+of `inputs`, or with `any_batch=True` and `any_length=True` for any number of sequences of any length up to the
+network's, so that it runs where PyTorch runs, without NEUBAU: `torch.export.load("lm.pt2").module()(**inputs)`.
+Mixtures of experts export with `dispatch="fixed"`.
 
 ## Persistence
 
@@ -338,9 +637,45 @@ in_progress {'step': 100} ['regressor']
 ```
 
 Loading keeps the saved tensor dtypes. `neubau.visualization.list_saved_nodes` and `render_saved_nodes_table` list
-the saved node states in a directory. NEUBAU saves nodes, networks and checkpoints, not training state such as
-optimiser or scheduler state; save those with your training code. Load only parts you trust (see
+the saved node states in a directory. NEUBAU saves nodes, networks and checkpoints; `save_optimizer_state` keeps an
+optimiser's state in a directory of its own, and a learning-rate scheduler's state stays with your training code. Load
+only parts you trust (see
 [Key conventions](https://github.com/scidax/neubau/blob/main/README.md#key-conventions)).
+
+Each saved node state can also say what trained it. `record_training` adds the tokens, data sources and tasks of a
+batch to every node of a network that trains, and saving a node as a new state writes these records into its
+history, with the state it was trained from, the totals of its whole lineage and the statistics it counted, such
+as how many tokens each expert of a mixture received. The history and the statistics are no part of the state ID:
+
+```python
+import torch
+
+from neubau import load_node_history
+from neubau.factories import ModelFactorySpec, MoeFactorySpec, build_moe_lm
+from neubau.utils import make_causal_mask
+
+base = ModelFactorySpec(vocab_size=100, d_model=32, num_heads=4, d_ff=64, max_seq_len=16)
+lm = build_moe_lm(MoeFactorySpec(base=base, num_experts=4)).train()
+lm.enable_statistics()  # the mixtures count how they route tokens, the layers their attention
+optimizer = torch.optim.AdamW(lm.parameters(), lr=1e-3)
+
+input_ids = torch.randint(0, 100, (8, 16))
+pad_mask = torch.zeros(8, 16, dtype=torch.bool)
+logits = lm(input_ids=input_ids, pad_mask=pad_mask, causal_mask=make_causal_mask(16))["logits"]
+loss = torch.nn.functional.cross_entropy(logits[:, :-1].reshape(-1, 100), input_ids[:, 1:].reshape(-1))
+loss.backward()
+optimizer.step()
+lm.record_training(input_ids.numel(), sources="synthetic", tasks="next_token")
+
+lm.save()
+mixture = lm.nodes["text_core_processing_encoder_encoder_0"].child_nodes()[0]
+history = load_node_history(mixture.object_id)
+print(history.total_tokens, history.total[0].sources, history.statistics["tokens"])
+```
+
+```text
+128 ('synthetic',) 128
+```
 
 ## Custom nodes
 

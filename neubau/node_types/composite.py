@@ -35,14 +35,31 @@ class CompositeNode(Node):
         self.network = network
         self.input_node_names = list(input_node_names)
         self.output_node_names = list(output_node_names)
-        self.model = torch.nn.ModuleDict(
+        self.model = torch.nn.ModuleDict()
+        self.refresh_model()
+        self.trainable = any(parameter.requires_grad for parameter in self.model.parameters())
+
+    def refresh_model(self) -> None:
+        """Hold the current modules of the internal network's nodes again, after some of them were replaced.
+
+        Code that gives an internal node a new ``model``, such as quantising its attention,
+        calls this, or the composite would keep saving the replaced module as weights of its
+        own. The ``ModuleDict`` is refilled in place, so networks and composites that hold this
+        one keep holding it.
+        """
+
+        self.network._refresh_modules()
+        modules = self.model
+        if not isinstance(modules, torch.nn.ModuleDict):
+            raise TypeError(f"Composite node '{self.name}' holds no ModuleDict of internal modules")
+        modules.clear()
+        modules.update(
             {
                 str(key).replace(".", "_"): node.model
                 for key, node in self.network.nodes.items()
                 if node.model is not None
             }
         )
-        self.trainable = any(parameter.requires_grad for parameter in self.model.parameters())
 
     def to_persisted_config(self) -> dict[str, Any]:
         """Return persisted composite configuration."""
@@ -91,6 +108,8 @@ class CompositeNode(Node):
             state_id=internal_state_id,
             map_location=map_location,
             node_cache=node_cache,
+            # The outermost network places the experts of the nodes of composite nodes too
+            place_experts=False,
             # Parent node load already owns the persistence transaction.
             _within_transaction=True,
         )
@@ -114,9 +133,13 @@ class CompositeNode(Node):
         return self
 
     def child_nodes(self) -> list[Node]:
-        """Return all internal nodes in deterministic mapping order."""
+        """Return all internal nodes, sorted by key.
 
-        return list(self.network.nodes.values())
+        A loaded network lists its nodes by key, so the order, and with it the names of the
+        parameters that a network holding the composite registers, stays the same after loading.
+        """
+
+        return [self.network.nodes[key] for key in sorted(self.network.nodes)]
 
     def include_own_parameters_with_children(self) -> bool:
         """Avoid double-counting the wrapper ModuleDict."""

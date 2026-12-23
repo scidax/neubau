@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+import dataclasses
+
 import pytest
 import torch
 
+from neubau import Network
 from neubau.factories import (
     FactoryState,
     ModelFactorySpec,
@@ -191,7 +194,7 @@ def test_default_factories_build_pre_norm_bodies_that_end_in_layer_norm(tmp_path
 
 
 def _gpt2_like_spec() -> ModelFactorySpec:
-    """A tiny spec with every GPT-2 option: pre-norm, tanh GELU, learned positions, no scale."""
+    """A tiny spec with every GPT-2 option: pre-norm, tanh GELU, learned positions, no scale, GPT-2's dropout."""
 
     d_model = 16
     return ModelFactorySpec(
@@ -205,7 +208,80 @@ def _gpt2_like_spec() -> ModelFactorySpec:
         activation="gelu_tanh",
         positional_encoding="learned",
         embedding_scale=False,
+        embedding_dropout_p=0.1,
+        ffn_dropout_p=0.0,
+        residual_dropout_p=0.1,
     )
+
+
+def _dropout_sites(network: Network) -> dict[str, set[float]]:
+    """Return the dropout probabilities of a network's token inputs and encoder layers, by site."""
+
+    nodes = [visit.node for visit in walk_child_nodes(network.nodes.values())]
+    layers = [node for node in nodes if isinstance(node, EncoderLayer) and node.ffn_node is None]
+    return {
+        "embeddings": {
+            node.dropout_p for node in nodes if isinstance(node, PositionalEncodingNode) and node.name == "text_pos"
+        },
+        "attention": {layer.self_attn.dropout for layer in layers},
+        "residual": {layer.dropout.p for layer in layers},
+        "feed_forward": {layer.ffn[2].p for layer in layers},
+    }
+
+
+def test_gpt2_configured_language_model_has_gpt2_dropout() -> None:
+    lm = build_default_lm(_gpt2_like_spec())
+    # GPT-2: embd_pdrop, attn_pdrop and resid_pdrop of 0.1, and no dropout inside the MLP
+    assert _dropout_sites(lm) == {"embeddings": {0.1}, "attention": {0.1}, "residual": {0.1}, "feed_forward": {0.0}}
+    # residual_dropout_p=None takes ffn_dropout_p, so GPT-2's residual dropout needs its own value
+    without_residual = dataclasses.replace(_gpt2_like_spec(), residual_dropout_p=None)
+    assert _dropout_sites(build_default_lm(without_residual))["residual"] == {0.0}
+
+    lm.train()
+    pad_mask = torch.zeros(2, 32, dtype=torch.bool)
+    inputs = {"input_ids": torch.randint(0, 97, (2, 32)), "pad_mask": pad_mask, "causal_mask": make_causal_mask(32)}
+    assert not torch.equal(lm(**inputs)["logits"], lm(**inputs)["logits"])
+    lm.eval()
+    assert torch.equal(lm(**inputs)["logits"], lm(**inputs)["logits"])
+
+
+def test_model_factory_spec_dropout_reaches_every_default_network() -> None:
+    spec = ModelFactorySpec(
+        embedding_dropout_p=0.05, attention_dropout_p=0.2, ffn_dropout_p=0.3, residual_dropout_p=0.4
+    )
+    networks = build_default_networks(spec)
+    expected = {"attention": {0.2}, "residual": {0.4}, "feed_forward": {0.3}}
+    for name in ("lm", "multi_token_lm", "image_text_contrastive"):
+        assert _dropout_sites(networks[name]) == {"embeddings": {0.05}, **expected}, name
+    for name in ("image_cls", "image_recon"):
+        assert _dropout_sites(networks[name]) == {"embeddings": set(), **expected}, name
+
+
+def test_default_factories_keep_their_dropout_by_default() -> None:
+    networks = build_default_networks(ModelFactorySpec())
+    layer_dropout = {"attention": {0.1}, "residual": {0.1}, "feed_forward": {0.1}}
+    for name in ("lm", "multi_token_lm", "image_text_contrastive"):
+        assert _dropout_sites(networks[name]) == {"embeddings": {0.0}, **layer_dropout}, name
+    for name in ("image_cls", "image_recon"):
+        assert _dropout_sites(networks[name]) == {"embeddings": set(), **layer_dropout}, name
+
+
+@pytest.mark.parametrize("family", ["moe", "population"])
+def test_family_language_models_take_embedding_dropout_from_the_base_spec(family: str) -> None:
+    base = ModelFactorySpec(embedding_dropout_p=0.1, attention_dropout_p=0.3)
+    if family == "moe":
+        lm = build_moe_lm(MoeFactorySpec(base=base))
+    else:
+        lm = build_population_lm(PopulationFactorySpec(base=base))
+    positions = lm.nodes["text_pos"]
+    assert isinstance(positions, PositionalEncodingNode) and positions.dropout_p == 0.1
+    # The layer dropout of these families comes from their own spec (default 0)
+    attention_rates = {
+        visit.node.self_attn.dropout
+        for visit in walk_child_nodes(lm.nodes.values())
+        if hasattr(visit.node, "self_attn")
+    }
+    assert attention_rates == {0.0}
 
 
 def test_gpt2_configured_language_model_has_gpt2_parameter_count() -> None:

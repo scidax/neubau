@@ -1,7 +1,9 @@
 from __future__ import annotations
 
-from pathlib import Path
+import copy
+import gc
 import itertools
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -489,6 +491,70 @@ def test_state_id_is_deterministic_and_weight_sensitive() -> None:
         assert node.model is not None
         next(node.model.parameters()).add_(1.0)
     assert node.state_id != first_id  # weight change alters identity
+
+
+def test_state_id_sees_weights_replaced_by_tensors_of_the_same_version(monkeypatch: pytest.MonkeyPatch) -> None:
+    import neubau.persistence.nodes as persistence_nodes
+
+    digest = persistence_nodes.state_dict_digest
+    digests: list[str | None] = []
+
+    def counted(state: dict[str, torch.Tensor]) -> str | None:
+        digests.append(digest(state))
+        return digests[-1]
+
+    monkeypatch.setattr(persistence_nodes, "state_dict_digest", counted)
+    network = _network()
+    node = network.nodes["hidden"]
+    assert node.model is not None
+    linear = node.model
+    first_id = node.state_id
+    assert node.state_id == first_id and len(digests) == 1  # the unchanged weights are hashed once
+
+    # Each replacement has the shape, dtype and version of the weight it replaces
+    def at_version(tensor: torch.Tensor, version: int) -> torch.Tensor:
+        with torch.no_grad():
+            while tensor._version < version:
+                tensor.mul_(1.0)
+        assert tensor._version == version
+        return tensor
+
+    first_values = linear.weight.detach().clone()
+    second_values = first_values + 1.0
+    linear.weight = at_version(torch.nn.Parameter(second_values.clone()), linear.weight._version)
+    second_id = node.state_id
+    assert second_id != first_id
+    version = linear.weight._version
+    linear.weight.data = first_values.clone()
+    assert linear.weight._version == version
+    assert node.state_id == first_id
+    swapped = at_version(torch.nn.Parameter(second_values.clone()), linear.weight._version)
+    torch.utils.swap_tensors(linear.weight, swapped)
+    assert node.state_id == second_id
+    assert len(digests) == 4
+    # A copy keeps nothing of the cache, which holds weak references to the weights' storage
+    copied = copy.deepcopy(node)
+    assert copied.state_id == second_id and len(digests) == 5
+    del copied
+    gc.collect()
+    assert node.state_id == second_id and len(digests) == 5
+
+
+def test_saving_writes_weights_changed_through_data_under_their_own_state(tmp_path: Path) -> None:
+    network = _network()
+    node = network.nodes["hidden"]
+    assert node.model is not None
+    network.save(parts_dir=tmp_path)
+    old_state = node.state_id
+    # In place through .data, as some EMA updates write, which leaves the version counter alone
+    node.model.weight.data.add_(1.0)
+    expected = node.model.weight.detach().clone()
+
+    for parts_dir in (tmp_path, tmp_path / "fresh"):
+        loaded = Network.load(network.save(parts_dir=parts_dir), parts_dir=parts_dir)
+        assert torch.equal(loaded.nodes["hidden"].model.weight, expected)
+    # Saving hashed the weights afresh, so the state ID sees the change from then on
+    assert node.state_id != old_state
 
 
 def test_masked_token_mean_pool_persistence_round_trip(tmp_path) -> None:
@@ -990,6 +1056,67 @@ def test_learned_positions_survive_network_round_trip(tmp_path) -> None:
         loaded_positions.model["position_embedding"].weight, positions.model["position_embedding"].weight
     )
     assert_networks_behave_identically(network, loaded, {"x": torch.randn(2, 5, 8)}, output_key="out")
+
+
+ACCELERATORS = [
+    device
+    for device, available in (("mps", torch.backends.mps.is_available()), ("cuda", torch.cuda.is_available()))
+    if available
+]
+
+
+@pytest.mark.parametrize(
+    "device", ACCELERATORS or [pytest.param("mps", marks=pytest.mark.skip(reason="needs MPS or CUDA"))]
+)
+def test_a_network_loads_to_another_device_with_the_tensors_it_does_not_save(tmp_path: Path, device: str) -> None:
+    # Sinusoidal positions are a buffer that is not saved, next to the saved weights of a layer
+    positions = PositionalEncodingNode(name="pos", d_model=8, max_len=6, dropout_p=0.0)
+    network = Network(
+        name="sinusoidal_positions",
+        nodes={
+            "x": InputNode(name="x", schema=[5, 8]),
+            "pos": positions,
+            "fc": FullyConnectedNode(name="fc", in_features=8, out_features=4),
+            "out": OutputNode(name="out"),
+        },
+    )
+    network.link("x", "pos")
+    network.link("pos", "fc")
+    network.link("fc", "out")
+    save_network(network, parts_dir=tmp_path)
+
+    loaded = load_network(network.object_id, parts_dir=tmp_path, map_location=device)
+
+    assert {tensor.device.type for tensor in [*loaded.parameters(), *loaded.buffers()]} == {device}
+    inputs = torch.randn(2, 5, 8)
+    network.eval()
+    loaded.eval()
+    expected = network(x=inputs)["out"]
+    torch.testing.assert_close(loaded(x=inputs.to(device))["out"].cpu(), expected)
+
+
+def test_frozen_weights_stay_frozen_through_saving_and_loading(tmp_path: Path) -> None:
+    spec = ModelFactorySpec(vocab_size=20, d_model=8, num_heads=2, d_ff=16, max_seq_len=6, num_encoder_layers=2)
+    lm = build_default_lm(spec)
+    state_ids = {key: compute_node_state_id(node) for key, node in lm.nodes.items()}
+    lm.nodes["text_embed"].model.requires_grad_(False)
+    for name, parameter in lm.nodes["text_encoder_1"].model.named_parameters():
+        parameter.requires_grad_("norm" not in name)
+
+    save_network(lm, parts_dir=tmp_path)
+    loaded = load_network(lm.object_id, parts_dir=tmp_path)
+
+    def flags(network: Network) -> dict[str, bool]:
+        """Return whether each parameter of ``network`` trains, by name."""
+
+        return {name: parameter.requires_grad for name, parameter in network.named_parameters()}
+
+    assert flags(loaded) == flags(lm)
+    assert not all(flags(loaded).values()) and any(flags(loaded).values())
+    # Nodes without frozen weights save as before; freezing gives a node a new state, also the
+    # head that saves the tied embedding weight
+    changed = {key for key, node in lm.nodes.items() if compute_node_state_id(node) != state_ids[key]}
+    assert changed == {"text_embed", "lm_head", "text_encoder_1"}
 
 
 def test_positional_encodings_saved_without_encoding_load_as_sinusoidal(

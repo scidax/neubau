@@ -6,16 +6,21 @@ import os
 import json
 from pathlib import Path
 import shutil
+import sys
 from typing import Any
+import weakref
 
 import torch
+from torch.multiprocessing.reductions import StorageWeakRef
 
 from neubau.callables import callable_id_for, resolve_callable
 from neubau.constants import (
     NODE_PART_FORMAT,
+    NODE_PART_FORMAT_WITH_REQUIREMENTS,
     NODE_STATE_PAYLOAD_FORMAT,
     NODE_WEIGHTS_BACKEND_FORMAT,
 )
+from neubau.history import NodeHistory, StateRef
 from neubau.node_types.base_node import Node
 from neubau.persistence.backend import (
     DEFAULT_BACKEND,
@@ -30,12 +35,14 @@ from neubau.persistence.backend import (
     write_current_pointer,
 )
 from neubau.persistence.gc import SaveContext
+from neubau.persistence.requirements import node_requirements
 from neubau.persistence.validation import (
     node_weights_identity,
     state_dict_digest,
     validate_node_manifest,
     validate_state_dict_digest,
 )
+from neubau.quantization import restore_quantization, saved_quantization
 from neubau.utils import walk_child_nodes
 
 
@@ -117,44 +124,77 @@ def _weight_state(node: Any, *, save_context: SaveContext | None = None) -> dict
     model = getattr(node, "model", None)
     if model is None:
         return {}
+    state = model.state_dict()
+    # A sharded network's nodes hold shards (DTensors), which only exist once DTensor is imported
+    tensor_module = sys.modules.get("torch.distributed.tensor")
+    if tensor_module is not None:
+        sharded = sorted(key for key, value in state.items() if isinstance(value, tensor_module.DTensor))
+        if sharded:
+            raise ValueError(
+                f"Node {node.name!r} holds sharded weights {sharded}; save it or its network, or work out "
+                "their state IDs, inside neubau.distributed.gathered_weights"
+            )
     excluded = _child_owned_storage_ptrs(node, save_context=save_context)
     return {
         key: value
-        for key, value in model.state_dict().items()
+        for key, value in state.items()
         if not (isinstance(value, torch.Tensor) and value.data_ptr() in excluded)
     }
 
 
-def _weight_version_key(weight_state: dict[str, torch.Tensor]) -> tuple[Any, ...]:
-    """Return a cheap version fingerprint of owned weights (no hashing/sync).
+def _weight_version_key(weight_state: dict[str, torch.Tensor]) -> tuple[Any, ...] | None:
+    """Return a cheap fingerprint of the owned weights' storage and versions (no hashing or sync).
 
-    Uses each tensor's `_version`, which autograd and optimisers bump on
-    in-place mutation, so any training step invalidates a cached digest.
+    Each tensor's ``_version``, which autograd and optimisers bump on in-place mutation, changes
+    the key at every training step. A weak reference to each tensor's storage changes it when
+    another tensor takes a weight's place, whatever its version: a new parameter, an assignment
+    to ``.data`` or ``torch.utils.swap_tensors``. The weak reference keeps the storage's
+    bookkeeping alive, not its data, so no later storage can take its address while the key
+    exists. In-place writes that bypass the version counter, such as through ``weight.data`` or
+    a NumPy view of a weight, change neither, so a state ID read after them is out of date;
+    saving hashes the weights afresh (see ``_cached_weight_digest``), so it writes them under
+    the right state. Returns None for tensors without a storage, such as sparse ones, whose
+    digest is then computed every time.
     """
 
-    return tuple(
-        (
-            key,
-            tuple(weight_state[key].shape),
-            str(weight_state[key].dtype),
-            weight_state[key]._version,
-        )
-        for key in sorted(weight_state)
-    )
+    key = []
+    for name in sorted(weight_state):
+        tensor = weight_state[name]
+        try:
+            storage = StorageWeakRef(tensor.untyped_storage())
+            layout = (tensor.storage_offset(), tuple(tensor.stride()))
+        except (NotImplementedError, RuntimeError):
+            return None
+        key.append((name, tuple(tensor.shape), str(tensor.dtype), tensor._version, layout, storage))
+    return tuple(key)
 
 
-def _cached_weight_digest(node: Any, weight_state: dict[str, torch.Tensor]) -> str | None:
-    """Return the node-owned weight digest, reusing a version-keyed cache."""
+# The digest of each node's own weights and the key it was computed under (see
+# _weight_version_key), apart from the nodes, so that copying or pickling a node copies no weak
+# reference to a storage, which PyTorch would release twice
+_WEIGHT_DIGESTS: weakref.WeakKeyDictionary[Any, tuple[tuple[Any, ...], str | None]] = weakref.WeakKeyDictionary()
+
+
+def _cached_weight_digest(node: Any, weight_state: dict[str, torch.Tensor], *, fresh: bool = False) -> str | None:
+    """Return the node-owned weight digest, reusing a cache keyed by the weights' storage and versions.
+
+    With ``fresh``, as when saving, it hashes the weights whatever the cache holds and caches the
+    result, since in-place writes that bypass the version counter leave the key as it was.
+    """
 
     version_key = _weight_version_key(weight_state)
-    if (
-        getattr(node, "_weight_digest_key", None) == version_key
-        and getattr(node, "_weight_digest_cache", None) is not None
-    ):
-        return node._weight_digest_cache
-    digest = state_dict_digest(weight_state)
-    node._weight_digest_key = version_key
-    node._weight_digest_cache = digest
+    try:
+        cached = _WEIGHT_DIGESTS.get(node)
+        if not fresh and version_key is not None and cached is not None and cached[0] == version_key:
+            return cached[1]
+        digest = state_dict_digest(weight_state)
+        if version_key is None:
+            _WEIGHT_DIGESTS.pop(node, None)
+        else:
+            _WEIGHT_DIGESTS[node] = (version_key, digest)
+    except TypeError:
+        # A node without weak references keeps no digest
+        digest = state_dict_digest(weight_state)
     return digest
 
 
@@ -276,10 +316,19 @@ def _build_node_spec(
         if callable_id is None:
             raise ValueError(f"Node {node.name!r} uses an unregistered callable and cannot be saved")
     config = _clean_config(node.to_persisted_config())
+    # Quantised modules (see neubau.quantization), which loading rebuilds before it loads the weights
+    quantization = saved_quantization(node)
+    if quantization is not None:
+        config["quantization"] = quantization
     if _uses_child_storage(node):
         config["child_node_refs"] = _child_node_refs(node)
     weight_state = _weight_state(node, save_context=save_context)
-    weights_digest = _cached_weight_digest(node, weight_state)
+    # The saved weights that do not train, which loading freezes again
+    frozen = _frozen_parameters(node, weight_state)
+    if frozen:
+        config["frozen"] = frozen
+    # Saving hashes the weights it writes afresh
+    weights_digest = _cached_weight_digest(node, weight_state, fresh=save_context is not None)
     interfaces = _interfaces(node)
     state_payload = {
         "format": NODE_STATE_PAYLOAD_FORMAT,
@@ -296,8 +345,12 @@ def _build_node_spec(
     state_id = content_state_id(state_payload)
     parameter_count = sum(int(value.numel()) for value in weight_state.values())
     has_weights = weights_digest is not None
-    spec = {
-        "format": NODE_PART_FORMAT,
+    # What older versions would load as something else; no part of the state ID, which the
+    # configuration already decides (see neubau.persistence.requirements)
+    requires = node_requirements(config)
+    spec: dict[str, Any] = {
+        "format": NODE_PART_FORMAT_WITH_REQUIREMENTS if requires else NODE_PART_FORMAT,
+        **({"requires": requires} if requires else {}),
         "object_id": str(node.object_id),
         "state_id": state_id,
         "name": str(node.name),
@@ -320,8 +373,32 @@ def _build_node_spec(
     return spec, weight_state
 
 
+def _frozen_parameters(node: Any, weight_state: dict[str, torch.Tensor]) -> list[str]:
+    """Return, sorted, the names of the parameters in ``weight_state`` that do not train."""
+
+    model = getattr(node, "model", None)
+    if model is None:
+        return []
+    return sorted(
+        name
+        for name, parameter in model.named_parameters(remove_duplicate=False)
+        if not parameter.requires_grad and name in weight_state
+    )
+
+
+def _freeze_saved_parameters(node: Any, frozen: Any, context: str) -> None:
+    """Freeze the parameters of ``node`` that the saved list ``frozen`` names."""
+
+    model = getattr(node, "model", None)
+    parameters = dict(model.named_parameters(remove_duplicate=False)) if model is not None else {}
+    if not isinstance(frozen, list) or not all(isinstance(name, str) and name in parameters for name in frozen):
+        raise ValueError(f"{context} freezes {frozen!r}, which are not all parameters of the node")
+    for name in frozen:
+        parameters[name].requires_grad_(False)
+
+
 def build_node_spec(node: Any, *, metadata: dict[str, Any] | None = None) -> dict[str, Any]:
-    """Build the persisted node manifest."""
+    """Build the persisted node manifest, without the history that saving adds to it."""
 
     spec, _ = _build_node_spec(node, metadata=metadata)
     return spec
@@ -333,14 +410,14 @@ def compute_node_state_id(node: Any) -> str:
     return str(build_node_spec(node)["state_id"])
 
 
-def _saved_state_complete(
+def _saved_state_manifest(
     parts_dir: Path,
     *,
     object_id: str,
     state_id: str,
     expects_weights: bool,
-) -> bool:
-    """Return whether a node state is already fully written to disk.
+) -> dict[str, Any] | None:
+    """Return the manifest of a node state that is already fully written to disk, else None.
 
     The on-disk weight file is re-read and re-hashed so out-of-band corruption
     (truncated or wrong-content ``weights.pt``) is detected and repaired by the
@@ -357,14 +434,14 @@ def _saved_state_complete(
             expected_state_id=state_id,
         )
     except (json.JSONDecodeError, OSError, ValueError):
-        return False
+        return None
     path, expected_digest = node_weights_identity(spec, context=f"Node state {object_id}:{state_id}")
     if expects_weights:
         if path is None or expected_digest is None:
-            return False
+            return None
         weights_path = resolve_contained_path(state_path, path)
         if not weights_path.is_file():
-            return False
+            return None
         try:
             weight_state = DEFAULT_BACKEND.read_state_dict(path=weights_path)
             validate_state_dict_digest(
@@ -373,11 +450,11 @@ def _saved_state_complete(
                 context=f"Node state {object_id}:{state_id}",
             )
         except Exception:
-            return False
+            return None
     else:
         if path is not None or expected_digest is not None:
-            return False
-    return True
+            return None
+    return spec
 
 
 def save_node(
@@ -456,14 +533,20 @@ def _save_node(
     object_id = str(spec["object_id"])
     state_id = str(spec["state_id"])
     expects_weights = bool(weight_state)
+    state = StateRef(object_id, state_id)
 
-    state_is_complete = _saved_state_complete(
+    # A state's history is written with the state, once: a state saved before keeps its own
+    saved_spec = _saved_state_manifest(
         parts_dir,
         object_id=object_id,
         state_id=state_id,
         expects_weights=expects_weights,
     )
-    if not state_is_complete:
+    if saved_spec is not None:
+        history = NodeHistory.from_manifest(saved_spec.get("history"), context=f"Node state {object_id}:{state_id}")
+    else:
+        history = node._history_to_save(state)
+        spec["history"] = history.to_manifest()
         final_state_path = node_state_part_dir(parts_dir, object_id, state_id)
         state_path_existed = final_state_path.exists()
         try:
@@ -487,6 +570,7 @@ def _save_node(
         keep_n_previous_states=retention,
     )
     node.last_saved_state_id = state_id
+    node._history_saved(state, history)
     save_context.touched_stores.add("nodes")
     if is_top_level_save:
         from neubau.persistence.gc import prune_saved_state_history
@@ -508,7 +592,13 @@ def load_node(
     node_cache: dict[str, Any] | None = None,
     _within_transaction: bool = False,
 ) -> Any:
-    """Load one node while preventing concurrent pruning of referenced state."""
+    """Load one node while preventing concurrent pruning of referenced state.
+
+    The weights, and the tensors that saving leaves out, load to ``map_location``; with None
+    each saved tensor loads to the device it was saved from, and those left out stay on the CPU
+    (see :func:`~neubau.persistence.networks.load_network`). Weights saved frozen, with
+    ``requires_grad=False``, load frozen again.
+    """
 
     parts_dir = Path(parts_dir)
     if _within_transaction:
@@ -566,6 +656,8 @@ def _load_node(
 
     node_cls = _import_class(str(spec["node_class"]))
     config = dict(spec.get("config") or {})
+    quantization = config.pop("quantization", None)
+    frozen = config.pop("frozen", None)
     callable_id = spec.get("callable_id")
     class_name = str(spec["node_class"])
     child_ref_list = config.get("child_node_refs")
@@ -603,8 +695,14 @@ def _load_node(
         node = node_cls(name=str(spec["name"]), func=resolve_callable(str(callable_id)))
     else:
         node = node_cls.from_persisted_config(name=str(spec["name"]), payload=dict(config))
+    if quantization is not None:
+        restore_quantization(node, quantization)
     node.object_id = object_id
     node.last_saved_state_id = resolved_state_id
+    node._history_saved(
+        StateRef(object_id, resolved_state_id),
+        NodeHistory.from_manifest(spec.get("history"), context=f"Node state {object_id}:{resolved_state_id}"),
+    )
     node.metadata = dict(spec.get("metadata") or {})
     node.schema_reuse = str(spec.get("schema_reuse") or "strict")
     raw_interfaces = spec.get("interfaces")
@@ -628,5 +726,69 @@ def _load_node(
         node.model.load_state_dict(weight_state, strict=strict, assign=True)
         _restore_tensor_alias_groups(node.model, parameter_aliases)
         _restore_tensor_alias_groups(node.model, buffer_aliases)
+    if map_location is not None and getattr(node, "model", None) is not None:
+        # The tensors the state does not hold, such as sinusoidal positions, were made on the CPU
+        node.model.to(map_location)
+    if frozen is not None:
+        _freeze_saved_parameters(node, frozen, f"Node state {object_id}:{resolved_state_id}")
     node_cache[cache_key] = node
     return node
+
+
+def load_node_history(
+    object_id: str,
+    *,
+    parts_dir: str | os.PathLike[str] = Path(".parts"),
+    state_id: str | None = None,
+) -> NodeHistory:
+    """Return the history saved with a node state, by default the node's current state.
+
+    A state saved without a history, as by NEUBAU 0.2.0 and earlier, has an empty one.
+    """
+
+    parts_dir = Path(parts_dir)
+    with persistence_transaction(parts_dir, read_only=True):
+        resolved_state_id = state_id or read_current_state_id(node_part_dir(parts_dir, object_id), object_id=object_id)
+        return _read_node_history(parts_dir, StateRef(object_id, resolved_state_id))
+
+
+def node_lineage(
+    object_id: str,
+    *,
+    parts_dir: str | os.PathLike[str] = Path(".parts"),
+    state_id: str | None = None,
+) -> list[tuple[StateRef, NodeHistory]]:
+    """Return a saved node state and its history, then the state it was trained from and its history, and so on.
+
+    The states start with ``state_id``, by default the node's current state, and follow each
+    history's parent while that state is saved in ``parts_dir``. The list ends with a state without
+    a parent, or with one whose parent is not there, because saving pruned it (see
+    ``keep_n_previous_states``) or it was saved elsewhere; that state's history still names it. The
+    first history's ``total`` covers the training of the whole recorded lineage either way.
+    """
+
+    parts_dir = Path(parts_dir)
+    lineage: list[tuple[StateRef, NodeHistory]] = []
+    with persistence_transaction(parts_dir, read_only=True):
+        resolved_state_id = state_id or read_current_state_id(node_part_dir(parts_dir, object_id), object_id=object_id)
+        state: StateRef | None = StateRef(object_id, resolved_state_id)
+        seen: set[StateRef] = set()
+        while state is not None and state not in seen:
+            if lineage and not node_state_part_dir(parts_dir, state.object_id, state.state_id).is_dir():
+                break
+            seen.add(state)
+            history = _read_node_history(parts_dir, state)
+            lineage.append((state, history))
+            state = history.parent
+    return lineage
+
+
+def _read_node_history(parts_dir: Path, state: StateRef) -> NodeHistory:
+    """Read and validate the manifest of ``state`` and return the history it holds."""
+
+    manifest_path = resolve_contained_path(node_state_part_dir(parts_dir, state.object_id, state.state_id), "node.json")
+    if not manifest_path.is_file():
+        raise ValueError(f"No saved node state {state.object_id}:{state.state_id} in {parts_dir}")
+    spec = DEFAULT_BACKEND.read_manifest(path=manifest_path)
+    validate_node_manifest(spec, expected_object_id=state.object_id, expected_state_id=state.state_id)
+    return NodeHistory.from_manifest(spec.get("history"), context=f"Node state {state.object_id}:{state.state_id}")

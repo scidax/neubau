@@ -134,7 +134,7 @@ def build_population_lm(spec: PopulationFactorySpec, state: FactoryState | None 
     )
     factory_state.shared_nodes[factory_state.cache_key("lm_body")] = body_nodes
     factory_state.shared_nodes[factory_state.cache_key("lm_children")] = child_nodes
-    output_head_nodes = build_lm_head(spec.base, shared_text)
+    output_head_nodes = build_lm_head(spec.base, shared_text, factory_state)
     network = build_lm_network(
         network_name="lm",
         input_nodes=shared_text,

@@ -94,14 +94,29 @@ def _gradients(
 
 
 def _assert_same_gradients(
-    grouped: dict[str, torch.Tensor | None], loop: dict[str, torch.Tensor | None], **tolerance: float
+    grouped: dict[str, torch.Tensor | None],
+    loop: dict[str, torch.Tensor | None],
+    *,
+    bfloat16_steps: int = 0,
+    **tolerance: float,
 ) -> None:
+    """Assert equal gradients, with ``atol`` at least ``bfloat16_steps`` steps of bfloat16 at each one's largest entry.
+
+    A product in bfloat16 rounds each term it sums to about 2**-7 of the term's size, so an entry
+    that sums terms as large as the gradient's largest entries can be off by that much, however
+    small the entry itself is.
+    """
+
     assert grouped.keys() == loop.keys()
     for name, value in grouped.items():
         expected = loop[name]
         assert (value is None) == (expected is None), name
         if value is not None and expected is not None:
-            torch.testing.assert_close(value, expected, msg=name, **tolerance)
+            widened = dict(tolerance)
+            if bfloat16_steps:
+                step = torch.finfo(torch.bfloat16).eps * float(expected.abs().max())
+                widened["atol"] = max(widened["atol"], bfloat16_steps * step)
+            torch.testing.assert_close(value, expected, msg=name, **widened)
 
 
 @contextlib.contextmanager
@@ -195,6 +210,21 @@ def test_capacity_keeps_the_higher_router_probability_and_then_the_earlier_token
     combine = torch.tensor([1.0, 1.0, 1.0, 0.5, 1.0])
     probs = torch.tensor([0.6, 0.9, 0.6, 0.99, 0.7])
     assert _capacity_order(combine, probs).tolist() == [1, 4, 0, 2, 3]
+
+
+def test_capacity_takes_the_form_for_torch_export_only_in_a_traced_thread() -> None:
+    # torch.compiler.is_exporting() reads a process-wide flag, so it is True in eager code too while
+    # another thread exports
+    grouped, _ = _pair(capacity_factor=1.25)
+    with (
+        mock.patch.object(torch.compiler, "is_exporting", return_value=True),
+        mock.patch.object(torch, "sym_int", wraps=torch.sym_int) as sym_int,
+    ):
+        assert grouped._capacity(10, 2, 4) == 7
+        assert not sym_int.called
+        with mock.patch.object(torch.compiler, "is_dynamo_compiling", return_value=True):
+            assert grouped._capacity(10, 2, 4) == 7
+        assert sym_int.called
 
 
 @pytest.mark.parametrize("context", [contextlib.nullcontext, _bf16_autocast], ids=["float32", "bf16-autocast"])
@@ -439,7 +469,7 @@ def test_grouped_dispatch_keeps_expert_identity_when_an_expert_is_added() -> Non
 def test_sparse_moe_rejects_unknown_dispatch() -> None:
     experts = _experts(num_experts=2, d_model=8, d_ff=16)
     gate = SoftmaxGatingNode(name="gate", d_model=8, num_experts=2)
-    with pytest.raises(ValueError, match="dispatch must be 'grouped' or 'loop', got 'sorted'"):
+    with pytest.raises(ValueError, match="dispatch must be 'grouped', 'loop' or 'fixed', got 'sorted'"):
         _layer(experts, gate=gate, dispatch="sorted")  # type: ignore[arg-type]
     layer = _layer(experts, gate=gate, dispatch="grouped")
     with pytest.raises(ValueError, match="got 'Grouped'"):
@@ -455,7 +485,7 @@ def test_sparse_moe_dispatch_is_a_run_setting_and_defaults_to_grouped() -> None:
 
     payload = layer.to_persisted_config()
     assert "dispatch" not in payload
-    assert SparseTopKMoELayerNode.RUN_SETTINGS == {"dispatch": "grouped"}
+    assert SparseTopKMoELayerNode.RUN_SETTINGS == {"dispatch": "grouped", "kv_cache": None}
     restored = SparseTopKMoELayerNode.from_persisted_storage(name="moe", payload=payload, child_nodes=[gate, *experts])
     assert restored.dispatch == "grouped"
 
@@ -488,19 +518,23 @@ def test_grouped_dispatch_on_cuda_in_bfloat16_matches_the_loop(capacity_factor: 
     assert grouped_mm.call_count == 2
     torch.testing.assert_close(grouped_output, loop_output, rtol=3e-2, atol=3e-2)
     upstream = torch.randn(4, 100, 64, device=device)
+    # The router's gradients sum over 400 tokens and reach about 20, where one step of bfloat16 is
+    # 0.125: on an RTX 4090 the two dispatches differ by one such step, and each is as far from
+    # float32 as the other
     _assert_same_gradients(
         _gradients(grouped, x, pad_mask, upstream, cuda_autocast),
         _gradients(loop, x, pad_mask, upstream, cuda_autocast),
+        bfloat16_steps=2,
         rtol=5e-2,
         atol=5e-2,
     )
 
 
-@pytest.mark.parametrize("dispatch", ["grouped", "loop"])
+@pytest.mark.parametrize("dispatch", ["grouped", "loop", "fixed"])
 @pytest.mark.parametrize("shape", [(0, 4, 8), (2, 0, 8)])
 @pytest.mark.parametrize("with_pad_mask", [False, True])
 def test_input_without_tokens_gives_zero_output_and_statistics(
-    dispatch: Literal["grouped", "loop"], shape: tuple[int, int, int], with_pad_mask: bool
+    dispatch: Literal["grouped", "loop", "fixed"], shape: tuple[int, int, int], with_pad_mask: bool
 ) -> None:
     node = SparseTopKMoELayerNode(
         name="moe",
@@ -547,6 +581,22 @@ def test_forward_mode_differentiation_and_function_transforms_run_the_experts_ow
     grouped_gradients, loop_gradients = (torch.func.grad(loss)(parameters, layer) for layer in (grouped, loop))
     for name in parameters:
         torch.testing.assert_close(grouped_gradients[name], loop_gradients[name])
+
+
+def test_a_pad_mask_breaks_no_graph_before_the_grouped_dispatchs_eager_block() -> None:
+    # The padded rows are marked rather than gathered, so the only break is the eager block,
+    # which reads the block sizes.
+    torch.manual_seed(14)
+    grouped, _ = _pair()
+    x, pad_mask = _inputs(2, 8, 16)
+    torch._dynamo.reset()
+    try:
+        with _bf16_autocast():
+            explanation = torch._dynamo.explain(grouped)(x, pad_mask)
+    finally:
+        torch._dynamo.reset()
+    reasons = {str(getattr(reason, "reason", reason)).splitlines()[0] for reason in explanation.break_reasons}
+    assert reasons == {"Skip inlining `torch.compiler.disable()`d function"}
 
 
 def test_a_compiled_grouped_dispatch_is_not_compiled_again_for_other_block_sizes() -> None:

@@ -48,10 +48,10 @@ def test_shared_node_training_updates_once_and_both_losses_drop() -> None:
     net_b.link("head_b", "out_b")
 
     params = collect_unique_parameters([net_a, net_b])
-    # Shared node params appear exactly once across the union.
+    # Shared node params appear exactly once across the union, so the optimiser updates them once
     assert shared.model is not None
-    shared_param_ids = {id(p) for p in shared.model.parameters()}
-    assert all(any(id(p) == sid for p in params) for sid in shared_param_ids)
+    assert [sum(p is shared_param for p in params) for shared_param in shared.model.parameters()] == [1, 1]
+    assert len({id(p) for p in params}) == len(params)
     optimizer = torch.optim.Adam(params, lr=0.1)
 
     x_a = torch.randn(8, 4)

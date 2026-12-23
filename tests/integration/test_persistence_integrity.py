@@ -139,7 +139,7 @@ def test_node_files_written_by_neubau_0_1_0_still_load(tmp_path: Path) -> None:
 def test_node_load_refuses_a_format_it_does_not_read(tmp_path: Path) -> None:
     node = FullyConnectedNode(name="node", in_features=3, out_features=2)
     state_id = save_node(node, parts_dir=tmp_path)
-    _rewrite_node_format(tmp_path, node, state_id, "neubau.node.v3")
+    _rewrite_node_format(tmp_path, node, state_id, "neubau.node.v4")
 
     with pytest.raises(ValueError, match="format mismatch.*newer NEUBAU version"):
         load_node(node.object_id, parts_dir=tmp_path)

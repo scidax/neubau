@@ -39,6 +39,13 @@ raise the versions in that job of `.github/workflows/ci.yml` too. A third job bu
 with `twine check` and imports `neubau` from the installed wheel. Tests that need a CUDA device are skipped without
 one, so run them on a GPU machine when you change GPU code paths.
 
+A fourth job installs [Hugging Face Transformers](https://github.com/huggingface/transformers) and compares NEUBAU's
+GPT-2, Llama, Mistral, Qwen2, Qwen3 and Phi-3 with Transformers' models
+(`tests/integration/test_gpt2_transformers.py`, `tests/integration/test_llama_transformers.py`). Transformers is no
+dependency of NEUBAU, not even a development one, so the other jobs skip those tests. To run them locally, install
+Transformers into the Poetry environment, for example with `poetry run pip install transformers`. The tests download
+nothing: they build small models with random weights.
+
 Formatting-only commits are listed in `.git-blame-ignore-revs`. GitHub skips them in its blame view; to do the same
 locally, run `git config blame.ignoreRevsFile .git-blame-ignore-revs`.
 
@@ -84,10 +91,14 @@ Maintainers release from `main`. Publishing needs a one-time setup: PyPI and Tes
 `release.yml` as a trusted publisher, for the GitHub environments `pypi` and `testpypi`, and the `pypi`
 environment accepts deployments only from tags matching `v*`.
 
-1. Set the version in `pyproject.toml` and change the `## Unreleased` heading of `CHANGELOG.md` to the version and
+1. Run the speed test on the release candidate, `python -m benchmarks.speed run` on the CPU and, on a CUDA GPU,
+   `python -m benchmarks.speed run --device cuda --size medium --dtype bfloat16`, add the results to
+   `benchmarks/results/` and compare each with the last result of the same machine and settings through
+   `python -m benchmarks.speed compare OLD NEW` (see `benchmarks/speed.py`).
+2. Set the version in `pyproject.toml` and change the `## Unreleased` heading of `CHANGELOG.md` to the version and
    the release date, as in `## 0.2.0 (YYYY-MM-DD)`.
-2. Optionally, run the Release workflow by hand from the Actions tab. It publishes the selected branch to
+3. Optionally, run the Release workflow by hand from the Actions tab. It publishes the selected branch to
    TestPyPI, which accepts each version only once.
-3. Merge the release commit into `main`, tag it as `v` plus the version, for example `v0.2.0`, and push the tag.
+4. Merge the release commit into `main`, tag it as `v` plus the version, for example `v0.2.0`, and push the tag.
    The Release workflow runs the CI checks, checks that the tag is on `main`, matches `pyproject.toml` and has its
    `CHANGELOG.md` heading, builds the wheel and sdist, and publishes them to PyPI through trusted publishing.

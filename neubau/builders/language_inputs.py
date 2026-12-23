@@ -20,6 +20,8 @@ def build_text_input_nodes(
     ``positional_encoding`` selects sinusoidal or learned positions; ``embedding_scale``
     multiplies token embeddings by ``sqrt(d_model)`` (GPT-2 does not); ``padding_idx`` names
     a padding token whose embedding starts at zero and is not trained (default: none).
+    ``dropout_p`` is the dropout on the sum of token and position embeddings, which the
+    positional-encoding node applies (GPT-2's ``embd_pdrop``).
     """
 
     return {
@@ -51,12 +53,16 @@ def build_text_input_group(
     prefix: str = "text_",
     positional_encoding: PositionalEncodingKind = "sinusoidal",
     embedding_scale: bool = True,
+    documents: bool = False,
 ) -> dict[str, Node]:
     """Build raw token `InputNode`s plus embedding/positional-encoding nodes.
 
     Returns ``input_ids``, ``pad_mask``, ``causal_mask`` inputs sized to ``seq_len``
     (defaulting to ``max_seq_len``) together with the ``{prefix}embed`` and
-    ``{prefix}pos`` nodes produced by :func:`build_text_input_nodes`.
+    ``{prefix}pos`` nodes produced by :func:`build_text_input_nodes`. With ``documents``,
+    an optional ``documents`` input as well: an integer document index for rows that pack
+    several documents, which :func:`~neubau.builders.build_lm_network` links to the positional
+    encoding and the causal layers. A call may leave it out.
     """
 
     effective_len = int(seq_len if seq_len is not None else max_seq_len)
@@ -65,6 +71,8 @@ def build_text_input_group(
         "pad_mask": InputNode(name="pad_mask", schema=[effective_len]),
         "causal_mask": InputNode(name="causal_mask", schema=[effective_len, effective_len]),
     }
+    if documents:
+        nodes["documents"] = InputNode(name="documents", schema=[effective_len], optional=True)
     nodes.update(
         build_text_input_nodes(
             vocab_size=vocab_size,

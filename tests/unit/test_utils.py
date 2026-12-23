@@ -1,7 +1,11 @@
 from __future__ import annotations
 
+import threading
+
 import pytest
 import torch
+from torch._subclasses.fake_tensor import FakeTensorMode
+from torch.fx.experimental.proxy_tensor import make_fx
 
 from neubau import Network
 from neubau.builders import (
@@ -30,6 +34,8 @@ from neubau.node_types import (
 )
 from neubau.node_types.embeddings import EmbeddingNode
 from neubau.utils import (
+    _is_traced,
+    clone_node_mapping,
     collect_parameter_sources,
     collect_unique_nodes,
     collect_unique_parameters,
@@ -290,13 +296,21 @@ def test_gelu_tanh_activation_is_pytorchs_tanh_approximation() -> None:
 
 
 def test_unknown_activation_names_are_rejected_with_the_supported_names() -> None:
-    expected = r"activation must be one of \['relu', 'gelu', 'gelu_tanh'\], got 'silu'"
+    expected = r"activation must be one of \['relu', 'gelu', 'gelu_tanh', 'silu'\], got 'swish'"
     with pytest.raises(ValueError, match=expected):
-        validate_activation_name("silu")
+        validate_activation_name("swish")
     with pytest.raises(ValueError, match=expected):
-        get_activation_module("silu")
+        get_activation_module("swish")
     with pytest.raises(ValueError, match=expected):
-        build_causal_body(d_model=8, num_heads=2, d_ff=16, num_encoder_layers=1, activation="silu")
+        build_causal_body(d_model=8, num_heads=2, d_ff=16, num_encoder_layers=1, activation="swish")
+
+
+def test_silu_is_the_activation_of_gated_feed_forward_layers() -> None:
+    x = torch.linspace(-4, 4, 9)
+    activation = get_activation_module("silu")
+    assert isinstance(activation, torch.nn.SiLU)
+    torch.testing.assert_close(activation(x), x * torch.sigmoid(x))
+    assert validate_activation_name("silu") == "silu"
 
 
 def _is_tanh_gelu(module: torch.nn.Module) -> bool:
@@ -353,3 +367,96 @@ def test_builders_accept_gelu_tanh() -> None:
         activations.extend(expert.model[1] for expert in layer.expert_nodes if expert.model is not None)
     assert len(activations) == 6
     assert all(_is_tanh_gelu(activation) for activation in activations)
+
+
+def test_is_traced_holds_under_each_tracer_in_the_tracing_thread_only() -> None:
+    seen: dict[str, bool] = {}
+
+    def read_elsewhere(name: str) -> None:
+        thread = threading.Thread(target=lambda: seen.__setitem__(name, _is_traced()))
+        thread.start()
+        thread.join()
+
+    class Probe(torch.nn.Module):
+        def __init__(self, name: str) -> None:
+            super().__init__()
+            self.name = name
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            seen[self.name] = _is_traced()
+            read_elsewhere(f"{self.name}, elsewhere")
+            return x + 1
+
+    class Branch(torch.nn.Module):
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return x + 1 if _is_traced() else x - 1
+
+    def backend(graph: torch.fx.GraphModule, example_inputs: list[torch.Tensor]) -> object:
+        read_elsewhere("compile, elsewhere")
+        return graph.forward
+
+    x = torch.randn(3)
+    Probe("eager")(x)
+    torch.export.export(Probe("export"), (x,), strict=False)
+    make_fx(Probe("make_fx"))(x)
+    make_fx(Probe("make_fx fake"), tracing_mode="fake")(x)
+    with FakeTensorMode() as mode:
+        Probe("fake mode")(mode.from_tensor(x))
+    torch._dynamo.reset()
+    compiled = torch.compile(Branch(), backend=backend, fullgraph=True)(x)
+    exported = torch.export.export(Branch(), (x,), strict=True).module()(x)
+    torch._dynamo.reset()
+
+    assert seen == {
+        "eager": False,
+        "eager, elsewhere": False,
+        "export": True,
+        "export, elsewhere": False,
+        "make_fx": True,
+        "make_fx, elsewhere": False,
+        "make_fx fake": True,
+        "make_fx fake, elsewhere": False,
+        "fake mode": True,
+        "fake mode, elsewhere": False,
+        "compile, elsewhere": False,
+    }
+    assert torch.equal(compiled, x + 1)
+    assert torch.equal(exported, x + 1)
+    assert torch.equal(Branch()(x), x - 1)
+
+
+class _SharedTargetProbe:
+    """Records the targets of the owners' shared attributes when deepcopy reaches it."""
+
+    def __init__(self, owners: list[tuple[Node, str]]) -> None:
+        """Watch the attribute ``name`` of each ``(owner, name)``."""
+
+        self.owners = owners
+        self.seen: list[list[object]] = []
+
+    def __deepcopy__(self, memo: dict[int, object]) -> _SharedTargetProbe:
+        """Record what the owners hold now, while their copy is under way."""
+
+        self.seen.append([getattr(owner, name) for owner, name in self.owners])
+        return self
+
+
+def test_cloning_leaves_the_originals_shared_attributes_as_they_are_while_it_copies() -> None:
+    mixture = build_sparse_top2_moe_ffn_node(name="moe", d_model=16, d_ff=32, num_experts=3)
+    layer = EncoderLayer(name="layer", d_model=16, num_heads=4, d_ff=32, ffn_node=mixture)
+    embedding = EmbeddingNode(name="embedding", vocab_size=20, d_model=16)
+    head = TiedTokenProjectionNode(name="head", embedding_node=embedding, d_model=16)
+    probe = _SharedTargetProbe([(layer, "ffn_node"), (head, "embedding_node")])
+    # Attributes set last, so that deepcopy reaches them after the attributes it shares
+    layer.probe = probe  # type: ignore[attr-defined]
+    head.probe = probe  # type: ignore[attr-defined]
+
+    layer_copy = layer.clone()
+    head_copy = head.clone()
+    group = clone_node_mapping({"embedding": embedding, "head": head})
+
+    assert probe.seen and all(seen == [mixture, embedding] for seen in probe.seen)
+    assert layer.ffn_node is mixture and head.embedding_node is embedding
+    # A target outside the group stays shared; one inside it is copied with the group
+    assert layer_copy.ffn_node is mixture and head_copy.embedding_node is embedding
+    assert group["head"].embedding_node is group["embedding"] and group["embedding"] is not embedding
