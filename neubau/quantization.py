@@ -608,7 +608,10 @@ def fit_clip(
     # Rows of the weight at a time, so that the products of a large layer fit into memory
     chunk = max(1, _FIT_CHUNK // max(1, shape[1] * int(features.shape[0])))
     for ratio in FIT_CLIP_RATIOS:
-        clip = torch.full(shape if group_size is not None else shape[:1], ratio, device=values.device)
+        # In float32 under any default dtype, so that the fractions are those of FIT_CLIP_RATIOS
+        clip = torch.full(
+            shape if group_size is not None else shape[:1], ratio, dtype=torch.float32, device=values.device
+        )
         error = _rounding_error(values, group_size, scale_dtype, clip).reshape(out_features, -1, width)
         shares = torch.cat(
             [
@@ -617,7 +620,7 @@ def fit_clip(
             ]
         )
         better = shares < least
-        best = torch.where(better, torch.tensor(ratio, device=values.device), best)
+        best = torch.where(better, torch.tensor(ratio, dtype=torch.float32, device=values.device), best)
         least = torch.where(better, shares, least)
     return best if group_size is not None else best[:, 0]
 
@@ -1094,8 +1097,10 @@ def quantize(
     network on them in evaluation mode without gradients, through the quantised layers, records
     each layer's largest input magnitude per feature, and quantises the layers again from their
     original weights, which it holds until then. A layer that no calibration batch reaches, such
-    as an expert that gets no token, keeps all its features quantised. The modes of the network's
-    modules are restored afterwards.
+    as an expert that gets no token, keeps all its features quantised. Under the fixed dispatch
+    every expert runs on a block that filler rows complete, so every expert is reached and its
+    inputs include the filler; calibrate mixtures under the grouped or loop dispatch. The modes of
+    the network's modules are restored afterwards.
 
     ``fit_scales=True`` fits the scales to ``calibration`` too, rather than to the weights alone:
     each scale keeps the fraction of its weights' range, from 1 down to 0.5 in steps of 0.05,
@@ -1317,7 +1322,9 @@ def _spread(available: int, wanted: int, device: torch.device) -> Tensor:
 
     if available <= wanted:
         return torch.arange(available, device=device)
-    return torch.linspace(0, available - 1, wanted, device=device).round().long()
+    # In float32 under any default dtype, whose rounding could reach past the last row
+    spread = torch.linspace(0, available - 1, wanted, dtype=torch.float32, device=device)
+    return spread.round().long().clamp(max=available - 1)
 
 
 def saved_quantization(node: Node) -> dict[str, dict[str, int]] | None:

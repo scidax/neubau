@@ -319,3 +319,34 @@ def test_scales_fitted_on_cuda_give_what_those_fitted_on_the_cpu_give() -> None:
     # A row may choose another clip ratio where two are nearly as good, so the programs differ by far
     # less than either differs from the unquantised network, not by nothing
     assert float((cuda_logits - cpu_logits).norm()) < 0.1 * float((cpu_logits - exact).norm())
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+def test_scales_fitted_under_a_low_precision_default_dtype_are_those_of_float32(
+    dtype: torch.dtype, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    lm, inputs = _lm_and_inputs()
+    # 300 rows per call: bfloat16 rounds the last index, 299, up past the end, and both pick other rows than float32
+    inputs = {
+        **inputs,
+        "input_ids": inputs["input_ids"].repeat(5, 1)[:25],
+        "pad_mask": inputs["pad_mask"].repeat(5, 1)[:25],
+    }
+    monkeypatch.setattr(quantization, "_FIT_ROWS", 7)
+    expected = quantize(lm, bits=4, group_size=16, copy=True, fit_scales=True, calibration=[inputs])
+    weight = torch.randn(64, 32, generator=torch.Generator().manual_seed(4))
+    rows = torch.randn(40, 32, generator=torch.Generator().manual_seed(5))
+    clip = fit_clip(weight, rows, bits=8)
+
+    torch.set_default_dtype(dtype)
+    try:
+        fitted = quantize(lm, bits=4, group_size=16, copy=True, fit_scales=True, calibration=[inputs])
+        low_precision_clip = fit_clip(weight, rows, bits=8)
+    finally:
+        torch.set_default_dtype(torch.float32)
+
+    assert torch.equal(low_precision_clip, clip) and low_precision_clip.dtype == torch.float32
+    layers = {name: module for name, module in expected.named_modules() if isinstance(module, QuantizedLinear)}
+    for name, module in fitted.named_modules():
+        if isinstance(module, QuantizedLinear):
+            assert torch.equal(module.scales, layers[name].scales), name
