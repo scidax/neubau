@@ -1041,8 +1041,9 @@ class Network(torch.nn.Module):
 
         validated = {str(name): validate_run_setting(str(name), value) for name, value in settings.items()}
         if nodes is None:
-            for name, value in validated.items():
-                self._run_settings[name] = value
+            # A new mapping rather than a change of the one that forward passes running now read
+            self._run_settings = {**self._run_settings, **validated}
+            for name in validated:
                 for record in self._node_run_settings.values():
                     record.pop(name, None)
             self._node_run_settings = {key: record for key, record in self._node_run_settings.items() if record}

@@ -143,6 +143,27 @@ def test_a_node_the_running_network_does_not_hold_runs_with_the_values_it_holds(
     assert held.seen == {threading.current_thread().name: ["right"]}
 
 
+@pytest.mark.parametrize("nodes", [None, "probe"])
+def test_a_forward_pass_keeps_its_settings_when_another_thread_changes_them_meanwhile(nodes: str | None) -> None:
+    probe = _PaddingSideProbe()
+    network = _network("network", probe, padding_side="any")
+    changes: dict[str, Any] = {}
+
+    def change() -> None:
+        changes.update(_run_in_threads({"changer": lambda: network.set_run_settings(nodes, padding_side="right")}))
+
+    # The probe's thread runs the change, in another thread, between its two reads of the setting
+    probe.barrier = threading.Barrier(1, action=change)
+    x = torch.randn(2, SEQ_LEN, D_MODEL)
+
+    torch.testing.assert_close(network(x=x)["out"], x + 1)
+    assert changes == {"changer": None}
+    assert probe.seen == {threading.current_thread().name: ["any", "any"]}
+    # The next forward pass runs with the new value
+    probe.barrier = None
+    torch.testing.assert_close(network(x=x)["out"], x * 2)
+
+
 @pytest.mark.parametrize("mode", ["wrapped", "in_place"])
 def test_a_compiled_network_runs_with_its_own_settings_and_compiles_again_when_they_change(mode: str) -> None:
     probe = _PaddingSideProbe()
