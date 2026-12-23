@@ -1069,12 +1069,13 @@ adapters. Routers, embeddings, norms, convolutions and biases keep their weights
 changes its class in place, as `torch.nn.utils.parametrize` does, so the aggregate modules of
 mixtures, populations and composites, the nodes' attributes and the network's module
 registration keep referring to the same objects. A linear module that several nodes share is
-quantised once, so that they all hold the quantised module. `MultiheadAttention` reads its weights itself
-and cannot use a quantised module, so an encoder layer that has one gets an equivalent
-`GroupedQueryAttention` over the same parameters, whose `in_proj` module then holds the
-quantised fused projection; a `MultiheadAttention` that several nodes share is refused, since
-each would get a module of its own. Decoder layers and attention nodes get a `SplitProjectionAttention`
-instead, with a module for each of the query, key, value and output projections, since their
+quantised once, so that they all hold the quantised module. `MultiheadAttention` reads its
+weights itself and cannot use a quantised module, so an encoder layer that has one gets an
+equivalent `GroupedQueryAttention` over the same parameters, whose `in_proj` module then holds
+the quantised fused projection; a `MultiheadAttention` that several nodes share is refused,
+since each would get a module of its own, also when `nodes` selects only some of them, whose new
+modules would quantise weights that the others still read. Decoder layers and attention nodes
+get a `SplitProjectionAttention` instead, with a module for each of the query, key, value and output projections, since their
 cross-attention projects the queries and the keys of different inputs; it computes what
 `MultiheadAttention` computes, masks and dropout included, through scaled dot-product attention,
 and quantising each part of the fused weight gives the integers of quantising it whole, as both

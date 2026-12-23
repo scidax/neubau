@@ -629,12 +629,15 @@ def test_quantize_refuses_a_multihead_attention_that_two_nodes_share_before_it_c
     second.self_attn = first.self_attn
     cast(torch.nn.ModuleDict, second.model)["self_attn"] = first.self_attn
 
-    with pytest.raises(
-        ValueError,
-        match=r"'text_encoder_0' module 'self_attn' and 'text_encoder_1' module 'self_attn' share one MultiheadAttention",
-    ):
-        quantize(lm)
-    assert not _modules(lm, QuantizedLinear) and first.self_attn is second.self_attn
+    # Also where only one of them is quantised, which would change the weights the other reads
+    for nodes in (None, ["text_encoder_0"], "text_encoder_1"):
+        with pytest.raises(
+            ValueError,
+            match=r"'text_encoder_0' module 'self_attn' and 'text_encoder_1' module 'self_attn' share one "
+            "MultiheadAttention",
+        ):
+            quantize(lm, nodes=nodes)
+        assert not _modules(lm, QuantizedLinear) and first.self_attn is second.self_attn
 
 
 @pytest.mark.skipif(

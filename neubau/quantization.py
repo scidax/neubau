@@ -745,20 +745,26 @@ def _replaced_attention(node: Node) -> dict[str, torch.nn.MultiheadAttention]:
     return {path: module for path, module in modules.items() if isinstance(module, torch.nn.MultiheadAttention)}
 
 
-def _attention_problems(nodes: list[Node]) -> list[str]:
+def _attention_problems(nodes: list[Node], network: Network) -> list[str]:
     """Return why the ``MultiheadAttention`` modules that quantising ``nodes`` replaces cannot be replaced.
 
     Each place that holds one gets a module of its own, so one that several places share, in one
-    node or in several, cannot be.
+    node or in several, cannot be, also where the others are nodes of ``network`` left out of
+    ``nodes``, which would keep a module whose weights quantising changes.
     """
 
     problems = []
-    places: dict[int, list[str]] = {}
+    replaced: set[int] = set()
     for node in nodes:
         for path, module in _replaced_attention(node).items():
-            places.setdefault(id(module), []).append(f"{node.name!r} module {path!r}")
+            replaced.add(id(module))
             if (problem := _multihead_attention_problem(module)) is not None:
                 problems.append(f"{node.name!r} module {path!r}: {problem}")
+    places: dict[int, list[str]] = {}
+    for visit in walk_child_nodes(network.nodes.values()):
+        for path, module in _replaced_attention(visit.node).items():
+            if id(module) in replaced:
+                places.setdefault(id(module), []).append(f"{visit.node.name!r} module {path!r}")
     problems.extend(
         f"{' and '.join(shared)} share one MultiheadAttention, which quantising would replace in each with a "
         "module of its own"
@@ -1112,12 +1118,12 @@ def quantize(
 
     A linear module that several nodes share is quantised once, in place, so they all hold the
     quantised module. Attention and tied heads get new modules, so a ``MultiheadAttention`` that
-    several nodes share cannot be quantised (the call raises a ``ValueError``). ``network`` and
-    the composite nodes in it hold the new modules afterwards; another network that shares such
-    a node keeps registering the old module, and so misses the new one in ``parameters()``,
-    ``state_dict()`` and ``to()``, until ``quantize`` is called on it too, without
-    ``outlier_features`` and ``fit_scales``, which finds the node quantised and registers its
-    modules.
+    several nodes share cannot be quantised (the call raises a ``ValueError``), also where
+    ``nodes`` leaves some of them out. ``network`` and the composite nodes in it hold the new
+    modules afterwards; another network that shares such a node keeps registering the old module,
+    and so misses the new one in ``parameters()``, ``state_dict()`` and ``to()``, until
+    ``quantize`` is called on it too, without ``outlier_features`` and ``fit_scales``, which finds
+    the node quantised and registers its modules.
 
     Quantised nodes save and load with the network. Their configuration records each quantised
     module and its scheme, so it enters their state IDs together with the integer weights; the
@@ -1152,7 +1158,7 @@ def quantize(
 
     # Find and check every module before changing any
     selected = [visit.node for visit in walk_child_nodes(network.nodes[key] for key in node_keys)]
-    unsplittable = _attention_problems(selected)
+    unsplittable = _attention_problems(selected, network)
     if unsplittable:
         raise ValueError(f"Cannot quantise network '{network.name}': {'; '.join(unsplittable)}")
     # Each module once, by identity: one that several nodes share changes in place for all of them
