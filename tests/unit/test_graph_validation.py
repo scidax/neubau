@@ -511,6 +511,40 @@ def test_lock_refuses_a_selection_that_a_path_leaves_and_comes_back_into_before_
         assert torch.equal(lm(**inputs)["logits"], expected)
 
 
+@pytest.mark.parametrize(("key", "name"), [("fc", "__in_0"), ("__in_0", "fc"), ("__out_0", "fc")])
+def test_lock_refuses_nodes_keyed_or_named_like_its_ports_before_changing_anything(key: str, name: str) -> None:
+    nodes = {
+        "x": InputNode(name="x", schema=[4]),
+        key: FullyConnectedNode(name=name, in_features=4, out_features=4),
+        "relu": ReLUNode(name="relu"),
+        "out": OutputNode(name="out"),
+    }
+    network = Network(name="g", nodes=nodes)
+    network.link("x", key)
+    network.link(key, "relu")
+    network.link("relu", "out")
+    node = network.nodes[key]
+    schemas = (node.input_schemas, node.output_schemas, set(node.used_in_networks))
+
+    with pytest.raises(ValueError, match=re.escape(f"cannot lock ['{key}'], whose keys or names the composite's")):
+        network.lock("block", [key, "relu"])
+
+    assert list(network.nodes) == ["x", key, "relu", "out"]
+    assert (node.input_schemas, node.output_schemas, node.used_in_networks) == schemas
+
+
+@pytest.mark.parametrize("training", [True, False])
+def test_a_locked_network_gives_its_composite_its_training_mode(training: bool) -> None:
+    lm, _ = _lm_to_lock()
+    lm.train(training)
+
+    composite = lm.lock("block", _layer_keys(lm)[:2])
+
+    assert composite.network.training is training
+    assert composite.network._node_modules.training is training
+    assert composite.model is not None and composite.model.training is training
+
+
 def test_a_locked_optional_input_may_be_left_out_before_and_after_loading(tmp_path: Path) -> None:
     lm, inputs = _lm_to_lock(documents=True)
     with torch.no_grad():

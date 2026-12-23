@@ -286,6 +286,9 @@ def test_a_sharded_network_refuses_to_change_its_nodes(tmp_path: Path) -> None:
             replace_node(network, "text_encoder_0", pruned)
         with pytest.raises(ValueError, match="is sharded"):
             insert_node(network, "new", layer, after="text_encoder_0")
+        # Its units would no longer gather the locked nodes' weights
+        with pytest.raises(ValueError, match="Network 'lm' is sharded, and the nodes of a sharded network must not"):
+            network.lock("block", ["text_encoder_0", "text_encoder_1"])
         # The growth steps refuse it before they copy any sharded weight
         for grow_step in (
             lambda: widen_network(network, d_ff=48),
