@@ -419,6 +419,16 @@ def test_programs_for_several_shapes_refuse_what_torch_export_would_fix_or_canno
     with torch.no_grad():
         torch.testing.assert_close(program(x=x)["y"], mlp(x=x)["y"])
 
+    # A keyword cannot name a parameter of the program's forward
+    keyed = Network(
+        name="keyed",
+        nodes={"x": InputNode("from", schema=[4]), "fc": FullyConnectedNode("fc", 4, 2), "y": OutputNode("y")},
+    )
+    keyed.link("x", "fc")
+    keyed.link("fc", "y")
+    with pytest.raises(ValueError, match=r"Python identifiers and no keywords, got \['from'\]"):
+        export_network(keyed, {"from": torch.randn(3, 4)}, any_batch=True)
+
 
 def test_programs_for_any_length_need_a_recent_pytorch(monkeypatch: pytest.MonkeyPatch) -> None:
     lm = _lm("dense")

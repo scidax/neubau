@@ -10,6 +10,7 @@ It takes inputs of the example's shapes, or of any batch size and sequence lengt
 from __future__ import annotations
 
 import inspect
+import keyword
 import re
 from collections.abc import Mapping
 from pathlib import Path
@@ -63,9 +64,12 @@ def export_network(
     inputs take any length already, as those of the open models' builders such as
     :func:`~neubau.factories.build_llama_lm` do, its positional encodings give it. The
     example must then have at least 2 sequences, or positions, as ``torch.export`` fixes the
-    sizes of 1 it traces with, and the input names must be Python identifiers. ``any_length``
-    needs PyTorch 2.13 or newer. A program that takes several shapes checks its inputs'
-    shapes when called and raises for one outside them.
+    sizes of 1 it traces with, and the input names must be Python identifiers other than
+    keywords, such as ``from``. ``any_length`` needs PyTorch 2.13 or newer, and a composite
+    node an inner network whose inputs take any length, as for a key-value cache: the inner
+    inputs of one that :meth:`~neubau.network.Network.lock` made in a network of fixed length
+    have that length, so ``any_length`` refuses it. A program that takes several shapes checks
+    its inputs' shapes when called and raises for one outside them.
 
     The program holds no key-value cache, so each call computes whole sequences. Mixtures of
     experts need ``dispatch="fixed"`` (``network.set_run_settings(dispatch="fixed")``), the
@@ -136,10 +140,11 @@ def export_network(
             f"encoding gives the length of its sequences; network '{network.name}' has none that does"
         )
     named = any_batch or any_length
-    if named and not all(name.isidentifier() for name in inputs):
+    # The program's forward takes the inputs as named parameters
+    if named and not all(name.isidentifier() and not keyword.iskeyword(name) for name in inputs):
         raise ValueError(
-            f"export_network with any_batch or any_length needs input names that are Python identifiers, got "
-            f"{sorted(inputs)}"
+            f"export_network with any_batch or any_length needs input names that are Python identifiers and "
+            f"no keywords, got {sorted(inputs)}"
         )
     # The network would ignore an input it does not have, and the program take it
     input_names = {node.name for node in network.nodes.values() if isinstance(node, InputNode)}
