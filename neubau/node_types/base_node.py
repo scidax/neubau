@@ -990,20 +990,29 @@ class Node:
         """Return the counter ``name`` to add a call's counts to in place, zeros of ``shape`` at first.
 
         Counters hold whole counts (``torch.long``) or sums (``torch.float64``, or ``torch.float32``
-        on devices without double precision, such as Apple's MPS). A counter of another shape or
-        dtype, after a change of the node's structure, starts again from zero; one on another device
-        moves there with its counts. Only a node with ``statistics_enabled`` set counts, and setting
-        it made the mapping of counters and the counters that ``_statistics_counter_shapes`` names.
+        on devices without double precision, such as Apple's MPS). A counter of another shape, or
+        of whole counts where sums are asked for or the other way round, after a change of the
+        node's structure, starts again from zero; one on another device moves there with its counts,
+        sums in that device's precision. Only a node with ``statistics_enabled`` set counts, and
+        setting it made the mapping of counters and the counters that ``_statistics_counter_shapes``
+        names.
         """
 
         if dtype == torch.float64 and device.type == "mps":
             dtype = torch.float32
         counters = self._statistics_counters
         counter = counters.get(name)
-        if counter is None or tuple(counter.shape) != shape or counter.dtype != dtype:
+        if (
+            counter is None
+            or tuple(counter.shape) != shape
+            or counter.dtype.is_floating_point != dtype.is_floating_point
+        ):
             counter = counters[name] = torch.zeros(shape, dtype=dtype, device=device)
-        elif counter.device != device:
-            counter = counters[name] = counter.to(device)
+        elif counter.device != device or counter.dtype != dtype:
+            # Cast the sums where the device holds both precisions, which MPS does not
+            counter = counters[name] = (
+                counter.to(device).to(dtype) if counter.device.type == "mps" else counter.to(dtype).to(device)
+            )
         return counter
 
     def _statistics_counter_values(self) -> dict[str, torch.Tensor]:

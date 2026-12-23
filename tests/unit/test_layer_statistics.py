@@ -222,6 +222,27 @@ def test_a_layer_counts_in_training_mode_only_and_once_with_activation_checkpoin
     assert checkpointed.statistics()["tokens"] == int((~_pad_mask(False)).sum())
 
 
+@pytest.mark.skipif(not torch.backends.mps.is_available(), reason="needs Apple's MPS device")
+def test_statistics_keep_their_counts_between_the_cpu_and_mps() -> None:
+    # MPS holds the sums in float32, the CPU in float64
+    x = torch.randn(BATCH, SEQ_LEN, D_MODEL)
+    layer = _layer("causal_any_padding")
+    layer.statistics_enabled = True
+    _call(layer, "causal_any_padding", x)
+    once = layer.statistics()
+    layer.to("mps")
+    pad_mask, causal_mask = _pad_mask(False).to("mps"), make_causal_mask(SEQ_LEN, device="mps")
+    layer(x.to("mps"), pad_mask, causal_mask)
+    twice = layer.statistics()
+    layer.to("cpu")
+    _call(layer, "causal_any_padding", x)
+    for counted, calls in ((twice, 2), (layer.statistics(), 3)):
+        assert counted["tokens"] == calls * once["tokens"]
+        assert counted["attention_rms"] == pytest.approx(once["attention_rms"], rel=1e-5)
+        assert counted["attention_entropy"] == pytest.approx(once["attention_entropy"], rel=1e-5)
+        assert counted["unit_activity"] == pytest.approx(once["unit_activity"])
+
+
 def test_the_history_records_the_layer_statistics() -> None:
     layer = _layer("encoder_pre_norm")
     layer.statistics_enabled = True
