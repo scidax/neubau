@@ -162,9 +162,11 @@ inputs and outputs become the composite's ordered ports. This allows a graph sec
 be treated as one reusable component while retaining the internal network's structure.
 
 `Network.lock()` can collapse an existing connected subgraph into a `CompositeNode`. It
-derives boundary ports, creates the internal network, and rewires the outer graph.
-Locked nodes are cloned as one group, preserving identity sharing between nodes in the
-group. References to nodes outside the locked group remain shared with the outer graph.
+derives boundary ports, creates the internal network, and rewires the outer graph. The
+locked nodes move into the composite as they are, not copied, so modules they share with
+nodes outside it stay shared. Boundary inputs that were optional, such as `documents`, stay
+optional. A selection that a path leaves and comes back into raises a `ValueError` before
+anything changes, since the composite would have to run before and after itself.
 
 ### Attention, expert and memory options
 
@@ -1016,9 +1018,11 @@ continuation feeds. Greedily or with a generator per prompt, the tokens are thos
 rounding while the contexts fit into the window, which the tests check for dense, grouped-query,
 rotary, windowed, mixture and population layers; one generator for all prompts draws only for the
 sequences in a call, so in another order than a cache's rows. A mixture of experts runs without
-its capacity limit, as under a cache: `generate` sets each mixture's `capacity_factor` to 0 for the
-call and gives it back at the end, also after an error, so that a sequence's tokens do not depend
-on the others in its call. Each new token costs a pass over the whole context instead of one
+its capacity limit, as under a cache, so that a sequence's tokens do not depend on the others in its
+call. `generate` runs each call in a block that lifts the limits in its thread alone
+(`applying_no_capacity_limits`, a flag of the thread's run state) and changes no mixture's
+`capacity_factor`, so other threads, and other networks that share the mixtures, keep their limits
+meanwhile. Each new token costs a pass over the whole context instead of one
 position per layer, so the cache stays the default.
 
 ### Keys and values in 8 bits
@@ -1496,8 +1500,9 @@ one base on different data stay close enough in their attention and embeddings f
 to serve all of them, while their feed-forward layers become experts that a new router chooses
 between, so that a repair mostly trains the router. NEUBAU has not measured this itself yet. The
 branches must differ in their weights alone: `merge_networks` compares the types, saved options and
-child nodes of their nodes, their connections and their parameter shapes, and names the first other
-difference, such as one layer's `norm_first`, before it builds anything.
+child nodes of their nodes, their connections and the shapes, dtypes and devices of their
+parameters, and names the first other difference, such as one layer's `norm_first`, before it builds
+anything.
 
 ## Persistence
 

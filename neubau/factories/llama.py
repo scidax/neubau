@@ -488,8 +488,9 @@ def llama_state_dict(network: Network) -> dict[str, Tensor]:
     ``ValueError`` for a network in another layout, such as one whose rotary positions turn
     only part of each head, as Phi-4-mini's do, which Llama's attention cannot compute: export
     that with :func:`phi3_state_dict`. Raises ``ValueError`` too for a network whose layers or
-    output head are quantised (:func:`~neubau.quantization.quantize`), since the state dict
-    holds floating-point weights.
+    untied output head are quantised (:func:`~neubau.quantization.quantize`), since the state
+    dict holds floating-point weights; a tied head quantised with ``tied_heads=True`` gives the
+    embedding its quantised copy was made from.
     """
 
     weights = _llama_parameters(network)
@@ -506,7 +507,7 @@ def phi3_state_dict(network: Network) -> dict[str, Tensor]:
     projections, and ``lm_head.weight`` is the tensor of ``model.embed_tokens.weight`` when the
     head is tied to the token embedding. As in ``state_dict()``, the tensors are detached and
     share memory with the network. Raises ``ValueError`` for a network in another layout, and
-    for one whose layers or output head are quantised, as :func:`llama_state_dict` does.
+    for one whose layers or untied output head are quantised, as :func:`llama_state_dict` does.
     """
 
     weights = _llama_parameters(network, fused=True)

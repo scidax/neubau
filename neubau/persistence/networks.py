@@ -327,10 +327,13 @@ def load_network(
 ) -> Network:
     """Load one network while preventing concurrent pruning of referenced state.
 
-    The weights load to ``map_location``. A network saved with experts placed on devices of their
-    own places them there again (see ``SparseTopKMoELayerNode.place_experts``), unless
-    ``place_experts`` is False: then they stay with the rest. A saved placement on a device this
-    machine lacks raises a ``ValueError`` before any expert moves.
+    The weights load to ``map_location``, and so do the tensors that saving leaves out, such as
+    the table of sinusoidal positions. With ``map_location=None`` each saved tensor loads to the
+    device it was saved from, and those left out stay on the CPU, where the nodes make them, so
+    give a network saved from another device its device. A network saved with experts placed on
+    devices of their own places them there again (see ``SparseTopKMoELayerNode.place_experts``),
+    unless ``place_experts`` is False: then they stay with the rest. A saved placement on a
+    device this machine lacks raises a ``ValueError`` before any expert moves.
     """
 
     parts_dir = Path(parts_dir)

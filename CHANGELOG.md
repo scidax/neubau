@@ -26,6 +26,12 @@ version is below 1.0, minor versions may change the public API and the save form
   row: the noise that reaches the tokens and the random state after the layer differ from 0.2.0's
   when padding comes before a token. The outputs, gradients and statistics are otherwise the same up
   to rounding.
+- A `CompositeNode` lists its child nodes sorted by key, where 0.2.0 listed them in the order its
+  inner network held them, which loading sorts. The parameters a network registers for a composite
+  are named by that order, so they kept their names in 0.2.0 only once the network was loaded. A
+  composite whose inner nodes were added out of the order of their keys, as by `Network.lock`, now
+  names them as a loaded one does from the start: a `state_dict` or optimiser state that 0.2.0 took
+  from it before saving and loading has other names. Files saved with `save` are unaffected.
 - Files saved by 0.2.0 load, and their networks and nodes keep their state IDs. A node that uses
   something 0.2.0 does not have is saved with the format marker `neubau.node.v3` and a list of what
   it requires (see "Node requirements" under "New"): a layer with an option of open models, a layer
@@ -69,7 +75,9 @@ version is below 1.0, minor versions may change the public API and the save form
     with a positive `temperature` samples, optionally from the `top_k` most likely tokens, with a
     `generator`. It stops a sequence after an optional `stop_token` and returns the new tokens and a
     pad mask marking the positions after each sequence's stop. A `cache` passed to it is reset and
-    reused, compiled step included; the prompts run eagerly unless the cache compiles them.
+    reused, compiled step included; the prompts run eagerly unless the cache compiles them. It
+    raises a `ValueError` for a cache made before the network changed its nodes or connections, as
+    `deepen_network` and `replace_node` change them, since the cache would run the old network.
   - `cache.compile(**options)` compiles `cache.network` in place. Every one-token step has the same
     shapes, so it compiles once, as one graph with `fullgraph=True`, writes the buffers in place and
     runs as a CUDA graph with `mode="reduce-overhead"`. A compiled cache runs the one-token calls of
@@ -208,9 +216,9 @@ version is below 1.0, minor versions may change the public API and the save form
   input of fixed length holds, or the positional encodings. Sampling, `max_new_tokens`, `stop`,
   `continuation` (without a cache and without `max_len`), `max_batch_size`, which batches
   continuously, and `return_log_probs` work as with a cache, whose tokens it gives up to rounding
-  while the contexts fit, and mixtures of experts run without their capacity limit here too. Where
-  `generate` cannot make a cache, its error points to `use_cache=False`. The architecture notes
-  describe it ("Generation without a cache").
+  while the contexts fit, and mixtures of experts run without their capacity limit here too, in the
+  generating thread alone. Where `generate` cannot make a cache, its error points to
+  `use_cache=False`. The architecture notes describe it ("Generation without a cache").
 - **Keys and values in 8 bits.** `KVCache(..., dtype=torch.int8)` stores keys and values as
   `int8` with a symmetric scale per position and head in the weights' dtype, for paged, rolling
   and unpaged buffers, compiled or not. A vector of `head_dim` values takes `head_dim + 2` bytes
@@ -443,13 +451,15 @@ version is below 1.0, minor versions may change the public API and the save form
   - Quantised networks generate with compiled caches, compile into one graph with `fullgraph=True`,
     and save and load: a quantised node records its quantised modules under `"quantization"`, which
     enters its state ID, while the other nodes keep theirs. Quantised attention and tied heads get
-    new modules, which `network` and the composite nodes in it hold afterwards, through the new
-    `CompositeNode.refresh_model()`; another network that shares such a node keeps registering the
-    old module, in `parameters()`, `state_dict()` and `to()`, until `quantize` is called on it too.
+    new modules, in the training mode of the modules they join, which `network` and the composite
+    nodes in it hold afterwards, through the new `CompositeNode.refresh_model()`; another network
+    that shares such a node keeps registering the old module, in `parameters()`, `state_dict()`
+    and `to()`, until `quantize` is called on it too.
     A linear module that several nodes share is quantised once, and a `MultiheadAttention` that
     several nodes share is refused.
     The weights cannot be trained, `gpt2_state_dict`, `llama_state_dict` and `phi3_state_dict`
-    refuse quantised networks with a `ValueError`, and the node transformations other than
+    refuse quantised networks with a `ValueError` (a tied head quantised with `tied_heads=True`
+    exports the embedding its copy was made from), and the node transformations other than
     `post_norm_to_pre_norm` refuse quantised nodes: load weights and transform first, and quantise
     last. On an RTX 4070, over 256 LAMBADA passages, GPT-2 with 8-bit layers kept the most likely
     token of its bfloat16 model at 91.7 % of positions; quantising its tied head costs much more
@@ -461,14 +471,15 @@ version is below 1.0, minor versions may change the public API and the save form
     0.05 (`FIT_CLIP_RATIOS`), under which its share of the error of the layer's outputs is least, as
     AWQ clips them; `fit_clip` runs the search for one weight, and `QuantizedLinear.from_weight`
     takes the fractions as `clip`. A layer that no calibration batch reaches stays as it was
-    quantised. When calibration fails, such as on inputs the network refuses, `quantize` gives the
-    nodes their modules back and the network stays as it was; a call with `outlier_features` or
-    `fit_scales` that finds no module left to quantise raises a `ValueError`, since quantised
-    modules stay as they are. Both save and load with the layer and enter its state ID. On 32
-    LAMBADA passages, with 16 outlier features per layer and 4-bit groups of 128, the two together
-    cut the mean KL divergence of 4-bit Qwen3 1.7B from the unquantised model from 0.84 to 0.11;
-    outlier features did more than fitted scales in every model measured, and add 1 to 3 % to the
-    size of 4-bit weights.
+    quantised; under the fixed dispatch, filler rows reach every expert, so calibrate mixtures
+    under the grouped or loop dispatch. When calibration fails, such as on inputs the network
+    refuses, `quantize` gives the nodes their modules back and the network stays as it was; a call
+    with `outlier_features` or `fit_scales` that finds no module left to quantise raises a
+    `ValueError`, since quantised modules stay as they are. Both save and load with the layer and
+    enter its state ID. On 32 LAMBADA passages, with 16 outlier features per layer and 4-bit groups
+    of 128, the two together cut the mean KL divergence of 4-bit Qwen3 1.7B from the unquantised
+    model from 0.84 to 0.11; outlier features did more than fitted scales in every model measured,
+    and add 1 to 3 % to the size of 4-bit weights.
   - `KVCache.compile` turns on Inductor's coordinate-descent tuning for networks with 8-bit layers
     during the cache's calls (`cache.tunes_steps`), unless another backend or the caller's options
     set it; the flag is global, so code compiling in another thread meanwhile sees it too. Without
@@ -485,14 +496,15 @@ version is below 1.0, minor versions may change the public API and the save form
     cache. `any_length=True` needs a network with causal layers and PyTorch 2.13 or newer, and
     raises a `ValueError` on older versions. Programs for several shapes need examples of at least
     two sequences and positions and input names that are Python identifiers. Mixtures need
-    `dispatch="fixed"`, and a `ValueError` names those that dispatch otherwise. Export traces
-    attention through PyTorch's math kernel, a choice that holds in every thread while it runs; the
-    program keeps `scaled_dot_product_attention` and picks its kernel when it runs. (Traced through
-    the memory-efficient kernel, which CUDA may pick for masked attention, the mask is padded to a
-    multiple of 8 positions, and `torch.export` cannot prove the guard that adds for every length:
-    on an RTX 4090, quantised networks did not export for any length.) Programs exported on a CUDA
-    device, dense and 4-bit with outlier features, take any batch and length and give the network's
-    logits there; these CUDA tests passed on an RTX 4070 and an RTX 4090.
+    `dispatch="fixed"`, and a `ValueError` names those that dispatch otherwise, as it does
+    population layers that route whole sequences, which pick each expert's sequences on the host.
+    Export traces attention through PyTorch's math kernel, a choice that holds in every thread while
+    it runs; the program keeps `scaled_dot_product_attention` and picks its kernel when it runs.
+    (Traced through the memory-efficient kernel, which CUDA may pick for masked attention, the mask
+    is padded to a multiple of 8 positions, and `torch.export` cannot prove the guard that adds for
+    every length: on an RTX 4090, quantised networks did not export for any length.) Programs
+    exported on a CUDA device, dense and 4-bit with outlier features, take any batch and length and
+    give the network's logits there; these CUDA tests passed on an RTX 4070 and an RTX 4090.
 - **Transformations and growing.**
   - `neubau.transformations` changes trained nodes and says whether each change keeps the node's
     function. Each operation returns a `Transformation`: a new node built from a copy, with `exact`
@@ -508,12 +520,14 @@ version is below 1.0, minor versions may change the public API and the save form
     (`dropped_pairs`); its router starts from random weights. `split_expert` splits an expert in
     two, each with half its router probability, exact in a `MoELayerNode` without noise.
     `post_norm_to_pre_norm` and `learned_to_rotary` convert stacks of layers approximately and need
-    a short repair by training. The architecture notes measure each operation on small trained
-    models ("Transforming trained nodes").
+    a short repair by training; the norms that `post_norm_to_pre_norm` moves keep their frozen
+    weights frozen. The architecture notes measure each operation on small trained models
+    ("Transforming trained nodes").
   - `replace_node` and `insert_node` put nodes into a network in place: they keep its connections,
     carry the run settings set for the old node over to the new one, give it the network's training
     mode, and leave the network unchanged when a node does not fit. They refuse a sharded network,
-    whose FSDP units would keep running the old nodes, so transform before `shard_network`.
+    whose FSDP units would keep running the old nodes, and so do the growth steps and
+    `merge_networks`, so transform before `shard_network`.
     `output_drift` gives the largest difference between the outputs of two nodes or networks in
     evaluation mode. All operations but `post_norm_to_pre_norm` raise a `ValueError` for a node with
     quantised layers, its child nodes' included. Transformed nodes save, load and compile like any
@@ -547,9 +561,9 @@ version is below 1.0, minor versions may change the public API and the save form
     one base, into one whose layers have mixtures with expert `i` holding the feed-forward weights
     of `networks[i]`, a new router and the mean of the other weights; merging branches needs repair
     by training, merging equal networks keeps their function. Networks that differ in more than
-    their weights, such as in node types, saved options like `norm_first`, connections or parameter
-    shapes, raise a `ValueError` that names the first difference. A step replaces parameters, so
-    build the optimiser again after it.
+    their weights, such as in node types, saved options like `norm_first`, connections or the
+    shapes, dtypes and devices of parameters, raise a `ValueError` that names the first difference.
+    A step replaces parameters, so build the optimiser again after it.
 - **Sharding and optimiser state.**
   - `neubau.shard_network(network, mesh=None, *, reshard_after_forward=True, mp_policy=None)` shards
     a network's weights across processes with PyTorch's FSDP (`fully_shard`), node by node: each
@@ -669,6 +683,23 @@ version is below 1.0, minor versions may change the public API and the save form
   are any, and loading freezes them again. The list enters the state ID, so freezing a weight gives
   its node a new state; nodes without frozen weights keep theirs. NEUBAU 0.2.0 loads such files with
   every weight trainable.
+- `Network.lock` refused a selection in which a node takes some ports from inside it and others
+  from outside, such as two consecutive causal layers, with a `ValueError` saying the ports must be
+  contiguous. It now links the composite's nodes in the order they run, each node's ports in order.
+- `Network.lock` changed the network before it found that a path left the selection and came
+  back into it, and then raised with the network half locked. It now raises the `ValueError` before
+  any change. A locked node's inputs that were optional, such as `documents`, became required, and
+  after saving and loading, the parameters of a composite took other names, which an optimiser's
+  state and `state_dict` keys go by; both now stay as they were.
+- `state_id`, saving, `Node.clone` and `deepcopy_network` put mixtures of experts and population
+  layers in evaluation mode back into training mode, as each rebuilt its container of experts, so
+  routers jittered their inputs and statistics were counted. The container now keeps its mode.
+- `Node.clone` set the original nodes' shared attributes, such as `ffn_node` and `embedding_node`,
+  to `None` while it copied: a call in another thread meanwhile could run without them, and two
+  clones at once could leave them unset for good. Cloning now changes no original node.
+- Weights written through `.data` in place, which the version counter does not see, kept the digest
+  of the weights before them, so saving wrote the old weights, or a file that would not load. Saving
+  now hashes every weight afresh; `state_id` read between such a write and a save stays as it was.
 
 ### Packaging, CI and documentation
 
