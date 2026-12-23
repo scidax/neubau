@@ -494,10 +494,12 @@ version is below 1.0, minor versions may change the public API and the save form
     AOTInductor and ExecuTorch take it. With `any_batch=True` it takes any number of sequences, and
     with `any_length=True` sequences of any length up to the network's own; it holds no key-value
     cache. `any_length=True` needs a network with causal layers and PyTorch 2.13 or newer, and
-    raises a `ValueError` on older versions. Programs for several shapes need examples of at least
-    two sequences and positions and input names that are Python identifiers. Mixtures need
-    `dispatch="fixed"`, and a `ValueError` names those that dispatch otherwise, as it does
-    population layers that route whole sequences, which pick each expert's sequences on the host.
+    raises a `ValueError` on older versions, and for composite nodes whose inner inputs have a fixed
+    length, as those of `Network.lock` in a network of fixed length do. Programs for several shapes
+    need examples of at least two sequences and positions and input names that are Python
+    identifiers other than keywords. Mixtures need `dispatch="fixed"`, and a `ValueError` names
+    those that dispatch otherwise, as it does population layers that route whole sequences, which
+    pick each expert's sequences on the host.
     Export traces attention through PyTorch's math kernel, a choice that holds in every thread while
     it runs; the program keeps `scaled_dot_product_attention` and picks its kernel when it runs.
     (Traced through the memory-efficient kernel, which CUDA may pick for masked attention, the mask
@@ -526,8 +528,8 @@ version is below 1.0, minor versions may change the public API and the save form
   - `replace_node` and `insert_node` put nodes into a network in place: they keep its connections,
     carry the run settings set for the old node over to the new one, give it the network's training
     mode, and leave the network unchanged when a node does not fit. They refuse a sharded network,
-    whose FSDP units would keep running the old nodes, and so do the growth steps and
-    `merge_networks`, so transform before `shard_network`.
+    whose FSDP units would keep running the old nodes, and so do the growth steps,
+    `merge_networks` and `Network.lock`, so transform before `shard_network`.
     `output_drift` gives the largest difference between the outputs of two nodes or networks in
     evaluation mode. All operations but `post_norm_to_pre_norm` raise a `ValueError` for a node with
     quantised layers, its child nodes' included. Transformed nodes save, load and compile like any
@@ -690,7 +692,11 @@ version is below 1.0, minor versions may change the public API and the save form
   back into it, and then raised with the network half locked. It now raises the `ValueError` before
   any change. A locked node's inputs that were optional, such as `documents`, became required, and
   after saving and loading, the parameters of a composite took other names, which an optimiser's
-  state and `state_dict` keys go by; both now stay as they were.
+  state and `state_dict` keys go by; both now stay as they were. A locked node keyed or named like
+  one of the composite's ports, such as `__in_0`, raised an unrelated `ValueError` after its schemas
+  were cleared, and now raises one that names it before any change. The composite's inner network
+  started in training mode whatever the network's mode, so a node `insert_node` put into it trained
+  in an evaluated network; it now takes the network's mode.
 - `state_id`, saving, `Node.clone` and `deepcopy_network` put mixtures of experts and population
   layers in evaluation mode back into training mode, as each rebuilt its container of experts, so
   routers jittered their inputs and statistics were counted. The container now keeps its mode.

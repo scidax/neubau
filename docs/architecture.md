@@ -165,8 +165,10 @@ be treated as one reusable component while retaining the internal network's stru
 derives boundary ports, creates the internal network, and rewires the outer graph. The
 locked nodes move into the composite as they are, not copied, so modules they share with
 nodes outside it stay shared. Boundary inputs that were optional, such as `documents`, stay
-optional. A selection that a path leaves and comes back into raises a `ValueError` before
-anything changes, since the composite would have to run before and after itself.
+optional, and the internal network takes the network's training mode. A selection that a path
+leaves and comes back into raises a `ValueError` before anything changes, since the composite
+would have to run before and after itself, and so do a node keyed or named like one of the
+composite's ports (`__in_0`, `__out_0` and so on) and a sharded network.
 
 ### Attention, expert and memory options
 
@@ -1435,7 +1437,8 @@ nodes at the same positions, carry over to the new node, which takes the network
 mode. `insert_node` wires the new node's other inputs from the sources of the node it follows,
 such as a stack's masks. Other networks and parent nodes that hold the old node keep it, and an
 optimiser must be built again for the new parameters. Both refuse a sharded network, whose FSDP
-units would keep running the old nodes: a network changes before `shard_network` shards it.
+units would keep running the old nodes, as `Network.lock` does: a network changes before
+`shard_network` shards it.
 
 Layers can share one `ffn_node`, as causal population layers share their expert pool. A
 transformation of one of them copies that layer with a new `ffn_node`, so the layer leaves the

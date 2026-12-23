@@ -1658,13 +1658,13 @@ def generate(
     from the softmax of the logits divided by it, from the ``top_k`` most likely tokens if
     ``top_k`` is given, and from the nucleus if ``top_p`` is: the fewest most likely tokens whose
     probabilities add up to ``top_p`` or more (Holtzman et al., 2020), after ``top_k``. It draws
-    with ``generator``, or with one generator per prompt if ``generator`` is a sequence of them:
-    each sequence then draws every token from its own, on that generator's device, so that its
-    tokens depend only on its prompt and its generator, whatever the other prompts, the cache's
-    rows and the order in which rows take prompts. A sequence stops after it produces
-    ``stop_token``, or after ``max_new_tokens`` tokens, which may be one number for all prompts
-    (0 returns no tokens) or one per prompt (each at least 1), and generation ends when every
-    sequence has stopped.
+    with ``generator``, which must be on ``network``'s device, or with one generator per prompt
+    if ``generator`` is a sequence of them: each sequence then draws every token from its own,
+    on that generator's device, so that its tokens depend only on its prompt and its generator,
+    whatever the other prompts, the cache's rows and the order in which rows take prompts. A
+    sequence stops after it produces ``stop_token``, or after ``max_new_tokens`` tokens, which
+    may be one number for all prompts (0 returns no tokens) or one per prompt (each at least 1),
+    and generation ends when every sequence has stopped.
 
     Returns ``(tokens, pad_mask)``, both ``(batch, n)`` with ``n`` at most the largest
     ``max_new_tokens`` (more with ``continuation``, see below): the new tokens, and True where a
@@ -1727,20 +1727,21 @@ def generate(
     fit raise ``ValueError``. In a paged cache the tokens fed to a sequence take blocks as its
     other tokens do, and a sequence preempted after it took them in starts again with them.
 
-    With a ``draft`` network, a smaller language model with the same inputs and vocabulary,
-    ``generate`` decodes speculatively (Leviathan et al., 2023; Chen et al., 2023): in each round
-    the draft proposes ``draft_tokens`` tokens per sequence in as many calls, and ``network``
-    scores all of them in one call. Where ``network`` kept all proposals of a round, the draft's
-    first call of the next takes the last of them, which it has not taken in, with the next token,
-    so that the draft makes no call only to take in its last proposal. Greedily, ``network`` keeps
-    the proposals up to the first one that is not its own most likely token, and adds that token,
-    so the tokens are those of greedy decoding without a draft, up to rounding. Sampling, it keeps
-    each proposal with probability ``min(1, p / q)``, for ``network``'s probability ``p`` and the
-    draft's ``q`` after ``temperature``, ``top_k`` and ``top_p``, and draws the token after the
-    last one kept from ``max(0, p - q)``, normalised, or from ``p`` once it kept them all, so the
-    tokens follow ``network``'s distribution. Each round therefore adds one to ``draft_tokens + 1``
-    tokens per sequence for one call of ``network``, whose steps take about as long for a few
-    tokens as for one where reading the weights takes most of a step. Both caches then drop the
+    With a ``draft`` network, a smaller language model with the same inputs and vocabulary on
+    ``network``'s device, ``generate`` decodes speculatively (Leviathan et al., 2023; Chen et
+    al., 2023): in each round the draft proposes ``draft_tokens`` tokens per sequence in as many
+    calls, and ``network`` scores all of them in one call. Where ``network`` kept all proposals
+    of a round, the draft's first call of the next takes the last of them, which it has not
+    taken in, with the next token, so that the draft makes no call only to take in its last
+    proposal. Greedily, ``network`` keeps the proposals up to the first one that is not its own
+    most likely token, and adds that token, so the tokens are those of greedy decoding without a
+    draft, up to rounding. Sampling, it keeps each proposal with probability ``min(1, p / q)``,
+    for ``network``'s probability ``p`` and the draft's ``q`` after ``temperature``, ``top_k``
+    and ``top_p``, and draws the token after the last one kept from ``max(0, p - q)``,
+    normalised, or from ``p`` once it kept them all, so the tokens follow ``network``'s
+    distribution. Each round therefore adds one to ``draft_tokens + 1`` tokens per sequence for
+    one call of ``network``, whose steps take about as long for a few tokens as for one where
+    reading the weights takes most of a step. Both caches then drop the
     positions of the proposals not kept (see :meth:`KVCache.truncate`), so they need ``prompt_len +
     max_new_tokens + draft_tokens - 1`` positions and no rolling buffers. ``draft_cache`` is the
     draft's cache, made as ``cache`` is otherwise, and another than ``cache``. ``network``'s calls
