@@ -7,7 +7,7 @@ from typing import Any
 import pytest
 import torch
 
-from neubau import Network, load_node, load_node_history, save_node
+from neubau import Network, generate, load_node, load_node_history, save_node
 from neubau.factories import ModelFactorySpec, MoeFactorySpec, PopulationFactorySpec, build_moe_lm, build_population_lm
 from neubau.node_types import (
     FFNExpertNode,
@@ -188,6 +188,21 @@ def test_the_sequence_routed_population_counts_the_tokens_of_its_sequences() -> 
     lengths = (~pad_mask).sum(dim=1)
     expected = [int(lengths[(chosen == expert).any(dim=-1)].sum()) for expert in range(3)]
     assert layer.statistics() == {"tokens": 26, "expert_tokens": expected, "dropped_tokens": [0, 0, 0]}
+
+
+@pytest.mark.parametrize("family", ["moe", "population"])
+def test_calls_with_a_key_value_cache_count_nothing(family: str) -> None:
+    lm = _mixture_lm(family, "grouped")
+    lm.enable_statistics()
+    generate(lm, torch.randint(0, 32, (2, 4)), max_new_tokens=3)
+    # The layers and their mixtures alike
+    statistics = lm.statistics()
+    assert any("expert_tokens" in entry for entry in statistics.values())
+    assert any("attention_entropy" in entry for entry in statistics.values())
+    assert all(entry["tokens"] == 0 for entry in statistics.values())
+    # The same network counts without a cache
+    lm(**_lm_inputs(ModelFactorySpec()))
+    assert all(entry["tokens"] > 0 for entry in lm.statistics().values())
 
 
 def test_only_nodes_that_count_statistics_take_the_switch() -> None:

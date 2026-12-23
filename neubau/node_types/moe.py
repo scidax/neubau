@@ -406,7 +406,8 @@ class SparseTopKMoELayerNode(MoELayerNode):
     for each expert ``expert_tokens``, the tokens it received, and ``dropped_tokens``, those routed to
     it that it dropped over the capacity limit. Each token counts once per expert it was routed to,
     so the counts of the experts add up to ``top_k`` times ``tokens``; padding counts nowhere. The
-    three dispatches count the same.
+    three dispatches count the same, and calls with a key-value cache count nothing, as in the
+    encoder layers.
 
     :meth:`place_experts` places experts on devices of their own, such as other GPUs. The layer
     then sends each expert's rows to the device that holds it and the outputs back to the
@@ -566,6 +567,11 @@ class SparseTopKMoELayerNode(MoELayerNode):
         return [
             (expert, device) for expert, device in zip(self.expert_nodes, devices, strict=True) if device is not None
         ]
+
+    def _counts_statistics(self) -> bool:
+        """Return whether the layer counts its routing in the current call: as any node, but not with a cache."""
+
+        return self.kv_cache is None and super()._counts_statistics()
 
     def _expert_placement(self) -> tuple[torch.device | None, ...] | None:
         """Return the device of each placed expert, None for one with the router; None without placed experts."""
