@@ -1209,3 +1209,28 @@ def test_dense_to_shared_moe_rejects_a_repeated_or_quantised_layer() -> None:
         dense_to_shared_moe([layer, cast(CausalEncoderLayer, quantized)], experts_per_layer=2)  # type: ignore[list-item]
     with pytest.raises(ValueError, match="cannot change quantised layers"):
         dense_to_shared_moe([cast(CausalEncoderLayer, quantized)], experts_per_layer=2)
+
+
+def test_expert_copies_of_frozen_feed_forward_weights_stay_frozen() -> None:
+    torch.manual_seed(0)
+    layer = CausalEncoderLayer("layer", d_model=16, num_heads=4, d_ff=32, norm_first=True)
+    layer.ffn.requires_grad_(False)
+
+    mixture = dense_to_moe(layer, num_experts=2).node.ffn_node
+
+    for expert in mixture.expert_nodes:
+        assert not any(parameter.requires_grad for parameter in expert.model.parameters())
+    # The new router trains
+    assert all(parameter.requires_grad for parameter in mixture.gating_node.model.parameters())
+
+
+@pytest.mark.parametrize("frozen", ["self_attn.out_proj.weight", "self_attn.in_proj_weight"])
+def test_rotary_attention_keeps_each_frozen_weight_of_the_learned_one_frozen(frozen: str) -> None:
+    torch.manual_seed(0)
+    layer = CausalEncoderLayer("layer", d_model=16, num_heads=4, d_ff=32, norm_first=True)
+    layer.model.get_parameter(frozen).requires_grad_(False)
+    positions = PositionalEncodingNode("pos", d_model=16, encoding="learned")
+
+    _, (result,) = learned_to_rotary(positions, [layer])
+
+    assert {name for name, parameter in result.node.model.named_parameters() if not parameter.requires_grad} == {frozen}

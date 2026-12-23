@@ -894,7 +894,7 @@ def learned_to_rotary(
         attention.to(device=old_attention.in_proj_weight.device, dtype=old_attention.in_proj_weight.dtype)
         # MultiheadAttention names its weights as GroupedQueryAttention does
         attention.load_state_dict(old_attention.state_dict())
-        attention.requires_grad_(old_attention.in_proj_weight.requires_grad)
+        _keep_requires_grad(old_attention, attention)
         attention.train(old_attention.training)
         copied.self_attn = attention
         copied.rotary, copied.rotary_base = True, rotary_base
@@ -1499,7 +1499,10 @@ def _hidden_units(stack: torch.nn.Module, owner: Node) -> int:
 
 
 def _copy_linear(source: torch.nn.Linear, target: torch.nn.Linear) -> None:
-    """Copy the weights of ``source`` into ``target`` of the same shape, and its bias, or zeros where it has none."""
+    """Copy the weights of ``source`` into ``target`` of the same shape, and its bias, or zeros where it has none.
+
+    Each copied parameter requires gradients as the one it copies does; a bias of zeros as the weight does.
+    """
 
     with torch.no_grad():
         target.weight.copy_(source.weight)
@@ -1508,6 +1511,9 @@ def _copy_linear(source: torch.nn.Linear, target: torch.nn.Linear) -> None:
                 target.bias.zero_()
             else:
                 target.bias.copy_(source.bias)
+    target.weight.requires_grad_(source.weight.requires_grad)
+    if target.bias is not None:
+        target.bias.requires_grad_((source.bias if source.bias is not None else source.weight).requires_grad)
 
 
 def _set_linear(linear: torch.nn.Linear, weight: Tensor, bias: Tensor | None = None) -> None:
