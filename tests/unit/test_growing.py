@@ -128,14 +128,42 @@ def test_grow_widens_and_deepens_step_by_step_with_a_repair_after_each() -> None
     assert all(parameter.grad is not None for parameter in lm.parameters())
 
 
+def _stack_output(network: Network, inputs: dict[str, Tensor]) -> Tensor:
+    """Return what the layer stack hands the final norm, ``text_encoder_ln``."""
+
+    final_norm = network.nodes["text_encoder_ln"].model
+    assert final_norm is not None
+    captured: list[Tensor] = []
+
+    def capture(module: torch.nn.Module, args: tuple[Any, ...], kwargs: dict[str, Any]) -> None:
+        captured.append(next(value for value in (*args, *kwargs.values()) if isinstance(value, Tensor)).detach())
+
+    handle = final_norm.register_forward_pre_hook(capture, with_kwargs=True)
+    try:
+        _logits(network, inputs)
+    finally:
+        handle.remove()
+    return captured[0]
+
+
 def test_deepening_a_post_norm_network_is_not_exact() -> None:
     lm = _lm(norm_first=False)
-    expected = _logits(lm, _inputs())
+    # A layer's output norm with a scale and shift of its own, as training gives it: a new layer
+    # that normalises its input again then changes the stream. (The logits cannot show it: the
+    # final norm takes away any scale and shift of a token's vector.)
+    layer = lm.nodes["text_encoder_1"].model
+    assert layer is not None
+    with torch.no_grad():
+        for module in layer.modules():
+            if isinstance(module, torch.nn.LayerNorm):
+                module.weight.uniform_(0.5, 2.0)
+                module.bias.uniform_(-0.5, 0.5)
+    expected = _stack_output(lm, _inputs())
 
     record = deepen_network(lm, after=["text_encoder_1"])
 
     assert not record.exact and record.layers == ("text_encoder_1_grown",)
-    assert not torch.allclose(_logits(lm, _inputs()), expected)
+    assert not torch.allclose(_stack_output(lm, _inputs()), expected, atol=1e-2)
 
 
 def test_widening_keeps_a_shared_expert_pool_shared() -> None:
