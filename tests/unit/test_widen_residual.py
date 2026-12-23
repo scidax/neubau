@@ -198,6 +198,25 @@ def test_the_new_nodes_keep_names_settings_dtype_and_the_draws_of_their_generato
     assert all(torch.equal(a, b) for a, b in zip(lm.parameters(), again.parameters(), strict=True))
 
 
+def test_the_new_nodes_keep_the_training_modes_of_the_old_ones() -> None:
+    lm = _lm("sinusoidal_tied").train()
+    # One layer kept in evaluation mode, and in it one module in training mode
+    first = lm.nodes["text_encoder_0"].model
+    assert first is not None
+    first.eval()
+    first.get_submodule("ffn").train()
+
+    widen_residual(lm)
+
+    first = lm.nodes["text_encoder_0"].model
+    second = lm.nodes["text_encoder_1"].model
+    assert first is not None and second is not None
+    assert {name for name, module in first.named_modules() if module.training} == {
+        name for name, _ in first.get_submodule("ffn").named_modules(prefix="ffn")
+    }
+    assert all(module.training for module in second.modules())
+
+
 def test_the_new_nodes_keep_their_history_frozen_weights_and_statistics(tmp_path: Path) -> None:
     lm = _lm("mixture")
     lm.enable_statistics()

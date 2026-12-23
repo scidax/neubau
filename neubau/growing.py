@@ -284,7 +284,11 @@ def widen_residual(
         for key, node in network.nodes.items()
         if not isinstance(node, (InputNode, OutputNode))
     }
+    previous = {key: network.nodes[key] for key in replacements}
     _replace_nodes(network, replacements)
+    # replace_node gives the new nodes the network's training mode; they keep the old ones' instead
+    for key, node in replacements.items():
+        _keep_training_modes(previous[key], node)
     return GrowthRecord(f"widen_residual(factor={factor})", tuple(layers), (before, _parameter_count(network)), True)
 
 
@@ -764,6 +768,21 @@ def _parameter_shapes(network: Network) -> list[tuple[str, tuple[int, ...]]]:
     """Return the name and shape of every parameter of ``network``, in the order it lists them."""
 
     return [(parameter_name, tuple(parameter.shape)) for parameter_name, parameter in network.named_parameters()]
+
+
+def _keep_training_modes(source: Node, target: Node) -> None:
+    """Put each module of ``target`` and its child nodes in the mode of the module at the same place in ``source``."""
+
+    modes = {
+        (visit.child_path, name): module.training
+        for visit in walk_child_nodes([source])
+        if visit.node.model is not None
+        for name, module in visit.node.model.named_modules()
+    }
+    for visit in walk_child_nodes([target]):
+        if visit.node.model is not None:
+            for name, module in visit.node.model.named_modules():
+                module.training = modes.get((visit.child_path, name), module.training)
 
 
 def _free_key(network: Network, key: str) -> str:
