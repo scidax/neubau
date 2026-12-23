@@ -150,9 +150,11 @@ def _weight_version_key(weight_state: dict[str, torch.Tensor]) -> tuple[Any, ...
     another tensor takes a weight's place, whatever its version: a new parameter, an assignment
     to ``.data`` or ``torch.utils.swap_tensors``. The weak reference keeps the storage's
     bookkeeping alive, not its data, so no later storage can take its address while the key
-    exists. Writes that bypass PyTorch, such as through a NumPy view of a weight, change neither
-    and go unseen. Returns None for tensors without a storage, such as sparse ones, whose digest
-    is then computed every time.
+    exists. In-place writes that bypass the version counter, such as through ``weight.data`` or
+    a NumPy view of a weight, change neither, so a state ID read after them is out of date;
+    saving hashes the weights afresh (see ``_cached_weight_digest``), so it writes them under
+    the right state. Returns None for tensors without a storage, such as sparse ones, whose
+    digest is then computed every time.
     """
 
     key = []
@@ -173,13 +175,17 @@ def _weight_version_key(weight_state: dict[str, torch.Tensor]) -> tuple[Any, ...
 _WEIGHT_DIGESTS: weakref.WeakKeyDictionary[Any, tuple[tuple[Any, ...], str | None]] = weakref.WeakKeyDictionary()
 
 
-def _cached_weight_digest(node: Any, weight_state: dict[str, torch.Tensor]) -> str | None:
-    """Return the node-owned weight digest, reusing a cache keyed by the weights' storage and versions."""
+def _cached_weight_digest(node: Any, weight_state: dict[str, torch.Tensor], *, fresh: bool = False) -> str | None:
+    """Return the node-owned weight digest, reusing a cache keyed by the weights' storage and versions.
+
+    With ``fresh``, as when saving, it hashes the weights whatever the cache holds and caches the
+    result, since in-place writes that bypass the version counter leave the key as it was.
+    """
 
     version_key = _weight_version_key(weight_state)
     try:
         cached = _WEIGHT_DIGESTS.get(node)
-        if version_key is not None and cached is not None and cached[0] == version_key:
+        if not fresh and version_key is not None and cached is not None and cached[0] == version_key:
             return cached[1]
         digest = state_dict_digest(weight_state)
         if version_key is None:
@@ -321,7 +327,8 @@ def _build_node_spec(
     frozen = _frozen_parameters(node, weight_state)
     if frozen:
         config["frozen"] = frozen
-    weights_digest = _cached_weight_digest(node, weight_state)
+    # Saving hashes the weights it writes afresh
+    weights_digest = _cached_weight_digest(node, weight_state, fresh=save_context is not None)
     interfaces = _interfaces(node)
     state_payload = {
         "format": NODE_STATE_PAYLOAD_FORMAT,

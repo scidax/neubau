@@ -540,6 +540,23 @@ def test_state_id_sees_weights_replaced_by_tensors_of_the_same_version(monkeypat
     assert node.state_id == second_id and len(digests) == 5
 
 
+def test_saving_writes_weights_changed_through_data_under_their_own_state(tmp_path: Path) -> None:
+    network = _network()
+    node = network.nodes["hidden"]
+    assert node.model is not None
+    network.save(parts_dir=tmp_path)
+    old_state = node.state_id
+    # In place through .data, as some EMA updates write, which leaves the version counter alone
+    node.model.weight.data.add_(1.0)
+    expected = node.model.weight.detach().clone()
+
+    for parts_dir in (tmp_path, tmp_path / "fresh"):
+        loaded = Network.load(network.save(parts_dir=parts_dir), parts_dir=parts_dir)
+        assert torch.equal(loaded.nodes["hidden"].model.weight, expected)
+    # Saving hashed the weights afresh, so the state ID sees the change from then on
+    assert node.state_id != old_state
+
+
 def test_masked_token_mean_pool_persistence_round_trip(tmp_path) -> None:
     node = MaskedTokenMeanPoolNode(name="pool")
     node.configure_from_schemas([[3, 4], [3]])
