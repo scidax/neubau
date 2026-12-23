@@ -1091,6 +1091,29 @@ class KVCache:
             )
 
 
+def _rounded_up(exact: Tensor, dtype: torch.dtype) -> Tensor:
+    """Return the smallest value of ``dtype`` at or above each value of ``exact``, float32 and not negative.
+
+    Worked out in float32, where it is exact, so that the cast to ``dtype`` changes nothing:
+    compiled code may leave out the rounding of an intermediate cast, so comparing the cast value
+    with ``exact`` does not tell where it rounded down there. A 16-bit dtype keeps the leading bits
+    of a float32's mantissa, so clearing the others after adding their largest value rounds up;
+    below float16's smallest normal value its steps stay at the subnormal spacing.
+    """
+
+    info = torch.finfo(dtype)
+    if info.bits > 16:
+        return exact.to(dtype=dtype)
+    # The float32 mantissa bits the dtype lacks: 16 for bfloat16, 13 for float16
+    dropped = round(math.log2(info.eps / torch.finfo(torch.float32).eps))
+    mask = (1 << dropped) - 1
+    up = ((exact.view(torch.int32) + mask) & ~mask).view(torch.float32)
+    if info.tiny > torch.finfo(torch.float32).tiny:
+        step = info.tiny * info.eps  # the subnormal spacing, 2 ** -24 for float16
+        up = torch.where(exact < info.tiny, torch.ceil(exact * (1.0 / step)) * step, up)
+    return up.to(dtype=dtype)
+
+
 def _quantize_vectors(tensor: Tensor, scale_dtype: torch.dtype = torch.float32) -> tuple[Tensor, Tensor]:
     """Return ``tensor`` in 8 bits, ``torch.int8``, and the scale of each vector along its last dimension.
 
@@ -1099,13 +1122,12 @@ def _quantize_vectors(tensor: Tensor, scale_dtype: torch.dtype = torch.float32) 
     in ``scale_dtype``: its largest magnitude over 127, rounded up to that dtype, and the vector is
     rounded against it, so the half step holds in any dtype (rounded to the nearest value instead,
     a bfloat16 scale moved values by up to a whole step, and a subnormal float16 one by three).
-    A vector of zeros has a scale of 0.
+    A vector of zeros has a scale of 0. Eager and compiled code give the same scales and values.
     """
 
     values = tensor.float()
     exact = values.abs().amax(dim=-1, keepdim=True) / 127.0
-    scale = exact.to(dtype=scale_dtype)
-    scale = torch.where(scale.float() < exact, torch.nextafter(scale, torch.full_like(scale, math.inf)), scale)
+    scale = _rounded_up(exact, scale_dtype)
     quantized = torch.round(values / scale.float().clamp(min=torch.finfo(torch.float32).tiny)).clamp(-127, 127)
     return quantized.to(dtype=torch.int8), scale
 

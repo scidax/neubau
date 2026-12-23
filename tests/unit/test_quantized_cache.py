@@ -109,6 +109,19 @@ def test_quantize_vectors_keeps_the_half_step_of_a_scale_kept_in_a_half_precisio
     assert float(steps.max()) <= 0.5 + 1e-6
 
 
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+def test_compiled_code_quantizes_vectors_as_eager_code_does(dtype: torch.dtype) -> None:
+    torch.manual_seed(0)
+    vectors = (torch.randn(4000, 64) * torch.logspace(-7, 2, 4000)[:, None]).to(dtype=dtype).float()
+
+    # Inductor leaves out the rounding of an intermediate cast unless told to emulate it
+    compiled = torch.compile(_quantize_vectors, backend="inductor", dynamic=False, fullgraph=True)
+
+    eager_quantized, eager_scale = _quantize_vectors(vectors, dtype)
+    quantized, scale = compiled(vectors, dtype)
+    assert torch.equal(quantized, eager_quantized) and torch.equal(scale, eager_scale)
+
+
 @pytest.mark.parametrize("layout", sorted(LAYOUTS))
 @pytest.mark.parametrize("paged", [False, True], ids=["unpaged", "paged"])
 def test_8_bit_cache_gives_the_float_logits_within_a_tolerance(layout: str, paged: bool) -> None:
