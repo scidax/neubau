@@ -23,7 +23,7 @@ longer has: a repair makes its own.
 from __future__ import annotations
 
 import math
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Collection, Sequence
 from dataclasses import dataclass, replace
 from typing import Any, Literal, cast
 
@@ -555,10 +555,12 @@ def deepen_network(
         raise ValueError(f"after names a layer more than once: {chosen}")
     before = _parameter_count(network)
     exact = True
-    inserted: list[str] = []
+    # Every new layer first, then the insertions, so that a layer that cannot be made leaves the
+    # network as it was
+    planned: list[tuple[str, str, Node]] = []
     for key in [key for key in layers if key in chosen]:
         template = cast(EncoderLayer, network.nodes[key])
-        new_key = _free_key(network, f"{key}_grown")
+        new_key = _free_key(network, f"{key}_grown", also={planned_key for _, planned_key, _ in planned})
         if init == "zero":
             transformation = zero_output_layer(template, name=new_key)
             layer: Node = transformation.node
@@ -567,8 +569,10 @@ def deepen_network(
             layer = template.clone()
             layer.name = new_key
             exact = False
+        planned.append((key, new_key, layer))
+    for key, new_key, layer in planned:
         insert_node(network, new_key, layer, after=key)
-        inserted.append(new_key)
+    inserted = [new_key for _, new_key, _ in planned]
     return GrowthRecord(f"deepen_network(init={init!r})", tuple(inserted), (before, _parameter_count(network)), exact)
 
 
@@ -785,10 +789,10 @@ def _keep_training_modes(source: Node, target: Node) -> None:
                 module.training = modes.get((visit.child_path, name), module.training)
 
 
-def _free_key(network: Network, key: str) -> str:
-    """Return ``key``, or ``key`` with the lowest number added that no node of ``network`` has as key or name."""
+def _free_key(network: Network, key: str, *, also: Collection[str] = ()) -> str:
+    """Return ``key``, or ``key`` with the lowest number added that no node of ``network`` has as key or name, nor ``also`` holds."""
 
-    taken = set(network.nodes) | {node.name for node in network.nodes.values()}
+    taken = set(network.nodes) | {node.name for node in network.nodes.values()} | set(also)
     candidate, number = key, 1
     while candidate in taken:
         candidate, number = f"{key}_{number}", number + 1
