@@ -659,6 +659,10 @@ version is below 1.0, minor versions may change the public API and the save form
   and the fake and proxy dispatch modes, and mixtures take their forms for `torch.export` only in
   the exporting thread. Eager code run under a `FakeTensorMode` of the caller's own counts as traced
   as well, so its forward passes skip the checks that read values, where they failed before.
+- Loading a network or node with `map_location` on another device than the CPU, such as `"mps"`,
+  left the tensors that saving leaves out, the table of sinusoidal positions, on the CPU, so the
+  network's first call raised a `ValueError` for nodes on several devices. They now move to
+  `map_location` with the weights.
 
 ### Packaging, CI and documentation
 

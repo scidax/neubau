@@ -1041,6 +1041,43 @@ def test_learned_positions_survive_network_round_trip(tmp_path) -> None:
     assert_networks_behave_identically(network, loaded, {"x": torch.randn(2, 5, 8)}, output_key="out")
 
 
+ACCELERATORS = [
+    device
+    for device, available in (("mps", torch.backends.mps.is_available()), ("cuda", torch.cuda.is_available()))
+    if available
+]
+
+
+@pytest.mark.parametrize(
+    "device", ACCELERATORS or [pytest.param("mps", marks=pytest.mark.skip(reason="needs MPS or CUDA"))]
+)
+def test_a_network_loads_to_another_device_with_the_tensors_it_does_not_save(tmp_path: Path, device: str) -> None:
+    # Sinusoidal positions are a buffer that is not saved, next to the saved weights of a layer
+    positions = PositionalEncodingNode(name="pos", d_model=8, max_len=6, dropout_p=0.0)
+    network = Network(
+        name="sinusoidal_positions",
+        nodes={
+            "x": InputNode(name="x", schema=[5, 8]),
+            "pos": positions,
+            "fc": FullyConnectedNode(name="fc", in_features=8, out_features=4),
+            "out": OutputNode(name="out"),
+        },
+    )
+    network.link("x", "pos")
+    network.link("pos", "fc")
+    network.link("fc", "out")
+    save_network(network, parts_dir=tmp_path)
+
+    loaded = load_network(network.object_id, parts_dir=tmp_path, map_location=device)
+
+    assert {tensor.device.type for tensor in [*loaded.parameters(), *loaded.buffers()]} == {device}
+    inputs = torch.randn(2, 5, 8)
+    network.eval()
+    loaded.eval()
+    expected = network(x=inputs)["out"]
+    torch.testing.assert_close(loaded(x=inputs.to(device))["out"].cpu(), expected)
+
+
 def test_positional_encodings_saved_without_encoding_load_as_sinusoidal(
     tmp_path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -1542,7 +1542,8 @@ persisted objects.
 
 Load APIs accept a PyTorch `map_location` device and default to CPU. Reconstructed modules
 adopt persisted tensors rather than copying them into constructor-default tensors, so
-floating dtype and requested placement survive reload.
+floating dtype and requested placement survive reload. Tensors that a node does not save, such
+as the table of sinusoidal positions, move to `map_location` with them.
 
 ### What a node file requires
 

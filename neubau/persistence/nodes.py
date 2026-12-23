@@ -684,6 +684,9 @@ def _load_node(
         node.model.load_state_dict(weight_state, strict=strict, assign=True)
         _restore_tensor_alias_groups(node.model, parameter_aliases)
         _restore_tensor_alias_groups(node.model, buffer_aliases)
+    if map_location is not None and getattr(node, "model", None) is not None:
+        # The tensors the state does not hold, such as sinusoidal positions, were made on the CPU
+        node.model.to(map_location)
     node_cache[cache_key] = node
     return node
 
