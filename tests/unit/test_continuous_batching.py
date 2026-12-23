@@ -293,10 +293,12 @@ def test_a_call_for_some_rows_continues_those_rows_only(layout: str, paged: bool
     # Rows 0 and 2 take their second step, row 1 its first
     last = _logits(cache, torch.stack((steps[0, 1], steps[1, 0], steps[2, 1]))[:, None])
 
-    torch.testing.assert_close(both[:, -1], expected[1][[2, 0], -1])
-    torch.testing.assert_close(prompt[0, -1], expected[0][1, 1])
-    torch.testing.assert_close(last[[0, 2]], expected[2][[0, 2]])
-    torch.testing.assert_close(last[1], expected[1][1])
+    # Calls of other rows sum in another order, which moves logits near 4 by up to 1.5e-5 on some CPUs
+    close = {"atol": 1e-5, "rtol": 1e-5}
+    torch.testing.assert_close(both[:, -1], expected[1][[2, 0], -1], **close)
+    torch.testing.assert_close(prompt[0, -1], expected[0][1, 1], **close)
+    torch.testing.assert_close(last[[0, 2]], expected[2][[0, 2]], **close)
+    torch.testing.assert_close(last[1], expected[1][1], **close)
     assert cache.lengths.tolist() == [8, 3, 6]
     if paged:
         held = (cache.block_table != cache.num_blocks).sum(dim=1).tolist()
