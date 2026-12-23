@@ -19,6 +19,7 @@ from neubau import (
     RotaryScaling,
     generate,
     load_network,
+    insert_node,
     quantize,
     save_network,
 )
@@ -35,6 +36,8 @@ from neubau.factories import (
     llama_state_dict,
     phi3_state_dict,
 )
+from neubau.growing import deepen_network
+from neubau.node_types import WILDCARD_DIM
 from neubau.utils import make_causal_mask
 
 # A small Llama with grouped-query attention: 4 query heads share 2 key and value heads
@@ -732,6 +735,58 @@ def test_state_dicts_refuse_quantised_networks(
     embedding = cast(torch.nn.Embedding, tied.nodes["text_embed"].model).weight.clone()
     quantize(tied, nodes="lm_head", tied_heads=True)
     assert torch.equal(export(tied)["lm_head.weight"], embedding)
+
+
+@pytest.mark.parametrize(
+    ("build", "export", "family"),
+    [(build_llama_lm, llama_state_dict, "Llama"), (build_phi3_lm, phi3_state_dict, "Phi-3")],
+)
+def test_state_dicts_hold_the_layers_growing_inserted_in_the_order_they_run(
+    build: Callable[..., Network], export: Callable[[Network], dict[str, Tensor]], family: str
+) -> None:
+    torch.manual_seed(0)
+    lm = build(**LLAMA).eval()
+    # A copy of the first layer runs second, under the key 'text_encoder_0_grown'
+    deepen_network(lm, after="text_encoder_0", init="copy")
+
+    deeper = build(export(lm), **{**LLAMA, "num_hidden_layers": 3}).eval()
+
+    input_ids = torch.randint(0, LLAMA["vocab_size"], (2, SEQ_LEN))
+    assert torch.equal(_logits(deeper, input_ids), _logits(lm, input_ids))
+    # A layer of another kind is refused rather than left out
+    extra = CausalEncoderLayer("extra", d_model=LLAMA["hidden_size"], num_heads=4, d_ff=8)
+    insert_node(lm, "extra", extra, after="text_encoder_1")
+    with pytest.raises(ValueError, match=f"is not in {family}'s layout: 'extra' must be a pre-norm CausalEncoderLayer"):
+        export(lm)
+
+
+@pytest.mark.parametrize("family", ["llama", "gpt2"])
+def test_open_model_networks_take_a_documents_input_linked_later(family: str) -> None:
+    torch.manual_seed(0)
+    vocab_size = LLAMA["vocab_size"]
+    if family == "llama":
+        lm = build_llama_lm(**LLAMA).eval()
+    else:
+        lm = build_gpt2_lm(n_layer=2, n_head=2, n_embd=8, n_positions=16, vocab_size=vocab_size).eval()
+    # The network is its nodes' only network, so they take the interface of their new links
+    lm.add_node("documents", InputNode(name="documents", schema=[WILDCARD_DIM], optional=True))
+    lm.link("documents", "text_pos", input_index=1)
+    for key in ("text_encoder_0", "text_encoder_1"):
+        lm.link("documents", key, input_index=3)
+
+    first, second = torch.randint(0, vocab_size, (1, 4)), torch.randint(0, vocab_size, (1, 5))
+    packed = torch.cat((first, second), dim=1)
+    with torch.no_grad():
+        logits = lm(
+            input_ids=packed,
+            pad_mask=torch.zeros_like(packed, dtype=torch.bool),
+            causal_mask=make_causal_mask(9),
+            documents=torch.tensor([[0] * 4 + [1] * 5]),
+        )["logits"]
+
+    # Each document gets the logits it gets alone
+    assert torch.allclose(logits[:, :4], _logits(lm, first), atol=1e-6)
+    assert torch.allclose(logits[:, 4:], _logits(lm, second), atol=1e-6)
 
 
 def test_llama_state_dict_and_gpt2_state_dict_refuse_each_others_networks() -> None:

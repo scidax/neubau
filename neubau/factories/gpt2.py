@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 import re
 from typing import cast
 
@@ -16,10 +16,12 @@ from neubau.node_types import (
     EmbeddingNode,
     InputNode,
     LayerNormNode,
+    Node,
+    OutputNode,
     PositionalEncodingNode,
     TiedTokenProjectionNode,
 )
-from neubau.utils import ActivationName
+from neubau.utils import ActivationName, walk_child_nodes
 
 # GPT2Config's activation_function values and the NEUBAU activations that compute them.
 # GPT-2's own, "gelu_new", is the tanh approximation of GELU.
@@ -126,7 +128,9 @@ def gpt2_state_dict(network: Network) -> dict[str, Tensor]:
     ``GPT2LMHeadModel(config).load_state_dict(gpt2_state_dict(network))`` loads them into a
     model with the matching ``GPT2Config``; ``lm_head.weight`` is the tensor of
     ``transformer.wte.weight``. ``network`` is a network from :func:`build_gpt2_lm`, or from
-    :func:`~neubau.factories.build_default_lm` in GPT-2's layout. As in ``state_dict()``, the
+    :func:`~neubau.factories.build_default_lm` in GPT-2's layout. Its layers become
+    ``transformer.h.0`` on in the order the network runs them, also those that growing inserted,
+    such as :func:`~neubau.growing.deepen_network`. As in ``state_dict()``, the
     tensors are detached and share memory with the network, except the weights GPT-2 keeps
     transposed (its ``Conv1D`` layers), which are copies. Raises ``ValueError`` for a network in
     another layout.
@@ -141,7 +145,10 @@ def gpt2_state_dict(network: Network) -> dict[str, Tensor]:
 
 
 def _with_any_length_inputs(network: Network, *, name: str) -> Network:
-    """Return a network over the nodes and connections of ``network`` whose inputs take any length."""
+    """Return a network named ``name`` over the nodes and connections of ``network``, whose inputs take any length.
+
+    ``network`` is not used again: its nodes belong to the new network alone.
+    """
 
     nodes = {
         key: InputNode(name=node.name, schema=[WILDCARD_DIM] * len(node.schema), optional=node.optional)
@@ -159,6 +166,9 @@ def _with_any_length_inputs(network: Network, *, name: str) -> Network:
             output_index=connection.output_index,
             input_index=connection.input_index,
         )
+    if network.name != name:
+        for visit in walk_child_nodes(network.nodes.values()):
+            visit.node.used_in_networks.discard(network.name)
     return any_length
 
 
@@ -188,8 +198,7 @@ def _gpt2_parameters(network: Network) -> dict[str, tuple[Tensor, bool]]:
     if not isinstance(final_norm, LayerNormNode) or final_norm.eps != _LAYER_NORM_EPSILON:
         raise layout_error(f"'text_encoder_ln' must be a LayerNormNode with eps={_LAYER_NORM_EPSILON}")
     layers: list[CausalEncoderLayer] = []
-    while f"text_encoder_{len(layers)}" in nodes:
-        layer = nodes[f"text_encoder_{len(layers)}"]
+    for layer in _stack_nodes(network, layout_error):
         if (
             not isinstance(layer, CausalEncoderLayer)
             or not layer.norm_first
@@ -209,7 +218,7 @@ def _gpt2_parameters(network: Network) -> dict[str, tuple[Tensor, bool]]:
             )
         layers.append(layer)
     if not layers:
-        raise layout_error("it has no layer 'text_encoder_0'")
+        raise layout_error("it has no layers")
 
     # Assemble the mapping
     position_table = cast(torch.nn.Embedding, cast(torch.nn.ModuleDict, positions.model)["position_embedding"])
@@ -242,6 +251,24 @@ def _gpt2_parameters(network: Network) -> dict[str, tuple[Tensor, bool]]:
     parameters["ln_f.weight"] = (final_norm_module.weight, False)
     parameters["ln_f.bias"] = (final_norm_module.bias, False)
     return parameters
+
+
+def _stack_nodes(network: Network, layout_error: Callable[[str], ValueError]) -> list[Node]:
+    """Return the nodes of ``network`` that a language model's layers must be, in the order the network runs them.
+
+    Those are all but the inputs, the outputs, ``text_embed``, ``text_pos``, ``text_encoder_ln``
+    and ``lm_head``: the layers ``text_encoder_0`` on, and those that growing inserted under
+    other keys, such as :func:`~neubau.growing.deepen_network`'s.
+    """
+
+    if network.execution_order is None:
+        raise layout_error("its nodes are not linked")
+    outside = {"text_embed", "text_pos", "text_encoder_ln", "lm_head"}
+    return [
+        network.nodes[key]
+        for key in network.execution_order
+        if key not in outside and not isinstance(network.nodes[key], (InputNode, OutputNode))
+    ]
 
 
 def _listed(names: list[str]) -> str:

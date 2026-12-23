@@ -22,7 +22,7 @@ import torch
 from torch import Tensor
 
 from neubau.factories.default import build_default_lm
-from neubau.factories.gpt2 import _listed, _with_any_length_inputs
+from neubau.factories.gpt2 import _listed, _stack_nodes, _with_any_length_inputs
 from neubau.factories.specs import ModelFactorySpec
 from neubau.network import Network
 from neubau.node_types import (
@@ -430,7 +430,7 @@ def build_phi3_lm(
 
     Raises ``ValueError`` as :func:`build_llama_lm` does, but for a ``rope_type`` other than
     ``"default"`` and ``"longrope"``, as Transformers does, and for a ``partial_rotary_factor``
-    that turns an odd number of features.
+    that turns an odd number of features, or fewer than 2.
     """
 
     rope_theta, rotary_scaling, rotary_dim = _phi3_rope_settings(
@@ -480,9 +480,11 @@ def llama_state_dict(network: Network) -> dict[str, Tensor]:
     of ``model.embed_tokens.weight`` when the head is tied to the token embedding. ``network`` is
     a network from :func:`build_llama_lm`, :func:`build_mistral_lm`, :func:`build_qwen2_lm` or
     :func:`build_qwen3_lm`, or
-    from :func:`~neubau.factories.build_default_lm` in Llama's layout. As in ``state_dict()``, the
-    tensors are detached and share memory with the network: the query, key and value
-    projections, and the gate and up projections, are slices of NEUBAU's fused ones. Raises
+    from :func:`~neubau.factories.build_default_lm` in Llama's layout. Its layers become
+    ``model.layers.0`` on in the order the network runs them, also those that growing inserted,
+    such as :func:`~neubau.growing.deepen_network`. As in ``state_dict()``, the tensors are
+    detached and share memory with the network: the query, key and value projections, and the
+    gate and up projections, are slices of NEUBAU's fused ones. Raises
     ``ValueError`` for a network in another layout, such as one whose rotary positions turn
     only part of each head, as Phi-4-mini's do, which Llama's attention cannot compute: export
     that with :func:`phi3_state_dict`. Raises ``ValueError`` too for a network whose layers or
@@ -720,8 +722,7 @@ def _llama_parameters(network: Network, *, fused: bool = False) -> dict[str, Ten
     if not isinstance(final_norm, RMSNormNode):
         raise layout_error("'text_encoder_ln' must be an RMSNormNode")
     layers: list[CausalEncoderLayer] = []
-    while f"text_encoder_{len(layers)}" in nodes:
-        layer = nodes[f"text_encoder_{len(layers)}"]
+    for layer in _stack_nodes(network, layout_error):
         if (
             not isinstance(layer, CausalEncoderLayer)
             or not layer.norm_first
@@ -747,7 +748,7 @@ def _llama_parameters(network: Network, *, fused: bool = False) -> dict[str, Ten
             )
         layers.append(layer)
     if not layers:
-        raise layout_error("it has no layer 'text_encoder_0'")
+        raise layout_error("it has no layers")
 
     # Assemble the mapping
     parameters: dict[str, Tensor] = {_EMBEDDING_NAME: cast(torch.nn.Embedding, embedding.model).weight}

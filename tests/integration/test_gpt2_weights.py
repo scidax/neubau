@@ -9,6 +9,7 @@ import torch
 
 from neubau import CausalEncoderLayer, EmbeddingNode, Network, PositionalEncodingNode, TiedTokenProjectionNode
 from neubau.factories import ModelFactorySpec, build_default_lm, build_gpt2_lm, gpt2_state_dict
+from neubau.growing import deepen_network
 from neubau.persistence.networks import load_network, save_network
 from neubau.utils import make_causal_mask
 
@@ -324,6 +325,19 @@ def test_gpt2_state_dict_refuses_networks_in_another_layout() -> None:
     post_norm = ModelFactorySpec(positional_encoding="learned", embedding_scale=False)
     with pytest.raises(ValueError, match="'text_encoder_0' must be a pre-norm CausalEncoderLayer"):
         gpt2_state_dict(build_default_lm(post_norm))
+
+
+def test_gpt2_state_dict_holds_the_layers_growing_inserted_in_the_order_they_run() -> None:
+    torch.manual_seed(0)
+    config = {"n_layer": 2, "n_head": 2, "n_embd": 8, "n_positions": 16, "vocab_size": 20}
+    gpt2 = build_gpt2_lm(**config).eval()
+    # A copy of the first layer runs second, under the key 'text_encoder_0_grown'
+    deepen_network(gpt2, after="text_encoder_0", init="copy")
+
+    deeper = build_gpt2_lm(gpt2_state_dict(gpt2), **{**config, "n_layer": 3}).eval()
+
+    input_ids = torch.randint(0, 20, (2, 8))
+    assert torch.equal(_logits(deeper, input_ids), _logits(gpt2, input_ids))
 
 
 @pytest.mark.parametrize(
