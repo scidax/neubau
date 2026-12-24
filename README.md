@@ -477,6 +477,12 @@ prompts, and a compiled cache of one size serves any number of prompts. With a g
 `generator=[torch.Generator().manual_seed(seed) for seed in seeds]`, sampled tokens are too: each sequence draws from
 its own generator, so its tokens depend on its prompt and its generator alone, whatever the batch and the rows.
 
+`cache.copy_rows(sources, targets)` gives rows the positions of other rows. Several continuations of one context then
+share its pass, as when a multiple-choice benchmark scores the answers to a question: the context runs in one row inside
+`cache.for_rows([row])`, each further continuation gets a copy of that row, and one call of `cache.network` for all rows
+takes the continuations. A row may be a source and a target, so `cache.copy_rows(parents, range(batch_size))` reorders
+the rows as beam search does.
+
 `max_new_tokens` may give each prompt its own number of tokens, and two callbacks let the caller end sequences and carry
 them on, as the turns of an agent with an environment need. `stop(index, segment)` sees the tokens a sequence generated
 since its prompt, or since it last went on, and ends it by returning True. `continuation(index, segment)`, called

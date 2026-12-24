@@ -3,6 +3,21 @@
 Notable changes to NEUBAU. Versions follow [semantic versioning](https://semver.org/); while the
 version is below 1.0, minor versions may change the public API and the save format.
 
+## Unreleased
+
+### New
+
+- **Rows of a key-value cache copied to other rows.** `KVCache.copy_rows(sources, targets)` gives
+  row `targets[i]` the keys and values, the length and, with `documents=True`, the documents of row
+  `sources[i]`, so that several continuations of one context share its pass: the context runs in one
+  row (`for_rows`), each further continuation gets a copy, and one call of all rows takes the
+  continuations. A source may come several times; every row is read before any is written, so
+  `copy_rows(parents, range(batch_size))` reorders the rows as beam search does. It serves unpaged,
+  paged, rolling and 8-bit caches. In a paged cache each target gives back its blocks and takes free
+  ones for copies of its source's, and too few free blocks raise `ValueError` before any row
+  changes. The buffers are written in place, so compiled steps keep their graphs. The architecture
+  notes describe it ("Rows copied to other rows").
+
 ## 0.3.0 (2026-12-23)
 
 ### Upgrading from 0.2.0
