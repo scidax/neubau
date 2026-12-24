@@ -927,6 +927,38 @@ class Node:
 
         return self._history_state.history(self._describe_counts(self._statistics_since_parent()))
 
+    def continue_history(self, source: Node) -> None:
+        """Continue the history of ``source``, whose weights this node has been given.
+
+        A history follows a node through saving, loading and copying (see :meth:`clone`). Weights
+        that are copied from one node's module into another's, as ``load_state_dict`` does for a
+        node built anew, take no history with them, and this call hands it over: this node then
+        holds what a copy of ``source`` would, its parent state, the history saved with that state
+        and the records since, in place of its own. Saved as a new state, it continues the lineage
+        of ``source`` under its own object ID. Each child node takes the history of the child node
+        of ``source`` in the same place, so the two need child nodes of the same classes in the
+        same places; a child node that both share keeps its history. The statistics that the
+        histories record count from zero again, and ``source`` is left as it is.
+        """
+
+        # Validate before any node changes
+        sources = {visit.child_path: visit.node for visit in walk_child_nodes([source])}
+        targets = {visit.child_path: visit.node for visit in walk_child_nodes([self])}
+        classes = {path: type(node).__name__ for path, node in targets.items()}
+        source_classes = {path: type(node).__name__ for path, node in sources.items()}
+        if classes != source_classes:
+            raise ValueError(
+                f"Node {self.name!r} can continue the history of a node with the same child nodes only: it has "
+                f"{classes} by child path, and {source.name!r} has {source_classes}"
+            )
+
+        for path, node in targets.items():
+            if node is sources[path]:
+                continue
+            node.__dict__["_history"] = copy.deepcopy(sources[path]._history_state)
+            node.__dict__["_statistics_reset"] = {}
+            node.__dict__["_statistics_saved"] = node._statistics_counter_values()
+
     @property
     def _history_state(self) -> _HistoryState:
         """Return what this node keeps of its history in memory, created on first use."""

@@ -290,6 +290,29 @@ def test_a_saved_state_records_the_statistics_since_its_parent(tmp_path: Path) -
     assert loaded.history.statistics == {}
 
 
+def test_a_node_that_continues_a_history_counts_its_statistics_from_zero(tmp_path: Path) -> None:
+    layer = _layers()["grouped"]
+    x, pad_mask = _inputs()
+    layer(x, pad_mask)
+    first = layer.statistics()
+    save_node(layer, parts_dir=tmp_path)
+    loaded = load_node(layer.object_id, parts_dir=tmp_path)
+
+    # A layer built anew has counted on its own before it takes the saved weights
+    built = _layers()["grouped"]
+    built(x, pad_mask)
+    assert built.model is not None and loaded.model is not None
+    built.model.load_state_dict(loaded.model.state_dict())
+    built.continue_history(loaded)
+    assert built.history.parent == loaded.history.parent
+    assert built.history.statistics == {"tokens": 0, "expert_tokens": [0] * 4, "dropped_tokens": [0] * 4}
+
+    # Its history records what it counts from here, and its own statistics run on
+    built(x, pad_mask)
+    assert built.history.statistics["tokens"] == first["tokens"]
+    assert built.statistics()["tokens"] == 2 * first["tokens"]
+
+
 def _lm_inputs(spec: ModelFactorySpec) -> dict[str, torch.Tensor]:
     torch.manual_seed(1)
     pad_mask = torch.zeros(2, spec.max_seq_len, dtype=torch.bool)

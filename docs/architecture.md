@@ -1639,6 +1639,18 @@ records of every network that records training with it, so a batch is recorded o
 network that trained on it. Manifests without a history, such as those of NEUBAU 0.2.0, load
 with an empty one, and 0.2.0 ignores the history of newer files.
 
+Saving, loading and copying are the ways a history reaches a node, since each of them makes or
+names the node's state. Weights copied from one node's module into another's pass NEUBAU by: a
+training script that builds its network from a configuration and then loads a checkpoint's
+weights into it with `load_state_dict` trains nodes that know nothing of the checkpoint.
+`Node.continue_history(source)` hands such a node what a copy of `source` would hold: the
+parent state, the history saved with it and the records since, each child node from the child
+node of `source` in the same place, found by its path among the child nodes and refused unless
+the classes along both trees agree. The node keeps its object ID, so its next state continues
+the lineage of `source` under its own, as a copy's does. A child node that both share is left
+alone. The statistics the histories record count from zero again, because the node's counters
+belong to its own past and not to the weights it was given.
+
 Statistics are counters that a node type names in `STATISTICS`. They are tensors outside the module
 tree, so they never enter the state dict, made on the node's device when counting is enabled and
 added to in place, in training mode only, so counting reads nothing on the host and breaks no graph.

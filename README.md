@@ -683,6 +683,10 @@ print(history.total_tokens, history.total[0].sources, history.statistics["tokens
 128 ('synthetic',) 128
 ```
 
+A history follows a node through saving, loading and copying. A node that was built on its own and then given
+another node's weights module to module, as a training script does that builds its model and then calls
+`load_state_dict` with a checkpoint's weights, takes that node's history with `node.continue_history(source)`.
+
 ## Custom nodes
 
 Every node type extends `Node`. A node can wrap a `torch.nn.Module`, call a plain function, coordinate child

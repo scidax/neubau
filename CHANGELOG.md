@@ -17,6 +17,14 @@ version is below 1.0, minor versions may change the public API and the save form
   ones for copies of its source's, and too few free blocks raise `ValueError` before any row
   changes. The buffers are written in place, so compiled steps keep their graphs. The architecture
   notes describe it ("Rows copied to other rows").
+- **A node's history continued in another node.** `Node.continue_history(source)` gives a node that
+  was built on its own and then took the weights of `source`, with `load_state_dict` for instance,
+  the history a copy of `source` would hold: its parent state, the history saved with that state
+  and the records since. Until now a history reached a node only through saving, loading or
+  copying it, so a script that builds its network and then loads a checkpoint's weights into it
+  trained nodes without the checkpoint's history, and the states it saved started a new lineage.
+  Child nodes take the histories of the child nodes of `source` in the same places, and nodes of
+  other classes or with other child nodes are refused before anything changes.
 
 ### Packaging, CI and documentation
 
