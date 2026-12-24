@@ -18,6 +18,37 @@ version is below 1.0, minor versions may change the public API and the save form
   changes. The buffers are written in place, so compiled steps keep their graphs. The architecture
   notes describe it ("Rows copied to other rows").
 
+### Packaging, CI and documentation
+
+- A measurement of flex attention under block masks, `benchmarks/attention.py`, in the repository
+  but not in the package. `python -m benchmarks.attention run` builds a causal language model of
+  GPT-2 small's shape and measures left-padded batches, sliding windows and rows that pack several
+  documents, at 1,024, 2,048 and 4,096 positions: how far the gradients of one training step with
+  `attention_kernel="flex"` lie from those of scaled dot-product attention with a dense mask, as the
+  largest relative difference of a parameter, and the tokens per second of a forward pass and of a
+  training step and the peak memory under each kernel, with packed rows also compared with the same
+  documents padded one per row, in real tokens. It writes a JSON file under `benchmarks/results/`
+  and needs a CUDA device; `--device cpu --size tiny` checks its plumbing. On an RTX 4090 with
+  PyTorch 2.13.0 (24 December 2026) flex attention was the fastest kernel of every case: 1.10 to
+  1.14 times the tokens per second of compiled scaled dot-product attention with a dense mask at
+  1,024 positions and 1.47 to 1.60 times at 4,096, in no more memory, with gradients within 0.66 %
+  of the uncompiled ones, where the compiled dense mask's lie within 0.65 %. Packed rows trained
+  at 1.83 to 1.89 times the real tokens per second of the same documents padded one per row. The
+  results and what stays open are in
+  [`benchmarks/results/`](https://github.com/scidax/neubau/blob/main/benchmarks/results/README.md);
+  `attention_kernel` keeps its default, `"sdpa"`.
+- Continuous batching timed on a GPU, in neubau-lm's rollouts on an RTX 4090: the 128 episodes of
+  an update, of a model of 30 million parameters, took as long generated in batches of 32 or 64
+  rows as all at once (290.9 s and 290.0 s against 292.1 s for 100 updates, of which generating is
+  a part), in 8 % more memory. So it gains no time where the sequences fit in one batch, and costs
+  none: it is for the sequences that do not fit.
+- The two-process tests of sharded networks also run with NCCL on two CUDA devices, compiled by
+  Inductor, on machines that have them. They passed on two RTX 4090 with PyTorch 2.13.0 and CUDA
+  13.0 on 24 December 2026: `tests/unit/test_sharding.py` ran 44 tests there, 18 of them with NCCL
+  on the two cards, and skipped the two that describe a PyTorch which cannot shard sparse
+  mixtures, as this one can. Until then they had run only with gloo between CPU processes,
+  compiled with the `aot_eager` backend.
+
 ## 0.3.0 (2026-12-23)
 
 ### Upgrading from 0.2.0

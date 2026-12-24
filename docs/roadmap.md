@@ -3,7 +3,8 @@
 Work planned for NEUBAU after 0.3.0, and the order it is taken up in. The roadmap gives no dates.
 Every item has a number, which it keeps; an item leaves the roadmap for the
 [changelog](https://github.com/scidax/neubau/blob/main/CHANGELOG.md) once it is built, as item 3,
-the cache's row copy, has. While the version is below 1.0, planned work may change the API and the
+the cache's row copy, item 6, the timing of continuous batching, and item 16, the tests of sharded
+networks with NCCL, have. While the version is below 1.0, planned work may change the API and the
 save format.
 
 ## Order of work
@@ -15,13 +16,17 @@ share a rented GPU.
 1. **Published models as graphs of nodes, without a GPU.** A published model extended, saved and
    loaded again (1), and low-rank adapters as nodes (2). The cache's row copy came first, since
    neubau-lm scores a benchmark with it and then gives up a cache of its own.
-2. **Measurements on a rented GPU.** On one: continuous batching (6), the gradients and the speed of
-   packed documents under flex attention (11), and block masks on longer sequences (10). On two:
-   sharded networks with NCCL (16).
-3. **What the measurements justify.** The variable-length kernel (12), timed against what 11
-   measured, and prompts shared by several continuations (13). Then speculative decoding with stop
-   conditions (4), fewer host synchronisations (5), the 8-bit cache's kernel (8) and the paged
-   decoding kernel (14), each once a measurement shows that it pays.
+2. **Measurements on a rented GPU.** Done on 24 December 2026, on one RTX 4090 and on two: the
+   gradients and the speed of packed documents under flex attention and block masks on longer
+   sequences (see 10 and 11), continuous batching in neubau-lm's rollouts, and the tests of sharded
+   networks with NCCL. The last two left the roadmap for the changelog.
+3. **What the measurements justify.** Flex attention where it is the faster kernel (10), on a
+   second card first. The variable-length kernel (12), timed against flex attention's 95,000 real
+   tokens per second on packed rows, and a block mask that Inductor compiles for rows of varying
+   length, which neubau-lm's packed fine-tuning needs. Prompts shared by several continuations
+   (13). Then speculative decoding with stop conditions (4), fewer host synchronisations (5), the
+   8-bit cache's kernel (8) and the paged decoding kernel (14), each once a measurement shows that
+   it pays.
 4. **Growth and mixtures.** Grown models measured (15), with neubau-lm's research on model
    structure, and the fixed dispatch on GPUs (17).
 
@@ -67,11 +72,6 @@ saved one by one.
   than prompts. How much of a GPU decoding step this costs has to be measured first; then stop
   sequences matched on the GPU, callbacks every few steps, or all rows drawn at once from a seed per
   row could remove it.
-- **6. Continuous batching, timed.** A row that takes the next prompt runs its prompt in a call of
-  its own, so continuous batching makes more calls than one batch of all prompts: 294 against 128 in
-  a CPU test of neubau-lm's rollouts. Every call reads all the weights, so on a GPU it may pay only
-  when the prompts do not fit in one batch. A GPU run decides where it pays.
-
 ### Quantised generation and export
 
 - **7. Fast 8-bit generation of several sequences.** 8-bit layers multiply with their dequantised
@@ -104,23 +104,28 @@ saved one by one.
 
 ### Long-context attention
 
-- **10. Block masks where they pay.** With `attention_kernel="flex"`, prompts, batches with
-  `padding_side="any"` and sliding windows attend with flex attention under a block mask that skips
-  the blocks no query sees. On an RTX 4070, in training steps of GPT-2 small's shape at 1,024
-  positions in bfloat16, its gradients came within 0.7 % of scaled dot-product attention's, but it
-  ran slower than scaled dot-product attention with a dense mask: 22,200 tokens per second against
-  38,300 with left padding, and 33,900 against 39,000 within windows of 256 positions, in up to 20 %
-  more memory, so it stays opt-in. Longer sequences and narrower windows, where it skips more
-  blocks, have not been measured.
-- **11. Packed documents, measured.** With a document index, `documents`, the causal layers attend
-  within each document, and with `attention_kernel="flex"` the block mask skips the blocks between
-  documents. On a CPU flex attention gives the outputs of scaled dot-product attention with a dense
-  mask; its gradients, for which PyTorch has no CPU kernel, and its speed against a dense mask and
-  against rows padded to their longest, have not been measured on a GPU. A cache that keeps
-  documents (`KVCache(..., documents=True)`) runs its one-token steps with scaled dot-product
-  attention, not the flex decoding kernel, whose block mask lowers only for graph inputs while the
-  documents' starts are computed in the graph; a block mask for them is to be built and timed on a
-  GPU too.
+- **10. Flex attention where it is the faster kernel.** With `attention_kernel="flex"`, prompts,
+  batches with `padding_side="any"`, sliding windows and rows that pack documents attend with flex
+  attention under a block mask that skips the blocks no query sees. On an RTX 4090 it was the
+  fastest kernel in every case `python -m benchmarks.attention run` measures, in training steps of
+  GPT-2 small's shape in bfloat16: 1.10 to 1.14 times the tokens per second of compiled scaled
+  dot-product attention with a dense mask at 1,024 positions, 1.26 at 2,048 and 1.47 to 1.60 at
+  4,096, in no more memory, with gradients as close to the uncompiled ones as the compiled dense
+  mask's (see [`benchmarks/results/`](../benchmarks/results/README.md)). It stays opt-in until
+  three things are settled. An RTX 4070 gave the opposite order at 1,024 positions earlier, 22,200
+  tokens per second against 38,300 with left padding, before the script existed: the script runs
+  on that card next. Rows whose length varies from call to call do not compile under PyTorch 2.15:
+  Inductor stops with `CantSplit` on the block mask's number of blocks, `(length + 127) // 128`,
+  which neubau-lm's fine-tuning met at 1,024 positions; the mask needs a number of blocks that the
+  compiler can handle, or to be built outside the compiled graph. And in a smaller model with rows
+  of 512 positions, neubau-lm's, it gained nothing on full rows (449,600 against 450,500 tokens per
+  second), so the default would depend on the rows' length.
+- **11. A cache that keeps documents, on the flex decoding kernel.** A cache that keeps documents
+  (`KVCache(..., documents=True)`) runs its one-token steps with scaled dot-product attention, not
+  the flex decoding kernel, whose block mask lowers only for graph inputs while the documents'
+  starts are computed in the graph; a block mask for them is to be built and timed on a GPU. Its
+  training counterpart is measured: packed rows trained with flex attention at 1.83 to 1.89 times
+  the real tokens per second of the same documents padded one per row.
 - **12. Packed documents with a variable-length kernel.** A variable-length flash kernel attends
   within each document from the documents' boundaries alone: no scores between documents, no blocks
   that documents share in part, which flex attention computes in full, no mask and no compiling.
@@ -135,7 +140,10 @@ saved one by one.
   layer with attention dropout attends with scaled dot-product attention and a dense mask while it
   trains (see [Retired](#retired)). Causal layers with a document index could take it on CUDA
   without attention dropout; it is to be built and timed on a GPU against flex attention and a dense
-  mask.
+  mask. What it has to beat on an RTX 4090, at GPT-2 small's shape with documents of 16 to 512
+  tokens: 95,000 real tokens per second with flex attention at every row length, 86,800 to 59,400
+  with a compiled dense mask at 1,024 to 4,096 positions, and 52,000 for rows padded one document
+  each. It needs no compiling, so rows of varying length (see 10) do not stop it.
 - **13. Prompts shared by several continuations.** The replies of a preference pair, as DPO trains
   on, or of a group, as GRPO samples them, follow the same prompt. A row could hold the prompt once
   and each reply after it: a reply attends to the prompt and to itself, not to the other replies,
@@ -161,11 +169,6 @@ saved one by one.
   measurement of how a model grown step by step trains against one of its final size trained from
   the start, of how far a repair brings merged branches, and of how a widened residual stream
   learns.
-
-### Sharded networks
-
-- **16. Tests of sharded networks with NCCL on several GPUs, and compiled by Inductor**, which have
-  run only with gloo on CPU processes, compiled with the `aot_eager` backend, so far.
 
 ### Mixtures as fast as dense models
 

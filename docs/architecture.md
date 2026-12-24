@@ -734,10 +734,13 @@ nothing to the graph: `warnings.warn` in traced code would break the graph in tw
 known yet, and each layer warns once per compilation; Dynamo may trace a frame more than once in a
 compilation, so the layers remember the compilation they warned in. Right-padded batches without a
 window keep `is_causal=True`, whose flash and memory-efficient kernels skip the blocks above the
-diagonal already. The setting stays opt-in: on an RTX 4070, in training steps of GPT-2 small's shape
-at 1,024 positions in bfloat16, flex attention ran slower than scaled dot-product attention with a
-dense mask, 22,200 tokens per second against 38,300 with left padding and 33,900 against 39,000
-within windows of 256 positions, with gradients within 0.7 % of scaled dot-product attention's.
+diagonal already. The setting stays opt-in, since two cards disagree. On an RTX 4070, in training
+steps of GPT-2 small's shape at 1,024 positions in bfloat16, flex attention ran slower than scaled
+dot-product attention with a dense mask, 22,200 tokens per second against 38,300 with left padding
+and 33,900 against 39,000 within windows of 256 positions, with gradients within 0.7 % of scaled
+dot-product attention's. On an RTX 4090 `benchmarks/attention.py` later measured it as the faster
+kernel in every case, 72,100 against 63,500 with left padding and 96,600 against 86,900 within those
+windows, and further ahead on longer rows (see `benchmarks/results/README.md`).
 
 Padding is on the right, with a length per sequence. The new tokens of a sequence take the
 positions from its length on, and padding in a call follows its real tokens, as in a
@@ -1415,8 +1418,9 @@ FSDP does not know. It calls the nodes through the source's `_node_runners`, so 
 gathers its weights, and runs each outermost call inside `Network._call_as_root`, which
 `shard_network` registers with FSDP (`register_fsdp_forward_method`), so that the weights the
 network shards itself are gathered around it as around the network's own calls. Unsharded, that
-method only calls. Tests run two CPU processes with gloo, and compile with the `aot_eager` backend;
-Inductor and NCCL across several GPUs are not tested with sharded networks yet.
+method only calls. Tests run two CPU processes with gloo, and compile with the `aot_eager` backend.
+The same tests run with NCCL on two CUDA devices, compiled by Inductor, on a machine that has them;
+they have not run on one yet.
 
 An optimiser's state is no part of NEUBAU's files, but `save_optimizer_state` and
 `load_optimizer_state` keep it in a directory of its own with `torch.distributed.checkpoint`.

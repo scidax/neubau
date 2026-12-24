@@ -797,14 +797,14 @@ def compare(args: argparse.Namespace) -> int:
     return 0
 
 
-def _check_checkout() -> None:
-    """Refuse to measure a NEUBAU other than this checkout's, such as an installed one."""
+def _check_checkout(module: str = "benchmarks.speed") -> None:
+    """Refuse to measure a NEUBAU other than this checkout's, such as an installed one, with the script ``module``."""
 
     imported = Path(neubau.__file__).resolve().parent.parent
     if imported != ROOT:
         raise SystemExit(
             f"NEUBAU was imported from {imported}, not from this checkout ({ROOT}); "
-            "run `python -m benchmarks.speed` from the repository root"
+            f"run `python -m {module}` from the repository root"
         )
 
 
