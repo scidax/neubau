@@ -18,6 +18,21 @@ version is below 1.0, minor versions may change the public API and the save form
   changes. The buffers are written in place, so compiled steps keep their graphs. The architecture
   notes describe it ("Rows copied to other rows").
 
+### Packaging, CI and documentation
+
+- A measurement of flex attention under block masks, `benchmarks/attention.py`, in the repository
+  but not in the package. `python -m benchmarks.attention run` builds a causal language model of
+  GPT-2 small's shape and measures left-padded batches, sliding windows and rows that pack several
+  documents, at 1,024, 2,048 and 4,096 positions: how far the gradients of one training step with
+  `attention_kernel="flex"` lie from those of scaled dot-product attention with a dense mask, as the
+  largest relative difference of a parameter, and the tokens per second of a forward pass and of a
+  training step and the peak memory under each kernel, with packed rows also compared with the same
+  documents padded one per row, in real tokens. It writes a JSON file under `benchmarks/results/`
+  and needs a CUDA device; `--device cpu --size tiny` checks its plumbing. It has not run on a GPU
+  yet.
+- The two-process tests of sharded networks also run with NCCL on two CUDA devices, compiled by
+  Inductor, on machines that have them. They have not run on one yet.
+
 ## 0.3.0 (2026-12-23)
 
 ### Upgrading from 0.2.0

@@ -17,7 +17,8 @@ share a rented GPU.
    neubau-lm scores a benchmark with it and then gives up a cache of its own.
 2. **Measurements on a rented GPU.** On one: continuous batching (6), the gradients and the speed of
    packed documents under flex attention (11), and block masks on longer sequences (10). On two:
-   sharded networks with NCCL (16).
+   sharded networks with NCCL (16). The script for 10 and 11 and the tests for 16 are written and
+   checked on a CPU; neubau-lm's session times 6.
 3. **What the measurements justify.** The variable-length kernel (12), timed against what 11
    measured, and prompts shared by several continuations (13). Then speculative decoding with stop
    conditions (4), fewer host synchronisations (5), the 8-bit cache's kernel (8) and the paged
@@ -111,7 +112,8 @@ saved one by one.
   ran slower than scaled dot-product attention with a dense mask: 22,200 tokens per second against
   38,300 with left padding, and 33,900 against 39,000 within windows of 256 positions, in up to 20 %
   more memory, so it stays opt-in. Longer sequences and narrower windows, where it skips more
-  blocks, have not been measured.
+  blocks, have not been measured. `python -m benchmarks.attention run --cases padding,windows`
+  measures them, at 1,024, 2,048 and 4,096 positions; it is built and waits for a GPU.
 - **11. Packed documents, measured.** With a document index, `documents`, the causal layers attend
   within each document, and with `attention_kernel="flex"` the block mask skips the blocks between
   documents. On a CPU flex attention gives the outputs of scaled dot-product attention with a dense
@@ -120,7 +122,9 @@ saved one by one.
   documents (`KVCache(..., documents=True)`) runs its one-token steps with scaled dot-product
   attention, not the flex decoding kernel, whose block mask lowers only for graph inputs while the
   documents' starts are computed in the graph; a block mask for them is to be built and timed on a
-  GPU too.
+  GPU too. `python -m benchmarks.attention run --cases documents` measures the gradients and the
+  speed of training on packed rows, in real tokens per second against the same documents padded one
+  per row; it is built and waits for a GPU.
 - **12. Packed documents with a variable-length kernel.** A variable-length flash kernel attends
   within each document from the documents' boundaries alone: no scores between documents, no blocks
   that documents share in part, which flex attention computes in full, no mask and no compiling.
@@ -165,7 +169,9 @@ saved one by one.
 ### Sharded networks
 
 - **16. Tests of sharded networks with NCCL on several GPUs, and compiled by Inductor**, which have
-  run only with gloo on CPU processes, compiled with the `aot_eager` backend, so far.
+  run only with gloo on CPU processes, compiled with the `aot_eager` backend, so far. The tests are
+  written: `tests/unit/test_sharding.py` runs each two-process test with NCCL on two CUDA devices
+  too, compiled by Inductor, and skips them on a machine without. They wait for two GPUs.
 
 ### Mixtures as fast as dense models
 

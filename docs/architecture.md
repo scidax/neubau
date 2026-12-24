@@ -1415,8 +1415,9 @@ FSDP does not know. It calls the nodes through the source's `_node_runners`, so 
 gathers its weights, and runs each outermost call inside `Network._call_as_root`, which
 `shard_network` registers with FSDP (`register_fsdp_forward_method`), so that the weights the
 network shards itself are gathered around it as around the network's own calls. Unsharded, that
-method only calls. Tests run two CPU processes with gloo, and compile with the `aot_eager` backend;
-Inductor and NCCL across several GPUs are not tested with sharded networks yet.
+method only calls. Tests run two CPU processes with gloo, and compile with the `aot_eager` backend.
+The same tests run with NCCL on two CUDA devices, compiled by Inductor, on a machine that has them;
+they have not run on one yet.
 
 An optimiser's state is no part of NEUBAU's files, but `save_optimizer_state` and
 `load_optimizer_state` keep it in a directory of its own with `torch.distributed.checkpoint`.
