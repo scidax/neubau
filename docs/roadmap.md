@@ -1,9 +1,10 @@
 # Roadmap
 
 Work planned for NEUBAU after 0.3.0, and the order it is taken up in. The roadmap gives no dates.
-Every item has a number, which it keeps, and moves to the
-[changelog](https://github.com/scidax/neubau/blob/main/CHANGELOG.md) once a release contains it.
-While the version is below 1.0, planned work may change the API and the save format.
+Every item has a number, which it keeps; an item leaves the roadmap for the
+[changelog](https://github.com/scidax/neubau/blob/main/CHANGELOG.md) once it is built, as item 3,
+the cache's row copy, has. While the version is below 1.0, planned work may change the API and the
+save format.
 
 ## Order of work
 
@@ -11,9 +12,9 @@ NEUBAU is developed beside neubau-lm, a language-model project built on it, and 
 needs next comes first. A measurement comes before the kernel it would justify, and the measurements
 share a rented GPU.
 
-1. **Published models as graphs of nodes, without a GPU.** The cache's row copy (3) first: neubau-lm
-   scores a benchmark with it and then gives up a cache of its own. Then a published model extended,
-   saved and loaded again (1), and low-rank adapters as nodes (2).
+1. **Published models as graphs of nodes, without a GPU.** A published model extended, saved and
+   loaded again (1), and low-rank adapters as nodes (2). The cache's row copy came first, since
+   neubau-lm scores a benchmark with it and then gives up a cache of its own.
 2. **Measurements on a rented GPU.** On one: continuous batching (6), the gradients and the speed of
    packed documents under flex attention (11), and block masks on longer sequences (10). On two:
    sharded networks with NCCL (16).
@@ -54,13 +55,6 @@ saved one by one.
 
 ### Generation and the key-value cache
 
-- **3. A cache row copied to other rows.** A `KVCache` empties rows (`reset`), runs calls for some
-  rows (`for_rows`) and shortens sequences (`truncate`), but it cannot give one row's keys, values
-  and positions to others. Scoring several continuations of one context, as a multiple-choice
-  benchmark does, then runs the context once per continuation; neubau-lm keeps a cache of its own
-  for this, for dense models with sinusoidal positions only. A row operation that copies a row to
-  others, in unpaged and paged caches and for every causal layer a cache serves, runs the context
-  once for every causal model. Built and tested on the CPU.
 - **4. Speculative decoding with stop conditions and continuations.** `generate` refuses a draft
   together with `stop` or `continuation`: a draft round adds several tokens to a sequence at once,
   so a stop among the tokens kept has to cut both caches back to it (`KVCache.truncate` can), and a

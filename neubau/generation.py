@@ -208,7 +208,8 @@ class KVCache:
     some rows, and calls inside :meth:`for_rows` run for some rows only, such as the prompts
     of the new sequences. :func:`generate` batches continuously this way. :meth:`truncate`
     shortens the sequences, which :func:`generate` does to drop the tokens that a draft
-    network proposed and the network did not keep.
+    network proposed and the network did not keep. :meth:`copy_rows` gives rows the positions
+    of other rows, so that several continuations of one context share its pass.
 
     Copying a node or network does not copy its cache: the copy holds the same cache, which
     has buffers for the original layers only, so a copy of ``cache.network`` raises
@@ -444,19 +445,108 @@ class KVCache:
         row_index = self._validate_rows(rows, "reset")
         if self.block_size is not None:
             self._check_blocks()
-            # Push each row's blocks, the first held[b] entries of its table row, onto the free stack
-            held = self._held_blocks[row_index]  # (rows,)
-            order = torch.arange(self._blocks_per_sequence, device=held.device)
-            pushed = order < held[:, None]  # (rows, blocks per sequence)
-            destination = self._free_count + (torch.cumsum(held, dim=0) - held)[:, None] + order
-            blocks = self._block_table[row_index, : self._blocks_per_sequence]
-            self._free_stack.index_put_(
-                (torch.where(pushed, destination, self.num_blocks),), torch.where(pushed, blocks, self.num_blocks)
-            )
-            self._free_count.add_(held.sum())
-            self._block_table.index_fill_(0, row_index, self.num_blocks)
-            self._held_blocks.index_fill_(0, row_index, 0)
+            self._give_back_blocks(row_index)
         self.lengths.index_fill_(0, row_index, 0)
+
+    def _give_back_blocks(self, row_index: Tensor) -> None:
+        """Push the blocks that the rows ``row_index`` of a paged cache hold onto the stack of free blocks."""
+
+        # Each row's blocks are the first held[b] entries of its table row
+        held = self._held_blocks[row_index]  # (rows,)
+        order = torch.arange(self._blocks_per_sequence, device=held.device)
+        pushed = order < held[:, None]  # (rows, blocks per sequence)
+        destination = self._free_count + (torch.cumsum(held, dim=0) - held)[:, None] + order
+        blocks = self._block_table[row_index, : self._blocks_per_sequence]
+        self._free_stack.index_put_(
+            (torch.where(pushed, destination, self.num_blocks),), torch.where(pushed, blocks, self.num_blocks)
+        )
+        self._free_count.add_(held.sum())
+        self._block_table.index_fill_(0, row_index, self.num_blocks)
+        self._held_blocks.index_fill_(0, row_index, 0)
+
+    def copy_rows(self, sources: Tensor | Sequence[int], targets: Tensor | Sequence[int]) -> None:
+        """Give row ``targets[i]`` the positions of row ``sources[i]``, which keeps them.
+
+        Each target then holds the keys and values, the length and, with ``documents=True``, the
+        documents of its source in place of its own, so the next calls continue the source's
+        sequence in both rows. A source may be given several times. Several continuations of
+        one context then share its pass: the context runs in one row (:meth:`for_rows`), each
+        further continuation gets a copy of that row, and one call of all rows takes the
+        continuations. ``targets`` holds distinct row indices. Every row is read before any is
+        written, so a row may be a source and a target: ``copy_rows(parents, range(batch_size))``
+        reorders the rows as beam search does after a step.
+
+        A layer with a rolling buffer (see ``rolling_windows``) copies its buffer, and a cache in
+        8 bits the scales with the keys and values. In a paged cache each target gives back the
+        blocks it holds and takes free ones for the positions its source holds, whose blocks are
+        copied, so every row keeps blocks of its own. Too few free blocks for that raise
+        ``ValueError`` before any row changes, and so does a paged cache whose compiled calls ran
+        out of blocks. The buffers are written in place, so compiled steps keep their graphs;
+        the copy itself reads the lengths on the host.
+        """
+
+        # Validate inputs
+        source_index = self._validate_rows(sources, "copy_rows", argument="sources", distinct=False)
+        target_index = self._validate_rows(targets, "copy_rows", argument="targets")
+        if source_index.shape != target_index.shape:
+            raise ValueError(
+                f"KVCache.copy_rows needs one source for each target, got {int(source_index.shape[0])} sources and "
+                f"{int(target_index.shape[0])} targets"
+            )
+        lengths = self.lengths.index_select(0, source_index)
+        longest = int(lengths.max())
+
+        # Blocks of their own for the targets of a paged cache
+        if self._has_pools:
+            self._copy_blocks(source_index, target_index, lengths)
+
+        # The rows of the buffers that hold one row per sequence, up to the sources' positions
+        for slot, window in enumerate(self._windows):
+            if window is None and self.block_size is not None:
+                continue
+            positions = longest if window is None else window + 1
+            buffers = [self._keys[slot], self._values[slot]]
+            if self.quantized:
+                buffers += [self._key_scales[slot], self._value_scales[slot]]
+            for buffer in buffers:
+                _copy_entries(buffer[:, :, :positions], source_index, target_index)
+        if self.documents:
+            _copy_entries(self._document_ids[:, :longest], source_index, target_index)
+            _copy_entries(self._document_starts[:, :longest], source_index, target_index)
+
+        # Update state
+        self.lengths.index_copy_(0, target_index, lengths)
+
+    def _copy_blocks(self, source_index: Tensor, target_index: Tensor, lengths: Tensor) -> None:
+        """Give the rows ``target_index`` of a paged cache copies of the blocks that hold their sources' positions.
+
+        ``lengths`` are the sources' lengths, ``(rows,)``. A source's blocks past its length,
+        which :meth:`truncate` leaves it, are not copied.
+        """
+
+        block_size, blocks = cast(int, self.block_size), self._blocks_per_sequence
+        self._check_blocks()
+        needed = torch.div(lengths + block_size - 1, block_size, rounding_mode="floor")  # (rows,)
+        free = int(self._free_count) + int(self._held_blocks[target_index].sum())
+        if int(needed.sum()) > free:
+            raise ValueError(
+                f"KVCache.copy_rows: the copies need {int(needed.sum())} blocks, and {free} of {self.num_blocks} are "
+                "free once the targets give theirs back; make a cache with more num_blocks, or reset rows"
+            )
+        # The sources' blocks are read before the targets, which may be sources too, give theirs back
+        copied = torch.arange(blocks, device=needed.device) < needed[:, None]  # (rows, blocks per sequence)
+        source_blocks = self._block_table[source_index, :blocks][copied]
+        self._give_back_blocks(target_index)
+        self._take_blocks(target_index, torch.zeros_like(needed), needed, most=blocks)
+        target_blocks = self._block_table[target_index, :blocks][copied]
+        for slot, window in enumerate(self._windows):
+            if window is not None:
+                continue
+            buffers = [self._keys[slot], self._values[slot]]
+            if self.quantized:
+                buffers += [self._key_scales[slot], self._value_scales[slot]]
+            for pool in buffers:
+                _copy_entries(pool, source_blocks, target_blocks)
 
     @contextlib.contextmanager
     def for_rows(self, rows: Tensor | Sequence[int]) -> Iterator[None]:
@@ -494,29 +584,34 @@ class KVCache:
         finally:
             self._step_lengths = previous
 
-    def _validate_rows(self, rows: Tensor | Sequence[int], caller: str) -> Tensor:
-        """Return ``rows`` as a ``(rows,)`` tensor of indices on the cache's device, after checking them."""
+    def _validate_rows(
+        self, rows: Tensor | Sequence[int], caller: str, *, argument: str = "rows", distinct: bool = True
+    ) -> Tensor:
+        """Return ``rows`` as a ``(rows,)`` tensor of indices on the cache's device, after checking them.
+
+        ``argument`` is the name the caller gives them; ``distinct=False`` lets a row come more than once.
+        """
 
         if isinstance(rows, Tensor):
             if rows.ndim != 1 or rows.dtype.is_floating_point or rows.dtype == torch.bool:
                 raise ValueError(
-                    f"KVCache.{caller} needs rows as a 1-D tensor of integers, got a {rows.dtype} tensor of shape "
-                    f"{list(rows.shape)}"
+                    f"KVCache.{caller} needs {argument} as a 1-D tensor of integers, got a {rows.dtype} tensor of "
+                    f"shape {list(rows.shape)}"
                 )
             values = [int(row) for row in rows.tolist()]
         elif isinstance(rows, Sequence) and not isinstance(rows, str):
             values = list(rows)
         else:
-            raise ValueError(f"KVCache.{caller} needs rows as a sequence of integers, got {type(rows).__name__}")
+            raise ValueError(f"KVCache.{caller} needs {argument} as a sequence of integers, got {type(rows).__name__}")
         if not values or any(
             isinstance(row, bool) or not isinstance(row, Integral) or not 0 <= int(row) < self.batch_size
             for row in values
         ):
             raise ValueError(
-                f"KVCache.{caller} needs rows as integers in [0, {self.batch_size}), at least one, got {values}"
+                f"KVCache.{caller} needs {argument} as integers in [0, {self.batch_size}), at least one, got {values}"
             )
-        if len(set(values)) != len(values):
-            raise ValueError(f"KVCache.{caller} needs distinct rows, got {values}")
+        if distinct and len(set(values)) != len(values):
+            raise ValueError(f"KVCache.{caller} needs distinct {argument}, got {values}")
         return torch.tensor([int(row) for row in values], dtype=torch.long, device=self.lengths.device)
 
     def truncate(self, lengths: Tensor) -> None:
@@ -918,6 +1013,15 @@ class KVCache:
         real = seq_len if pad_mask is None else (~pad_mask).sum(dim=1)
         needed = torch.div(self.call_lengths() + real + block_size - 1, block_size, rounding_mode="floor")
         new = (needed.clamp(max=blocks) - held).clamp(min=0)  # (batch,)
+        self._take_blocks(rows, held, new, most=-(-seq_len // block_size) + 1)
+
+    def _take_blocks(self, rows: Tensor | None, held: Tensor, new: Tensor, *, most: int) -> None:
+        """Give each sequence of ``rows``, None for every row, ``new[b]`` free blocks after the ``held[b]`` it holds.
+
+        ``most`` is at least the largest of ``new``. In eager mode too few free blocks raise
+        ``ValueError`` before the table changes.
+        """
+
         total = new.sum()
         if not _is_traced():
             self._check_blocks()
@@ -928,12 +1032,13 @@ class KVCache:
                 )
         # New block j of sequence b is the free block below those of the earlier sequences on
         # the stack of free blocks
-        order = torch.arange(-(-seq_len // block_size) + 1, device=new.device)  # (most new blocks,)
+        order = torch.arange(most, device=new.device)  # (most new blocks,)
         taken = new[:, None] > order  # (batch, most new blocks)
         before = torch.cumsum(new, dim=0) - new
         block = self._free_stack[(self._free_count - 1 - (before[:, None] + order)).clamp(min=0)]
-        logical = torch.where(taken, held[:, None] + order, blocks)
-        table_rows = self._row_index()[:, None].expand_as(logical)
+        logical = torch.where(taken, held[:, None] + order, self._blocks_per_sequence)
+        row_index = torch.arange(self.batch_size, device=new.device) if rows is None else rows
+        table_rows = row_index[:, None].expand_as(logical)
         self._block_table.index_put_((table_rows, logical), torch.where(taken, block, self.num_blocks))
         if rows is None:
             self._held_blocks.add_(new)
@@ -1122,6 +1227,19 @@ class KVCache:
                 f"KVCache is full: a sequence holds {held} of max_len={self.max_len} positions, so {seq_len} new "
                 "positions do not fit; make a cache with a larger max_len, or reset it"
             )
+
+
+def _copy_entries(buffer: Tensor, sources: Tensor, targets: Tensor) -> None:
+    """Write the entries ``sources`` of ``buffer`` along its first dimension over its entries ``targets``, in place.
+
+    The sources are read before the targets are written. ``buffer`` may be a slice, whose
+    tensor is then written.
+    """
+
+    if buffer.numel() == 0:
+        return
+    sources, targets = sources.to(buffer.device), targets.to(buffer.device)
+    buffer.index_copy_(0, targets, buffer.index_select(0, sources))
 
 
 def _rounded_up(exact: Tensor, dtype: torch.dtype) -> Tensor:

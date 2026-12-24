@@ -870,6 +870,34 @@ so it is reproducible with a generator but draws other tokens than a batch of al
 generator per prompt, each sequence draws its tokens from its own, so sampled tokens are those of
 one batch of all prompts too (see below).
 
+### Rows copied to other rows
+
+Several continuations of one context need the context's keys and values once each, and a
+multiple-choice benchmark scores four or more of them for every question. `copy_rows(sources,
+targets)` gives row `targets[i]` what row `sources[i]` holds, in place of its own: the context runs
+in one row inside `for_rows`, each further continuation gets a copy of that row, and one call of all
+rows takes the continuations, each right-padded to the longest. A source may come several times and
+the targets are distinct. The sources are gathered before the targets are written, so a row may be
+both, and `copy_rows(parents, range(batch_size))` reorders the rows as beam search does after a
+step.
+
+What a row holds is its length, its row of each layer's buffers and, with `documents=True`, its rows
+of the document indices and starts. A buffer of `max_len` positions is copied up to the longest
+source only, since no call sees the positions past a row's length. A rolling buffer is copied whole:
+which positions its slots hold follows from the sequence's length alone, which goes with it. In 8
+bits the scales are copied with the keys and values. Everything is written in place with
+`index_copy_`, so the buffers that compiled steps and CUDA graphs hold stay the same tensors. The
+copy is no compiled call: it reads the lengths on the host.
+
+A paged cache keeps blocks of its own for every row, so that a row which goes on never writes into a
+block another row reads. Each target first gives back the blocks it holds, as `reset(rows=...)`
+does, then takes one free block for every block that holds positions of its source, and those
+blocks' contents are copied. A source that `truncate` shortened keeps more blocks than its length
+needs, and only the needed ones are copied. The cache counts the blocks before it changes anything:
+where the free blocks and those the targets give back hold fewer than the copies need, it raises
+`ValueError` and stays as it was. Sharing the full blocks of a context between its copies, which
+would save their memory, needs a count of the rows that hold each block and is not built.
+
 ### Sequences that stop and go on
 
 Reinforcement learning samples many replies at once, each from a generator of its own so that a
