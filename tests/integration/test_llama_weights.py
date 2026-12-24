@@ -784,9 +784,11 @@ def test_open_model_networks_take_a_documents_input_linked_later(family: str) ->
             documents=torch.tensor([[0] * 4 + [1] * 5]),
         )["logits"]
 
-    # Each document gets the logits it gets alone
-    assert torch.allclose(logits[:, :4], _logits(lm, first), atol=1e-6)
-    assert torch.allclose(logits[:, 4:], _logits(lm, second), atol=1e-6)
+    # Each document gets the logits it gets alone, up to float32 rounding: a row of 9 positions and
+    # a row of 4 take different paths through a CPU's vectorised products, and on an AMD Ryzen 9
+    # 9950X GPT-2's logits of up to 3.8 lay 1.2e-6 apart
+    assert torch.allclose(logits[:, :4], _logits(lm, first), atol=1e-5)
+    assert torch.allclose(logits[:, 4:], _logits(lm, second), atol=1e-5)
 
 
 def test_llama_state_dict_and_gpt2_state_dict_refuse_each_others_networks() -> None:
