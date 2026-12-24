@@ -233,6 +233,85 @@ def test_a_copy_continues_the_lineage_of_its_original(tmp_path: Path) -> None:
     assert lineage[0][1].total_tokens == 112
 
 
+def test_a_node_given_another_node_s_weights_continues_its_history(tmp_path: Path) -> None:
+    node = FullyConnectedNode(name="linear", in_features=4, out_features=2)
+    node.record_training(100, sources="web")
+    save_node(node, parts_dir=tmp_path)
+    saved = _ref(node)
+    loaded = load_node(node.object_id, parts_dir=tmp_path)
+    loaded.record_training(5, sources="web")
+
+    # A node built anew holds nothing of the weights it is given, module to module
+    built = FullyConnectedNode(name="linear", in_features=4, out_features=2)
+    built.record_training(9, sources="its own")
+    assert built.model is not None and loaded.model is not None
+    built.model.load_state_dict(loaded.model.state_dict())
+    assert built.history.parent is None
+    assert built.history.total_tokens == 9
+
+    built.continue_history(loaded)
+    assert built.object_id != loaded.object_id
+    assert built.history == loaded.history
+    assert built.history.parent == saved
+    assert built.history.training == (TrainingRecord(sources=("web",), tokens=5, steps=1),)
+    assert built.history.total_tokens == 105
+
+    # From here the two record apart
+    _train(built)
+    built.record_training(40, sources="code")
+    assert loaded.history.tokens == 5
+    save_node(built, parts_dir=tmp_path)
+    lineage = node_lineage(built.object_id, parts_dir=tmp_path)
+    assert [state for state, _ in lineage] == [_ref(built), saved]
+    assert lineage[0][1].total == (
+        TrainingRecord(sources=("web",), tokens=105, steps=2),
+        TrainingRecord(sources=("code",), tokens=40, steps=1),
+    )
+
+
+def test_child_nodes_continue_the_histories_in_the_same_places() -> None:
+    source = build_sparse_top2_moe_ffn_node(name="moe", d_model=8, d_ff=16, num_experts=3)
+    source.record_training(10, sources="web")
+    source.expert_nodes[0].record_training(4, sources="code")
+
+    built = build_sparse_top2_moe_ffn_node(name="moe", d_model=8, d_ff=16, num_experts=3)
+    built.continue_history(source)
+    assert built.history.tokens == 10
+    assert [child.history.tokens for child in built.child_nodes()] == [10, 14, 10, 10]
+    assert [child.history for child in built.child_nodes()] == [child.history for child in source.child_nodes()]
+
+    # A child node that both share keeps its history, as it keeps its weights
+    sharing = SparseTopKMoELayerNode(
+        name="sharing",
+        d_model=8,
+        num_experts=3,
+        gating_node=SoftmaxGatingNode(name="sharing_gate", d_model=8, num_experts=3),
+        expert_nodes=list(source.expert_nodes),
+    )
+    source.expert_nodes[1].record_training(2, sources="code")
+    sharing.continue_history(source)
+    assert sharing.gating_node.history.tokens == 10
+    assert [expert.history.tokens for expert in sharing.expert_nodes] == [14, 12, 10]
+    assert [expert.history.tokens for expert in source.expert_nodes] == [14, 12, 10]
+
+
+def test_a_node_with_other_child_nodes_continues_no_history() -> None:
+    source = build_sparse_top2_moe_ffn_node(name="moe", d_model=8, d_ff=16, num_experts=3)
+    source.record_training(10, sources="web")
+    larger = build_sparse_top2_moe_ffn_node(name="larger", d_model=8, d_ff=16, num_experts=4)
+    larger.record_training(3, sources="its own")
+    with pytest.raises(ValueError, match="'larger' can continue the history of a node with the same child nodes"):
+        larger.continue_history(source)
+    # Refused before any node changed
+    assert [child.history.tokens for child in larger.child_nodes()] == [3, 3, 3, 3, 3]
+
+    linear = FullyConnectedNode(name="linear", in_features=4, out_features=2)
+    with pytest.raises(ValueError, match="FullyConnectedNode"):
+        linear.continue_history(source)
+    with pytest.raises(ValueError, match="same child nodes"):
+        source.gating_node.continue_history(source.expert_nodes[0])
+
+
 def test_an_unchanged_state_saved_elsewhere_keeps_its_history(tmp_path: Path) -> None:
     node = FullyConnectedNode(name="linear", in_features=4, out_features=2)
     node.record_training(100, sources="web")
