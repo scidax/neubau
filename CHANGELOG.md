@@ -31,7 +31,11 @@ version is below 1.0, minor versions may change the public API and the save form
   and needs a CUDA device; `--device cpu --size tiny` checks its plumbing. It has not run on a GPU
   yet.
 - The two-process tests of sharded networks also run with NCCL on two CUDA devices, compiled by
-  Inductor, on machines that have them. They have not run on one yet.
+  Inductor, on machines that have them. They passed on two RTX 4090 with PyTorch 2.13.0 and CUDA
+  13.0 on 24 December 2026: `tests/unit/test_sharding.py` ran 44 tests there, 18 of them with NCCL
+  on the two cards, and skipped the two that describe a PyTorch which cannot shard sparse
+  mixtures, as this one can. Until then they had run only with gloo between CPU processes,
+  compiled with the `aot_eager` backend.
 
 ## 0.3.0 (2026-12-23)
 

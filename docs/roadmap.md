@@ -3,8 +3,8 @@
 Work planned for NEUBAU after 0.3.0, and the order it is taken up in. The roadmap gives no dates.
 Every item has a number, which it keeps; an item leaves the roadmap for the
 [changelog](https://github.com/scidax/neubau/blob/main/CHANGELOG.md) once it is built, as item 3,
-the cache's row copy, has. While the version is below 1.0, planned work may change the API and the
-save format.
+the cache's row copy, and item 16, the tests of sharded networks with NCCL, have. While the version
+is below 1.0, planned work may change the API and the save format.
 
 ## Order of work
 
@@ -16,9 +16,9 @@ share a rented GPU.
    loaded again (1), and low-rank adapters as nodes (2). The cache's row copy came first, since
    neubau-lm scores a benchmark with it and then gives up a cache of its own.
 2. **Measurements on a rented GPU.** On one: continuous batching (6), the gradients and the speed of
-   packed documents under flex attention (11), and block masks on longer sequences (10). On two:
-   sharded networks with NCCL (16). The script for 10 and 11 and the tests for 16 are written and
-   checked on a CPU; neubau-lm's session times 6.
+   packed documents under flex attention (11), and block masks on longer sequences (10). The script
+   for 10 and 11 is written and checked on a CPU; neubau-lm's session times 6. On two: sharded
+   networks with NCCL (16), whose tests passed on two RTX 4090 on 24 December 2026.
 3. **What the measurements justify.** The variable-length kernel (12), timed against what 11
    measured, and prompts shared by several continuations (13). Then speculative decoding with stop
    conditions (4), fewer host synchronisations (5), the 8-bit cache's kernel (8) and the paged
@@ -165,13 +165,6 @@ saved one by one.
   measurement of how a model grown step by step trains against one of its final size trained from
   the start, of how far a repair brings merged branches, and of how a widened residual stream
   learns.
-
-### Sharded networks
-
-- **16. Tests of sharded networks with NCCL on several GPUs, and compiled by Inductor**, which have
-  run only with gloo on CPU processes, compiled with the `aot_eager` backend, so far. The tests are
-  written: `tests/unit/test_sharding.py` runs each two-process test with NCCL on two CUDA devices
-  too, compiled by Inductor, and skips them on a machine without. They wait for two GPUs.
 
 ### Mixtures as fast as dense models
 
