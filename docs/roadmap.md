@@ -1,14 +1,86 @@
 # Roadmap
 
-Work planned for NEUBAU after 0.3.0. The roadmap says what is planned, not when. An item moves to
-the [changelog](https://github.com/scidax/neubau/blob/main/CHANGELOG.md) once a release contains
-it. While the version is below 1.0, planned work may change the API and the save format.
+Work planned for NEUBAU after 0.3.0, and the order it is taken up in. The roadmap gives no dates.
+Every item has a number, which it keeps, and moves to the
+[changelog](https://github.com/scidax/neubau/blob/main/CHANGELOG.md) once a release contains it.
+While the version is below 1.0, planned work may change the API and the save format.
+
+## Order of work
+
+NEUBAU is developed beside neubau-lm, a language-model project built on it, and what that project
+needs next comes first. A measurement comes before the kernel it would justify, and the measurements
+share a rented GPU.
+
+1. **Published models as graphs of nodes, without a GPU.** The cache's row copy (3) first: neubau-lm
+   scores a benchmark with it and then gives up a cache of its own. Then a published model extended,
+   saved and loaded again (1), and low-rank adapters as nodes (2).
+2. **Measurements on a rented GPU.** On one: continuous batching (6), the gradients and the speed of
+   packed documents under flex attention (11), and block masks on longer sequences (10). On two:
+   sharded networks with NCCL (16).
+3. **What the measurements justify.** The variable-length kernel (12), timed against what 11
+   measured, and prompts shared by several continuations (13). Then speculative decoding with stop
+   conditions (4), fewer host synchronisations (5), the 8-bit cache's kernel (8) and the paged
+   decoding kernel (14), each once a measurement shows that it pays.
+4. **Growth and mixtures.** Grown models measured (15), with neubau-lm's research on model
+   structure, and the fixed dispatch on GPUs (17).
+
+Not ordered: fast 8-bit generation of several sequences (7), which needs a larger GPU or a kernel of
+its own; export to other runtimes' formats (9); and a data source's share of a node's gradient (18),
+which waits for the experiment that needs it.
 
 ## Planned
 
+### Published models as graphs of nodes
+
+NEUBAU builds GPT-2 and the models in Llama's layout from their published weights. What a graph adds
+to a model class is that the model's parts are nodes, which can be frozen, extended, shared and
+saved one by one.
+
+- **1. A published model extended, saved and loaded again.** `zero_output_layer` and `dense_to_moe`
+  take the layer options of Llama's layout (RMS norms, rotary positions, grouped-query attention and
+  SwiGLU), and in a pre-norm stack a layer inserted at zero output keeps the network's function
+  exactly. The tests cover a loaded model that is saved and loaded, and one that is deepened and
+  exported, but not the whole of what a user would do: a model from `build_llama_lm` gets such
+  layers, or mixtures whose experts start as copies of its feed-forward layers, keeps its outputs,
+  saves its new nodes beside one copy of the model's own, loads again with that copy shared by
+  several extensions, and still exports with `llama_state_dict` where its layout allows. With an
+  example in the README.
+- **2. Low-rank adapters as nodes.** neubau-lm has them for the layers of its own models: a layer's
+  factors live in a node of their own, start at zero output, are saved apart from the layer's
+  weights and can be folded into them. Moved here, they get the slots of every layer NEUBAU builds,
+  the projections of grouped-query attention and SwiGLU's among them, so that several adapters are
+  kept beside one copy of a published model. Which adapters train, and when they are folded in,
+  stays with the training code.
+
+### Generation and the key-value cache
+
+- **3. A cache row copied to other rows.** A `KVCache` empties rows (`reset`), runs calls for some
+  rows (`for_rows`) and shortens sequences (`truncate`), but it cannot give one row's keys, values
+  and positions to others. Scoring several continuations of one context, as a multiple-choice
+  benchmark does, then runs the context once per continuation; neubau-lm keeps a cache of its own
+  for this, for dense models with sinusoidal positions only. A row operation that copies a row to
+  others, in unpaged and paged caches and for every causal layer a cache serves, runs the context
+  once for every causal model. Built and tested on the CPU.
+- **4. Speculative decoding with stop conditions and continuations.** `generate` refuses a draft
+  together with `stop` or `continuation`: a draft round adds several tokens to a sequence at once,
+  so a stop among the tokens kept has to cut both caches back to it (`KVCache.truncate` can), and a
+  continuation's tokens have to reach the draft's cache as well. Worth building once speculative
+  decoding shows a gain on a GPU for the sequences that need them, such as an agent's turns.
+- **5. Fewer host synchronisations with callbacks.** With `stop`, `continuation`, `max_new_tokens`
+  per prompt or a generator per prompt, each step copies its new tokens to the host, so the host
+  waits for every step instead of queueing the next; a generator per prompt also samples row by row.
+  Without them `generate` makes no such copy, unless it batches continuously, as with fewer rows
+  than prompts. How much of a GPU decoding step this costs has to be measured first; then stop
+  sequences matched on the GPU, callbacks every few steps, or all rows drawn at once from a seed per
+  row could remove it.
+- **6. Continuous batching, timed.** A row that takes the next prompt runs its prompt in a call of
+  its own, so continuous batching makes more calls than one batch of all prompts: 294 against 128 in
+  a CPU test of neubau-lm's rollouts. Every call reads all the weights, so on a GPU it may pay only
+  when the prompts do not fit in one batch. A GPU run decides where it pays.
+
 ### Quantised generation and export
 
-- **Fast 8-bit generation of several sequences.** 8-bit layers multiply with their dequantised
+- **7. Fast 8-bit generation of several sequences.** 8-bit layers multiply with their dequantised
   weight unless Inductor's coordinate-descent tuning fuses one row's product: for several rows
   always, and for one row compiled without the tuning. Each step then reads the 8-bit weight and
   writes and reads a bfloat16 copy, about 5 bytes per weight against bfloat16's 2. In GPT-2 small,
@@ -22,104 +94,84 @@ it. While the version is below 1.0, planned work may change the API and the save
   sixteen sequences still ran at 388 tokens per second: Inductor uses its matrix multiplication
   templates only on GPUs with at least 68 streaming multiprocessors, and the RTX 4070 has 46. The
   fused kernel needs a larger GPU or its own kernel.
-- **An 8-bit key-value cache that saves time.** `KVCache(dtype=torch.int8)` keeps each vector of
-  keys or values in 8 bits with one scale, about half the memory of bfloat16. PyTorch's
-  attention takes floating-point inputs only, so every call turns the whole buffer back into
-  floating point, positions no sequence has reached included, and writes and reads that copy.
-  Decoding, which memory reads limit, then runs slower than with a bfloat16 cache, the more so the
-  larger `max_len`. Converting only the positions in use would break the fixed shapes of compiled
-  steps and CUDA graphs. An attention kernel that reads the 8-bit values and their scales directly
-  would fix this; it has to be written and timed on a GPU.
-- **Export to other runtimes' formats.** `export_network` gives a `torch.export` program, which runs
-  where PyTorch runs, for inputs of one shape or of any batch size and length (PyTorch 2.13 or newer
-  for any length), on the CPU or a CUDA device, without a key-value cache. Formats such as GGUF for
-  llama.cpp and the quantised checkpoints vLLM loads, and programs that keep a key-value cache, are
-  not there.
+- **8. An 8-bit key-value cache that saves time.** `KVCache(dtype=torch.int8)` keeps each vector of
+  keys or values in 8 bits with one scale, about half the memory of bfloat16. PyTorch's attention
+  takes floating-point inputs only, so every call turns the whole buffer back into floating point,
+  positions no sequence has reached included, and writes and reads that copy. Decoding, which memory
+  reads limit, then runs slower than with a bfloat16 cache, the more so the larger `max_len`.
+  Converting only the positions in use would break the fixed shapes of compiled steps and CUDA
+  graphs. An attention kernel that reads the 8-bit values and their scales directly would fix this;
+  it has to be written and timed on a GPU.
+- **9. Export to other runtimes' formats.** `export_network` gives a `torch.export` program, which
+  runs where PyTorch runs, for inputs of one shape or of any batch size and length (PyTorch 2.13 or
+  newer for any length), on the CPU or a CUDA device, without a key-value cache. Formats such as
+  GGUF for llama.cpp and the quantised checkpoints vLLM loads, and programs that keep a key-value
+  cache, are not there.
 
 ### Long-context attention
 
-- **Block masks where they pay.** With `attention_kernel="flex"`, prompts, batches with
-  `padding_side="any"` and sliding windows attend with flex attention under a block mask that
-  skips the blocks no query sees. On an RTX 4070, in training steps of GPT-2 small's shape at 1,024
+- **10. Block masks where they pay.** With `attention_kernel="flex"`, prompts, batches with
+  `padding_side="any"` and sliding windows attend with flex attention under a block mask that skips
+  the blocks no query sees. On an RTX 4070, in training steps of GPT-2 small's shape at 1,024
   positions in bfloat16, its gradients came within 0.7 % of scaled dot-product attention's, but it
   ran slower than scaled dot-product attention with a dense mask: 22,200 tokens per second against
   38,300 with left padding, and 33,900 against 39,000 within windows of 256 positions, in up to 20 %
   more memory, so it stays opt-in. Longer sequences and narrower windows, where it skips more
   blocks, have not been measured.
-- **Packed documents, measured.** With a document index, `documents`, the causal layers attend
+- **11. Packed documents, measured.** With a document index, `documents`, the causal layers attend
   within each document, and with `attention_kernel="flex"` the block mask skips the blocks between
-  documents. On a CPU flex attention gives the outputs of scaled dot-product attention with a
-  dense mask; its gradients, for which PyTorch has no CPU kernel, and its speed against a dense
-  mask and against rows padded to their longest, have not been measured on a GPU. A cache that
-  keeps documents (`KVCache(..., documents=True)`) runs its one-token steps with scaled
-  dot-product attention, not the flex decoding kernel, whose block mask lowers only for graph
-  inputs while the documents' starts are computed in the graph; a block mask for them is to be
-  built and timed on a GPU too.
-- **Packed documents with a variable-length kernel.** A variable-length flash kernel attends
-  within each document from the documents' boundaries alone: no scores between documents, no
-  blocks that documents share in part, which flex attention computes in full, no mask and no
-  compiling. Frameworks that pack documents for fine-tuning mostly use one; Hugging Face
-  [reports](https://huggingface.co/blog/packing-with-FA2) up to twice the throughput of padded
-  rows with FlashAttention-2's for models of 7 to 8 billion parameters on FLAN. PyTorch has one,
+  documents. On a CPU flex attention gives the outputs of scaled dot-product attention with a dense
+  mask; its gradients, for which PyTorch has no CPU kernel, and its speed against a dense mask and
+  against rows padded to their longest, have not been measured on a GPU. A cache that keeps
+  documents (`KVCache(..., documents=True)`) runs its one-token steps with scaled dot-product
+  attention, not the flex decoding kernel, whose block mask lowers only for graph inputs while the
+  documents' starts are computed in the graph; a block mask for them is to be built and timed on a
+  GPU too.
+- **12. Packed documents with a variable-length kernel.** A variable-length flash kernel attends
+  within each document from the documents' boundaries alone: no scores between documents, no blocks
+  that documents share in part, which flex attention computes in full, no mask and no compiling.
+  Frameworks that pack documents for fine-tuning mostly use one; Hugging Face
+  [reports](https://huggingface.co/blog/packing-with-FA2) up to twice the throughput of padded rows
+  with FlashAttention-2's for models of 7 to 8 billion parameters on FLAN. PyTorch has one,
   `torch.nn.attention.varlen.varlen_attn`, in every version NEUBAU supports, though its arguments
-  changed between 2.10 (`is_causal`) and 2.13 (`window_size`, which also gives sliding windows).
-  It takes no dropout, and neither does flex attention: its `score_mod` and `mask_mod` act before
-  the softmax and dropout after it
+  changed between 2.10 (`is_causal`) and 2.13 (`window_size`, which also gives sliding windows). It
+  takes no dropout, and neither does flex attention: its `score_mod` and `mask_mod` act before the
+  softmax and dropout after it
   ([pytorch/pytorch#141784](https://github.com/pytorch/pytorch/issues/141784) asks for it), so a
   layer with attention dropout attends with scaled dot-product attention and a dense mask while it
   trains (see [Retired](#retired)). Causal layers with a document index could take it on CUDA
-  without attention dropout; it is to be built and timed on a GPU against flex attention and a
-  dense mask.
-- **Prompts shared by several continuations.** The replies of a preference pair, as DPO trains
-  on, or of a group, as GRPO samples them, follow the same prompt. A row could hold the prompt
-  once and each reply after it: a reply attends to the prompt and to itself, not to the other
-  replies, and its positions go on from the prompt's end, so the prompt is computed once. That
-  needs an input that says which prompt and which reply each token belongs to, positions that do
-  not count along the row, and a mask that the variable-length kernel cannot express; flex
-  attention's block mask skips the blocks between the replies.
-  [Wang and Hegde (2024)](https://arxiv.org/abs/2410.20305) report 1.1 to 1.5 times the DPO
-  training throughput this way with flex attention, and 1.3 to 1.6 together with packing. The
-  outputs and gradients have to match those of separate rows, and the gain has to be timed on a
-  GPU.
-- **A paged decoding kernel.** A paged cache (`KVCache(..., block_size=...)`) gathers each
+  without attention dropout; it is to be built and timed on a GPU against flex attention and a dense
+  mask.
+- **13. Prompts shared by several continuations.** The replies of a preference pair, as DPO trains
+  on, or of a group, as GRPO samples them, follow the same prompt. A row could hold the prompt once
+  and each reply after it: a reply attends to the prompt and to itself, not to the other replies,
+  and its positions go on from the prompt's end, so the prompt is computed once. That needs an input
+  that says which prompt and which reply each token belongs to, positions that do not count along
+  the row, and a mask that the variable-length kernel cannot express; flex attention's block mask
+  skips the blocks between the replies. [Wang and Hegde (2024)](https://arxiv.org/abs/2410.20305)
+  report 1.1 to 1.5 times the DPO training throughput this way with flex attention, and 1.3 to 1.6
+  together with packing. The outputs and gradients have to match those of separate rows, and the
+  gain has to be timed on a GPU.
+- **14. A paged decoding kernel.** A paged cache (`KVCache(..., block_size=...)`) gathers each
   layer's blocks into the layout of an unpaged buffer in every step, a copy of all `max_len`
-  positions of every sequence. Flex attention could read the pools through the block table
-  instead, with a block mask translated into the pools' blocks, which needs blocks of 128
-  positions. On an RTX 4070, in GPT-2 small's shape in bfloat16 compiled with CUDA graphs, paging
-  cost 3 to 5 % of the tokens per second for one sequence and 24 to 28 % for sixteen, which such a
-  kernel could win back.
-
-### Generation measured on a GPU
-
-- **Speculative decoding with stop conditions and continuations.** `generate` refuses a draft
-  together with `stop` or `continuation`: a draft round adds several tokens to a sequence at once,
-  so a stop among the tokens kept has to cut both caches back to it (`KVCache.truncate` can), and
-  a continuation's tokens have to reach the draft's cache as well. Worth building once
-  speculative decoding shows a gain on a GPU for the sequences that need them, such as an agent's
-  turns.
-- **Fewer host synchronisations with callbacks.** With `stop`, `continuation`, `max_new_tokens`
-  per prompt or a generator per prompt, each step copies its new tokens to the host, so the host
-  waits for every step instead of queueing the next; a generator per prompt also samples row by
-  row. Without them `generate` makes no such copy, unless it batches continuously, as with fewer
-  rows than prompts. How much of a GPU decoding step this costs has to be measured first; then
-  stop sequences matched on the GPU, callbacks every few steps, or all rows drawn at once from a
-  seed per row could remove it.
-- **Continuous batching, timed.** A row that takes the next prompt runs its prompt in a call of
-  its own, so continuous batching makes more calls than one batch of all prompts: 294 against 128
-  in a CPU test of neubau-lm's rollouts. Every call reads all the weights, so on a GPU it may pay
-  only when the prompts do not fit in one batch. A GPU run decides where it pays.
+  positions of every sequence. Flex attention could read the pools through the block table instead,
+  with a block mask translated into the pools' blocks, which needs blocks of 128 positions. On an
+  RTX 4070, in GPT-2 small's shape in bfloat16 compiled with CUDA graphs, paging cost 3 to 5 % of
+  the tokens per second for one sequence and 24 to 28 % for sixteen, which such a kernel could win
+  back.
 
 ### Growing models from trained ones
 
-The recipes of `neubau.growing` widen feed-forward layers, attention and the residual stream,
-deepen stacks and merge branches into experts. Not there yet: a measurement of how a model grown
-step by step trains against one of its final size trained from the start, of how far a repair
-brings merged branches, and of how a widened residual stream learns.
+- **15. Grown models, measured.** The recipes of `neubau.growing` widen feed-forward layers,
+  attention and the residual stream, deepen stacks and merge branches into experts. Not there yet: a
+  measurement of how a model grown step by step trains against one of its final size trained from
+  the start, of how far a repair brings merged branches, and of how a widened residual stream
+  learns.
 
 ### Sharded networks
 
-- **Tests of sharded networks with NCCL on several GPUs, and compiled by Inductor**, which
-  have run only with gloo on CPU processes, compiled with the `aot_eager` backend, so far.
+- **16. Tests of sharded networks with NCCL on several GPUs, and compiled by Inductor**, which have
+  run only with gloo on CPU processes, compiled with the `aot_eager` backend, so far.
 
 ### Mixtures as fast as dense models
 
@@ -153,6 +205,18 @@ unchanged. The speed test now also times compiled models (`--compile`). Its firs
 GPU, on the RTX 4070 with Inductor, put NEUBAU's compiled dense model within 1.4 % of compiled plain
 PyTorch, the grouped mixture 20 % faster for a forward pass and 11 % for a training step than the
 plain one compiled, and the fixed dispatch 42 % and 58 % slower.
+
+- **17. The fixed dispatch on GPUs.** What the measurements above leave open: the fixed dispatch,
+  the one that compiles into one graph, measured on a GPU of compute capability 9.x or 10.x, where
+  it computes only the pairs its experts keep; and for the others a grouped kernel of NEUBAU's own,
+  in Triton.
+
+### Node histories
+
+- **18. A data source's share of a node's gradient.** `record_training` keeps, with each saved node
+  state, the tokens and steps of every combination of data sources and tasks that trained it. An
+  experiment planned in neubau-lm routes each source's gradients to nodes of its own and removes a
+  source by removing them; it also needs each source's share of a node's gradient in that history.
 
 ## Retired
 
