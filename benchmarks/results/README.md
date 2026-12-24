@@ -88,3 +88,51 @@ of a run that measures some of them only:
 
 The last checks on a CPU that the script runs. There flex attention computes every score and no
 gradients, so its numbers say nothing about the kernel's speed. No result is recorded here yet.
+
+## Attention under block masks
+
+`python -m benchmarks.attention run` writes the files whose names start with `attention-` (see
+`benchmarks/attention.py`). The two of `562e656` come from a rented RTX 4090 beside an AMD Ryzen 9
+9950X, with PyTorch 2.13.0 and CUDA 13.0, on 24 December 2026: models of GPT-2 small's shape in
+bfloat16, batches of 4,096 positions as 4, 2 and 1 rows, 10 rounds per run. No run failed and no
+layer fell back to scaled dot-product attention.
+
+Training steps in real tokens per second, with scaled dot-product attention and a dense mask
+(`sdpa`), the same compiled, and flex attention under a block mask, which is always compiled:
+
+| Case | Positions per row | `sdpa` | `sdpa`, compiled | flex | flex over compiled `sdpa` |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Left padding, a quarter of each row | 1,024 | 46,949 | 63,457 | 72,120 | 1.14x |
+| | 2,048 | 35,718 | 55,028 | 69,259 | 1.26x |
+| | 4,096 | 24,510 | 43,798 | 64,490 | 1.47x |
+| Sliding window of 256 positions | 1,024 | 83,403 | 86,857 | 96,618 | 1.11x |
+| | 2,048 | 72,685 | 75,863 | 96,377 | 1.27x |
+| | 4,096 | 53,573 | 60,278 | 96,010 | 1.59x |
+| Packed documents of 16 to 512 tokens | 1,024 | 81,671 | 86,771 | 95,421 | 1.10x |
+| | 2,048 | 71,252 | 75,459 | 95,252 | 1.26x |
+| | 4,096 | 56,542 | 59,424 | 94,879 | 1.60x |
+
+- **Flex attention was the fastest run of every case,** and its lead grows with the rows' length:
+  a dense mask is as large as the row squared, while the block mask leaves out what no query sees.
+  Its speed hardly depends on the row's length, 94,900 to 97,800 tokens per second without padding.
+- **Windows of 128 and 64 positions run as fast as windows of 256** under both kernels (97,800 and
+  97,800 tokens per second against 96,600 at 1,024 positions with flex attention): a block is 128
+  positions, and the attention is a small part of a step by then.
+- **Forward passes gain more:** 9.6 ms against 23.8 ms compiled with left padding at 1,024
+  positions and 11.1 ms against 22.8 ms at 4,096; 9.7 ms against 15.9 ms within windows at 4,096.
+- **Memory is no higher with flex attention:** 3.8 GiB in every case, where a dense mask for left
+  padding takes 5.0, 6.2 and 8.3 GiB uncompiled and 4.0 to 4.2 GiB compiled.
+- **The gradients agree as far as bfloat16 lets two runs agree.** The largest relative difference
+  of a parameter's gradient from uncompiled `sdpa`'s is 0.62 % to 0.66 % with flex attention and
+  0.62 % to 0.65 % with compiled `sdpa`, in every case, packed documents included; the logits lie
+  0.45 % to 0.49 % apart under both.
+- **Packing nearly doubles the real tokens per second.** The same documents one per row, padded to
+  the longest, hold 53 to 54 % real tokens and train at 50,500, 52,000 and 52,000 tokens per second
+  compiled (48,700 to 50,100 uncompiled). Packed rows with flex attention are 1.89, 1.83 and 1.83
+  times as fast, packed rows with a dense mask 1.72, 1.45 and 1.14 times.
+- **Compiling takes longer with flex attention:** 21 to 25 s for the first calls against 6 to 15 s.
+
+An RTX 4070 gave the opposite order earlier, at 1,024 positions: 22,200 tokens per second with flex
+attention against 38,300 with left padding, and 33,900 against 39,000 within windows of 256. That
+was measured before this script existed, and it is not known whether the card, the PyTorch version
+or the measurement makes the difference; the script has not run on that card.

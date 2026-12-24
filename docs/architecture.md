@@ -734,10 +734,13 @@ nothing to the graph: `warnings.warn` in traced code would break the graph in tw
 known yet, and each layer warns once per compilation; Dynamo may trace a frame more than once in a
 compilation, so the layers remember the compilation they warned in. Right-padded batches without a
 window keep `is_causal=True`, whose flash and memory-efficient kernels skip the blocks above the
-diagonal already. The setting stays opt-in: on an RTX 4070, in training steps of GPT-2 small's shape
-at 1,024 positions in bfloat16, flex attention ran slower than scaled dot-product attention with a
-dense mask, 22,200 tokens per second against 38,300 with left padding and 33,900 against 39,000
-within windows of 256 positions, with gradients within 0.7 % of scaled dot-product attention's.
+diagonal already. The setting stays opt-in, since two cards disagree. On an RTX 4070, in training
+steps of GPT-2 small's shape at 1,024 positions in bfloat16, flex attention ran slower than scaled
+dot-product attention with a dense mask, 22,200 tokens per second against 38,300 with left padding
+and 33,900 against 39,000 within windows of 256 positions, with gradients within 0.7 % of scaled
+dot-product attention's. On an RTX 4090 `benchmarks/attention.py` later measured it as the faster
+kernel in every case, 72,100 against 63,500 with left padding and 96,600 against 86,900 within those
+windows, and further ahead on longer rows (see `benchmarks/results/README.md`).
 
 Padding is on the right, with a length per sequence. The new tokens of a sequence take the
 positions from its length on, and padding in a call follows its real tokens, as in a
