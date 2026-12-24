@@ -68,3 +68,23 @@ forward pass took 15.5 and 15.3 ms on average. The profiler counted the same cal
 commits, the ones that wait for the GPU included, and the same GPU time, 28.5 ms. The slower
 training steps of the check above came from its host, not from the code. The rerun's runs are not
 recorded here.
+
+## Flex attention under block masks
+
+`python -m benchmarks.attention run` measures, on a CUDA device, flex attention under block masks
+(`attention_kernel="flex"`) against scaled dot-product attention with dense masks, in language
+models of GPT-2 small's shape in bfloat16 autocast: batches padded on the left and sliding windows
+of 256, 128 and 64 positions (roadmap item 10) and rows that pack several documents, also against
+the same documents one per row, padded to the longest (item 11), each at 1,024, 2,048 and 4,096
+positions. For each it records how far flex attention's gradients lie from those of scaled
+dot-product attention, the real tokens per second of a forward pass and of a training step, and
+the peak memory of a training step (see `benchmarks/attention.py`). It writes one file here per
+run, named as the speed test's files are with `attention-` before the name, and after it the cases
+of a run that measures some of them only:
+
+    python -m benchmarks.attention run --cases padding,windows
+    python -m benchmarks.attention run --cases documents
+    python -m benchmarks.attention run --device cpu --size tiny
+
+The last checks on a CPU that the script runs. There flex attention computes every score and no
+gradients, so its numbers say nothing about the kernel's speed. No result is recorded here yet.
