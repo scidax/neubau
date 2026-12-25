@@ -107,9 +107,22 @@ class Network(torch.nn.Module):
         name: str,
         nodes: dict[str, BaseNode] | None = None,
         *,
+        connections: Mapping[str, Iterable[Connection]] | None = None,
         run_settings: Mapping[str, Any] | None = None,
     ) -> None:
-        """Create a network over a plain node mapping, with optional network-wide run settings."""
+        """Create a network over a plain node mapping, with optional connections and network-wide run settings.
+
+        ``connections`` links the nodes at once: the connections by source node key, as
+        :attr:`connections` holds them, in any order. They must make a whole graph that the nodes
+        fit, as after the last :meth:`link` of a network linked by hand; otherwise the constructor
+        raises ``ValueError`` and leaves the nodes as they were. The network keeps copies of both
+        mappings, so ``Network("second", nodes=first.nodes, connections=first.connections)`` is a
+        second network over the node objects of ``first``, linked as they are there. The two share
+        their nodes' parameters and saved states, and a node inserted into or replaced in one of
+        them leaves the other as it was. ``run_settings=first.run_settings`` gives it the
+        network-wide run settings of ``first`` as well; the run settings of single nodes, the
+        metadata and the object ID are not taken over.
+        """
 
         super().__init__()
         self.name = str(name)
@@ -138,8 +151,45 @@ class Network(torch.nn.Module):
         self._run_key = _RunKey()
         self._validate_unique_node_names()
         self._refresh_modules()
+        if connections is not None:
+            self.connections = self._validated_connections(connections)
+            self._update_graph_state(strict=True)
         if run_settings:
             self.set_run_settings(**run_settings)
+
+    def _validated_connections(self, connections: Mapping[str, Iterable[Connection]]) -> dict[str, list[Connection]]:
+        """Return a copy of ``connections``, given by source node key, after checking each against the nodes."""
+
+        validated: dict[str, list[Connection]] = {}
+        for source, outgoing in connections.items():
+            for connection in outgoing:
+                if not isinstance(connection, Connection):
+                    raise ValueError(
+                        f"Network '{self.name}': connections must hold Connection objects, "
+                        f"got {type(connection).__name__} for source {source!r}"
+                    )
+                if connection.source != source:
+                    raise ValueError(
+                        f"Network '{self.name}': connection {connection} is listed under source {source!r}, "
+                        f"expected {connection.source!r}"
+                    )
+                self._validate_connection(connection)
+                if connection in validated.get(connection.source, []):
+                    raise ValueError(f"Network '{self.name}': duplicate connection {connection}")
+                validated.setdefault(connection.source, []).append(connection)
+        return validated
+
+    def _validate_connection(self, connection: Connection) -> None:
+        """Raise ``ValueError`` if ``connection`` names a node this network lacks or a negative port."""
+
+        for role, node_key in (("source", connection.source), ("target", connection.target)):
+            if node_key not in self.nodes:
+                raise ValueError(
+                    f"Network '{self.name}': {role} node {node_key!r} is not available. "
+                    f"Available nodes: {sorted(self.nodes)}"
+                )
+        if connection.output_index < 0 or connection.input_index < 0:
+            raise ValueError(f"Network '{self.name}': output_index and input_index must be >= 0, got {connection}")
 
     def _validate_unique_node_names(self, nodes: dict[str, BaseNode] | None = None) -> None:
         """Raise if two nodes share a `name`, which would alias inputs/outputs."""
@@ -479,26 +529,12 @@ class Network(torch.nn.Module):
         output_index: int = 0,
         input_index: int = 0,
     ) -> None:
-        """Create one directed graph edge and refresh graph state."""
+        """Create one directed graph edge and refresh graph state.
 
-        if source not in self.nodes:
-            raise ValueError(
-                f"Network '{self.name}': source node {source!r} is not available. "
-                f"Available nodes: {sorted(self.nodes)}"
-            )
-        if target not in self.nodes:
-            raise ValueError(
-                f"Network '{self.name}': target node {target!r} is not available. "
-                f"Available nodes: {sorted(self.nodes)}"
-            )
-        if int(output_index) < 0 or int(input_index) < 0:
-            raise ValueError("output_index and input_index must be >= 0")
-        source_output_schemas = self.nodes[source].output_schemas
-        if source_output_schemas is not None and int(output_index) >= len(source_output_schemas):
-            raise ValueError(
-                f"Network '{self.name}': source {source!r} does not have output port "
-                f"{int(output_index)}; available ports: 0..{len(source_output_schemas) - 1}"
-            )
+        A node's input ports are linked in order, from 0. The nodes themselves may be linked in
+        any order: the network configures their schemas once every node that feeds another is
+        fed itself, and until then calling or saving it raises ``ValueError``.
+        """
 
         connection = Connection(
             source=str(source),
@@ -506,6 +542,13 @@ class Network(torch.nn.Module):
             output_index=int(output_index),
             input_index=int(input_index),
         )
+        self._validate_connection(connection)
+        source_output_schemas = self.nodes[connection.source].output_schemas
+        if source_output_schemas is not None and connection.output_index >= len(source_output_schemas):
+            raise ValueError(
+                f"Network '{self.name}': source {source!r} does not have output port "
+                f"{connection.output_index}; available ports: 0..{len(source_output_schemas) - 1}"
+            )
         if connection in self.connections.get(str(source), []):
             raise ValueError(f"Network '{self.name}': duplicate connection {connection}")
         updated_connections = {source_key: list(connections) for source_key, connections in self.connections.items()}
@@ -846,7 +889,14 @@ class Network(torch.nn.Module):
                     continue
                 input_schemas: list[list[int] | None] = [None] * len(parents)
                 for connection in sorted(parents, key=lambda item: item.input_index):
-                    parent_schemas = output_schemas_by_node[connection.source]
+                    parent_schemas = output_schemas_by_node.get(connection.source)
+                    if parent_schemas is None:
+                        # Only a node without inputs has no schemas here: one that is no input
+                        # node and that no connection feeds yet, as while a graph is being linked
+                        raise ValueError(
+                            f"Network '{self.name}': node {connection.source!r} feeds {node_key!r}, but no "
+                            "connection feeds it, so its output schemas are unknown; link its inputs"
+                        )
                     if connection.output_index >= len(parent_schemas):
                         raise ValueError(
                             f"Network '{self.name}': source {connection.source!r} does not have "
@@ -1364,9 +1414,14 @@ class Network(torch.nn.Module):
         *,
         parts_dir: str | os.PathLike[str] | None = None,
         map_location: torch.device | str | None = "cpu",
+        node_cache: dict[str, Any] | None = None,
         place_experts: bool = True,
     ) -> "Network":
-        """Load a saved network (see :func:`neubau.persistence.networks.load_network`)."""
+        """Load a saved network (see :func:`neubau.persistence.networks.load_network`).
+
+        Networks loaded with the same ``node_cache``, a dict that starts empty, share the node
+        objects of the saved node states they have in common.
+        """
 
         from neubau.persistence.networks import load_network
 
@@ -1374,6 +1429,7 @@ class Network(torch.nn.Module):
             object_id,
             parts_dir=Path(".parts") if parts_dir is None else parts_dir,
             map_location=map_location,
+            node_cache=node_cache,
             place_experts=place_experts,
         )
 

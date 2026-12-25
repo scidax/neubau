@@ -156,16 +156,7 @@ def _with_any_length_inputs(network: Network, *, name: str) -> Network:
         else node
         for key, node in network.nodes.items()
     }
-    any_length = Network(name=name, nodes=nodes, run_settings=network.run_settings)
-    connections = [connection for outgoing in network.connections.values() for connection in outgoing]
-    # Link the ports of each node in order, since a node's input ports must be contiguous
-    for connection in sorted(connections, key=lambda connection: connection.input_index):
-        any_length.link(
-            connection.source,
-            connection.target,
-            output_index=connection.output_index,
-            input_index=connection.input_index,
-        )
+    any_length = Network(name=name, nodes=nodes, connections=network.connections, run_settings=network.run_settings)
     if network.name != name:
         for visit in walk_child_nodes(network.nodes.values()):
             visit.node.used_in_networks.discard(network.name)

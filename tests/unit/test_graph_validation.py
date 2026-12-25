@@ -9,7 +9,7 @@ import weakref
 import pytest
 import torch
 
-from neubau import Network, load_network
+from neubau import Connection, Network, load_network
 from neubau.factories import ModelFactorySpec, build_default_lm
 from neubau.node_types import (
     WILDCARD_DIM,
@@ -173,6 +173,117 @@ def test_link_to_missing_node_raises() -> None:
     network = _linear_network()
     with pytest.raises(ValueError):
         network.link("fc", "does_not_exist")
+
+
+def _two_layer_nodes() -> dict[str, Node]:
+    return {
+        "x": InputNode(name="x", schema=[4]),
+        "hidden": FullyConnectedNode(name="hidden", in_features=4, out_features=3),
+        "fc": FullyConnectedNode(name="fc", in_features=3, out_features=2),
+        "out": OutputNode(name="out"),
+    }
+
+
+def test_nodes_link_in_any_order_and_run_once_every_feeding_node_is_fed(tmp_path: Path) -> None:
+    network = Network(name="backwards", nodes=_two_layer_nodes())
+    # From the output back to the input: 'fc' and 'hidden' feed nodes before anything feeds them
+    network.link("fc", "out")
+    network.link("hidden", "fc")
+
+    message = "node 'hidden' feeds 'fc', but no connection feeds it, so its output schemas are unknown"
+    with pytest.raises(ValueError, match=message):
+        network(x=torch.randn(2, 4))
+    with pytest.raises(ValueError, match=message):
+        network.save(parts_dir=tmp_path)
+    assert network.nodes["fc"].input_schemas is None
+
+    network.link("x", "hidden")
+
+    assert network.execution_order == ["x", "hidden", "fc", "out"]
+    assert network.nodes["fc"].input_schemas == [[3]]
+    assert network(x=torch.randn(2, 4))["out"].shape == (2, 2)
+
+
+def test_connections_link_a_second_network_over_the_nodes_of_another() -> None:
+    first = Network(name="first", nodes=_two_layer_nodes())
+    first.link("x", "hidden")
+    first.link("hidden", "fc")
+    first.link("fc", "out")
+    states = {key: node._capture_schema_state() for key, node in first.nodes.items()}
+    # Listed from the output back to the input, as a loaded network may list them
+    backwards = dict(reversed(list(first.connections.items())))
+
+    second = Network("second", nodes=first.nodes, connections=backwards, run_settings=first.run_settings)
+
+    assert all(second.nodes[key] is node for key, node in first.nodes.items())
+    assert second.execution_order == first.execution_order and second.object_id != first.object_id
+    assert second.connections == first.connections
+    features = torch.randn(2, 4)
+    assert torch.equal(second(x=features)["out"], first(x=features)["out"])
+    assert all(parameter is other for parameter, other in zip(second.parameters(), first.parameters(), strict=True))
+    # The networks keep mappings of their own, so a change of one leaves the other as it was
+    second.add_node("second_out", OutputNode(name="second_out"))
+    second.link("hidden", "second_out")
+    assert "second_out" not in first.nodes and len(first.connections["hidden"]) == 1
+    assert set(second(x=features)) == {"out", "second_out"} and set(first(x=features)) == {"out"}
+    # The shared nodes keep the schemas the first network configured, and know both networks
+    for key in ("hidden", "fc", "out"):
+        node = first.nodes[key]
+        assert node._capture_schema_state() == {**states[key], "used_in_networks": {"first", "second"}}
+
+
+@pytest.mark.parametrize(
+    ("connections", "message"),
+    [
+        ({"x": [Connection("x", "missing")]}, "target node 'missing' is not available"),
+        ({"missing": [Connection("missing", "fc")]}, "source node 'missing' is not available"),
+        ({"hidden": [Connection("x", "hidden")]}, "is listed under source 'hidden', expected 'x'"),
+        ({"x": [Connection("x", "hidden", 0, -1)]}, r"must be >= 0, got Connection\(source='x'"),
+        ({"x": [Connection("x", "hidden"), Connection("x", "hidden")]}, "duplicate connection"),
+        ({"x": [("x", "hidden")]}, "must hold Connection objects, got tuple for source 'x'"),
+        ({"x": [Connection("x", "hidden", 0, 1)]}, "must be contiguous"),
+        ({"hidden": [Connection("hidden", "fc")], "fc": [Connection("fc", "hidden")]}, "graph contains a cycle"),
+        ({"hidden": [Connection("hidden", "fc")], "fc": [Connection("fc", "out")]}, "no connection feeds it"),
+        ({"x": [Connection("x", "fc")], "fc": [Connection("fc", "out")]}, r"'fc' expected \[3\], got \[4\]"),
+    ],
+)
+def test_connections_that_make_no_graph_the_nodes_fit_are_refused(connections: Any, message: str) -> None:
+    first = Network(name="first", nodes=_two_layer_nodes())
+    first.link("x", "hidden")
+    first.link("hidden", "fc")
+    first.link("fc", "out")
+    states = {key: node._capture_schema_state() for key, node in first.nodes.items()}
+
+    with pytest.raises(ValueError, match=message):
+        Network("second", nodes=first.nodes, connections=connections)
+
+    # The shared nodes keep their schemas and belong to the first network alone
+    assert {key: node._capture_schema_state() for key, node in first.nodes.items()} == states
+    assert first(x=torch.randn(2, 4))["out"].shape == (2, 2)
+
+
+def test_networks_loaded_with_one_node_cache_share_the_nodes_saved_once(tmp_path: Path) -> None:
+    first = Network(name="first", nodes=_two_layer_nodes())
+    first.link("x", "hidden")
+    first.link("hidden", "fc")
+    first.link("fc", "out")
+    second = Network("second", nodes=first.nodes, connections=first.connections)
+    second.add_node("second_out", OutputNode(name="second_out"))
+    second.link("hidden", "second_out")
+    first.save(parts_dir=tmp_path)
+    second.save(parts_dir=tmp_path)
+
+    node_cache: dict[str, Any] = {}
+    loaded_first = Network.load(first.object_id, parts_dir=tmp_path, node_cache=node_cache)
+    loaded_second = Network.load(second.object_id, parts_dir=tmp_path, node_cache=node_cache)
+
+    assert all(loaded_second.nodes[key] is node for key, node in loaded_first.nodes.items())
+    assert len(node_cache) == 5
+    # Without the cache each network loads nodes of its own
+    alone = Network.load(second.object_id, parts_dir=tmp_path)
+    assert all(alone.nodes[key] is not node for key, node in loaded_first.nodes.items())
+    features = torch.randn(2, 4)
+    assert torch.equal(alone(x=features)["out"], loaded_first(x=features)["out"])
 
 
 def test_multi_device_network_raises_on_device_property() -> None:

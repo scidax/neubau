@@ -335,6 +335,13 @@ def load_network(
     devices of their own places them there again (see ``SparseTopKMoELayerNode.place_experts``),
     unless ``place_experts`` is False: then they stay with the rest. A saved placement on a
     device this machine lacks raises a ``ValueError`` before any expert moves.
+
+    ``node_cache`` keeps the loaded nodes by object and state ID. Networks loaded with the same
+    dict, which starts empty, share the node objects of the saved node states they have in
+    common, as the networks of one checkpoint do: several extensions of one model then hold its
+    nodes once in memory, as they are saved once. A node found in the dict is the object that
+    was loaded first, on the device it was loaded to and with the weights it holds by then, so
+    load such networks together, to the same ``map_location``, before any of them trains.
     """
 
     parts_dir = Path(parts_dir)
@@ -395,18 +402,15 @@ def _load_network(
             _within_transaction=True,
         )
 
-    network = Network(name=str(spec["name"]), nodes=nodes)
-    network.object_id = object_id
-    network.metadata = dict(spec.get("metadata") or {})
-    network.connections = {}
     edges = spec.get("edges")
     if not isinstance(edges, list):
         raise ValueError("Network manifest is missing edges")
+    connections: dict[str, list[Connection]] = {}
     for edge in edges:
         if not isinstance(edge, dict):
             continue
         source = str(edge["source"])
-        network.connections.setdefault(source, []).append(
+        connections.setdefault(source, []).append(
             Connection(
                 source=source,
                 target=str(edge["target"]),
@@ -414,7 +418,9 @@ def _load_network(
                 input_index=int(edge.get("input_index", 0)),
             )
         )
-    network._update_graph_state()
+    network = Network(name=str(spec["name"]), nodes=nodes, connections=connections)
+    network.object_id = object_id
+    network.metadata = dict(spec.get("metadata") or {})
     network._restore_run_settings(
         dict(spec.get("run_settings") or {}),
         {str(key): dict(value) for key, value in (spec.get("node_run_settings") or {}).items()},
