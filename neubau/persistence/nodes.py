@@ -435,7 +435,7 @@ def _saved_state_manifest(
         )
     except (json.JSONDecodeError, OSError, ValueError):
         return None
-    path, expected_digest = node_weights_identity(spec, context=f"Node state {object_id}:{state_id}")
+    path, expected_digest, weight_format = node_weights_identity(spec, context=f"Node state {object_id}:{state_id}")
     if expects_weights:
         if path is None or expected_digest is None:
             return None
@@ -448,6 +448,7 @@ def _saved_state_manifest(
                 weight_state,
                 expected_digest=expected_digest,
                 context=f"Node state {object_id}:{state_id}",
+                weight_format=str(weight_format),
             )
         except Exception:
             return None
@@ -641,7 +642,9 @@ def _load_node(
         expected_object_id=object_id,
         expected_state_id=resolved_state_id,
     )
-    weight_path, weight_digest = node_weights_identity(spec, context=f"Node state {object_id}:{resolved_state_id}")
+    weight_path, weight_digest, weight_format = node_weights_identity(
+        spec, context=f"Node state {object_id}:{resolved_state_id}"
+    )
     weight_state: dict[str, torch.Tensor] | None = None
     if weight_path is not None and weight_digest is not None:
         weight_state = DEFAULT_BACKEND.read_state_dict(
@@ -652,6 +655,7 @@ def _load_node(
             weight_state,
             expected_digest=weight_digest,
             context=f"Node state {object_id}:{resolved_state_id}",
+            weight_format=str(weight_format),
         )
 
     node_cls = _import_class(str(spec["node_class"]))

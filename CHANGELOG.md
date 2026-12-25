@@ -5,6 +5,15 @@ version is below 1.0, minor versions may change the public API and the save form
 
 ## Unreleased
 
+### Upgrading from 0.3.0
+
+- Saved weights carry a digest of their contents (see "Fixed"), and the state ID of a node with
+  weights changes with it. Files of 0.3.0 and earlier load as before on the kind of machine that
+  wrote them: the same operating system, and a PyTorch that serialises alike. To move saved
+  networks or checkpoints from Linux to macOS or Windows, or the other way, load them with this
+  version where they were written and save them again. 0.3.0 does not read the files this version
+  writes and refuses them with a weight format mismatch.
+
 ### New
 
 - **Rows of a key-value cache copied to other rows.** `KVCache.copy_rows(sources, targets)` gives
@@ -25,6 +34,22 @@ version is below 1.0, minor versions may change the public API and the save form
   trained nodes without the checkpoint's history, and the states it saved started a new lineage.
   Child nodes take the histories of the child nodes of `source` in the same places, and nodes of
   other classes or with other child nodes are refused before anything changes.
+
+### Fixed
+
+- **Saved weights did not load on another operating system.** The digest that a node's manifest
+  records of its weights, and that loading checks, hashed each tensor as `torch.save` serialises
+  it. That holds PyTorch's `serialization_id`, and half of it is a hash from the C++ standard
+  library PyTorch was built with. One tensor therefore hashed differently on Linux and on macOS at
+  the same version of PyTorch, and a network saved on one failed on the other with `weight digest
+  mismatch`, as a published model would for anyone on another system. The state ID, which covers
+  the digest, differed in the same way. The digest is now of the tensors' contents: each tensor's
+  name, dtype, shape and layout, and its elements as little-endian bytes in row-major order. It is
+  the same on every platform and for every build of PyTorch, whatever storage a tensor lies in,
+  and a test holds it to a fixed value. Hashing no longer serialises each tensor into a buffer
+  first. Manifests name the digest by the weights' format, `torch.state_dict.v2`; files of
+  `torch.state_dict.v1` are still checked as they were written, and a mismatch there says what
+  that digest depends on.
 
 ### Packaging, CI and documentation
 

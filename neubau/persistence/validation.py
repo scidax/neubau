@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import hashlib
 import io
+import json
+import sys
 from typing import Any
 
 import torch
@@ -15,6 +17,8 @@ from neubau.constants import (
     READABLE_NODE_PART_FORMATS,
     NODE_STATE_PAYLOAD_FORMAT,
     NODE_WEIGHTS_BACKEND_FORMAT,
+    READABLE_NODE_WEIGHTS_BACKEND_FORMATS,
+    SERIALIZED_DIGEST_WEIGHTS_FORMAT,
 )
 from neubau.history import NodeHistory
 from neubau.persistence.backend import (
@@ -28,8 +32,60 @@ from neubau.persistence.requirements import check_node_requirements
 StateRef = tuple[str, str]
 
 
+def _element_bytes(tensor: torch.Tensor, *, byteorder: str = sys.byteorder) -> memoryview:
+    """Return a tensor's elements as bytes: row-major, each element little-endian.
+
+    A complex element is its real part, then its imaginary part. A tensor of
+    another layout than strided is read as the dense tensor it stands for.
+    """
+
+    tensor = tensor.detach().resolve_conj().resolve_neg()
+    if tensor.layout != torch.strided:
+        tensor = tensor.to_dense()
+    if tensor.is_complex():
+        tensor = torch.view_as_real(tensor)
+    flat = tensor.cpu().contiguous().reshape(-1)
+    octets = flat.view(torch.uint8)
+    if byteorder == "big" and flat.element_size() > 1:
+        octets = octets.reshape(-1, flat.element_size()).flip(-1).reshape(-1)
+    return memoryview(octets.numpy())
+
+
 def state_dict_digest(state: dict[str, torch.Tensor]) -> str | None:
-    """Return a deterministic digest for tensor state."""
+    """Return a digest of tensor state: of each tensor's name, dtype, shape, layout and elements.
+
+    Per tensor, in the order of the names: the JSON list of name, dtype, shape
+    and layout, then the elements as bytes in a fixed order (see
+    ``_element_bytes``), each of the two preceded by its length. The digest is
+    thus that of the values alone: the same on every platform and for every
+    build of PyTorch, and a view, a copy and a tensor read from a file give
+    the digest of the tensor they equal.
+    """
+
+    if not state:
+        return None
+    hasher = hashlib.sha256()
+    for key in sorted(state):
+        tensor = state[key]
+        elements = _element_bytes(tensor)
+        header = json.dumps([key, str(tensor.dtype), list(tensor.shape), str(tensor.layout)]).encode("ascii")
+        # Each part is preceded by its length, so no two states give the same bytes
+        hasher.update(len(header).to_bytes(8, "little"))
+        hasher.update(header)
+        hasher.update(elements.nbytes.to_bytes(8, "little"))
+        hasher.update(elements)
+    return hasher.hexdigest()
+
+
+def serialized_state_dict_digest(state: dict[str, torch.Tensor]) -> str | None:
+    """Return the digest that NEUBAU up to 0.3.0 recorded: of each tensor as ``torch.save`` writes it.
+
+    Kept to check files of the format ``torch.state_dict.v1``. What
+    ``torch.save`` writes holds PyTorch's ``serialization_id``, and half of
+    that is a hash from the C++ standard library PyTorch was built with. The
+    digest of one tensor therefore differs between builds for Linux, macOS
+    and Windows, and may differ between versions of PyTorch.
+    """
 
     if not state:
         return None
@@ -47,10 +103,28 @@ def state_dict_digest(state: dict[str, torch.Tensor]) -> str | None:
     return hasher.hexdigest()
 
 
-def validate_state_dict_digest(state: dict[str, torch.Tensor], *, expected_digest: str, context: str) -> None:
-    """Require tensor state to match its persisted digest."""
+def validate_state_dict_digest(
+    state: dict[str, torch.Tensor],
+    *,
+    expected_digest: str,
+    context: str,
+    weight_format: str = NODE_WEIGHTS_BACKEND_FORMAT,
+) -> None:
+    """Require tensor state to match the digest persisted with it, as ``weight_format`` computes it."""
 
     validate_state_id(expected_digest)
+    if weight_format == SERIALIZED_DIGEST_WEIGHTS_FORMAT:
+        actual_digest = serialized_state_dict_digest(state)
+        if actual_digest != expected_digest:
+            raise ValueError(
+                f"{context} weight digest mismatch: expected {expected_digest!r}, got {actual_digest!r}. "
+                f"The file has the format {weight_format!r} of NEUBAU 0.3.0 and earlier, whose digest covers "
+                "how PyTorch serialises a tensor and so depends on the build of PyTorch: it is checked only "
+                "by a build like the one that wrote it (the same operating system, and a version that "
+                "serialises alike). Load the file there and save it again, which writes a digest of the "
+                "tensors' contents; if it was written by this build, its weights have changed"
+            )
+        return
     actual_digest = state_dict_digest(state)
     if actual_digest != expected_digest:
         raise ValueError(f"{context} weight digest mismatch: expected {expected_digest!r}, " f"got {actual_digest!r}")
@@ -127,8 +201,11 @@ def validate_state_ref(value: Any, *, context: str) -> StateRef:
     return validate_object_id(object_id), validate_state_id(state_id)
 
 
-def node_weights_identity(manifest: dict[str, Any], *, context: str) -> tuple[str | None, str | None]:
-    """Validate and return canonical node weight path and digest."""
+def node_weights_identity(manifest: dict[str, Any], *, context: str) -> tuple[str | None, str | None, str | None]:
+    """Validate and return a node's canonical weight path, its digest and the format the digest is in.
+
+    All three are None for a node without weights.
+    """
 
     weights = _require_dict(manifest.get("weights"), field="weights", context=context)
     num_params = weights.get("num_params")
@@ -140,17 +217,18 @@ def node_weights_identity(manifest: dict[str, Any], *, context: str) -> tuple[st
     if digest is None:
         if path is not None or weight_format is not None or num_params != 0:
             raise ValueError(f"{context} has inconsistent empty weight metadata")
-        return None, None
+        return None, None, None
     if not isinstance(digest, str):
         raise ValueError(f"{context} field 'weights.digest' must be a string or null")
     validate_state_id(digest)
     if path != "weights.pt":
         raise ValueError(f"{context} weight path must be 'weights.pt', got {path!r}")
-    if weight_format != NODE_WEIGHTS_BACKEND_FORMAT:
+    if weight_format not in READABLE_NODE_WEIGHTS_BACKEND_FORMATS:
         raise ValueError(
-            f"{context} weight format mismatch: expected " f"{NODE_WEIGHTS_BACKEND_FORMAT!r}, got {weight_format!r}"
+            f"{context} weight format mismatch: expected one of "
+            f"{list(READABLE_NODE_WEIGHTS_BACKEND_FORMATS)}, got {weight_format!r}"
         )
-    return path, digest
+    return path, digest, weight_format
 
 
 def validate_node_manifest(
@@ -181,7 +259,7 @@ def validate_node_manifest(
     if callable_id is not None and not isinstance(callable_id, str):
         raise ValueError(f"{context} field 'callable_id' must be a string or null")
     metadata = _require_dict(manifest.get("metadata"), field="metadata", context=context)
-    _, weights_digest = node_weights_identity(manifest, context=context)
+    _, weights_digest, _ = node_weights_identity(manifest, context=context)
     # The history is no part of the state ID, but must be well formed
     NodeHistory.from_manifest(manifest.get("history"), context=context)
     state_payload = {

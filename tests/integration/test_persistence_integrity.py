@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Literal
 
@@ -7,7 +9,7 @@ import pytest
 import torch
 
 from neubau import Network
-from neubau.constants import NODE_PART_FORMAT
+from neubau.constants import NODE_PART_FORMAT, NODE_WEIGHTS_BACKEND_FORMAT, SERIALIZED_DIGEST_WEIGHTS_FORMAT
 from neubau.node_types import FullyConnectedNode, InputNode, OutputNode
 from neubau.persistence import (
     load_checkpoint,
@@ -31,6 +33,7 @@ from neubau.persistence.networks import network_state_part_dir
 import neubau.persistence.networks as persistence_networks
 from neubau.persistence.nodes import node_part_dir, node_state_part_dir
 import neubau.persistence.nodes as persistence_nodes
+from neubau.persistence.validation import serialized_state_dict_digest, state_dict_digest
 
 
 StoreName = Literal["nodes", "networks", "checkpoints"]
@@ -134,6 +137,111 @@ def test_node_files_written_by_neubau_0_1_0_still_load(tmp_path: Path) -> None:
     assert loaded.model is not None and node.model is not None
     for key, value in node.model.state_dict().items():
         assert torch.equal(loaded.model.state_dict()[key], value)
+
+
+@contextmanager
+def _writing_weights_as_neubau_0_3_0() -> Iterator[None]:
+    # 0.3.0 recorded a digest of the weights as torch.save serialises them, under the format
+    # torch.state_dict.v1, and worked out the state ID from that digest
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(persistence_nodes, "state_dict_digest", serialized_state_dict_digest)
+        patch.setattr(persistence_nodes, "NODE_WEIGHTS_BACKEND_FORMAT", SERIALIZED_DIGEST_WEIGHTS_FORMAT)
+        yield
+
+
+def _node_manifest(parts_dir: Path, node: Any, state_id: str) -> dict[str, Any]:
+    return DEFAULT_BACKEND.read_manifest(path=node_state_part_dir(parts_dir, node.object_id, state_id) / "node.json")
+
+
+def _weights_entry(parts_dir: Path, node: Any, state_id: str) -> dict[str, Any]:
+    return dict(_node_manifest(parts_dir, node, state_id)["weights"])
+
+
+def test_node_weights_are_saved_with_a_digest_of_their_contents(tmp_path: Path) -> None:
+    node = FullyConnectedNode(name="node", in_features=3, out_features=2)
+    state_id = save_node(node, parts_dir=tmp_path)
+    assert node.model is not None
+
+    weights = _weights_entry(tmp_path, node, state_id)
+
+    assert weights["format"] == NODE_WEIGHTS_BACKEND_FORMAT == "torch.state_dict.v2"
+    assert weights["digest"] == state_dict_digest(dict(node.model.state_dict()))
+
+
+def test_node_files_with_the_weight_digest_of_neubau_0_3_0_still_load(tmp_path: Path) -> None:
+    node = FullyConnectedNode(name="node", in_features=3, out_features=2)
+    with _writing_weights_as_neubau_0_3_0():
+        state_id = save_node(node, parts_dir=tmp_path)
+    assert _weights_entry(tmp_path, node, state_id)["format"] == "torch.state_dict.v1"
+
+    loaded = load_node(node.object_id, parts_dir=tmp_path)
+
+    assert loaded.last_saved_state_id == state_id
+    assert loaded.model is not None and node.model is not None
+    for key, value in node.model.state_dict().items():
+        assert torch.equal(loaded.model.state_dict()[key], value)
+
+    # Saved again, the same weights get a state of the current format, which follows the old one
+    new_state_id = save_node(loaded, parts_dir=tmp_path)
+    assert new_state_id != state_id
+    assert _weights_entry(tmp_path, loaded, new_state_id)["format"] == NODE_WEIGHTS_BACKEND_FORMAT
+    assert _node_manifest(tmp_path, loaded, new_state_id)["history"]["parent"]["state_id"] == state_id
+    reloaded = load_node(node.object_id, parts_dir=tmp_path)
+    assert reloaded.last_saved_state_id == new_state_id
+    assert reloaded.model is not None
+    for key, value in node.model.state_dict().items():
+        assert torch.equal(reloaded.model.state_dict()[key], value)
+
+
+def test_a_checkpoint_of_neubau_0_3_0_is_loaded_and_saved_in_the_current_format(tmp_path: Path) -> None:
+    old_dir, new_dir = tmp_path / "old", tmp_path / "new"
+    with _writing_weights_as_neubau_0_3_0():
+        checkpoint_id, network, node = _saved_bundle(old_dir)
+    assert _weights_entry(old_dir, node, str(node.last_saved_state_id))["format"] == "torch.state_dict.v1"
+
+    loaded = load_checkpoint(checkpoint_id, parts_dir=old_dir)
+    save_checkpoint(
+        name="integrity",
+        networks=loaded.networks,
+        parts_dir=new_dir,
+        checkpoint_object_id=checkpoint_id,
+        metadata=loaded.metadata,
+        phase=loaded.phase,
+    )
+
+    resaved = load_checkpoint(checkpoint_id, parts_dir=new_dir).networks["main"]
+    hidden = resaved.nodes["hidden"]
+    assert _weights_entry(new_dir, hidden, str(hidden.last_saved_state_id))["format"] == NODE_WEIGHTS_BACKEND_FORMAT
+    inputs = torch.randn(4, 3)
+    assert torch.equal(resaved(input=inputs)["output"], network(input=inputs)["output"])
+
+
+def test_changed_weights_in_a_file_of_neubau_0_3_0_are_refused_with_what_the_digest_depends_on(
+    tmp_path: Path,
+) -> None:
+    node = FullyConnectedNode(name="node", in_features=3, out_features=2)
+    with _writing_weights_as_neubau_0_3_0():
+        state_id = save_node(node, parts_dir=tmp_path)
+    assert node.model is not None
+    wrong_state = {key: torch.zeros_like(value) for key, value in node.model.state_dict().items()}
+    state_path = node_state_part_dir(tmp_path, node.object_id, state_id)
+    DEFAULT_BACKEND.write_state_dict(path=state_path / "weights.pt", state_dict=wrong_state)
+
+    with pytest.raises(ValueError, match="weight digest mismatch.*depends on the build of PyTorch"):
+        load_node(node.object_id, parts_dir=tmp_path)
+
+
+def test_node_load_refuses_a_weight_format_it_does_not_read(tmp_path: Path) -> None:
+    # The weights' format is no part of the state ID, like the node's
+    node = FullyConnectedNode(name="node", in_features=3, out_features=2)
+    state_id = save_node(node, parts_dir=tmp_path)
+    manifest_path = node_state_part_dir(tmp_path, node.object_id, state_id) / "node.json"
+    manifest = DEFAULT_BACKEND.read_manifest(path=manifest_path)
+    manifest["weights"]["format"] = "torch.state_dict.v9"
+    DEFAULT_BACKEND.write_manifest(path=manifest_path, payload=manifest)
+
+    with pytest.raises(ValueError, match=r"weight format mismatch: expected one of .*got 'torch.state_dict.v9'"):
+        load_node(node.object_id, parts_dir=tmp_path)
 
 
 def test_node_load_refuses_a_format_it_does_not_read(tmp_path: Path) -> None:
