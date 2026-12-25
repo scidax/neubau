@@ -2,10 +2,10 @@
 
 Work planned for NEUBAU after 0.3.0, and the order it is taken up in. The roadmap gives no dates.
 Every item has a number, which it keeps; an item leaves the roadmap for the
-[changelog](https://github.com/scidax/neubau/blob/main/CHANGELOG.md) once it is built, as item 3,
-the cache's row copy, item 6, the timing of continuous batching, and item 16, the tests of sharded
-networks with NCCL, have. While the version is below 1.0, planned work may change the API and the
-save format.
+[changelog](https://github.com/scidax/neubau/blob/main/CHANGELOG.md) once it is built, as item 1,
+a published model extended, saved and loaded again, item 3, the cache's row copy, item 6, the
+timing of continuous batching, and item 16, the tests of sharded networks with NCCL, have. While the
+version is below 1.0, planned work may change the API and the save format.
 
 ## Order of work
 
@@ -13,9 +13,10 @@ NEUBAU is developed beside neubau-lm, a language-model project built on it, and 
 needs next comes first. A measurement comes before the kernel it would justify, and the measurements
 share a rented GPU.
 
-1. **Published models as graphs of nodes, without a GPU.** A published model extended, saved and
-   loaded again (1), and low-rank adapters as nodes (2). The cache's row copy came first, since
-   neubau-lm scores a benchmark with it and then gives up a cache of its own.
+1. **Published models as graphs of nodes, without a GPU.** Low-rank adapters as nodes (2). The
+   cache's row copy came first, since neubau-lm scores a benchmark with it and then gives up a
+   cache of its own, and then a published model extended, saved and loaded again. Both left the
+   roadmap for the changelog.
 2. **Measurements on a rented GPU.** Done on 24 December 2026, on one RTX 4090 and on two: the
    gradients and the speed of packed documents under flex attention and block masks on longer
    sequences (see 10 and 11), continuous batching in neubau-lm's rollouts, and the tests of sharded
@@ -42,15 +43,6 @@ NEUBAU builds GPT-2 and the models in Llama's layout from their published weight
 to a model class is that the model's parts are nodes, which can be frozen, extended, shared and
 saved one by one.
 
-- **1. A published model extended, saved and loaded again.** `zero_output_layer` and `dense_to_moe`
-  take the layer options of Llama's layout (RMS norms, rotary positions, grouped-query attention and
-  SwiGLU), and in a pre-norm stack a layer inserted at zero output keeps the network's function
-  exactly. The tests cover a loaded model that is saved and loaded, and one that is deepened and
-  exported, but not the whole of what a user would do: a model from `build_llama_lm` gets such
-  layers, or mixtures whose experts start as copies of its feed-forward layers, keeps its outputs,
-  saves its new nodes beside one copy of the model's own, loads again with that copy shared by
-  several extensions, and still exports with `llama_state_dict` where its layout allows. With an
-  example in the README.
 - **2. Low-rank adapters as nodes.** neubau-lm has them for the layers of its own models: a layer's
   factors live in a node of their own, start at zero output, are saved apart from the layer's
   weights and can be folded into them. Moved here, they get the slots of every layer NEUBAU builds,

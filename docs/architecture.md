@@ -1268,6 +1268,14 @@ Input ports on a node must be unique and contiguous. The graph must be acyclic. 
 or unlinking nodes refreshes reverse edges, topological execution order, schema
 configuration, and PyTorch module registration.
 
+A node's input ports are linked in order, and the nodes themselves in any order: schemas are
+configured once every node that feeds another is fed itself, and until then a call or a save
+raises a `ValueError` that names the node without inputs. `Network(name, nodes=...,
+connections=...)` links a network at once, from connections by source key as
+`network.connections` holds them. It checks them as `link` does and takes them in any order.
+If they do not make a whole graph that the nodes fit, it raises a `ValueError` and the nodes
+keep the schemas they had. Loading builds a network this way.
+
 At runtime, `Network.forward(**kwargs)`:
 
 1. Resolves required inputs from `InputNode.name`.
@@ -1298,6 +1306,13 @@ encoder bodies, experts, and core processing sections.
 Schema reuse remains part of sharing safety. One strict node instance cannot be reused
 with incompatible inferred schemas; schemas that differ only where one side has a
 wildcard dimension are compatible.
+
+A second network over all the nodes of a first is `Network(name, nodes=first.nodes,
+connections=first.connections, run_settings=first.run_settings)`. It keeps copies of both
+mappings, so `insert_node`, `replace_node`, `link` and `add_node` change it alone, while the
+node objects, their parameters and their saved states are the first network's. Several
+extensions of one model are made this way (see "Extensions beside one copy of a model" below).
+The run settings of single nodes, the metadata and the object ID are not taken over.
 
 ### PyTorch module integration
 
@@ -1719,6 +1734,16 @@ settings and the expert placement, so neither the object ID nor the time of writ
 Saving a network first saves its reachable nodes. Loading reconstructs referenced nodes,
 then rebuilds connections, execution order, schemas, and module registration.
 
+Networks that share nodes share them on disk when they are saved into one directory, in one
+checkpoint or one by one: a node state that is there already is not written again, and each
+manifest refers to it by object and state ID. Nodes are kept by object ID, so nodes of the same
+name or key in different networks never collide. `load_network` and `Network.load` build node
+objects of their own on every call. With one `node_cache`, a dict that starts empty and keeps
+the loaded nodes by object and state ID, the networks loaded share the node objects of the
+states they have in common, as the networks of one checkpoint do. A node found in the dict is
+the object that was loaded first, on the device it was loaded to and with the weights it holds
+by then, so such networks are loaded together, to one `map_location`, before any of them trains.
+
 ### Checkpoints
 
 A checkpoint is a named collection of network references. It is useful for large systems
@@ -1870,6 +1895,42 @@ and sliding windows shorter than the sequences included, to 1e-5; dynamic scalin
 by step with Transformers' cache, as their frequencies change while it grows. Phi-3's generation
 with LongRoPE is not compared: `Phi3ForCausalLM.generate` computes the whole sequence again once it
 outgrows the original context, where NEUBAU's cache keeps the keys of the earlier calls.
+
+### Extensions beside one copy of a model
+
+A published model is extended without a second copy of it, from parts described above. The model
+is frozen (`neubau.utils.freeze_network`, or `requires_grad_(False)` on what should not train)
+and saved. Each extension is a network of its own over the model's node objects (see "Node
+sharing between networks") that takes new nodes: layers from `zero_output_layer` with
+`insert_node`, which keep the outputs exactly in the pre-norm stacks of Llama's layout, or
+layers from `dense_to_moe` with `replace_node`, which keep them up to rounding at every position
+that is not padding. Saved into the model's directory, an extension writes its new nodes and a
+manifest that refers to the model's node states, and extensions loaded with one `node_cache`
+hold the model's nodes once (see "Network persistence"). The key-value cache runs an extension
+as it runs the model. A deepened extension exports with `llama_state_dict` as a Llama with more
+layers, in the order they run; one with mixtures is no longer in the layout and is refused.
+`tests/integration/test_published_model_extensions.py` walks all of it on a small random model.
+
+Only what is new trains. Frozen parameters get no gradients, so an optimiser over the
+extension's parameters leaves them as they are, `record_training` adds records to the nodes
+that train and to no others, and the next save writes new states of those nodes alone. The
+experts of `dense_to_moe` are copies and start frozen where the layer's weights are; the router
+is new and trains, and `requires_grad_(True)` on the mixture's `model` lets the experts train.
+Which nodes an extension added is read from the two networks, as the keys whose node object is
+not the model's, `[key for key, node in extension.nodes.items() if model.nodes.get(key) is not
+node]`: a node's history records what trained it, not which network it came from.
+
+Three things cost more than they might:
+
+- Whether a weight trains is part of its node's state, and each node state holds its weights.
+  A model that is frozen after it was saved is therefore saved a second time, whole, by the
+  next save. Freeze it before its first save.
+- `dense_to_moe` returns a new layer that holds a copy of the layer's attention and norms next
+  to the mixture, as every transformation returns a copy. These weights are saved beside the
+  model's own, and again with every later state of that layer, which also changes when only its
+  mixture was trained, since the layer's state refers to the mixture's.
+- Saving an extension reads the model's saved weights again to check that each state on disk
+  is whole.
 
 ## Architectural invariants
 

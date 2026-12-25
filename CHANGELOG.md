@@ -34,9 +34,36 @@ version is below 1.0, minor versions may change the public API and the save form
   trained nodes without the checkpoint's history, and the states it saved started a new lineage.
   Child nodes take the histories of the child nodes of `source` in the same places, and nodes of
   other classes or with other child nodes are refused before anything changes.
+- **A published model extended beside one copy of it.** A model from `build_llama_lm` is frozen
+  and saved, and each extension of it is a network of its own over the model's node objects that
+  takes layers from `zero_output_layer`, which keep its logits exactly, or mixtures from
+  `dense_to_moe`, whose experts start as copies of its feed-forward layers and keep the logits up
+  to rounding. Saved into the model's directory, an extension writes its new nodes beside the
+  model's node states and refers to those, and extensions loaded with one `node_cache` hold the
+  model's nodes once. Only the new nodes train, and the next save writes new states of those
+  alone. `generate` gives an extension the same tokens with its key-value cache as without. A
+  deepened extension exports with `llama_state_dict` as a Llama with more layers, and one with
+  mixtures is refused as no longer in Llama's layout. Integration tests walk the whole of it on a
+  small random model, the README has an example, and the architecture notes describe it
+  ("Extensions beside one copy of a model"), with what costs more than it might: a model frozen
+  after its first save is saved a second time, and a layer from `dense_to_moe` holds a copy of
+  its attention and norms. Two additions make the workflow possible:
+  - `Network(name, nodes=..., connections=...)` links a network at once, from connections by
+    source key as `network.connections` holds them, in any order. `Network("second",
+    nodes=first.nodes, connections=first.connections)` is a second network over the node objects
+    of `first`, which `insert_node` and `replace_node` then change alone. Connections that name
+    missing nodes, repeat one another or make no whole graph that the nodes fit raise
+    `ValueError`, and the nodes keep the schemas they had.
+  - `Network.load(..., node_cache=...)` takes the dict that `load_network` takes: networks loaded
+    with one dict share the node objects of the saved node states they have in common.
 
 ### Fixed
 
+- **Linking a node before its source had inputs raised `KeyError`.** `Network.link` configures
+  schemas as far as the graph allows, and failed with a bare `KeyError` of the source's key when
+  a node that is no input node fed another before anything fed it, so a graph could only be
+  linked from its inputs on. Nodes now link in any order, and a call or a save of a network in
+  which such a node still lacks its inputs raises a `ValueError` that names both nodes.
 - **Saved weights did not load on another operating system.** The digest that a node's manifest
   records of its weights, and that loading checks, hashed each tensor as `torch.save` serialises
   it. That holds PyTorch's `serialization_id`, and half of it is a hash from the C++ standard

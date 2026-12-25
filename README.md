@@ -414,6 +414,73 @@ print(tokens.shape)  # 4 new tokens; the cache holds 2 key and value heads per l
 torch.Size([1, 4])
 ```
 
+A model read this way can be extended without a second copy of it. Freeze it and save it once. An extension is another
+network over the same node objects, `Network(name, nodes=llama.nodes, connections=llama.connections)`, which takes new
+nodes with `insert_node` or `replace_node` and leaves the model's own network as it was. Saved into the same directory,
+it adds its new nodes beside the model's, and networks loaded with one `node_cache` share the model's nodes in memory as
+they do on disk. A layer from `zero_output_layer` keeps the outputs exactly, and the deepened model still exports with
+`llama_state_dict`:
+
+```python
+import torch
+
+from neubau import Network, insert_node, zero_output_layer
+from neubau.factories import build_llama_lm, llama_state_dict
+from neubau.utils import freeze_network, make_causal_mask
+from neubau.visualization import list_saved_nodes
+
+config = dict(vocab_size=100, hidden_size=64, intermediate_size=128, num_hidden_layers=2, num_attention_heads=4,
+              num_key_value_heads=2, max_position_embeddings=64, rms_norm_eps=1e-5)
+weights = llama_state_dict(build_llama_lm(**config))  # stands in for load_file("model.safetensors")
+# Frozen before its first save: whether a weight trains is part of a node's saved state
+llama = freeze_network(build_llama_lm(weights, **config)).eval()
+llama.save()
+print(len(list_saved_nodes()), "nodes saved")
+
+
+def extend(name: str, after: str) -> Network:
+    """A network over the model's own node objects, with one new layer that starts at zero output."""
+    extension = Network(name, nodes=llama.nodes, connections=llama.connections, run_settings=llama.run_settings)
+    layer = zero_output_layer(extension.nodes[after], name=f"{name}_layer").node
+    insert_node(extension, layer.name, layer, after=after)
+    return extension.eval()
+
+
+early, late = extend("early", after="text_encoder_0"), extend("late", after="text_encoder_1")
+inputs = dict(input_ids=torch.randint(0, 100, (2, 8)), pad_mask=torch.zeros(2, 8, dtype=torch.bool),
+              causal_mask=make_causal_mask(8))
+logits = llama(**inputs)["logits"]
+print("same logits:", torch.equal(early(**inputs)["logits"], logits), torch.equal(late(**inputs)["logits"], logits))
+
+early.save()
+late.save()
+print(len(list_saved_nodes()), "nodes saved")
+
+node_cache: dict = {}  # networks loaded with one cache share the node objects they have in common
+base, first, second = (Network.load(network.object_id, node_cache=node_cache) for network in (llama, early, late))
+print("nodes all three share:", sum(first.nodes[key] is second.nodes[key] is node for key, node in base.nodes.items()))
+print("tensors that train:", [sum(p.requires_grad for p in network.parameters()) for network in (base, first, second)])
+
+deeper = build_llama_lm(llama_state_dict(first), **{**config, "num_hidden_layers": 3}).eval()
+print("exports as a Llama of three layers:", torch.equal(deeper(**inputs)["logits"], logits))
+```
+
+```text
+10 nodes saved
+same logits: True True
+12 nodes saved
+nodes all three share: 10
+tensors that train: [0, 6, 6]
+exports as a Llama of three layers: True
+```
+
+Only what is new trains: an optimiser over `first.parameters()` leaves the frozen weights as they are, and saving
+`first` again writes a new state of its new layer alone. `dense_to_moe` extends a model the same way, with
+`replace_node`: each layer gets a mixture whose experts start as copies of its feed-forward layers, which keeps the
+outputs up to rounding at every position that is not padding. The copies of frozen weights start frozen, the routers
+train, and `layer.ffn_node.model.requires_grad_(True)` lets the experts train as well. A model with mixtures is no
+longer in Llama's layout, and `llama_state_dict` refuses it.
+
 ## Text generation
 
 `generate` extends a batch of prompts with a causal language model, such as one from `build_default_lm`,
