@@ -20,6 +20,8 @@ from neubau import (
     FFNExpertNode,
     Network,
     SparseTopKMoELayerNode,
+    adapters_disabled,
+    add_lora_adapters,
     dense_to_moe,
     generate,
     insert_node,
@@ -429,3 +431,51 @@ def test_mixtures_of_the_feed_forward_layers_keep_the_logits_and_save_beside_the
     assert {object_id for object_id in saved if saved[object_id] != states[object_id]} == new_nodes
     reloaded = load_network(mixtures.object_id, parts_dir=tmp_path).eval()
     assert torch.equal(_logits(reloaded, input_ids), _logits(loaded, input_ids))
+
+
+def test_low_rank_adapters_and_a_new_layer_extend_one_saved_copy_of_the_model(tmp_path: Path) -> None:
+    base, _, _ = _published_model(tmp_path)
+    input_ids = torch.randint(0, LLAMA["vocab_size"], (2, SEQ_LEN))
+    expected = _logits(base, input_ids, PAD_MASK)
+    base_states = _saved_states(tmp_path)
+    base_weights = _weights(base)
+
+    # Two extensions of the model: low-rank adapters on its layers, and a new layer
+    adapted = _extension(base, "adapted")
+    adapters = add_lora_adapters(adapted, rank=2, alpha=4.0, generator=torch.Generator().manual_seed(0))
+    deepened = _deepened(base, "deepened", after="text_encoder_0")
+    assert torch.equal(_logits(adapted, input_ids, PAD_MASK), expected)
+    assert set(adapted.nodes) - set(base.nodes) == {node.name for node in adapters}
+
+    # Only the factors train. The layers are the model's own, so every network over them computes
+    # with the adapters while they are switched on, and without them the model is as it was.
+    _train(adapted)
+    trained = _logits(adapted, input_ids, PAD_MASK)
+    assert not torch.allclose(trained, expected, atol=ROUNDING)
+    assert all(torch.equal(tensor, base_weights[name]) for name, tensor in base.state_dict().items())
+    assert torch.equal(_logits(base, input_ids, PAD_MASK), trained)
+    with adapters_disabled(adapted):
+        assert torch.equal(_logits(base, input_ids, PAD_MASK), expected)
+        assert torch.equal(_logits(deepened, input_ids, PAD_MASK), expected)
+
+    # Saved into the model's directory, each extension adds its own nodes and no state of the model's
+    adapted.save(parts_dir=tmp_path)
+    deepened.save(parts_dir=tmp_path)
+    states = _saved_states(tmp_path)
+    assert all(states[object_id] == base_states[object_id] for object_id in base_states)
+    new_nodes = {node.object_id for node in adapters} | {deepened.nodes["extra"].object_id}
+    assert set(states) - set(base_states) == new_nodes
+    base_refs = _node_refs(tmp_path, base)
+    assert {key: ref for key, ref in _node_refs(tmp_path, adapted).items() if key in base_refs} == base_refs
+
+    # Loaded with one cache, the three hold the model's nodes once, and the adapters are attached again
+    node_cache: dict[str, Any] = {}
+    loaded_base, loaded_adapted, loaded_deepened = (
+        load_network(network.object_id, parts_dir=tmp_path, node_cache=node_cache).eval()
+        for network in (base, adapted, deepened)
+    )
+    assert all(loaded_adapted.nodes[key] is node for key, node in loaded_base.nodes.items())
+    assert torch.equal(_logits(loaded_adapted, input_ids, PAD_MASK), trained)
+    with adapters_disabled(loaded_adapted):
+        assert torch.equal(_logits(loaded_base, input_ids, PAD_MASK), expected)
+        assert torch.equal(_logits(loaded_deepened, input_ids, PAD_MASK), expected)
