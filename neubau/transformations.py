@@ -8,6 +8,12 @@ original in a network, and :func:`insert_node` adds one, such as a layer from
 feed-forward node, such as an expert pool, its transformed copy. :func:`output_drift` measures how far the outputs move;
 approximate transformations, such as :func:`post_norm_to_pre_norm` and
 :func:`learned_to_rotary`, need a short repair by training.
+
+A transformation that draws weights takes a ``generator``. :func:`zero_output_layer`,
+:func:`dense_to_moe`, :func:`dense_to_shared_moe` and :func:`split_expert` build nodes, whose
+modules PyTorch initialises from its global stream; with a generator they draw from it alone and
+leave the global stream as it was, so the same generator gives the same node in every process,
+whatever was drawn before.
 """
 
 from __future__ import annotations
@@ -381,8 +387,10 @@ def dense_to_moe(
     expert is an :class:`FFNExpertNode` with the weights of the feed-forward layers, plus normal
     noise of standard deviation ``noise_std`` drawn with ``generator``, gated
     (``gated_ffn=True``) where the layers are, such as the SwiGLU layers of Llama-style models,
-    and without biases (``ffn_bias=False``) where the layers have none. The router starts with the initial weights of a new
-    :class:`SoftmaxGatingNode`; ``top_k`` and ``capacity_factor`` are the mixture's.
+    and without biases (``ffn_bias=False``) where the layers have none. The router starts with
+    the initial weights of a new :class:`SoftmaxGatingNode`, drawn from ``generator`` as well
+    (see :func:`_initial_weights_from`), by default from PyTorch's global stream; ``top_k`` and
+    ``capacity_factor`` are the mixture's.
 
     The top-k combine weights of the mixture sum to one, so a mixture of equal experts gives
     the dense layer's outputs, up to rounding, whichever experts the router selects, as long as
@@ -423,7 +431,9 @@ def dense_to_moe(
         noise_std=noise_std,
         generator=generator,
     )
-    mixture = _mixture_of_copies(stack, name=name, top_k=top_k, capacity_factor=capacity_factor, experts=expert_nodes)
+    mixture = _mixture_of_copies(
+        stack, name=name, top_k=top_k, capacity_factor=capacity_factor, experts=expert_nodes, generator=generator
+    )
 
     # Assemble the result
     transformed: Node
@@ -470,7 +480,8 @@ def dense_to_shared_moe(
     mixture of experts, an expert pool, that every copy holds as its ``ffn_node``, as causal
     population layers share theirs: one router, named ``f"{name}_gate"``, and
     ``experts_per_layer`` copies of each layer's feed-forward layers in the layers' order, plus
-    normal noise of standard deviation ``noise_std`` drawn with ``generator``. ``name`` defaults
+    normal noise of standard deviation ``noise_std`` drawn with ``generator``, as the router's
+    initial weights are (see :func:`_initial_weights_from`). ``name`` defaults
     to ``f"{layers[0].name}_shared_moe"``; ``top_k`` and ``capacity_factor`` are the mixture's.
     Put each copy in its layer's place with :func:`replace_node`, and keep the pool shared when
     transforming it with :func:`replace_ffn_node`.
@@ -535,7 +546,7 @@ def dense_to_shared_moe(
             generator=generator,
         )
     mixture = _mixture_of_copies(
-        first_layer.ffn, name=name, top_k=top_k, capacity_factor=capacity_factor, experts=experts
+        first_layer.ffn, name=name, top_k=top_k, capacity_factor=capacity_factor, experts=experts, generator=generator
     )
 
     # Give every copy of a layer the pool
@@ -601,13 +612,14 @@ def split_expert(
             raise ValueError(f"split_expert needs a router with a bias, but {gate.name!r} has none")
 
         # The router: the new expert's row copies the split expert's, and both lose log 2
-        new_gate = SoftmaxGatingNode(
-            name=gate.name,
-            d_model=gate.d_model,
-            num_experts=gate.num_experts + 1,
-            router_dtype=gate.router_dtype,
-            use_noisy_gating=gate.use_noisy_gating,
-        )
+        with _initial_weights_from(generator):
+            new_gate = SoftmaxGatingNode(
+                name=gate.name,
+                d_model=gate.d_model,
+                num_experts=gate.num_experts + 1,
+                router_dtype=gate.router_dtype,
+                use_noisy_gating=gate.use_noisy_gating,
+            )
         _adopt_settings(gate, new_gate)
         with torch.no_grad():
             bias = torch.cat([linear.bias, linear.bias[expert : expert + 1]])
@@ -684,14 +696,18 @@ def dropped_pairs(node: SparseTopKMoELayerNode, x: Tensor, pad_mask: Tensor | No
 # ---------------------------------------------------------------------------
 
 
-def zero_output_layer(template: LayerT, *, name: str) -> Transformation[LayerT]:
+def zero_output_layer(
+    template: LayerT, *, name: str, generator: torch.Generator | None = None
+) -> Transformation[LayerT]:
     """Return a new layer like ``template`` whose attention and feed-forward branches start at zero output.
 
     ``template`` is an :class:`EncoderLayer` or a :class:`CausalEncoderLayer`. The new layer,
     named ``name``, has the template's type, options, those of open models included (such as
     grouped-query attention, rotary positions, RMS norms and gated feed-forward layers), and own
-    run settings, and new initial weights; with an ``ffn_node`` it gets a new node of the same
-    kind, named ``f"{name}_moe"`` for a mixture and ``f"{name}_ffn"`` otherwise. The output
+    run settings, and new initial weights, drawn from ``generator`` (see
+    :func:`_initial_weights_from`), by default from PyTorch's global stream; with an ``ffn_node``
+    it gets a new node of the same kind, named ``f"{name}_moe"`` for a mixture and
+    ``f"{name}_ffn"`` otherwise. The output
     projection of its attention and the output layer of every feed-forward stack are zero,
     weights and biases, so both residual branches add zero. They get gradients at once, and
     the other new weights after the first update.
@@ -717,10 +733,11 @@ def zero_output_layer(template: LayerT, *, name: str) -> Transformation[LayerT]:
     # Build the layer
     child = template.ffn_node
     new_child = None
-    if child is not None:
-        new_child = _fresh_like(child, f"{name}_moe" if isinstance(child, MoELayerNode) else f"{name}_ffn")
     options = type(template)._options_from_payload(template.to_persisted_config())
-    layer = cast(LayerT, type(template)(name=name, ffn_node=new_child, **options))
+    with _initial_weights_from(generator):
+        if child is not None:
+            new_child = _fresh_like(child, f"{name}_moe" if isinstance(child, MoELayerNode) else f"{name}_ffn")
+        layer = cast(LayerT, type(template)(name=name, ffn_node=new_child, **options))
     _adopt_settings(template, layer)
     _place_like(layer, template.self_attn.in_proj_weight)
     _set_training_mode(layer, template.self_attn.training)
@@ -1425,15 +1442,17 @@ def _expert_copies(
     first, _, second = _feed_forward_layers(stack, owner)
     experts: list[Node] = []
     for index in indices:
-        expert = FFNExpertNode(
-            name=f"{name}_expert_{index}",
-            d_model=first.in_features,
-            d_ff=_hidden_units(stack, owner),
-            dropout_p=dropout_p,
-            activation=cast(Any, activation),
-            gated_ffn=_is_gated(stack),
-            ffn_bias=first.bias is not None,
-        )
+        # The copied weights replace the expert's initial ones, which a generator draws all the same
+        with _initial_weights_from(generator):
+            expert = FFNExpertNode(
+                name=f"{name}_expert_{index}",
+                d_model=first.in_features,
+                d_ff=_hidden_units(stack, owner),
+                dropout_p=dropout_p,
+                activation=cast(Any, activation),
+                gated_ffn=_is_gated(stack),
+                ffn_bias=first.bias is not None,
+            )
         _place_like(expert, first.weight)
         expert_model = cast(torch.nn.Module, expert.model)
         expert_first, _, expert_second = _feed_forward_layers(expert_model, expert)
@@ -1445,22 +1464,32 @@ def _expert_copies(
 
 
 def _mixture_of_copies(
-    stack: torch.nn.Module, *, name: str, top_k: int, capacity_factor: float, experts: list[Node]
+    stack: torch.nn.Module,
+    *,
+    name: str,
+    top_k: int,
+    capacity_factor: float,
+    experts: list[Node],
+    generator: torch.Generator | None,
 ) -> SparseTopKMoELayerNode:
-    """Return a mixture of ``experts`` with a new router, placed like ``stack`` and in its training mode."""
+    """Return a mixture of ``experts`` with a new router, placed like ``stack`` and in its training mode.
+
+    The router's initial weights are drawn from ``generator``, by default from the global stream.
+    """
 
     reference = next(stack.parameters())
-    gating_node = SoftmaxGatingNode(name=f"{name}_gate", d_model=reference.shape[-1], num_experts=len(experts))
-    _place_like(gating_node, reference)
-    mixture = SparseTopKMoELayerNode(
-        name=name,
-        d_model=gating_node.d_model,
-        num_experts=len(experts),
-        top_k=top_k,
-        capacity_factor=float(capacity_factor),
-        gating_node=gating_node,
-        expert_nodes=experts,
-    )
+    with _initial_weights_from(generator):
+        gating_node = SoftmaxGatingNode(name=f"{name}_gate", d_model=reference.shape[-1], num_experts=len(experts))
+        _place_like(gating_node, reference)
+        mixture = SparseTopKMoELayerNode(
+            name=name,
+            d_model=gating_node.d_model,
+            num_experts=len(experts),
+            top_k=top_k,
+            capacity_factor=float(capacity_factor),
+            gating_node=gating_node,
+            expert_nodes=experts,
+        )
     _set_training_mode(mixture, stack.training)
     return mixture
 
@@ -1668,6 +1697,38 @@ def _generator_device(generator: torch.Generator | None) -> torch.device:
     """Return the device on which ``generator`` draws."""
 
     return torch.device("cpu") if generator is None else generator.device
+
+
+@contextlib.contextmanager
+def _initial_weights_from(generator: torch.Generator | None) -> Iterator[None]:
+    """Let the modules built in the block draw their initial weights from ``generator``.
+
+    PyTorch's modules draw their initial weights from the global stream of the CPU. For the
+    block that stream continues ``generator``, which afterwards stands where the block stopped
+    drawing, and then gets its own state back: the same generator gives the same weights, and
+    the global stream is left as it was. A generator of another device cannot lend its state to
+    the CPU's stream and gives the block's stream its seed instead. Nothing in the block may
+    draw from ``generator`` itself, whose state is on loan. Without a generator the block draws
+    from the global stream, as modules do. The global stream is the process's: not for threads
+    that draw from it at the same time.
+    """
+
+    if generator is None:
+        yield
+        return
+    global_state = torch.default_generator.get_state()
+    on_cpu = generator.device.type == "cpu"
+    if on_cpu:
+        torch.default_generator.set_state(generator.get_state())
+    else:
+        seed = torch.randint(2**62, (1,), generator=generator, device=generator.device)
+        torch.default_generator.manual_seed(int(seed.item()))
+    try:
+        yield
+    finally:
+        if on_cpu:
+            generator.set_state(torch.default_generator.get_state())
+        torch.default_generator.set_state(global_state)
 
 
 @contextlib.contextmanager

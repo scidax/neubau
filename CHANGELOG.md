@@ -80,6 +80,16 @@ version is below 1.0, minor versions may change the public API and the save form
   - `Network.load(..., node_cache=...)` takes the dict that `load_network` takes: networks loaded
     with one dict share the node objects of the saved node states they have in common.
 
+- **New nodes from a generator.** `zero_output_layer(template, name=..., generator=...)` draws
+  the new layer's initial weights from the generator, and the `generator` of `dense_to_moe` and
+  `dense_to_shared_moe` now gives the new router its initial weights as well as the experts their
+  noise. PyTorch initialises modules from its global stream; with a generator these
+  transformations, and `split_expert`, draw from it alone and leave the global stream as it was,
+  so the same generator gives the same node in every process, whatever was drawn before. Without
+  one they draw from the global stream, as before. With a generator and `noise_std` above zero,
+  the experts' noise is other numbers than in 0.3.0, since the generator now also draws the
+  weights of the modules built before it.
+
 ### Fixed
 
 - **Linking a node before its source had inputs raised `KeyError`.** `Network.link` configures

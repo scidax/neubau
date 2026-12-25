@@ -1983,7 +1983,9 @@ and saved. Each extension is a network of its own over the model's node objects 
 sharing between networks") that takes new nodes: layers from `zero_output_layer` with
 `insert_node`, which keep the outputs exactly in the pre-norm stacks of Llama's layout, or
 layers from `dense_to_moe` with `replace_node`, which keep them up to rounding at every position
-that is not padding. Saved into the model's directory, an extension writes its new nodes and a
+that is not padding. Both take a `generator` for the new weights, a layer's and a router's, and
+then leave PyTorch's global stream as it was, so every process of a run builds the same extension
+whatever it drew before. Saved into the model's directory, an extension writes its new nodes and a
 manifest that refers to the model's node states, and extensions loaded with one `node_cache`
 hold the model's nodes once (see "Network persistence"). The key-value cache runs an extension
 as it runs the model. A deepened extension exports with `llama_state_dict` as a Llama with more
