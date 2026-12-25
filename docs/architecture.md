@@ -1592,6 +1592,21 @@ first and referenced by object/state ID. This keeps ownership unambiguous and al
 shared experts, routers, embeddings, and other components to remain independent
 persisted objects.
 
+A node's manifest records a digest of its weights. Loading checks it before it imports the
+node's class, and it enters the state ID. The digest is of the tensors' contents: for each
+tensor, in the order of the names, its name, dtype, shape and layout as a JSON list, and its
+elements as bytes, row by row with each element little-endian
+(`neubau.persistence.validation.state_dict_digest`). It does not depend on the platform, on
+PyTorch's version or on the storage a tensor lies in, so equal weights have one digest and one
+state ID wherever they are saved, and a file written on one machine loads on another. The
+weights' entry of the manifest names this as the format `torch.state_dict.v2`. Up to 0.3.0 the
+digest was of each tensor as `torch.save` writes it (`torch.state_dict.v1`). What `torch.save`
+writes holds PyTorch's `serialization_id`, half of which is a hash from the C++ standard library
+that PyTorch was built with, so a file from Linux failed its check on macOS at the same version
+of PyTorch. Files of `v1` still load where a build like the one that wrote them checks them, and
+a mismatch there says what the digest depends on. Saving a node loaded from one writes a `v2`
+state, whose history follows the `v1` state. 0.3.0 refuses `v2` files with a format mismatch.
+
 Load APIs accept a PyTorch `map_location` device and default to CPU. Reconstructed modules
 adopt persisted tensors rather than copying them into constructor-default tensors, so
 floating dtype and requested placement survive reload. Tensors that a node does not save, such
