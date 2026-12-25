@@ -64,6 +64,8 @@ class SparseTopKEncoderPopulationLayerNode(EncoderLayer):
 
     RUN_SETTINGS: ClassVar[dict[str, Any]] = {}
     STATISTICS: ClassVar[tuple[str, ...]] = ROUTING_STATISTICS
+    # Its experts are whole layers, each with attention and norms of its own
+    _can_share_layer: ClassVar[bool] = False
 
     def __init__(
         self,
@@ -428,6 +430,9 @@ class SparseTopKCausalEncoderPopulationLayerNode(CausalEncoderLayer):
     takes a document index, with which the shared attention attends within each document, as in
     :class:`CausalEncoderLayer`; routing is per token, so documents do not change it.
     """
+
+    # Its saved configuration names no shared layer
+    _can_share_layer: ClassVar[bool] = False
 
     def __init__(
         self,

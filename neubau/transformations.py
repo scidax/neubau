@@ -47,7 +47,7 @@ from neubau.node_types.population import (
 from neubau.node_types.transformer_blocks import CausalEncoderLayer, DecoderLayer, EncoderLayer, FeedForwardBlock
 from neubau.quantization import QuantizedLinear
 from neubau.run_settings import UNSAVED_RUN_SETTINGS
-from neubau.utils import walk_child_nodes
+from neubau.utils import validate_flag, walk_child_nodes
 
 NodeT = TypeVar("NodeT", bound=Node)
 LayerT = TypeVar("LayerT", bound=EncoderLayer)
@@ -177,7 +177,9 @@ def add_attention_heads(
     old ones did. Its statistics keep each old head's counts, and the new heads' start at zero.
     A layer that attended with ``torch.nn.MultiheadAttention`` attends with
     :class:`~neubau.node_types.layer_modules.GroupedQueryAttention` afterwards, since its heads no
-    longer fill ``d_model``, which computes the same up to rounding.
+    longer fill ``d_model``, which computes the same up to rounding. The copy of a layer that
+    shares another layer's attention and norms (``shared_layer``) has its own, the shared norms'
+    weights among them, and shares no longer.
     """
 
     # Validate inputs
@@ -197,6 +199,8 @@ def add_attention_heads(
     grown_attention.train(attention.training)
     _keep_requires_grad(attention, grown_attention)
     grown = cast(LayerT, layer.clone())
+    # A layer that shared its attention and norms gets its own: its heads are no longer the shared layer's
+    grown.unshare_layer()
     grown.num_heads, grown.num_kv_heads, grown.self_attn = built.num_heads, built.num_kv_heads, grown_attention
     _rebuild_model(grown, layer)
 
@@ -378,6 +382,7 @@ def dense_to_moe(
     capacity_factor: float = 0.0,
     noise_std: float = 0.0,
     generator: torch.Generator | None = None,
+    share_layer: bool = False,
 ) -> Transformation[Node]:
     """Turn a dense feed-forward layer into a :class:`SparseTopKMoELayerNode` of copies of it.
 
@@ -402,6 +407,17 @@ def dense_to_moe(
     then get the same gradients and stay equal; the router's own initial weights spread the
     tokens, so the experts receive different tokens and grow apart. The router gets gradients
     once they differ.
+
+    The copy of a layer holds copies of the layer's attention and norms. With
+    ``share_layer=True`` it holds none: it computes with the layer's own, with the layer as its
+    ``shared_layer`` (see :class:`~neubau.node_types.EncoderLayer`), so the mixture is all it
+    adds in memory and on disk. Saved beside the layer, such as into the directory of the model
+    the layer belongs to, it writes the mixture's weights and a reference to the layer's state,
+    which is the state the model was saved with for as long as the layer's weights and their
+    ``requires_grad`` are unchanged; saved elsewhere, the layer is written with it, its dense
+    feed-forward weights included, which stay in memory unused as well. The layer's attention
+    and norms train and change for both: freeze the layer to train the mixture alone. A layer
+    that shares another layer's attention and norms itself gives a copy that shares that layer.
     """
 
     # Validate inputs
@@ -409,6 +425,12 @@ def dense_to_moe(
     top_k = _validate_count("top_k", top_k)
     noise_std = _validate_non_negative("noise_std", noise_std)
     capacity_factor = _validate_capacity_factor(capacity_factor)
+    share_layer = validate_flag("share_layer", share_layer)
+    if share_layer and isinstance(node, (FeedForwardBlock, FFNExpertNode)):
+        raise ValueError(
+            f"share_layer=True needs an encoder layer, whose attention and norms the copy shares, got "
+            f"{type(node).__name__} {node.name!r}"
+        )
     _refuse_quantized(node, "dense_to_moe")
     layer: EncoderLayer | None = None
     stack: torch.nn.Module
@@ -444,6 +466,9 @@ def dense_to_moe(
     else:
         copied = cast(EncoderLayer, layer.clone())
         copied.ffn_node = mixture
+        if share_layer and copied.shared_layer is None:
+            # A copy of a layer that shares another's attention and norms shares that layer already
+            copied.share_layer(layer)
         _rebuild_model(copied, layer)
         transformed = copied
     reasons = []
@@ -779,6 +804,9 @@ def post_norm_to_pre_norm(layers: Sequence[LayerT]) -> list[Transformation[Layer
     that of its layer's ``norm1``. A pre-norm stack needs one norm after its last layer; the
     encoder builders add one for both norm placements (``encoder_ln``).
 
+    A copy of a layer that shares another layer's attention and norms (``shared_layer``) has its
+    own and shares no longer, since its norms take other weights.
+
     The conversion is approximate: the residual stream is no longer normalised after every
     layer, so the outputs move and need a short repair by training. On a briefly trained
     post-norm model this mapping of the norms moved the outputs less, and repaired faster, than
@@ -808,6 +836,8 @@ def post_norm_to_pre_norm(layers: Sequence[LayerT]) -> list[Transformation[Layer
     results: list[Transformation[LayerT]] = []
     for index, layer in enumerate(layers):
         copied = cast(LayerT, layer.clone())
+        # The norms change, so a layer that shared its attention and norms gets its own
+        copied.unshare_layer()
         copied.norm_first = True
         with torch.no_grad():
             copied.norm2.load_state_dict(layer.norm1.state_dict())
@@ -846,7 +876,8 @@ def learned_to_rotary(
     which without rotary positions gives the same outputs, so the attention changes by the
     rotary positions alone. Put the copies in the places of the originals with
     :func:`replace_node`. Causal population layers, which save no rotary positions, are
-    refused, as are layers that already use them.
+    refused, as are layers that already use them. A copy of a layer that shares another layer's
+    attention and norms (``shared_layer``) has its own and shares no longer.
 
     The conversion is approximate: the tokens lose the absolute positions the node added, and
     attention sees how far apart two positions are instead. A layer gives the same outputs only
@@ -900,6 +931,8 @@ def learned_to_rotary(
     results: list[Transformation[LayerT]] = []
     for layer in layers:
         copied = cast(LayerT, layer.clone())
+        # The attention changes, so a layer that shared its attention and norms gets its own
+        copied.unshare_layer()
         old_attention = copied.self_attn
         attention = GroupedQueryAttention(
             copied.d_model,

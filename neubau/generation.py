@@ -1630,8 +1630,22 @@ def _nodes_in_run_order(node: Node) -> Iterator[Node]:
         for key in order:
             yield from _nodes_in_run_order(inner.nodes[key])
         return
-    for visit in walk_child_nodes(node.child_nodes()):
-        yield visit.node
+    yield from _run_child_nodes(node, {id(node)})
+
+
+def _run_child_nodes(node: Node, seen: set[int]) -> Iterator[Node]:
+    """Yield the nodes that ``node`` runs inside it, each once and a node before its own.
+
+    These are its child nodes but the ``shared_layer`` of an encoder layer, whose attention and
+    norms the layer computes with and which it does not run.
+    """
+
+    for child in node.child_nodes():
+        if id(child) in seen or (isinstance(node, EncoderLayer) and child is node.shared_layer):
+            continue
+        seen.add(id(child))
+        yield child
+        yield from _run_child_nodes(child, seen)
 
 
 @dataclasses.dataclass

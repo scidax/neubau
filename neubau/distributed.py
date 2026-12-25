@@ -104,8 +104,11 @@ def shard_network(
     weights, gathers them for each of its calls and, with ``reshard_after_forward``, frees them
     afterwards and gathers them again for backward, which reduce-scatters the gradients. Weights
     that several nodes use, such as a token embedding tied to the output head, are sharded with
-    the network as a whole and gathered for its whole forward pass. The network is sharded in
-    place (its class becomes FSDP's subclass of :class:`~neubau.network.Network`) and returned.
+    the network as a whole and gathered for its whole forward pass. A layer that computes with
+    another layer's attention and norms (``shared_layer``) holds that layer as a child node, so
+    the two are one unit, unless the network runs the shared layer as a node too. The network is
+    sharded in place (its class becomes FSDP's subclass of :class:`~neubau.network.Network`) and
+    returned.
 
     Call the network itself, not its ``forward``, and build the optimiser after sharding. Each
     process feeds its own batch; the gradients are averaged over the processes, as with

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 import functools
 import warnings
 import weakref
@@ -328,12 +329,35 @@ class EncoderLayer(Node):
     counting computes them once more, without gradients, in chunks of at most 2**24 scores:
     about as much work again as the attention's scores, and memory for one chunk. Calls with a
     key-value cache and the calls of :func:`~neubau.generation.generate` count nothing.
+
+    With a ``shared_layer``, another encoder layer with the same attention and norm options, the
+    layer has no attention and norms of its own and computes with that layer's: ``self_attn``,
+    ``norm1`` and ``norm2`` are the shared layer's modules, read from it at every use, and the
+    shared layer is a child node, as an ``ffn_node`` is. The layer then saves no attention or
+    norm weights, only a reference to the shared layer's state, so a layer that differs from a
+    saved one in its feed-forward part alone, such as the layer around a mixture from
+    :func:`~neubau.transformations.dense_to_moe` with ``share_layer=True``, writes nothing of
+    it twice, and a frozen shared layer keeps the state ID it was saved with. What it costs: the
+    shared layer stays whole in memory, its own feed-forward weights, which the sharing layer
+    never runs, included. The weights are shared, not copied: training them, or folding
+    adapters into them, changes them for both layers, and copies of the sharing layer share the
+    same layer. Its own options that the modules hold (the sizes and biases of attention, its
+    dropout, the norms' kind and epsilon) must be the shared layer's; ``norm_first``, the
+    feed-forward options and the residual dropout stay its own. The modules cannot be assigned
+    while they are shared; :meth:`unshare_layer` gives the layer copies of its own. A shared
+    layer may share another layer's modules in turn, which are then the modules of all three.
     """
 
     RUN_SETTINGS: ClassVar[dict[str, Any]] = {"activation_checkpointing": False}
     STATISTICS: ClassVar[tuple[str, ...]] = LAYER_STATISTICS
     # Whether the layer attends causally, which a sliding window needs
     _causal_attention: ClassVar[bool] = False
+    # Whether the layer can take its attention and norms from another layer (``shared_layer``)
+    _can_share_layer: ClassVar[bool] = True
+    # The modules a sharing layer reads from the layer it shares
+    _SHARED_MODULES: ClassVar[tuple[str, ...]] = ("self_attn", "norm1", "norm2")
+    #: The layer whose attention and norms this layer computes with, or None for a layer with its own
+    shared_layer: EncoderLayer | None = None
     activation_checkpointing = run_setting(
         "activation_checkpointing",
         lambda value: validate_flag("activation_checkpointing", value),
@@ -368,11 +392,13 @@ class EncoderLayer(Node):
         ffn_bias: bool = True,
         sliding_window: int | None = None,
         rotary_dim: int | None = None,
+        shared_layer: EncoderLayer | None = None,
     ) -> None:
         """Create an encoder layer."""
 
         super().__init__(name=name)
         self.type = "encoder_layer"
+        self.shared_layer = None
         # Encoder layers receive a varying number of auxiliary mask inputs
         # (pad mask, causal mask) across networks; tolerate schema reuse.
         self.schema_reuse = "tolerant"
@@ -417,51 +443,56 @@ class EncoderLayer(Node):
                 f"{type(self).__name__} {self.name!r}: sliding_window needs causal attention, as in a CausalEncoderLayer"
             )
         self.self_attn: torch.nn.MultiheadAttention | GroupedQueryAttention
-        if self._uses_multihead_attention():
-            self.self_attn = torch.nn.MultiheadAttention(
-                self.d_model,
-                self.num_heads,
-                dropout=self.attention_dropout_p,
-                bias=self.attention_bias,
-                batch_first=True,
-            )
+        if shared_layer is not None:
+            # The attention and the norms are the shared layer's: none are built here
+            self._check_shared_layer(shared_layer)
+            self.shared_layer = shared_layer
         else:
-            if given_head_dim is None and self.d_model % self.num_heads:
-                raise ValueError(
-                    f"{type(self).__name__} {self.name!r}: d_model={self.d_model} must be divisible by "
-                    f"num_heads={self.num_heads} unless head_dim is given"
+            if self._uses_multihead_attention():
+                self.self_attn = torch.nn.MultiheadAttention(
+                    self.d_model,
+                    self.num_heads,
+                    dropout=self.attention_dropout_p,
+                    bias=self.attention_bias,
+                    batch_first=True,
                 )
-            if self.num_heads % self.num_kv_heads:
-                raise ValueError(
-                    f"{type(self).__name__} {self.name!r}: num_kv_heads={self.num_kv_heads} must divide "
-                    f"num_heads={self.num_heads}"
+            else:
+                if given_head_dim is None and self.d_model % self.num_heads:
+                    raise ValueError(
+                        f"{type(self).__name__} {self.name!r}: d_model={self.d_model} must be divisible by "
+                        f"num_heads={self.num_heads} unless head_dim is given"
+                    )
+                if self.num_heads % self.num_kv_heads:
+                    raise ValueError(
+                        f"{type(self).__name__} {self.name!r}: num_kv_heads={self.num_kv_heads} must divide "
+                        f"num_heads={self.num_heads}"
+                    )
+                if self.rotary and self.rotary_dim is None and self.head_dim % 2:
+                    raise ValueError(
+                        f"{type(self).__name__} {self.name!r}: rotary positions need an even head_dim, got {self.head_dim}"
+                    )
+                if self.rotary_dim is not None and (self.rotary_dim % 2 or self.rotary_dim > self.head_dim):
+                    raise ValueError(
+                        f"{type(self).__name__} {self.name!r}: rotary_dim must be even and at most "
+                        f"head_dim={self.head_dim}, got {self.rotary_dim}"
+                    )
+                self.self_attn = GroupedQueryAttention(
+                    self.d_model,
+                    self.num_heads,
+                    num_kv_heads=self.num_kv_heads,
+                    head_dim=self.head_dim,
+                    dropout=self.attention_dropout_p,
+                    bias=self.attention_bias,
+                    qk_norm=self.qk_norm,
+                    norm_eps=self.norm_eps,
+                    rotary=self.rotary,
+                    rotary_base=self.rotary_base,
+                    rotary_scaling=self.rotary_scaling,
+                    out_bias=self.attention_out_bias,
+                    rotary_dim=self.rotary_dim,
                 )
-            if self.rotary and self.rotary_dim is None and self.head_dim % 2:
-                raise ValueError(
-                    f"{type(self).__name__} {self.name!r}: rotary positions need an even head_dim, got {self.head_dim}"
-                )
-            if self.rotary_dim is not None and (self.rotary_dim % 2 or self.rotary_dim > self.head_dim):
-                raise ValueError(
-                    f"{type(self).__name__} {self.name!r}: rotary_dim must be even and at most "
-                    f"head_dim={self.head_dim}, got {self.rotary_dim}"
-                )
-            self.self_attn = GroupedQueryAttention(
-                self.d_model,
-                self.num_heads,
-                num_kv_heads=self.num_kv_heads,
-                head_dim=self.head_dim,
-                dropout=self.attention_dropout_p,
-                bias=self.attention_bias,
-                qk_norm=self.qk_norm,
-                norm_eps=self.norm_eps,
-                rotary=self.rotary,
-                rotary_base=self.rotary_base,
-                rotary_scaling=self.rotary_scaling,
-                out_bias=self.attention_out_bias,
-                rotary_dim=self.rotary_dim,
-            )
-        self.norm1 = make_norm(self.norm, self.d_model, eps=self.norm_eps)
-        self.norm2 = make_norm(self.norm, self.d_model, eps=self.norm_eps)
+            self.norm1 = make_norm(self.norm, self.d_model, eps=self.norm_eps)
+            self.norm2 = make_norm(self.norm, self.d_model, eps=self.norm_eps)
         # Residual dropout on both sub-layer outputs
         self.dropout = torch.nn.Dropout(
             self.ffn_dropout_p if self.residual_dropout_p is None else self.residual_dropout_p
@@ -484,6 +515,143 @@ class EncoderLayer(Node):
             )
         self._build_model()
         self.trainable = True
+
+    if not TYPE_CHECKING:
+
+        def __getattr__(self, name: str) -> Any:
+            """Return the shared layer's attention or norm for a layer that has none of its own."""
+
+            # Reached only for attributes the layer does not hold; a copy in the making holds none yet
+            if name in type(self)._SHARED_MODULES:
+                shared = self.__dict__.get("shared_layer")
+                if shared is not None:
+                    return getattr(shared, name)
+            raise AttributeError(f"{type(self).__name__!r} object has no attribute {name!r}")
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        """Set an attribute; the attention and norms of a layer that shares them cannot be assigned."""
+
+        if name in type(self)._SHARED_MODULES and self.__dict__.get("shared_layer") is not None:
+            raise ValueError(
+                f"{type(self).__name__} {self.name!r} shares its {name} with layer "
+                f"{self.__dict__['shared_layer'].name!r} and cannot be given another: change the shared layer, "
+                "or call unshare_layer() first, which gives this layer copies of its own"
+            )
+        super().__setattr__(name, value)
+
+    def _shared_module_options(self) -> dict[str, Any]:
+        """Return the options that the attention and the norms are built from, which a shared layer must match."""
+
+        return {
+            "d_model": self.d_model,
+            "num_heads": self.num_heads,
+            "num_kv_heads": self.num_kv_heads,
+            "head_dim": self.head_dim,
+            "attention_dropout_p": self.attention_dropout_p,
+            "qk_norm": self.qk_norm,
+            "rotary": self.rotary,
+            "rotary_base": self.rotary_base,
+            "rotary_scaling": self.rotary_scaling,
+            "rotary_dim": self.rotary_dim,
+            "attention_bias": self.attention_bias,
+            "attention_out_bias": self.attention_out_bias,
+            "norm": self.norm,
+            "norm_eps": self.norm_eps,
+        }
+
+    def _check_shared_layer(self, shared_layer: Any) -> None:
+        """Raise ``ValueError`` unless this layer can compute with the attention and norms of ``shared_layer``."""
+
+        label = f"{type(self).__name__} {self.name!r}"
+        if not type(self)._can_share_layer:
+            raise ValueError(f"{label} cannot share another layer's attention and norms: its type keeps its own")
+        if not isinstance(shared_layer, EncoderLayer):
+            raise ValueError(f"{label}: shared_layer must be an encoder layer, got {type(shared_layer).__name__}")
+        # A layer may share one that shares another in turn, as long as none of them leads back to it
+        behind: EncoderLayer | None = shared_layer
+        while behind is not None:
+            if behind is self:
+                raise ValueError(
+                    f"{label} cannot share the attention and norms of {shared_layer.name!r}, which are its own"
+                )
+            behind = behind.shared_layer
+        own, shared = self._shared_module_options(), shared_layer._shared_module_options()
+        different = {key: (own[key], shared[key]) for key in own if own[key] != shared[key]}
+        if different:
+            listed = ", ".join(
+                f"{key}={ours!r} (shared layer: {theirs!r})" for key, (ours, theirs) in different.items()
+            )
+            raise ValueError(
+                f"{label} cannot share the attention and norms of {shared_layer.name!r}, built with other "
+                f"options: {listed}"
+            )
+
+    def share_layer(self, shared_layer: EncoderLayer) -> None:
+        """Give up this layer's attention and norms and compute with those of ``shared_layer`` (see the class).
+
+        The layer's own modules are dropped, with their weights. Raises ``ValueError``, and leaves
+        the layer as it was, for a layer that is no encoder layer, was built with other attention
+        or norm options or computes with this layer's own modules, and for a layer whose own
+        modules carry low-rank adapters.
+        """
+
+        self._check_shared_layer(shared_layer)
+        if self.shared_layer is None:
+            self._refuse_adapted_shared_modules(self, "share another layer's")
+        for name in type(self)._SHARED_MODULES:
+            self.__dict__.pop(name, None)
+        self.shared_layer = shared_layer
+        self._rebuild_own_model()
+
+    def unshare_layer(self) -> None:
+        """Give a layer that shares its attention and norms copies of them as its own; others stay as they are.
+
+        The copies have the shared layer's weights, devices, modes and ``requires_grad``, and
+        from then on the layer saves and trains them itself. Raises ``ValueError`` while the
+        shared modules carry low-rank adapters, whose factors a copy would hold without a node.
+        """
+
+        shared = self.shared_layer
+        if shared is None:
+            return
+        self._refuse_adapted_shared_modules(shared, "take copies of the shared layer's")
+        names = type(self)._SHARED_MODULES
+        # One copy of all three, so that tensors they share stay shared
+        copies = copy.deepcopy([getattr(shared, name) for name in names])
+        self.shared_layer = None
+        for name, module in zip(names, copies):
+            setattr(self, name, module)
+        self._rebuild_own_model()
+
+    def _refuse_adapted_shared_modules(self, holder: EncoderLayer, action: str) -> None:
+        """Raise ``ValueError`` if the attention or norms of ``holder`` carry low-rank adapters."""
+
+        # Imported here, since the adapters' module imports this one
+        from neubau.node_types.lora import _ADAPTERS_ATTRIBUTE
+
+        for name in type(self)._SHARED_MODULES:
+            module = cast(torch.nn.Module, getattr(holder, name))
+            if any(submodule.__dict__.get(_ADAPTERS_ATTRIBUTE) for submodule in module.modules()):
+                raise ValueError(
+                    f"{type(self).__name__} {self.name!r} cannot {action} attention and norms while the {name} of "
+                    f"{holder.name!r} carries low-rank adapters: fold them in (merge_lora_adapters) or take them "
+                    "out (remove_lora_adapters) first"
+                )
+
+    def _rebuild_own_model(self) -> None:
+        """Assemble the layer's module again, in the training mode it was in."""
+
+        training = self.model.training if self.model is not None else True
+        self._build_model()
+        cast(torch.nn.Module, self.model).training = training
+
+    @property
+    def device(self) -> torch.device | None:
+        """Return the device of the layer's first parameter, of a sharing layer the shared layer's."""
+
+        if self.shared_layer is not None:
+            return self.shared_layer.device
+        return super().device
 
     def _uses_multihead_attention(self) -> bool:
         """Whether ``torch.nn.MultiheadAttention`` computes the layer's attention options.
@@ -551,28 +719,31 @@ class EncoderLayer(Node):
         When an ``ffn_node`` is attached its parameters replace the internal dense
         ``ffn`` (which is unused at runtime), so the dense weights are neither
         trained nor persisted. The child ``ffn_node`` is persisted separately via
-        the child-node storage machinery, so it is excluded here.
+        the child-node storage machinery, so it is excluded here. So are the
+        attention and the norms of a ``shared_layer``, which that child node holds,
+        trains and saves: a sharing layer's module holds none of their weights.
         """
 
-        modules: dict[str, torch.nn.Module] = {
-            "self_attn": self.self_attn,
-            "norm1": self.norm1,
-            "norm2": self.norm2,
-            "dropout": self.dropout,
-        }
+        modules: dict[str, torch.nn.Module] = {}
+        if self.shared_layer is None:
+            modules.update(self_attn=self.self_attn, norm1=self.norm1, norm2=self.norm2)
+        modules["dropout"] = self.dropout
         if self.ffn_node is None:
             modules["ffn"] = self.ffn
         self.model = torch.nn.ModuleDict(modules)
 
     def shared_node_attribute_names(self) -> list[str]:
-        """Keep the attached FFN child shared (by reference) when cloning."""
+        """Keep the attached FFN child and a shared layer shared (by reference) when cloning."""
 
-        return ["ffn_node"]
+        return ["ffn_node", "shared_layer"]
 
     def child_nodes(self) -> list[Node]:
-        """Return the attached MoE FFN node as a persisted child, if any."""
+        """Return the persisted children: the attached FFN node, if any, then the shared layer, if any."""
 
-        return [self.ffn_node] if self.ffn_node is not None else []
+        children: list[Node] = [] if self.ffn_node is None else [self.ffn_node]
+        if self.shared_layer is not None:
+            children.append(self.shared_layer)
+        return children
 
     def include_own_parameters_with_children(self) -> bool:
         """The encoder owns attention/norm parameters beyond its FFN child."""
@@ -589,17 +760,32 @@ class EncoderLayer(Node):
         node_cache: dict[str, Node] | None = None,
         child_nodes: list[Node] | None = None,
     ) -> EncoderLayer:
-        """Rebuild an encoder layer and re-attach its persisted FFN child."""
+        """Rebuild an encoder layer and re-attach its persisted children: an FFN node, a shared layer or both."""
 
         _ = parts_dir, node_cache
         children = list(child_nodes or [])
+        shared_layer: EncoderLayer | None = None
+        if payload.get("shares_layer"):
+            # The shared layer is the last child (see child_nodes)
+            last = children.pop() if children else None
+            if not isinstance(last, EncoderLayer):
+                raise ValueError(
+                    f"{cls.__name__} {name!r} was saved sharing a layer's attention and norms, but its saved "
+                    f"children hold no such layer: {[type(child).__name__ for child in child_nodes or []]}"
+                )
+            shared_layer = last
         ffn_node = children[0] if children else None
-        return cls(name=name, ffn_node=ffn_node, **cls._options_from_payload(payload))
+        return cls(name=name, ffn_node=ffn_node, shared_layer=shared_layer, **cls._options_from_payload(payload))
 
     def to_persisted_config(self) -> dict[str, Any]:
-        """Return persisted encoder layer configuration."""
+        """Return persisted encoder layer configuration.
 
-        return {
+        A layer that shares another's attention and norms says so with ``shares_layer``, saved
+        only then, so other layers keep their configuration and state ID. The shared layer itself
+        is saved as a child node.
+        """
+
+        config: dict[str, Any] = {
             "d_model": self.d_model,
             "num_heads": self.num_heads,
             "d_ff": self.d_ff,
@@ -610,6 +796,9 @@ class EncoderLayer(Node):
             "residual_dropout_p": self.residual_dropout_p,
             **self._layer_options_config(),
         }
+        if self.shared_layer is not None:
+            config["shares_layer"] = True
+        return config
 
     @classmethod
     def _options_from_payload(cls, payload: dict[str, Any]) -> dict[str, Any]:

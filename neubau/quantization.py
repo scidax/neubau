@@ -744,7 +744,8 @@ def _replaced_attention(node: Node) -> dict[str, torch.nn.MultiheadAttention]:
     """Return the ``MultiheadAttention`` modules that quantising ``node`` replaces, by their paths in ``node.model``."""
 
     modules = {prefix or "model": _attention_at(node, prefix) for prefix in _split_attention_prefixes(node)}
-    if isinstance(node, EncoderLayer) and getattr(node, "self_attn", None) is not None:
+    # A layer that shares another layer's attention holds none: quantising replaces it in that layer
+    if isinstance(node, EncoderLayer) and node.shared_layer is None and getattr(node, "self_attn", None) is not None:
         modules["self_attn"] = node.self_attn
     return {path: module for path, module in modules.items() if isinstance(module, torch.nn.MultiheadAttention)}
 
@@ -849,8 +850,10 @@ def _quantizable_paths(node: Node, *, tied_heads: bool) -> dict[str, int]:
         embedding = node.embedding_node
         if node.model is not None and embedding is not None and embedding.model is not None:
             paths["head"] = int(cast(torch.nn.Embedding, embedding.model).embedding_dim)
-    # A population layer is an encoder layer without attention of its own
-    attention = getattr(node, "self_attn", None) if isinstance(node, EncoderLayer) else None
+    # A population layer is an encoder layer without attention of its own, as is a layer that shares
+    # another layer's, a child node that is quantised itself
+    own_attention = isinstance(node, EncoderLayer) and node.shared_layer is None
+    attention = getattr(node, "self_attn", None) if own_attention else None
     if isinstance(attention, (torch.nn.MultiheadAttention, GroupedQueryAttention)):
         if isinstance(attention, torch.nn.MultiheadAttention) or attention.in_proj is None:
             paths["self_attn.in_proj"] = int(attention.embed_dim)

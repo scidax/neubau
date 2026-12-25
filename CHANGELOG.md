@@ -70,7 +70,7 @@ version is below 1.0, minor versions may change the public API and the save form
   small random model, the README has an example, and the architecture notes describe it
   ("Extensions beside one copy of a model"), with what costs more than it might: a model frozen
   after its first save is saved a second time, and a layer from `dense_to_moe` holds a copy of
-  its attention and norms. Two additions make the workflow possible:
+  its attention and norms unless it shares them (below). Two additions make the workflow possible:
   - `Network(name, nodes=..., connections=...)` links a network at once, from connections by
     source key as `network.connections` holds them, in any order. `Network("second",
     nodes=first.nodes, connections=first.connections)` is a second network over the node objects
@@ -89,6 +89,36 @@ version is below 1.0, minor versions may change the public API and the save form
   one they draw from the global stream, as before. With a generator and `noise_std` above zero,
   the experts' noise is other numbers than in 0.3.0, since the generator now also draws the
   weights of the modules built before it.
+
+- **Layers that share another layer's attention and norms.** `EncoderLayer` and
+  `CausalEncoderLayer` take a `shared_layer`, another encoder layer built with the same attention
+  and norm options. Such a layer has no attention and norms of its own: `self_attn`, `norm1` and
+  `norm2` are the shared layer's modules, and the shared layer is its last child node, so its
+  weights are collected, moved, frozen and saved once. `dense_to_moe(layer, ..., share_layer=True)`
+  returns such a layer around the mixture, where the default stays a copy of the layer's attention
+  and norms. Saved beside the layer, as an extension is saved into a published model's
+  directory, it writes the mixture's weights and a layer state without weights that refers to the
+  mixture's state and to the layer's, which keeps the state it was saved in; loaded with the
+  model in one `node_cache`, it holds the model's layer once. On the small model of the
+  integration tests an extension with two mixtures writes 107,432 bytes of weights this way and
+  136,930 with copies.
+  - The weights are shared, not copied. Training them, folding adapters into them or quantising
+    them changes them for every layer that computes with them, low-rank adapters added to a
+    sharing layer attach to the shared modules, and `clone()` of a sharing layer shares the same
+    layer. Freeze the shared layer to train the mixture alone.
+  - The shared layer stays whole in memory, its own feed-forward weights included, which the
+    sharing layer never runs, and a sharing layer loaded on its own loads that layer with it.
+  - Assigning `self_attn`, `norm1` or `norm2` on a sharing layer raises a `ValueError`.
+    `layer.unshare_layer()` gives it copies of its own, and `layer.share_layer(other)` makes a
+    layer give up its own for another's. Transformations that change the feed-forward part
+    (`split_expert`, `replace_ffn_node`, `widen_feed_forward` and the like) keep a layer sharing;
+    `add_attention_heads`, `post_norm_to_pre_norm` and `learned_to_rotary` return a layer with
+    its own attention and norms and leave the shared layer as it was.
+  - A sharing layer is saved with `"shares_layer": true` in its configuration and requires
+    `shared_layer`, so 0.3.0 and earlier refuse its file instead of loading it as a layer with
+    fresh attention. Other layers are saved as before, with the state IDs they had.
+  - `generate` and `KVCache` cache the layers a network runs, not a shared layer that only stands
+    behind one. Population layers keep their own attention and cannot share.
 
 ### Fixed
 

@@ -2,7 +2,8 @@
 
 The tests walk what a user does with a model in Llama's layout: freeze it and save it, load it,
 give two extensions of it new layers or mixtures of experts, save those into the same directory,
-load them with the model's nodes shared, train what is new, generate and export.
+load them with the model's nodes shared, train what is new, generate and export. The layers around
+the mixtures hold copies of the model's attention and norms, or share the model's own.
 """
 
 from __future__ import annotations
@@ -83,12 +84,16 @@ def _deepened(base: Network, name: str, *, after: str, key: str = "extra") -> Ne
     return network
 
 
-def _with_mixtures(base: Network, name: str, *, num_experts: int = 3) -> Network:
-    """An extension of ``base`` whose layers route to mixtures of copies of their feed-forward layers."""
+def _with_mixtures(base: Network, name: str, *, num_experts: int = 3, share_layer: bool = False) -> Network:
+    """An extension of ``base`` whose layers route to mixtures of copies of their feed-forward layers.
+
+    With ``share_layer`` its layers compute with the attention and norms of the layers of ``base``;
+    otherwise they hold copies of them.
+    """
 
     network = _extension(base, name)
     for key in STACK:
-        result = dense_to_moe(network.nodes[key], num_experts=num_experts, top_k=2)
+        result = dense_to_moe(network.nodes[key], num_experts=num_experts, top_k=2, share_layer=share_layer)
         assert result.exact
         replace_node(network, key, result.node)
     return network
@@ -287,7 +292,7 @@ def test_only_the_new_layer_trains_and_saving_writes_its_new_state_alone(tmp_pat
     assert torch.equal(_logits(load_network(base.object_id, parts_dir=tmp_path).eval(), input_ids), expected)
 
 
-@pytest.mark.parametrize("extension", ["deepened", "mixtures"])
+@pytest.mark.parametrize("extension", ["deepened", "mixtures", "sharing_mixtures"])
 def test_an_extended_model_generates_with_a_key_value_cache_as_without(extension: str, tmp_path: Path) -> None:
     base, _, config = _published_model(tmp_path)
     prompts = torch.randint(0, config["vocab_size"], (2, 4), generator=torch.Generator().manual_seed(3))
@@ -296,7 +301,7 @@ def test_an_extended_model_generates_with_a_key_value_cache_as_without(extension
     if extension == "deepened":
         network = _deepened(base, "llama_early", after="text_encoder_0")
     else:
-        network = _with_mixtures(base, "llama_mixtures")
+        network = _with_mixtures(base, "llama_mixtures", share_layer=extension == "sharing_mixtures")
         for key in STACK:
             _unfreeze_mixture(network, key)
     # Trained, so that the new nodes add to the outputs
@@ -431,6 +436,125 @@ def test_mixtures_of_the_feed_forward_layers_keep_the_logits_and_save_beside_the
     assert {object_id for object_id in saved if saved[object_id] != states[object_id]} == new_nodes
     reloaded = load_network(mixtures.object_id, parts_dir=tmp_path).eval()
     assert torch.equal(_logits(reloaded, input_ids), _logits(loaded, input_ids))
+
+
+def test_mixtures_that_share_their_layers_save_nothing_of_the_model_twice(tmp_path: Path) -> None:
+    base, _, config = _published_model(tmp_path)
+    input_ids = torch.randint(0, config["vocab_size"], (2, SEQ_LEN))
+    expected = _logits(base, input_ids)
+    base_states = _saved_states(tmp_path)
+    base_refs = _node_refs(tmp_path, base)
+    base_files = _weight_files(tmp_path)
+
+    sharing = _with_mixtures(base, "llama_sharing", share_layer=True)
+
+    # The layers compute with the model's attention and norms, so the logits are those of copies
+    torch.testing.assert_close(_logits(sharing, input_ids), expected, rtol=0, atol=ROUNDING)
+    assert torch.equal(_logits(base, input_ids), expected)
+    layers = [cast(CausalEncoderLayer, sharing.nodes[key]) for key in STACK]
+    for layer, key in zip(layers, STACK, strict=True):
+        shared = cast(CausalEncoderLayer, base.nodes[key])
+        assert layer is not shared and layer.shared_layer is shared and layer.self_attn is shared.self_attn
+        assert layer.child_nodes() == [layer.ffn_node, shared]
+        assert not cast(torch.nn.Module, layer.model).state_dict()
+    # Only the routers train; every weight of the network is there once
+    routers = {
+        id(parameter)
+        for layer in layers
+        for parameter in cast(
+            torch.nn.Module, cast(SparseTopKMoELayerNode, layer.ffn_node).gating_node.model
+        ).parameters()
+    }
+    assert _trainable(sharing) == routers and not _trainable(base)
+    parameters = list(sharing.parameters())
+    assert len({id(parameter) for parameter in parameters}) == len(parameters)
+
+    sharing.save(parts_dir=tmp_path)
+
+    # On disk: the model's nodes in the states they were saved in, the routers' and experts' weights,
+    # and for each layer a state without weights that refers to its mixture and to the model's layer
+    states = _saved_states(tmp_path)
+    assert {object_id: states[object_id] for object_id in base_states} == base_states
+    new_nodes = {visit.node.object_id for visit in walk_child_nodes(layers)} - set(base_states)
+    assert len(new_nodes) == len(STACK) * (2 + 1 + 3) and set(states) - set(base_states) == new_nodes
+    sharing_files = set(_weight_files(tmp_path)) - set(base_files)
+    assert len(sharing_files) == len(STACK) * (1 + 3)
+    refs = _node_refs(tmp_path, sharing)
+    kept = [key for key in base_refs if key not in STACK]
+    assert {key: refs[key] for key in kept} == {key: base_refs[key] for key in kept}
+    for layer, key in zip(layers, STACK, strict=True):
+        state_path = tmp_path / ".nodes" / layer.object_id / "states" / cast(str, layer.last_saved_state_id)
+        assert refs[key] == (layer.object_id, layer.last_saved_state_id)
+        assert [path.name for path in state_path.iterdir()] == ["node.json"]
+        manifest = json.loads((state_path / "node.json").read_text(encoding="utf-8"))
+        assert "shared_layer" in manifest["requires"] and manifest["config"]["shares_layer"] is True
+        child_refs = [(ref["object_id"], ref["state_id"]) for ref in manifest["config"]["child_node_refs"]]
+        assert child_refs[-1] == base_refs[key] and len(child_refs) == 2
+
+    # The same extension with copies of the layers writes their attention and norms a second time
+    copied = _with_mixtures(base, "llama_copied")
+    copied.save(parts_dir=tmp_path)
+    copied_files = set(_weight_files(tmp_path)) - set(base_files) - sharing_files
+    assert len(copied_files) == len(sharing_files) + len(STACK)
+    sharing_bytes, copied_bytes = (
+        sum(path.stat().st_size for path in files) for files in (sharing_files, copied_files)
+    )
+    copied_layers = [cast(CausalEncoderLayer, copied.nodes[key]) for key in STACK]
+    layer_bytes = sum(
+        (tmp_path / ".nodes" / layer.object_id / "states" / cast(str, layer.last_saved_state_id) / "weights.pt")
+        .stat()
+        .st_size
+        for layer in copied_layers
+    )
+    assert copied_bytes - sharing_bytes == layer_bytes > 0
+
+    # Loaded with the model in one cache, the layers share the model's own layers, held once in memory
+    node_cache: dict[str, Any] = {}
+    loaded = load_network(sharing.object_id, parts_dir=tmp_path, node_cache=node_cache).eval()
+    loaded_base = load_network(base.object_id, parts_dir=tmp_path, node_cache=node_cache).eval()
+    assert all(loaded.nodes[key] is loaded_base.nodes[key] for key in kept)
+    for key in STACK:
+        assert cast(CausalEncoderLayer, loaded.nodes[key]).shared_layer is loaded_base.nodes[key]
+    assert torch.equal(_logits(loaded, input_ids), _logits(sharing, input_ids))
+    assert torch.equal(_logits(loaded_base, input_ids), expected)
+    assert len(_trainable(loaded)) == len(routers) and not _trainable(loaded_base)
+    # Loaded alone, it brings the model's layers with it
+    assert torch.equal(
+        _logits(load_network(sharing.object_id, parts_dir=tmp_path).eval(), input_ids), _logits(sharing, input_ids)
+    )
+    # One checkpoint of the model and the extension adds no node state
+    states = _saved_states(tmp_path)
+    checkpoint_id = save_checkpoint(
+        name="llama_sharing", networks={"base": base, "sharing": sharing}, parts_dir=tmp_path
+    )
+    assert _saved_states(tmp_path) == states
+    networks = load_checkpoint(checkpoint_id, parts_dir=tmp_path).networks
+    for key in STACK:
+        assert cast(CausalEncoderLayer, networks["sharing"].nodes[key]).shared_layer is networks["base"].nodes[key]
+
+    # Only the mixtures train: the model's weights stay the same bits and its states the same states
+    base_weights = _weights(loaded_base)
+    for key in STACK:
+        _unfreeze_mixture(loaded, key)
+    mixtures = [cast(SparseTopKMoELayerNode, cast(CausalEncoderLayer, loaded.nodes[key]).ffn_node) for key in STACK]
+    mixture_weights = {
+        id(parameter) for mixture in mixtures for parameter in cast(torch.nn.Module, mixture.model).parameters()
+    }
+    assert _trainable(loaded) == mixture_weights
+    _train(loaded)
+    assert not torch.allclose(_logits(loaded, input_ids), expected, atol=ROUNDING)
+    assert all(torch.equal(tensor, base_weights[name]) for name, tensor in loaded_base.state_dict().items())
+    assert all(parameter.grad is None for parameter in loaded_base.parameters())
+    assert torch.equal(_logits(loaded_base, input_ids), expected)
+    loaded.save(parts_dir=tmp_path)
+    saved = _saved_states(tmp_path)
+    assert {object_id for object_id in saved if saved[object_id] != states[object_id]} == new_nodes
+    assert _node_refs(tmp_path, loaded_base) == base_refs
+    for key, node in loaded_base.nodes.items():
+        assert load_node_history(node.object_id, parts_dir=tmp_path).total == (), key
+    reloaded = load_network(sharing.object_id, parts_dir=tmp_path).eval()
+    assert torch.equal(_logits(reloaded, input_ids), _logits(loaded, input_ids))
+    assert torch.equal(_logits(load_network(base.object_id, parts_dir=tmp_path).eval(), input_ids), expected)
 
 
 def test_low_rank_adapters_and_a_new_layer_extend_one_saved_copy_of_the_model(tmp_path: Path) -> None:
