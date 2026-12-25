@@ -29,6 +29,8 @@ from neubau.node_types import (
     InputNode,
     LayerNormNode,
     LayerOptions,
+    LoRANode,
+    LoRAWeight,
     LogSoftmaxNode,
     MaskedTokenMeanPoolNode,
     MaxPool2dNode,
@@ -65,6 +67,16 @@ from neubau.persistence import (
     save_node,
 )
 from neubau.export import export_network
+from neubau.lora import (
+    adapter_parameter_count,
+    adapters_disabled,
+    add_lora_adapters,
+    attach_lora_adapters,
+    lora_nodes,
+    lora_slots,
+    merge_lora_adapters,
+    remove_lora_adapters,
+)
 from neubau.quantization import QuantizedLinear, quantize
 from neubau.sequence_attention import FlexAttentionFallbackWarning
 from neubau.growing import (
@@ -116,6 +128,8 @@ __all__ = [
     "InputNode",
     "LayerNormNode",
     "LayerOptions",
+    "LoRANode",
+    "LoRAWeight",
     "LogSoftmaxNode",
     "MaskedTokenMeanPoolNode",
     "MaxPool2dNode",
@@ -147,7 +161,11 @@ __all__ = [
     "KVCache",
     "LoadedCheckpoint",
     "Transformation",
+    "adapter_parameter_count",
+    "adapters_disabled",
     "add_attention_heads",
+    "add_lora_adapters",
+    "attach_lora_adapters",
     "callable_id_for",
     "dense_to_moe",
     "dense_to_shared_moe",
@@ -162,6 +180,9 @@ __all__ = [
     "load_network",
     "load_node",
     "load_node_history",
+    "lora_nodes",
+    "lora_slots",
+    "merge_lora_adapters",
     "node_lineage",
     "output_drift",
     "post_norm_to_pre_norm",
@@ -169,6 +190,7 @@ __all__ = [
     "quantize",
     "export_network",
     "register_callable",
+    "remove_lora_adapters",
     "replace_ffn_node",
     "replace_node",
     "resolve_callable",

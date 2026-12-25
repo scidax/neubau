@@ -19,6 +19,7 @@ import torch._inductor.config as inductor_config
 from torch import Tensor
 
 from neubau.distributed import _is_sharded
+from neubau.lora import _refuse_adapted
 from neubau.network import Network
 from neubau.node_types.attention import CrossAttentionNode, MultiHeadAttentionNode, SelfAttentionNode
 from neubau.node_types.base_node import Node
@@ -1137,7 +1138,10 @@ def quantize(
     formats, such as with :func:`~neubau.factories.build_gpt2_lm`, and after moving the network
     to its dtype: the scales take the weights' dtype (``to(dtype)`` changes them later, too).
     Quantise before sharding, too: a sharded network (see
-    :func:`~neubau.distributed.shard_network`) is refused, since FSDP holds its weights.
+    :func:`~neubau.distributed.shard_network`) is refused, since FSDP holds its weights. Nodes
+    with low-rank adapters attached (:func:`~neubau.lora.add_lora_adapters`) are refused as
+    well: fold the adapters in and take them out first, since a quantised layer keeps no weight
+    that they could add to.
     """
 
     # Validate inputs
@@ -1159,6 +1163,8 @@ def quantize(
     missing = sorted(str(key) for key in node_keys if key not in network.nodes)
     if missing:
         raise ValueError(f"Network '{network.name}' has no nodes {missing}")
+    # A quantised module keeps no weight that low-rank adapters could add to
+    _refuse_adapted((network.nodes[key] for key in node_keys), "quantize")
     if copy:
         network = deepcopy_network(network)
 

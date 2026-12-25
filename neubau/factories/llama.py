@@ -36,6 +36,7 @@ from neubau.node_types import (
     RotaryScaling,
     TiedTokenProjectionNode,
 )
+from neubau.node_types.lora import _attached_adapters
 from neubau.utils import ActivationName
 
 # Transformers' hidden_act values and the NEUBAU activations that compute them
@@ -490,7 +491,12 @@ def llama_state_dict(network: Network) -> dict[str, Tensor]:
     that with :func:`phi3_state_dict`. Raises ``ValueError`` too for a network whose layers or
     untied output head are quantised (:func:`~neubau.quantization.quantize`), since the state
     dict holds floating-point weights; a tied head quantised with ``tied_heads=True`` gives the
-    embedding its quantised copy was made from.
+    embedding its quantised copy was made from. A layer that computes with low-rank adapters
+    (:func:`~neubau.lora.add_lora_adapters`) raises ``ValueError`` as well, since its stored
+    weights are not the weights it computes with: fold the adapters in first
+    (:func:`~neubau.lora.merge_lora_adapters`), after which the state dict holds the folded
+    weights. With its adapters switched off the network gives its stored weights, those of the
+    model without the adapters.
     """
 
     weights = _llama_parameters(network)
@@ -506,8 +512,9 @@ def phi3_state_dict(network: Network) -> dict[str, Tensor]:
     key and value projections are NEUBAU's fused one itself, as are the gate and up
     projections, and ``lm_head.weight`` is the tensor of ``model.embed_tokens.weight`` when the
     head is tied to the token embedding. As in ``state_dict()``, the tensors are detached and
-    share memory with the network. Raises ``ValueError`` for a network in another layout, and
-    for one whose layers or untied output head are quantised, as :func:`llama_state_dict` does.
+    share memory with the network. Raises ``ValueError`` for a network in another layout, for
+    one whose layers or untied output head are quantised and for one whose layers compute with
+    low-rank adapters that are not folded in, as :func:`llama_state_dict` does.
     """
 
     weights = _llama_parameters(network, fused=True)
@@ -742,6 +749,11 @@ def _llama_parameters(network: Network, *, fused: bool = False) -> dict[str, Ten
         linear_modules = (attention.out_proj, ffn.gate_up_proj, ffn.down_proj)
         if attention.in_proj is not None or not all(isinstance(module, torch.nn.Linear) for module in linear_modules):
             raise layout_error(f"{layer.name!r} is quantised, and the state dict holds floating-point weights")
+        if any(adapter.enabled for adapter in _attached_adapters(layer)):
+            raise layout_error(
+                f"{layer.name!r} computes with low-rank adapters, which the weights of the state dict lack: fold "
+                "them in first (merge_lora_adapters), or switch them off (adapters_disabled) for the stored weights"
+            )
         if not fused and layer.rotary_dim is not None:
             raise layout_error(
                 f"{layer.name!r} turns {layer.rotary_dim} of the {layer.head_dim} features of each head, where "

@@ -22,6 +22,7 @@ from neubau.node_types.embeddings import (
 )
 from neubau.node_types.io import InputNode, OutputNode
 from neubau.node_types.layer_modules import GatedFeedForward, GroupedQueryAttention, LayerOptions, RotaryScaling
+from neubau.node_types.lora import LoRANode, LoRAWeight
 from neubau.node_types.moe import (
     FFNExpertNode,
     MoELayerNode,
@@ -68,6 +69,8 @@ __all__ = [
     "InputNode",
     "LayerNormNode",
     "LayerOptions",
+    "LoRANode",
+    "LoRAWeight",
     "LogSoftmaxNode",
     "MaskedTokenMeanPoolNode",
     "MaxPool2dNode",

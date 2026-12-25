@@ -486,6 +486,11 @@ def clone_node_mapping(nodes: dict[str, Any]) -> dict[str, Any]:
     # copy; one outside the group stays shared, since deepcopy finds it in the memo
     memo: dict[int, Any] = {id(target): target for target in shared_targets if id(target) not in reached}
     cloned_nodes = copy.deepcopy(nodes, memo)
+    # A layer copied without the nodes of its low-rank adapters would compute with copies of
+    # their factors that no node holds. Imported here, since the node types import this module.
+    from neubau.node_types.lora import _refuse_unheld_adapters
+
+    _refuse_unheld_adapters(cloned_nodes.values())
 
     visits = list(walk_child_nodes(cloned_nodes.values()))
     new_object_ids: dict[str, str] = {}
