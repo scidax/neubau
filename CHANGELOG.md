@@ -25,7 +25,8 @@ version is below 1.0, minor versions may change the public API and the save form
   projections of attention, grouped-query attention with fewer key and value heads included, the
   two linear layers of a dense feed-forward part, and the gate, up and down projections of a gated
   one. `layers` and `slots` (names, or the groups `"attention"` and `"ffn"`) choose among them,
-  and `adapter` names the set, of which a layer can carry several. The adapters work in compiled
+  and `adapter` names the set, of which a layer can carry several. A call of an adapted layer adds
+  the updates to each weight once, however often it reads the weight. The adapters work in compiled
   and exported networks, under autocast and with the key-value cache. `merge_lora_adapters` folds
   them into the weights, `remove_lora_adapters` takes them out, `adapters_disabled` switches them
   off for a block, `lora_nodes` lists them and `adapter_parameter_count` counts their weights. A
