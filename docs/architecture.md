@@ -1258,17 +1258,19 @@ That covers the layers of the default builders and of GPT-2's, Llama's and Phi-3
 whose feed-forward part is a child node, such as a mixture of experts, has the slots of its
 attention only, since the child holds those weights.
 
-The layer keeps its weights where they are. A module with an adapted weight gets a class of its
-own, derived from its class, in which reading the weight returns the stored parameter plus the
-updates of the adapters that are switched on. Everything that reads the weight therefore computes
-with the adapters: the module's `forward`, PyTorch's attention, the layers' own projections for
+The layer keeps its weights where they are. A module with an adapted weight gets a class of its own,
+derived from its class, in which reading the weight returns the stored parameter plus the updates of
+the adapters that are switched on. Everything that reads the weight therefore computes with the
+adapters: the module's `forward`, PyTorch's attention, the layers' own projections for
 `padding_side="right"` and the key-value cache, the statistics, and a compiled or exported network.
 The module's parameters, their names and the layer's state ID stay as they are, so `state_dict`,
 `load_state_dict` and assigning a new `Parameter` work as before, and the layer is saved as it is
-without adapters. Each read adds the updates anew, which costs a product of the two factors per
-adapted weight and call; folding the adapters in removes it. An adapter's switch (`enabled`) is its
-own, shared by every thread and network that runs the layer, and `torch.compile` guards on it: a
-compiled network compiles once more for the other setting.
+without adapters. A call of an adapted module adds the updates once, however often the module reads
+a weight (PyTorch's attention reads its fused weight up to five times), which costs a product of the
+two factors per adapted weight and call; folding the adapters in removes it. A read outside such a
+call adds them anew. An adapter's switch (`enabled`) is its own, shared by every thread and network
+that runs the layer, and `torch.compile` guards on it: a compiled network compiles once more for the
+other setting.
 
 `neubau.lora` works on a network. `add_lora_adapters(network, rank=..., alpha=...)` adds a node
 named `<layer>_<adapter>` per layer, for the layers and the slots or slot groups (`"attention"`,

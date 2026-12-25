@@ -121,7 +121,7 @@ def _add_unlinked_nodes(network: Network, nodes: list[LoRANode]) -> None:
         network._update_graph_state(strict=True)
 
 
-def attach_lora_adapters(network: Network, nodes: Iterable[LoRANode] | None = None) -> list[LoRANode]:
+def attach_lora_adapters(network: Network, nodes: Iterable[Node] | None = None) -> list[LoRANode]:
     """Attach adapter nodes to the layers of ``network`` they adapt and return them, sorted by name.
 
     Without ``nodes`` these are the adapter nodes that the network holds, which is only needed
@@ -141,10 +141,11 @@ def attach_lora_adapters(network: Network, nodes: Iterable[LoRANode] | None = No
     if nodes is None:
         attaching = lora_nodes(network)
     else:
-        attaching = list(nodes)
-        strangers = [type(node).__name__ for node in attaching if not isinstance(node, LoRANode)]
+        given = list(nodes)
+        strangers = [type(node).__name__ for node in given if not isinstance(node, LoRANode)]
         if strangers:
             raise ValueError(f"attach_lora_adapters takes LoRANode nodes, got {strangers}")
+        attaching = [node for node in given if isinstance(node, LoRANode)]
     attaching = list({id(node): node for node in attaching}.values())
     new = [node for node in attaching if id(node) not in held]
     new_names = [str(node.name) for node in new]

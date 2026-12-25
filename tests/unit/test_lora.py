@@ -4,7 +4,8 @@ from collections.abc import Callable, Iterator
 import copy
 from pathlib import Path
 import pickle
-from typing import Any
+import threading
+from typing import Any, cast
 
 import pytest
 import torch
@@ -578,6 +579,73 @@ def test_adapted_networks_compile_and_train_compiled(kind: str) -> None:
     with adapters_disabled(network):
         assert torch.allclose(_logits(compiled, input_ids), _logits(_build(kind), input_ids), atol=1e-6)
     assert torch.allclose(_logits(compiled, input_ids), expected, atol=1e-6)
+
+
+@pytest.mark.parametrize("training", [False, True])
+def test_a_forward_computes_each_adapted_weight_once(training: bool, monkeypatch: pytest.MonkeyPatch) -> None:
+    network, nodes = _adapted("default", slots="attention")
+    network.train(training)
+    input_ids = _input_ids()
+    expected = _logits(network, input_ids).detach()
+    computed: list[int] = []
+    delta = LoRAWeight.delta
+
+    def counted(weight: LoRAWeight) -> Tensor:
+        computed.append(id(weight))
+        return delta(weight)
+
+    monkeypatch.setattr(LoRAWeight, "delta", counted)
+
+    # PyTorch's attention reads its fused weight and that of its output projection several times
+    # in a call: every projection's update is computed once all the same
+    logits = _logits(network, input_ids)
+    assert sorted(computed) == sorted(id(weight) for node in nodes for weight in node.weights().values())
+    assert torch.equal(logits.detach(), expected)
+    logits.square().mean().backward()
+    assert all(weight.lora_b.grad is not None for node in nodes for weight in node.weights().values())
+
+    # The next call computes the weights anew, from the factors as they are then
+    _trained(nodes, seed=5)
+    computed.clear()
+    changed = _logits(network, input_ids)
+    assert len(computed) == len(set(computed)) == 4 * LAYERS
+    assert not torch.allclose(changed, expected, atol=1e-6)
+
+    # A read outside a forward computes the weight each time, and nothing is kept after a call
+    attention = cast(torch.nn.Module, _layers(network)[0].model).self_attn
+    computed.clear()
+    assert torch.equal(attention.in_proj_weight, attention.in_proj_weight)
+    assert len(computed) == 2 * 3
+
+
+def test_a_failed_forward_and_other_threads_keep_no_adapted_weights() -> None:
+    network, nodes = _adapted("default", slots="attention")
+    input_ids = _input_ids()
+    expected = _logits(network, input_ids)
+    attention = cast(torch.nn.Module, _layers(network)[0].model).self_attn
+
+    # A call that fails leaves nothing behind for the next one
+    with pytest.raises((RuntimeError, AssertionError)):
+        attention(torch.zeros(2, 3, D_MODEL + 1), torch.zeros(2, 3, D_MODEL + 1), torch.zeros(2, 3, D_MODEL + 1))
+    _trained(nodes, seed=6)
+    changed = _logits(network, input_ids)
+    assert not torch.allclose(changed, expected, atol=1e-6)
+
+    # Threads that run the network at once each compute their own weights, with graphs of their own
+    results: dict[int, Tensor] = {}
+
+    def run(index: int) -> None:
+        logits = _logits(network, input_ids)
+        logits.square().mean().backward()
+        results[index] = logits.detach()
+
+    threads = [threading.Thread(target=run, args=(index,)) for index in range(4)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert len(results) == 4
+    assert all(torch.equal(result, changed) for result in results.values())
 
 
 def _numbers(value: Any) -> list[float]:

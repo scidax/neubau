@@ -25,6 +25,7 @@ from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from numbers import Integral
 import math
+import threading
 from typing import Any, cast
 
 import torch
@@ -56,6 +57,9 @@ _SLOT_ORDER: tuple[str, ...] = (
 _ADAPTERS_ATTRIBUTE = "_lora_adapters"
 # On the class such a module gets: the class it had before
 _BASE_CLASS_ATTRIBUTE = "_lora_base_class"
+# While a thread runs the forward of an adapted module: the adapted weights that call has read so
+# far, of the module and of the modules inside it, by the module's id and the parameter's name
+_FORWARD_WEIGHTS = threading.local()
 
 
 class LoRAWeight(torch.nn.Module):
@@ -140,6 +144,16 @@ def _adapted_weight(name: str) -> property:
         weight = parameters[name]
         if weight is None:
             return None
+        # Within one forward of the module the weight is computed once, however often it is read
+        read: dict[tuple[int, str], Tensor] | None = getattr(_FORWARD_WEIGHTS, "read", None)
+        if read is None:
+            return compute(module, weight)
+        key = (id(module), name)
+        if key not in read:
+            read[key] = compute(module, weight)
+        return read[key]
+
+    def compute(module: torch.nn.Module, weight: Tensor) -> Tensor:
         # One piece per run of rows: as stored, or plus the updates of the adapters of those rows
         pieces: list[Tensor] = []
         position = 0
@@ -165,6 +179,29 @@ def _adapted_weight(name: str) -> property:
     return property(get, doc=f"The stored {name!r}, plus the updates of the low-rank adapters that are switched on.")
 
 
+def _forward_reading_each_weight_once(module: torch.nn.Module, *args: Any, **kwargs: Any) -> Any:
+    """Run the forward of the class ``module`` had before its adapters, with each adapted weight computed once.
+
+    A module may read a weight several times in one call: ``torch.nn.MultiheadAttention`` reads
+    ``in_proj_weight`` three times while training and five times in evaluation mode, where it
+    checks whether its fast path applies, and the weight of its output projection twice. The
+    weights, the module's own and those of the modules inside it, are kept for this call of this
+    thread only, so the next call computes them from the factors as they are then, in a graph of
+    its own. A read outside such a call, like a layer's own projection for the key-value cache,
+    computes the weight as before.
+    """
+
+    base = getattr(type(module), _BASE_CLASS_ATTRIBUTE)
+    if getattr(_FORWARD_WEIGHTS, "read", None) is not None:
+        # Called inside another adapted module's forward, which keeps the weights
+        return base.forward(module, *args, **kwargs)
+    _FORWARD_WEIGHTS.read = {}
+    try:
+        return base.forward(module, *args, **kwargs)
+    finally:
+        _FORWARD_WEIGHTS.read = None
+
+
 def _attach(module: torch.nn.Module, name: str, start: int, stop: int, adapter: LoRAWeight) -> None:
     """Make ``module.<name>`` add ``adapter``'s update to the rows ``start`` to ``stop`` of the stored weight.
 
@@ -176,7 +213,15 @@ def _attach(module: torch.nn.Module, name: str, start: int, stop: int, adapter: 
 
     cls = type(module)
     if _BASE_CLASS_ATTRIBUTE not in cls.__dict__:
-        adapted = type(f"Adapted{cls.__name__}", (cls,), {_BASE_CLASS_ATTRIBUTE: cls, "__module__": cls.__module__})
+        adapted = type(
+            f"Adapted{cls.__name__}",
+            (cls,),
+            {
+                _BASE_CLASS_ATTRIBUTE: cls,
+                "__module__": cls.__module__,
+                "forward": _forward_reading_each_weight_once,
+            },
+        )
         module.__class__ = adapted
         # A plain attribute: a dict is no module, so its adapters do not become submodules
         setattr(module, _ADAPTERS_ATTRIBUTE, {})
