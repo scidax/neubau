@@ -23,6 +23,7 @@ import math
 import torch
 from torch import Tensor
 
+from neubau.lora import _refuse_parting_adapters
 from neubau.network import Connection, Network
 from neubau.node_types.base_node import Node, keeping_placed_nodes
 from neubau.node_types.embeddings import PositionalEncodingNode
@@ -1116,10 +1117,12 @@ def _restructure(network: Network, nodes: dict[str, Node], connections: dict[str
     """Give ``network`` new nodes and connections, or raise and leave it unchanged if they do not fit.
 
     A sharded network (see :func:`~neubau.distributed.shard_network`) is refused: its FSDP units
-    would keep running the old nodes.
+    would keep running the old nodes. So is a change that parts a layer from the nodes of the
+    low-rank adapters attached to it (see :func:`~neubau.lora.add_lora_adapters`).
     """
 
     _refuse_sharded(network)
+    _refuse_parting_adapters(network, nodes.values())
     network._validate_unique_node_names(nodes)
     previous = (
         network.nodes,

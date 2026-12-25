@@ -16,6 +16,29 @@ version is below 1.0, minor versions may change the public API and the save form
 
 ### New
 
+- **Low-rank adapters as nodes.** `add_lora_adapters(network, rank=..., alpha=...)` gives the layers
+  of a network LoRA adapters: each adapted weight `W` is used as `W + (alpha / rank) B A`, with `B`
+  zero at first, so the network computes what it did. A layer's factors live in a `LoRANode` beside
+  the layer, named `<layer>_<adapter>` and unlinked; the layer's parameters, their names and its
+  state ID stay as they are. Every layer built with `EncoderLayer` or `CausalEncoderLayer` takes
+  them, in slots of one projection each (`lora_slots`): the query, key, value and output
+  projections of attention, grouped-query attention with fewer key and value heads included, the
+  two linear layers of a dense feed-forward part, and the gate, up and down projections of a gated
+  one. `layers` and `slots` (names, or the groups `"attention"` and `"ffn"`) choose among them,
+  and `adapter` names the set, of which a layer can carry several. A call of an adapted layer adds
+  the updates to each weight once, however often it reads the weight. The adapters work in compiled
+  and exported networks, under autocast and with the key-value cache. `merge_lora_adapters` folds
+  them into the weights, `remove_lora_adapters` takes them out, `adapters_disabled` switches them
+  off for a block, `lora_nodes` lists them and `adapter_parameter_count` counts their weights. A
+  network saved with adapters loads with them attached; a set saved on its own, as a network of
+  its nodes, goes onto a loaded model with `attach_lora_adapters`, so several sets are kept beside
+  one copy of a published model. Quantised layers, sharded networks and layers copied or moved
+  apart from their adapter nodes are refused with the reason, and `llama_state_dict`,
+  `phi3_state_dict` and `gpt2_state_dict` refuse adapters that are not folded in. Which weights
+  train stays with the training code. The architecture notes describe it ("Low-rank adapters").
+- **A network without links saves as its nodes.** `Network.save` refused a network whose nodes
+  were never linked. It now saves and loads such a network as the nodes it holds, which is how an
+  adapter set is saved on its own; a network without nodes is refused as before.
 - **Rows of a key-value cache copied to other rows.** `KVCache.copy_rows(sources, targets)` gives
   row `targets[i]` the keys and values, the length and, with `documents=True`, the documents of row
   `sources[i]`, so that several continuations of one context share its pass: the context runs in one

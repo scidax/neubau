@@ -616,11 +616,14 @@ class Network(torch.nn.Module):
         Inputs that were optional stay optional, and the composite's inner network
         takes this network's training mode. A selection that a path leaves and
         comes back into, a node keyed or named like one of the composite's ports
-        (``__in_0``, ``__out_0`` and so on) and a sharded network (see
+        (``__in_0``, ``__out_0`` and so on), a layer without the nodes of the low-rank
+        adapters attached to it, or those without the layer (see
+        :func:`~neubau.lora.add_lora_adapters`), and a sharded network (see
         :func:`~neubau.distributed.shard_network`) raise ``ValueError`` before the
         network changes.
         """
 
+        from neubau.lora import _refuse_parting_adapters
         from neubau.node_types import CompositeNode, InputNode, OutputNode
         from neubau.transformations import _refuse_sharded
 
@@ -638,6 +641,8 @@ class Network(torch.nn.Module):
         )
         if boundary_nodes:
             raise ValueError(f"Network '{self.name}': cannot lock input/output boundary nodes: " f"{boundary_nodes}")
+        # A layer and the nodes of its low-rank adapters are locked together or not at all
+        _refuse_parting_adapters(self, [node for node_key, node in self.nodes.items() if node_key not in locked])
         # The composite is inserted with `.name == name`; reject collisions with
         # surviving nodes' names so the rewired network stays reloadable.
         colliding = sorted(

@@ -3,9 +3,10 @@
 Work planned for NEUBAU after 0.3.0, and the order it is taken up in. The roadmap gives no dates.
 Every item has a number, which it keeps; an item leaves the roadmap for the
 [changelog](https://github.com/scidax/neubau/blob/main/CHANGELOG.md) once it is built, as item 1,
-a published model extended, saved and loaded again, item 3, the cache's row copy, item 6, the
-timing of continuous batching, and item 16, the tests of sharded networks with NCCL, have. While the
-version is below 1.0, planned work may change the API and the save format.
+a published model extended, saved and loaded again, item 2, low-rank adapters as nodes, item 3,
+the cache's row copy, item 6, the timing of continuous batching, and item 16, the tests of sharded
+networks with NCCL, have. While the version is below 1.0, planned work may change the API and the
+save format.
 
 ## Order of work
 
@@ -13,10 +14,10 @@ NEUBAU is developed beside neubau-lm, a language-model project built on it, and 
 needs next comes first. A measurement comes before the kernel it would justify, and the measurements
 share a rented GPU.
 
-1. **Published models as graphs of nodes, without a GPU.** Low-rank adapters as nodes (2). The
-   cache's row copy came first, since neubau-lm scores a benchmark with it and then gives up a
-   cache of its own, and then a published model extended, saved and loaded again. Both left the
-   roadmap for the changelog.
+1. **Published models as graphs of nodes, without a GPU.** Built: the cache's row copy came first,
+   since neubau-lm scores a benchmark with it and then gives up a cache of its own, then a published
+   model extended, saved and loaded again, and low-rank adapters as nodes. All three left the
+   roadmap for the changelog. What they left open is item 19.
 2. **Measurements on a rented GPU.** Done on 24 December 2026, on one RTX 4090 and on two: the
    gradients and the speed of packed documents under flex attention and block masks on longer
    sequences (see 10 and 11), continuous batching in neubau-lm's rollouts, and the tests of sharded
@@ -43,12 +44,15 @@ NEUBAU builds GPT-2 and the models in Llama's layout from their published weight
 to a model class is that the model's parts are nodes, which can be frozen, extended, shared and
 saved one by one.
 
-- **2. Low-rank adapters as nodes.** neubau-lm has them for the layers of its own models: a layer's
-  factors live in a node of their own, start at zero output, are saved apart from the layer's
-  weights and can be folded into them. Moved here, they get the slots of every layer NEUBAU builds,
-  the projections of grouped-query attention and SwiGLU's among them, so that several adapters are
-  kept beside one copy of a published model. Which adapters train, and when they are folded in,
-  stays with the training code.
+- **19. Extensions that cost no second copy.** Two things write or hold a model's weights twice
+  where once would do. Whether a weight trains is part of a node's saved state, so a model frozen
+  after its first save is saved again in full; the architecture notes say to freeze it first. And
+  `dense_to_moe` on a layer gives the mixture to a copy of the layer, which holds the attention and
+  the norms a second time, on disk and in memory. Either needs a decision on the save format or on
+  what a layer shares: weights addressed by their content, the frozen flag kept outside the node's
+  state, or attention and norms as nodes of their own. Low-rank adapters leave two cases out as
+  well: a sharded network, whose FSDP units would have to gather a layer's factors with it, and
+  quantised layers, which keep no weight to add to.
 
 ### Generation and the key-value cache
 

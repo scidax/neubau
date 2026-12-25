@@ -21,6 +21,7 @@ from neubau.node_types import (
     PositionalEncodingNode,
     TiedTokenProjectionNode,
 )
+from neubau.node_types.lora import _attached_adapters
 from neubau.utils import ActivationName, walk_child_nodes
 
 # GPT2Config's activation_function values and the NEUBAU activations that compute them.
@@ -133,7 +134,11 @@ def gpt2_state_dict(network: Network) -> dict[str, Tensor]:
     such as :func:`~neubau.growing.deepen_network`. As in ``state_dict()``, the
     tensors are detached and share memory with the network, except the weights GPT-2 keeps
     transposed (its ``Conv1D`` layers), which are copies. Raises ``ValueError`` for a network in
-    another layout.
+    another layout, and for one whose layers compute with low-rank adapters
+    (:func:`~neubau.lora.add_lora_adapters`), since their stored weights are not the weights they
+    compute with: fold the adapters in first (:func:`~neubau.lora.merge_lora_adapters`), after
+    which the state dict holds the folded weights. With its adapters switched off the network
+    gives its stored weights, those of the model without the adapters.
     """
 
     weights: dict[str, Tensor] = {}
@@ -206,6 +211,11 @@ def _gpt2_parameters(network: Network) -> dict[str, tuple[Tensor, bool]]:
                 f"{layer.name!r} must be a pre-norm CausalEncoderLayer with layer norms of eps={_LAYER_NORM_EPSILON}, "
                 "multi-head attention with biases and without a sliding window, and dense feed-forward layers of "
                 "its own with biases"
+            )
+        if any(adapter.enabled for adapter in _attached_adapters(layer)):
+            raise layout_error(
+                f"{layer.name!r} computes with low-rank adapters, which the weights of the state dict lack: fold "
+                "them in first (merge_lora_adapters), or switch them off (adapters_disabled) for the stored weights"
             )
         layers.append(layer)
     if not layers:

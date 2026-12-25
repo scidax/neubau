@@ -11,6 +11,7 @@ import torch
 from neubau.network import Network
 from neubau.node_types import BaseNode, SparseTopKMoELayerNode
 from neubau.node_types.base_node import _device_exists, _note_device_change
+from neubau.node_types.lora import LoRANode, _attached_adapters
 from neubau.utils import walk_child_nodes
 
 if TYPE_CHECKING:
@@ -118,7 +119,10 @@ def shard_network(
     :class:`~neubau.generation.KVCache`). To load into a sharded network, load the network on
     every process (on the CPU, for a model larger than one device) and shard it. Experts placed
     on devices of their own (:meth:`~neubau.node_types.SparseTopKMoELayerNode.place_experts`)
-    cannot be sharded, and the network's nodes must not change afterwards.
+    cannot be sharded, nor can a network with low-rank adapters
+    (:func:`~neubau.lora.add_lora_adapters`), whose factors a layer reads from a node that is
+    never called: fold them in and take them out first. The network's nodes must not change
+    afterwards.
     """
 
     # Validate inputs
@@ -136,6 +140,13 @@ def shard_network(
         raise ValueError(
             f"Network '{network.name}': {placing} placed child nodes on devices of their own, which "
             "cannot be sharded; return them first, such as with place_experts(None)"
+        )
+    # An adapter node is never called, so FSDP would not gather its factors for the layer that reads them
+    adapted = sorted({node.name for node in nodes if isinstance(node, LoRANode) or _attached_adapters(node)})
+    if adapted:
+        raise ValueError(
+            f"Network '{network.name}': {adapted} hold or use low-rank adapters, which cannot be sharded; fold "
+            "them in (merge_lora_adapters) and take them out (remove_lora_adapters) first"
         )
     # A mixture uses other experts on each process, so each process must reduce every weight
     unused_weights = hasattr(FSDPModule, "set_reduce_scatter_unused_params")

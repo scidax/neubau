@@ -30,6 +30,7 @@ from neubau.persistence.nodes import (
 )
 from neubau.persistence.validation import validate_network_manifest
 from neubau.node_types.base_node import _device_exists
+from neubau.node_types.lora import LoRANode
 from neubau.node_types.moe import SparseTopKMoELayerNode
 from neubau.utils import validate_flag, walk_child_nodes
 
@@ -87,7 +88,8 @@ def build_network_spec(
             return spec
     save_context = SaveContext() if _save_context is None else _save_context
     retention = validate_keep_n_previous_states(keep_n_previous_states)
-    if network.execution_order is None:
+    # A network without links is saved as its nodes, such as the adapter nodes of an adapter set
+    if network.execution_order is None and not network.nodes:
         raise ValueError(f"Network '{network.name}' is not initialised")
     network._update_graph_state(strict=True)
     # Fall back to the network's own metadata when the caller does not override it.
@@ -96,7 +98,7 @@ def build_network_spec(
     node_refs: dict[str, dict[str, str]] = {}
     # Persist every registered node, not only connected ones. Disconnected nodes
     # still hold trained parameters and must survive a save/load round-trip.
-    ordered_keys = list(network.execution_order)
+    ordered_keys = list(network.execution_order or [])
     ordered_keys += [key for key in network.nodes if key not in set(ordered_keys)]
     for node_key in ordered_keys:
         node = network.nodes[node_key]
@@ -425,6 +427,12 @@ def _load_network(
         dict(spec.get("run_settings") or {}),
         {str(key): dict(value) for key, value in (spec.get("node_run_settings") or {}).items()},
     )
+    # The layers that the network holds compute with their low-rank adapters again. The nodes of
+    # an adapter set saved on its own have no layer here and stay as they are.
+    nodes_by_name = {str(node.name): node for node in nodes.values()}
+    for node in nodes.values():
+        if isinstance(node, LoRANode) and node.target in nodes_by_name:
+            node.attach(nodes_by_name[node.target])
     if place_experts:
         _place_saved_experts(network, dict(spec.get("expert_placement") or {}))
     network.last_saved_state_id = resolved_state_id

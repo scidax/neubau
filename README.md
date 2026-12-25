@@ -754,6 +754,80 @@ A history follows a node through saving, loading and copying. A node that was bu
 another node's weights module to module, as a training script does that builds its model and then calls
 `load_state_dict` with a checkpoint's weights, takes that node's history with `node.continue_history(source)`.
 
+## Low-rank adapters
+
+A low-rank adapter (LoRA) trains a small update of a weight in place of the weight: the layer computes with
+`W + (alpha / rank) B A`, and `B` starts at zero, so a new adapter changes nothing. In NEUBAU the factors of a
+layer are a node of their own beside the layer. The layer keeps its weights, their names and its saved state, and
+the adapters train, save and load like any other node. A set of adapters saved on its own is a few small nodes, so
+several sets are kept beside one copy of a model:
+
+```python
+import torch
+
+from neubau import Network
+from neubau.factories import build_llama_lm
+from neubau.lora import adapter_parameter_count, add_lora_adapters, attach_lora_adapters, lora_slots, merge_lora_adapters
+from neubau.utils import make_causal_mask
+
+torch.manual_seed(0)
+# A small random model in Llama's layout stands in for a published one; it is saved once.
+model = build_llama_lm(
+    vocab_size=100,
+    hidden_size=32,
+    intermediate_size=64,
+    num_hidden_layers=2,
+    num_attention_heads=4,
+    num_key_value_heads=2,
+    max_position_embeddings=16,
+)
+model_id = model.save()
+print(list(lora_slots(model.nodes["text_encoder_0"])))
+
+# Freeze the model and give the attention of every layer adapters, which alone train.
+model.requires_grad_(False)
+adapters = add_lora_adapters(model, rank=4, alpha=8.0, slots="attention")
+optimizer = torch.optim.AdamW([weight for weight in model.parameters() if weight.requires_grad], lr=1e-2)
+input_ids = torch.randint(0, 100, (8, 16))
+inputs = {
+    "input_ids": input_ids,
+    "pad_mask": torch.zeros(8, 16, dtype=torch.bool),
+    "causal_mask": make_causal_mask(16),
+}
+for _ in range(3):
+    logits = model(**inputs)["logits"]
+    loss = torch.nn.functional.cross_entropy(logits[:, :-1].reshape(-1, 100), input_ids[:, 1:].reshape(-1))
+    optimizer.zero_grad()
+    loss.backward()
+    optimizer.step()
+
+# The adapters are nodes: saved as a network of their own, beside the model.
+adapters_id = Network("task", nodes={node.name: node for node in adapters}).save()
+
+# Later: the one copy of the model takes the adapters, and can fold them into its weights.
+served = Network.load(model_id)
+attach_lora_adapters(served, Network.load(adapters_id).nodes.values())
+adapted = served(**inputs)["logits"]
+merge_lora_adapters(served)
+print([node.name for node in adapters], adapter_parameter_count(model))
+print(torch.allclose(served(**inputs)["logits"], adapted, atol=1e-5))
+```
+
+```text
+['attention_query', 'attention_key', 'attention_value', 'attention_out', 'ffn_gate', 'ffn_up', 'ffn_down']
+['text_encoder_0_lora', 'text_encoder_1_lora'] 1792
+True
+```
+
+Every layer built with `EncoderLayer` or `CausalEncoderLayer` takes adapters, slot by slot: the query, key, value
+and output projections of its attention, and the projections of its dense or gated feed-forward part. `slots`
+chooses among them by name or by group (`"attention"`, `"ffn"`), `layers` chooses the layers, and `adapter` names
+the set, of which a network can hold several. `adapters_disabled(network)` runs the model without them,
+`remove_lora_adapters` takes them out, and a network saved with its adapters loads with them attached. Which
+weights train, and when adapters are folded in, is up to your training code. The
+[architecture notes](https://github.com/scidax/neubau/blob/main/docs/architecture.md#low-rank-adapters) describe
+how a layer's weights use the factors and what is refused, such as quantised layers and sharded networks.
+
 ## Custom nodes
 
 Every node type extends `Node`. A node can wrap a `torch.nn.Module`, call a plain function, coordinate child
