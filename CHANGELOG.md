@@ -118,7 +118,9 @@ version is below 1.0, minor versions may change the public API and the save form
     `shared_layer`, so 0.3.0 and earlier refuse its file instead of loading it as a layer with
     fresh attention. Other layers are saved as before, with the state IDs they had.
   - `generate` and `KVCache` cache the layers a network runs, not a shared layer that only stands
-    behind one. Population layers keep their own attention and cannot share.
+    behind one, and a network's statistics (`enable_statistics`, `statistics`) count and list
+    those layers alone: a node names the child nodes it holds without running them with
+    `idle_child_nodes()`. Population layers keep their own attention and cannot share.
 
 ### Fixed
 

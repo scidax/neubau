@@ -172,9 +172,12 @@ in memory, its own feed-forward weights included, which the sharing layer never 
 modules cannot be assigned on the sharing layer, which raises a `ValueError`; `unshare_layer()`
 gives it copies of its own, and `share_layer(layer)` makes a layer give up its own for another's.
 What the modules do not hold stays the sharing layer's own: `norm_first`, the feed-forward
-options, the residual dropout, a sliding window. Population layers keep their own attention. The
-key-value cache holds keys and values for the layers a network runs, so a shared layer that
-only stands behind a sharing one gets no buffers.
+options, the residual dropout, a sliding window. Population layers keep their own attention. A
+node names the child nodes it holds without running them with `idle_child_nodes()`, and what
+follows a forward pass leaves them out: the key-value cache holds keys and values for the layers
+a network runs, and a network's statistics count and list those layers, so a shared layer that
+only stands behind a sharing one gets no buffers and no counters, and does not take the name it
+has in common with the layer made from it.
 
 ### Composite nodes
 

@@ -523,6 +523,31 @@ def _saved_config(parts_dir: Path, node: Any) -> dict[str, Any]:
     return cast(dict[str, Any], _manifest(parts_dir, node)["config"])
 
 
+def test_a_network_counts_statistics_in_the_layers_it_runs_not_in_the_layers_they_share() -> None:
+    base = _lm()
+    network = _extension(base)
+    layers = [cast(EncoderLayer, network.nodes[key]) for key in STACK]
+
+    # A sharing layer has the name of the layer it shares, which the network does not run
+    network.enable_statistics()
+    network.train()
+    _logits(network)
+    statistics = network.statistics()
+
+    assert set(statistics) == {name for key in STACK for name in (key, f"{key}_moe")}
+    for layer in layers:
+        shared = cast(EncoderLayer, layer.shared_layer)
+        assert layer.statistics_enabled and not shared.statistics_enabled
+        assert statistics[layer.name] == layer.statistics() and statistics[layer.name]["tokens"] == 2 * SPEC.max_seq_len
+
+    # A network that runs the shared layer as well counts in both
+    twins = _with_twin(_lm())
+    twins.enable_statistics()
+    twins.train()
+    _logits(twins)
+    assert {"twin", STACK[1]} <= set(twins.statistics())
+
+
 # Transformations
 
 

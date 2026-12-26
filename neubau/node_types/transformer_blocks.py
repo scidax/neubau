@@ -745,6 +745,11 @@ class EncoderLayer(Node):
             children.append(self.shared_layer)
         return children
 
+    def idle_child_nodes(self) -> list[Node]:
+        """Return the shared layer, if any: the layer computes with its attention and norms and does not run it."""
+
+        return [] if self.shared_layer is None else [self.shared_layer]
+
     def include_own_parameters_with_children(self) -> bool:
         """The encoder owns attention/norm parameters beyond its FFN child."""
 
