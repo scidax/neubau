@@ -649,8 +649,10 @@ class LoRANode(Node):
 
         if str(layer.name) != self.target:
             raise ValueError(f"LoRA node {self.name!r} adapts {self.target!r}, not {layer.name!r}")
-        model = layer.model
-        for module in [] if model is None else list(model.modules()):
+        # The layer's modules and those of its child nodes: a layer that shares another layer's
+        # attention reads it from that layer, a child node
+        models = [visit.node.model for visit in walk_child_nodes([layer]) if visit.node.model is not None]
+        for module in [module for model in models for module in model.modules()]:
             for parameter in list(module.__dict__.get(_ADAPTERS_ATTRIBUTE, {})):
                 for adapter in self.weights().values():
                     _detach(module, parameter, adapter)

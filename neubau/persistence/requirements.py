@@ -48,7 +48,7 @@ KNOWN_REQUIREMENTS: frozenset[str] = frozenset(
     {f"layer_option:{key}" for key in LAYER_OPTIONS}
     | {f"activation:{name}" for name in _NEW_ACTIVATIONS}
     | {f"positional_encoding:{name}" for name in _NEW_POSITIONAL_ENCODINGS}
-    | {"quantization"}
+    | {"quantization", "shared_layer"}
 )
 
 
@@ -64,6 +64,9 @@ def node_requirements(config: Mapping[str, Any]) -> list[str]:
         requirements.add(f"positional_encoding:{encoding}")
     if "quantization" in config:
         requirements.add("quantization")
+    # A layer that computes with another layer's attention and norms, its last child node
+    if config.get("shares_layer"):
+        requirements.add("shared_layer")
     return sorted(requirements)
 
 

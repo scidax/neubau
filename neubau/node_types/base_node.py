@@ -696,6 +696,17 @@ class Node:
 
         return []
 
+    def idle_child_nodes(self) -> list[Node]:
+        """Return the child nodes that this node holds without running them in its forward pass.
+
+        None by default; an encoder layer returns the layer whose attention and norms it computes
+        with (``shared_layer``). What follows a forward pass through the nodes, such as a
+        network's statistics and a key-value cache, leaves them out
+        (``walk_child_nodes(..., run_only=True)``).
+        """
+
+        return []
+
     def placed_child_nodes(self) -> list[tuple[Node, torch.device]]:
         """Return the child nodes that this node placed on devices of their own, with those devices.
 

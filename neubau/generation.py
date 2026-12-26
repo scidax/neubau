@@ -1630,8 +1630,10 @@ def _nodes_in_run_order(node: Node) -> Iterator[Node]:
         for key in order:
             yield from _nodes_in_run_order(inner.nodes[key])
         return
-    for visit in walk_child_nodes(node.child_nodes()):
-        yield visit.node
+    # The nodes it runs inside it, which leaves out a layer whose attention an encoder layer shares
+    for visit in walk_child_nodes([node], run_only=True):
+        if visit.node is not node:
+            yield visit.node
 
 
 @dataclasses.dataclass

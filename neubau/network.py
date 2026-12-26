@@ -1381,9 +1381,13 @@ class Network(torch.nn.Module):
             node.reset_statistics()
 
     def _nodes_with_statistics(self) -> list[BaseNode]:
-        """Return the nodes of the network's hierarchy whose types count statistics, each once."""
+        """Return the nodes of the network's hierarchy whose types count statistics, each once.
 
-        return [visit.node for visit in walk_child_nodes(self.nodes.values()) if visit.node.STATISTICS]
+        Child nodes that their node does not run, such as the layer whose attention an encoder
+        layer shares, count nothing there and are left out.
+        """
+
+        return [visit.node for visit in walk_child_nodes(self.nodes.values(), run_only=True) if visit.node.STATISTICS]
 
     def export_graph_repr(self) -> dict[str, Any]:
         """Return a JSON-friendly graph representation."""

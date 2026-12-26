@@ -616,6 +616,74 @@ def test_a_zero_output_layer_takes_the_template_options_and_new_weights() -> Non
     assert torch.equal(layer.self_attn.out_proj.weight, torch.zeros(D_MODEL, D_MODEL))
 
 
+def _new_weights(node: Node) -> dict[str, torch.Tensor]:
+    return {
+        f"{visit.node.name}.{key}": value.clone()
+        for visit in walk_child_nodes([node])
+        if visit.node.model is not None
+        for key, value in visit.node.model.state_dict().items()
+    }
+
+
+@pytest.mark.parametrize(
+    ("kind", "transform"),
+    [
+        ("causal_encoder", lambda node, generator: zero_output_layer(node, name="new", generator=generator)),
+        ("causal_encoder_with_moe", lambda node, generator: zero_output_layer(node, name="new", generator=generator)),
+        ("causal_encoder", lambda node, generator: dense_to_moe(node, num_experts=3, generator=generator)),
+        ("ffn_expert", lambda node, generator: dense_to_moe(node, num_experts=3, noise_std=0.1, generator=generator)),
+        (
+            "causal_encoder",
+            lambda node, generator: dense_to_shared_moe(
+                [node], experts_per_layer=3, noise_std=0.1, generator=generator
+            )[0],
+        ),
+    ],
+    ids=["layer", "layer with a mixture", "mixture of a layer", "noisy mixture", "expert pool"],
+)
+def test_a_generator_gives_new_nodes_their_weights_and_leaves_the_global_stream(
+    kind: str, transform: Callable[[Any, torch.Generator | None], Any]
+) -> None:
+    template = _node(kind, norm_first=True)
+
+    def built(generator: torch.Generator) -> dict[str, torch.Tensor]:
+        return _new_weights(transform(template, generator).node)
+
+    torch.manual_seed(7)
+    expected = torch.random.get_rng_state()
+    weights = built(torch.Generator().manual_seed(3))
+    # The global stream is where it was, whatever the transformation built
+    assert torch.equal(torch.random.get_rng_state(), expected)
+
+    # The same generator gives the same node, whatever the global stream holds
+    torch.manual_seed(11)
+    same = built(torch.Generator().manual_seed(3))
+    assert weights.keys() == same.keys()
+    assert all(torch.equal(value, same[key]) for key, value in weights.items())
+
+    # Another generator gives other weights, and a generator's second node differs from its first
+    other = built(torch.Generator().manual_seed(4))
+    assert any(not torch.equal(value, other[key]) for key, value in weights.items())
+    generator = torch.Generator().manual_seed(3)
+    built(generator)
+    second = built(generator)
+    assert any(not torch.equal(value, second[key]) for key, value in weights.items())
+
+
+def test_without_a_generator_new_nodes_draw_from_the_global_stream() -> None:
+    template = cast(CausalEncoderLayer, _node("causal_encoder", norm_first=True))
+
+    torch.manual_seed(5)
+    first = zero_output_layer(template, name="new").node
+    drawn = torch.random.get_rng_state()
+    torch.manual_seed(5)
+    again = zero_output_layer(template, name="new").node
+
+    assert torch.equal(first.self_attn.in_proj_weight, again.self_attn.in_proj_weight)
+    torch.manual_seed(5)
+    assert not torch.equal(torch.random.get_rng_state(), drawn)
+
+
 def test_the_zero_output_projections_learn_first() -> None:
     layer = zero_output_layer(cast(CausalEncoderLayer, _node("causal_encoder", norm_first=True)), name="new").node
     arguments = _arguments(layer)

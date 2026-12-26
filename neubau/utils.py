@@ -196,11 +196,14 @@ class NodeVisit:
     child_path: tuple[int, ...]
 
 
-def walk_child_nodes(nodes: Iterable[Any]) -> Iterator[NodeVisit]:
+def walk_child_nodes(nodes: Iterable[Any], *, run_only: bool = False) -> Iterator[NodeVisit]:
     """Yield roots and descendants once in deterministic preorder.
 
     Traversal follows the current ``child_nodes`` contract and terminates safely
-    when hierarchies contain sharing or cycles.
+    when hierarchies contain sharing or cycles. With ``run_only`` it leaves out the
+    child nodes that their node holds without running them (``Node.idle_child_nodes``),
+    such as the layer whose attention an encoder layer shares, and what only they hold;
+    such a node is still visited where it is a root or a child that another node runs.
     """
 
     roots = list(nodes)
@@ -220,7 +223,12 @@ def walk_child_nodes(nodes: Iterable[Any]) -> Iterator[NodeVisit]:
             child_path=child_path,
         )
         child_nodes = list(node.child_nodes()) if hasattr(node, "child_nodes") else []
+        idle = (
+            [id(child) for child in node.idle_child_nodes()] if run_only and hasattr(node, "idle_child_nodes") else []
+        )
         for child_index, child_node in reversed(list(enumerate(child_nodes))):
+            if id(child_node) in idle:
+                continue
             stack.append(
                 (
                     child_node,

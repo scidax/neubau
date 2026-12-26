@@ -15,9 +15,13 @@ import torch.multiprocessing as mp
 from neubau import (
     KVCache,
     Network,
+    dense_to_moe,
     gathered_weights,
     generate,
+    insert_node,
+    load_network,
     load_optimizer_state,
+    replace_node,
     save_optimizer_state,
     shard_network,
     spread_experts,
@@ -583,6 +587,53 @@ def test_spread_experts_refuses_a_sharded_network(tmp_path: Path) -> None:
         assert not any(visit.node.placed_child_nodes() for visit in walk_child_nodes(lm.nodes.values()))
     finally:
         dist.destroy_process_group()
+
+
+def _sharing_attention(twin: bool) -> Network:
+    """A network whose layers route to mixtures and compute with the attention and norms of the layers they replace.
+
+    With ``twin`` the network runs the last layer itself as well, before the layer that shares it.
+    """
+
+    lm = _build("default")
+    if twin:
+        layer = dense_to_moe(lm.nodes["text_encoder_1"], num_experts=3, share_layer=True).node
+        layer.name = "twin"
+        insert_node(lm, "twin", layer, after="text_encoder_1")
+    else:
+        for key in ("text_encoder_0", "text_encoder_1"):
+            replace_node(lm, key, dense_to_moe(lm.nodes[key], num_experts=3, share_layer=True).node)
+    return lm.train()
+
+
+@pytest.mark.parametrize("twin", [False, True], ids=["shared_layers_as_child_nodes", "a_shared_layer_that_runs_too"])
+def test_a_network_whose_layers_share_attention_trains_sharded_as_whole(twin: bool, tmp_path: Path) -> None:
+    from torch.distributed.device_mesh import init_device_mesh
+
+    if not _mixtures_shard():
+        pytest.skip(f"PyTorch {torch.__version__} cannot shard sparse mixtures")
+    reference = _sharing_attention(twin)
+    _train(reference)
+    lm = _sharing_attention(twin)
+
+    dist.init_process_group("gloo", init_method=f"file://{tmp_path / 'init'}", rank=0, world_size=1)
+    try:
+        shard_network(lm, init_device_mesh("cpu", (1,)))
+        _train(lm)
+        with gathered_weights(lm):
+            weights = {name: weight.detach().clone() for name, weight in lm.named_parameters()}
+            lm.save(parts_dir=tmp_path / "parts")
+    finally:
+        dist.destroy_process_group()
+
+    # Each weight once, the shared attention's among them, trained as without sharding
+    expected = dict(reference.named_parameters())
+    assert set(weights) == set(expected)
+    for name, weight in weights.items():
+        torch.testing.assert_close(weight, expected[name], rtol=0.0, atol=ATOL["gloo"]["repeated"])
+    loaded = load_network(lm.object_id, parts_dir=tmp_path / "parts")
+    for name, weight in loaded.named_parameters():
+        assert torch.equal(weight, weights[name]), name
 
 
 def test_shard_network_needs_a_process_group() -> None:

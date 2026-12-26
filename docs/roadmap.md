@@ -44,14 +44,16 @@ NEUBAU builds GPT-2 and the models in Llama's layout from their published weight
 to a model class is that the model's parts are nodes, which can be frozen, extended, shared and
 saved one by one.
 
-- **19. Extensions that cost no second copy.** Two things write or hold a model's weights twice
-  where once would do. Whether a weight trains is part of a node's saved state, so a model frozen
-  after its first save is saved again in full; the architecture notes say to freeze it first. And
-  `dense_to_moe` on a layer gives the mixture to a copy of the layer, which holds the attention and
-  the norms a second time, on disk and in memory. Either needs a decision on the save format or on
-  what a layer shares: weights addressed by their content, the frozen flag kept outside the node's
-  state, or attention and norms as nodes of their own. Low-rank adapters leave two cases out as
-  well: a sharded network, whose FSDP units would have to gather a layer's factors with it, and
+- **19. Extensions that cost no second copy.** `dense_to_moe(..., share_layer=True)` now gives
+  the mixture to a layer that computes with the attention and norms of the layer it came from,
+  held as a child node, so an extension with mixtures writes and holds them once. Two things
+  remain. Whether a weight trains is part of a node's saved state, so a model frozen after its
+  first save is saved again in full; the architecture notes say to freeze it first. It needs a
+  decision on the save format: weights addressed by their content, or the frozen flag kept
+  outside the node's state. And the shared layer stays whole in memory, with dense feed-forward
+  weights that the layer around the mixture never runs; a layer whose feed-forward part is a
+  node of its own would let a sharing layer leave them out. Low-rank adapters leave two cases
+  out as well: a sharded network, whose FSDP units would have to gather a layer's factors with it, and
   quantised layers, which keep no weight to add to.
 
 ### Generation and the key-value cache

@@ -698,7 +698,12 @@ def merge_networks(
                 )
             )
         mixture = _mixture_of_copies(
-            sources[0].ffn, name=f"{sources[0].name}_moe", top_k=top_k, capacity_factor=capacity_factor, experts=experts
+            sources[0].ffn,
+            name=f"{sources[0].name}_moe",
+            top_k=top_k,
+            capacity_factor=capacity_factor,
+            experts=experts,
+            generator=None,
         )
         original = cast(EncoderLayer, merged.nodes[key])
         layer = cast(EncoderLayer, original.clone())

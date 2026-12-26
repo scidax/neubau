@@ -121,6 +121,7 @@ appear as independent vertices in the parent network graph.
 Examples include:
 
 - `EncoderLayer` owning an MoE feed-forward child.
+- `EncoderLayer` holding the layer whose attention and norms it computes with (`shared_layer`).
 - An MoE layer owning a gating node and expert nodes.
 - A population layer owning shared routing and expert nodes.
 - `CompositeNode` exposing the nodes of an internal network as children.
@@ -154,6 +155,29 @@ repeated reference to the same in-memory object.
 
 Child nodes retain independent object and state identities. They can therefore be saved,
 loaded, shared, inspected, and versioned separately from their parent.
+
+A child node need not run inside its parent: a parent may hold one for its weights alone, as a
+tied output head holds its embedding node. An encoder layer built with a `shared_layer`, another
+encoder layer with the same attention and norm options, is the second case. It has no attention
+and no norms of its own: `self_attn`, `norm1` and `norm2` read the shared layer's modules at
+every use, its own `model` holds none of their weights, and the shared layer is its last child
+node, after an `ffn_node`. Parameter collection, module registration, devices, freezing and
+persistence therefore reach those weights once, through the child, and a layer that differs from
+another in its feed-forward part alone saves a reference to that layer's state in place of a
+second copy of its attention and norms. The weights are shared, not copied: training them,
+folding adapters into them or quantising them changes them for every layer that computes with
+them, low-rank adapters added to a sharing layer attach to the shared modules, and `clone()` of
+a sharing layer shares the same layer, as it shares an `ffn_node`. The shared layer stays whole
+in memory, its own feed-forward weights included, which the sharing layer never runs. The shared
+modules cannot be assigned on the sharing layer, which raises a `ValueError`; `unshare_layer()`
+gives it copies of its own, and `share_layer(layer)` makes a layer give up its own for another's.
+What the modules do not hold stays the sharing layer's own: `norm_first`, the feed-forward
+options, the residual dropout, a sliding window. Population layers keep their own attention. A
+node names the child nodes it holds without running them with `idle_child_nodes()`, and what
+follows a forward pass leaves them out: the key-value cache holds keys and values for the layers
+a network runs, and a network's statistics count and list those layers, so a shared layer that
+only stands behind a sharing one gets no buffers and no counters, and does not take the name it
+has in common with the layer made from it.
 
 ### Composite nodes
 
@@ -1552,7 +1576,12 @@ while in a post-norm stack its two norms still act.
 or without, as the layer has them, so the experts load as saved, and since the combine weights of
 the selected experts add up to one, any routing gives the dense output. Its router starts from a
 fresh router's random weights: a zero router would be exact too, but would give every expert the
-same gradients, so they would never part. `split_expert` gives the new expert the split expert's
+same gradients, so they would never part. With `share_layer=True` the layer it returns holds the
+mixture and nothing else: it computes with the attention and norms of the layer it came from (see
+"Hierarchical composition"), where the default is a copy of them. Transformations that give a
+sharing layer a new feed-forward part keep it sharing; those that change attention or norms
+(`add_attention_heads`, `post_norm_to_pre_norm`, `learned_to_rotary`) return a layer with its own,
+and the shared layer stays as it was. `split_expert` gives the new expert the split expert's
 router weights and lowers both router biases by ln 2, so each half gets half the probability and the
 other experts keep theirs; in a top-k mixture the selection changes, so only tokens that select
 neither half keep their output. `post_norm_to_pre_norm` moves the norms by half a layer: in a
@@ -1719,7 +1748,8 @@ over keys they do not know. A layer option added later would therefore load ther
 without it, which computes something else. Options are saved only when they are set, so a
 configuration says what its node needs: `neubau.persistence.requirements` names it
 (`layer_option:<key>` for the options of open models, `activation:silu`,
-`positional_encoding:none`, `quantization`), and a node that requires something is saved in the
+`positional_encoding:none`, `quantization`, and `shared_layer` for a layer saved without attention
+and norms of its own), and a node that requires something is saved in the
 format `neubau.node.v3` with that list. 0.2.0 reads only `neubau.node.v1` and `v2`, so it refuses
 these files with a format mismatch; later versions read `v3` and refuse a file whose list holds
 something they do not know. A node that requires nothing keeps `v2`, so files that 0.2.0
@@ -1983,10 +2013,16 @@ and saved. Each extension is a network of its own over the model's node objects 
 sharing between networks") that takes new nodes: layers from `zero_output_layer` with
 `insert_node`, which keep the outputs exactly in the pre-norm stacks of Llama's layout, or
 layers from `dense_to_moe` with `replace_node`, which keep them up to rounding at every position
-that is not padding. Saved into the model's directory, an extension writes its new nodes and a
+that is not padding. Both take a `generator` for the new weights, a layer's and a router's, and
+then leave PyTorch's global stream as it was, so every process of a run builds the same extension
+whatever it drew before. Saved into the model's directory, an extension writes its new nodes and a
 manifest that refers to the model's node states, and extensions loaded with one `node_cache`
-hold the model's nodes once (see "Network persistence"). The key-value cache runs an extension
-as it runs the model. A deepened extension exports with `llama_state_dict` as a Llama with more
+hold the model's nodes once (see "Network persistence"). With `share_layer=True` the layers
+around the mixtures compute with the model's attention and norms in place of copies (see
+"Hierarchical composition"): each saves a state without weights that refers to its mixture and
+to the state of the model's layer, so the mixtures' weights are all the extension writes, and
+loaded with the model in one `node_cache` it holds the model's layers once. The key-value cache
+runs an extension as it runs the model. A deepened extension exports with `llama_state_dict` as a Llama with more
 layers, in the order they run; one with mixtures is no longer in the layout and is refused.
 `tests/integration/test_published_model_extensions.py` walks all of it on a small random model.
 
@@ -2007,7 +2043,12 @@ Three things cost more than they might:
 - `dense_to_moe` returns a new layer that holds a copy of the layer's attention and norms next
   to the mixture, as every transformation returns a copy. These weights are saved beside the
   model's own, and again with every later state of that layer, which also changes when only its
-  mixture was trained, since the layer's state refers to the mixture's.
+  mixture was trained, since the layer's state refers to the mixture's. `share_layer=True`
+  avoids both: the new layer shares the model's attention and norms and saves no weights. The
+  model's layer then stays whole in memory behind it, its dense feed-forward weights unused,
+  and an extension loaded without the model loads those layers with it. It shares for as long
+  as the model's layer stays frozen and unchanged: a layer that trains with the mixture is saved
+  in a new state, whole, as any trained node is.
 - Saving an extension reads the model's saved weights again to check that each state on disk
   is whole.
 
