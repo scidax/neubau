@@ -367,7 +367,7 @@ class SparseTopKMoELayerNode(MoELayerNode):
       gradients, so persistence, freezing, adding experts and per-expert optimiser settings
       work as before. The grouped dispatch synchronises with the host once per call, to read
       how many pairs each expert received.
-    - ``"loop"``: each expert gathers and runs its own tokens in turn, as in NEUBAU 0.1.0,
+    - ``"loop"``: each expert gathers and runs its own tokens in turn, as in neubau 0.1.0,
       with one host synchronisation per expert.
     - ``"fixed"``: each expert runs on a block of a fixed size, the capacity limit, which the
       pairs it keeps fill in the order in which it keeps them and zero rows of filler complete.
@@ -733,7 +733,7 @@ class SparseTopKMoELayerNode(MoELayerNode):
         flat_probs: Tensor,
         capacity: int | None,
     ) -> Tensor:
-        """Run each expert in turn on the tokens routed to it, as NEUBAU 0.1.0 did.
+        """Run each expert in turn on the tokens routed to it, as neubau 0.1.0 did.
 
         ``flat_indices``, ``flat_values`` and ``flat_probs`` are the ``(num_tokens, top_k)``
         chosen experts, their combine weights and their router probabilities; the result is
@@ -1452,7 +1452,7 @@ def _remote_device(
     return None if device is None or device == home else device
 
 
-@torch.compiler.disable(reason="NEUBAU runs experts on another device eagerly")
+@torch.compiler.disable(reason="neubau runs experts on another device eagerly")
 def _run_on_device(device: torch.device, run: Callable[..., Tensor], *tensors: Tensor) -> Tensor:
     """Return ``run`` of ``tensors`` sent to ``device``, sent back to the device of the first tensor.
 

@@ -747,7 +747,7 @@ def load_node_history(
 ) -> NodeHistory:
     """Return the history saved with a node state, by default the node's current state.
 
-    A state saved without a history, as by NEUBAU 0.2.0 and earlier, has an empty one.
+    A state saved without a history, as by neubau 0.2.0 and earlier, has an empty one.
     """
 
     parts_dir = Path(parts_dir)

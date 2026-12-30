@@ -96,7 +96,7 @@ class KVCache:
     shapes, and a network compiled once (:meth:`compile`) serves every step. In eager mode a
     call that does not fit into ``max_len`` raises ``ValueError``, and so does a prompt with a
     real token after padding. Both checks read tensors on the host, so they are skipped while
-    ``torch.compile`` traces the network, as NEUBAU's other content checks are: a compiled
+    ``torch.compile`` traces the network, as neubau's other content checks are: a compiled
     call is not checked. :func:`generate` sizes its cache so that every call fits into
     ``max_len``.
 

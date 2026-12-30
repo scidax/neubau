@@ -5,7 +5,7 @@ TinyLlama, SmolLM, Qwen2 with biases in its query, key and value projections, Qw
 QK-norm, Phi-3 and Phi-4-mini with fused projections), are pre-norm Transformers with RMSNorm,
 rotary positions, grouped-query attention and SwiGLU feed-forward layers.
 :func:`build_llama_lm`, :func:`build_mistral_lm`, :func:`build_qwen2_lm`,
-:func:`build_qwen3_lm` and :func:`build_phi3_lm` build NEUBAU's default language model with
+:func:`build_qwen3_lm` and :func:`build_phi3_lm` build neubau's default language model with
 these layer options (see :class:`~neubau.factories.ModelFactorySpec`) and load the weights of
 Hugging Face Transformers' ``LlamaForCausalLM``, ``MistralForCausalLM``, ``Qwen2ForCausalLM``,
 ``Qwen3ForCausalLM`` and ``Phi3ForCausalLM`` into it; :func:`llama_state_dict` and
@@ -39,7 +39,7 @@ from neubau.node_types import (
 from neubau.node_types.lora import _attached_adapters
 from neubau.utils import ActivationName
 
-# Transformers' hidden_act values and the NEUBAU activations that compute them
+# Transformers' hidden_act values and the neubau activations that compute them
 _ACTIVATIONS: dict[str, ActivationName] = {
     "silu": "silu",
     "swish": "silu",
@@ -49,7 +49,7 @@ _ACTIVATIONS: dict[str, ActivationName] = {
 }
 # The rotary frequencies of older checkpoints, which Transformers now computes instead of saving
 _IGNORED_NAMES = re.compile(r"model\.layers\.\d+\.self_attn\.rotary_emb\.inv_freq")
-# The rope_type values that NEUBAU scales by, and the values of each, under the names of
+# The rope_type values that neubau scales by, and the values of each, under the names of
 # Transformers' rotary parameters and RotaryScaling's fields
 _SCALING_FIELDS: dict[str, tuple[str, ...]] = {
     "linear": ("factor",),
@@ -116,10 +116,10 @@ def build_llama_lm(
     dropout except ``attention_dropout`` on the attention weights.
 
     Its inputs ``input_ids``, ``pad_mask`` and ``causal_mask`` take sequences of any length up to
-    ``max_seq_len``, which is NEUBAU's own and defaults to ``max_position_embeddings``. A larger
+    ``max_seq_len``, which is neubau's own and defaults to ``max_position_embeddings``. A larger
     ``max_seq_len`` lets scaled rotary positions reach the context they stretch to where
     ``max_position_embeddings`` is the original one, as with ``"dynamic"`` scaling and Qwen2.5's
-    YaRN. The network returns ``logits``. NEUBAU's ``pad_mask`` is True at
+    YaRN. The network returns ``logits``. neubau's ``pad_mask`` is True at
     padding, where Transformers' ``attention_mask`` is 1 at tokens. Positions count from the
     start of the input, as in Transformers without ``position_ids``; since rotary attention
     depends only on how far apart two positions are, left padding changes no output at a
@@ -135,10 +135,10 @@ def build_llama_lm(
     rotary frequencies that older checkpoints save (``rotary_emb.inv_freq``) are ignored. The
     tensors are copied into the network's parameters, which keep their dtype: the query, key
     and value projections into one fused projection per layer, and the gate and up projections
-    into one per feed-forward layer. NEUBAU reads no files and depends on no Hugging Face
+    into one per feed-forward layer. neubau reads no files and depends on no Hugging Face
     package: read them with ``safetensors.torch.load_file(path)``, or take
     ``LlamaForCausalLM.from_pretrained(name).state_dict()``. Without ``state_dict`` the network
-    keeps NEUBAU's initial weights.
+    keeps neubau's initial weights.
 
     Raises ``ValueError`` for missing, unexpected or mis-shaped tensors, for a ``hidden_act``
     other than ``"silu"``, ``"swish"``, ``"gelu"``, ``"gelu_pytorch_tanh"`` and ``"relu"``, and
@@ -423,8 +423,8 @@ def build_phi3_lm(
     its defaults (the sizes of Phi-3-mini), besides ``max_seq_len`` as in :func:`build_llama_lm`.
     ``state_dict`` holds the weights of ``Phi3ForCausalLM`` under its names, which are Llama's
     with the query, key and value projections fused into ``self_attn.qkv_proj.weight`` and the
-    gate and up projections into ``mlp.gate_up_proj.weight``, in NEUBAU's order, so they load
-    into NEUBAU's fused projections as they are. :func:`phi3_state_dict` returns the weights of
+    gate and up projections into ``mlp.gate_up_proj.weight``, in neubau's order, so they load
+    into neubau's fused projections as they are. :func:`phi3_state_dict` returns the weights of
     the network under these names. A key-value cache keeps the keys and values of earlier calls,
     and with LongRoPE their frequencies, where ``Phi3ForCausalLM.generate`` computes the whole
     sequence again once it outgrows ``original_max_position_embeddings``.
@@ -485,7 +485,7 @@ def llama_state_dict(network: Network) -> dict[str, Tensor]:
     ``model.layers.0`` on in the order the network runs them, also those that growing inserted,
     such as :func:`~neubau.growing.deepen_network`. As in ``state_dict()``, the tensors are
     detached and share memory with the network: the query, key and value projections, and the
-    gate and up projections, are slices of NEUBAU's fused ones. Raises
+    gate and up projections, are slices of neubau's fused ones. Raises
     ``ValueError`` for a network in another layout, such as one whose rotary positions turn
     only part of each head, as Phi-4-mini's do, which Llama's attention cannot compute: export
     that with :func:`phi3_state_dict`. Raises ``ValueError`` too for a network whose layers or
@@ -509,7 +509,7 @@ def phi3_state_dict(network: Network) -> dict[str, Tensor]:
 
     ``network`` is a network from :func:`build_phi3_lm`, or one in Llama's layout (see
     :func:`llama_state_dict`) without biases and QK-norm, which Phi-3 does not have. The query,
-    key and value projections are NEUBAU's fused one itself, as are the gate and up
+    key and value projections are neubau's fused one itself, as are the gate and up
     projections, and ``lm_head.weight`` is the tensor of ``model.embed_tokens.weight`` when the
     head is tied to the token embedding. As in ``state_dict()``, the tensors are detached and
     share memory with the network. Raises ``ValueError`` for a network in another layout, for
@@ -646,7 +646,7 @@ def _rope_settings(
         partial = values.get("partial_rotary_factor", 1.0)
         if partial != 1.0:
             raise ValueError(
-                f"NEUBAU's rotary positions turn every feature of a head; got partial_rotary_factor={partial!r}"
+                f"neubau's rotary positions turn every feature of a head; got partial_rotary_factor={partial!r}"
             )
         if rope_type in _SCALING_FIELDS:
             # RotaryScaling has the fields of Transformers, under their names
@@ -660,7 +660,7 @@ def _rope_settings(
             scaling = RotaryScaling.from_value({"kind": rope_type, **settings})
         elif rope_type != "default":
             raise ValueError(
-                f"NEUBAU scales rotary positions with rope_type {', '.join(map(repr, _SCALING_FIELDS))} or not "
+                f"neubau scales rotary positions with rope_type {', '.join(map(repr, _SCALING_FIELDS))} or not "
                 f"at all ('default'); got {rope_type!r}"
             )
         rope_theta = values.get("rope_theta", rope_theta)
@@ -695,7 +695,7 @@ def _phi3_rope_settings(
     if rotary_dim % 2 or not 2 <= rotary_dim <= head_dim:
         raise ValueError(
             f"partial_rotary_factor={factor!r} turns {rotary_dim} of the {head_dim} features of each head; "
-            "NEUBAU turns an even number of them, at least 2"
+            "neubau turns an even number of them, at least 2"
         )
     return rope_theta, scaling, None if rotary_dim == head_dim else rotary_dim
 
@@ -703,7 +703,7 @@ def _phi3_rope_settings(
 def _llama_parameters(network: Network, *, fused: bool = False) -> dict[str, Tensor]:
     """Map Llama's parameter names to the parameters of ``network``, or to slices of its fused ones.
 
-    With ``fused`` the names are Phi-3's, whose fused projections are NEUBAU's. The head is
+    With ``fused`` the names are Phi-3's, whose fused projections are neubau's. The head is
     listed only when it is a projection of its own.
     """
 

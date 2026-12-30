@@ -1,4 +1,4 @@
-"""Node files name what they require of the NEUBAU version that loads them."""
+"""Node files name what they require of the neubau version that loads them."""
 
 from __future__ import annotations
 
@@ -98,7 +98,7 @@ def test_requirements_are_named_from_the_configuration_sorted() -> None:
 
     assert node_requirements(config) == ["activation:silu", "layer_option:norm", "layer_option:rotary", "quantization"]
     assert set(node_requirements(config)) <= KNOWN_REQUIREMENTS
-    # What NEUBAU 0.2.0 already had requires nothing
+    # What neubau 0.2.0 already had requires nothing
     assert node_requirements({"activation": "gelu_tanh", "encoding": "learned", "norm_first": True}) == []
     assert node_requirements({"encoding": "none"}) == ["positional_encoding:none"]
 
@@ -183,7 +183,7 @@ def test_a_file_that_requires_something_unknown_is_refused(tmp_path: Path) -> No
     state_id = save_node(layer, parts_dir=tmp_path)
     _rewrite(_manifest_path(tmp_path, layer, state_id), requires=["layer_option:rotary", "layer_option:later"])
 
-    with pytest.raises(ValueError, match="requires 'layer_option:later', which this NEUBAU version does not know"):
+    with pytest.raises(ValueError, match="requires 'layer_option:later', which this neubau version does not know"):
         load_node(layer.object_id, parts_dir=tmp_path)
 
 

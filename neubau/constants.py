@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 
-# Node files are v2 since NEUBAU 0.2.0: a node may save options that 0.1.0 does not know, such as
+# Node files are v2 since neubau 0.2.0: a node may save options that 0.1.0 does not know, such as
 # norm_first, so 0.1.0 must refuse them rather than load a model that computes something else.
 # v1 files, written by 0.1.0, hold none of those options and still load.
 NODE_PART_FORMAT = "neubau.node.v2"
@@ -11,11 +11,11 @@ NODE_PART_FORMAT = "neubau.node.v2"
 # node is still saved as v2, which 0.2.0 loads.
 NODE_PART_FORMAT_WITH_REQUIREMENTS = "neubau.node.v3"
 READABLE_NODE_PART_FORMATS = ("neubau.node.v1", NODE_PART_FORMAT, NODE_PART_FORMAT_WITH_REQUIREMENTS)
-# Network files are v2 since NEUBAU 0.2.0: a network may save run settings, which 0.1.0 would
+# Network files are v2 since neubau 0.2.0: a network may save run settings, which 0.1.0 would
 # ignore. v1 files, written by 0.1.0, hold none and still load.
 NETWORK_PART_FORMAT = "neubau.network.v2"
 # A network with experts placed on devices of their own saves the placement and is v3, which
-# NEUBAU 0.2.0 refuses: it would not take the placement into the network's state ID. Every other
+# neubau 0.2.0 refuses: it would not take the placement into the network's state ID. Every other
 # network is still saved as v2.
 NETWORK_PART_FORMAT_WITH_PLACEMENT = "neubau.network.v3"
 READABLE_NETWORK_PART_FORMATS = ("neubau.network.v1", NETWORK_PART_FORMAT, NETWORK_PART_FORMAT_WITH_PLACEMENT)

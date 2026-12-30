@@ -93,7 +93,7 @@ def test_the_history_changes_no_state_id(tmp_path: Path) -> None:
     assert compute_node_state_id(node) == untrained_state
     assert save_node(node, parts_dir=tmp_path) == untrained_state
 
-    # A state saved without a history, as by NEUBAU 0.2.0, has the same ID and loads with an empty one
+    # A state saved without a history, as by neubau 0.2.0, has the same ID and loads with an empty one
     manifest_path = _manifest_path(tmp_path, node)
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     del manifest["history"]

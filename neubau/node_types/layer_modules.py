@@ -1,4 +1,4 @@
-"""PyTorch modules for the layer options of open models in NEUBAU's Transformer layers.
+"""PyTorch modules for the layer options of open models in neubau's Transformer layers.
 
 ``torch.nn.MultiheadAttention`` has as many key and value heads as query heads, its heads
 share ``d_model`` and it has no place for positions inside attention. :class:`GroupedQueryAttention`
@@ -440,7 +440,7 @@ class GroupedQueryAttention(torch.nn.Module):
     The attribute names follow ``torch.nn.MultiheadAttention``, so an encoder layer reads the
     projection weights, ``dropout`` (on the attention weights in training mode) and
     ``num_heads`` of either module in the same way. Calling the module attends with boolean
-    masks, True blocking a key; a query whose keys are all masked gets zeros, as on NEUBAU's
+    masks, True blocking a key; a query whose keys are all masked gets zeros, as on neubau's
     other attention paths.
 
     ``in_proj`` is None unless quantisation (:func:`~neubau.quantization.quantize`) has replaced

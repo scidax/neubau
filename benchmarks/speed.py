@@ -1,4 +1,4 @@
-"""Speed test of NEUBAU's language models against the same models in plain PyTorch.
+"""Speed test of neubau's language models against the same models in plain PyTorch.
 
 Run it from the repository root before each release, and compare the result with the previous
 release's, so that a slowdown shows before the release:
@@ -7,7 +7,7 @@ release's, so that a slowdown shows before the release:
     python -m benchmarks.speed run --device cuda --size medium --dtype bfloat16 --compile
     python -m benchmarks.speed compare benchmarks/results/OLD.json benchmarks/results/NEW.json
 
-``run`` builds representative language models with NEUBAU's factories, all in GPT-2's layout
+``run`` builds representative language models with neubau's factories, all in GPT-2's layout
 (pre-norm layers, learned positions, an output head tied to the token embedding), without
 dropout and with ``padding_side="right"``:
 
@@ -18,15 +18,15 @@ dropout and with ``padding_side="right"``:
 - ``population``: ``build_population_lm``, layers that route over a shared pool of layers.
 
 The first three have a counterpart written in plain PyTorch (``PlainLM``), the way such models
-are commonly written, with copies of the NEUBAU model's weights; ``run`` checks in float32 that
-both give the same logits. For each model it records, for NEUBAU and the plain model: the
+are commonly written, with copies of the neubau model's weights; ``run`` checks in float32 that
+both give the same logits. For each model it records, for neubau and the plain model: the
 median time of a forward pass in evaluation mode without gradients (``forward_ms``) and of a
 training step, forward pass, cross-entropy loss and backward pass (``train_step_ms``), with the
 two models' calls alternating, and the most memory the tensors of a training step hold at once
 beyond the weights and inputs (``train_step_peak_mb``; on CUDA also the allocator's peak,
-``train_step_cuda_peak_mb``); for NEUBAU also the graphs and graph breaks that ``torch.compile``
+``train_step_cuda_peak_mb``); for neubau also the graphs and graph breaks that ``torch.compile``
 makes of the training-mode forward pass (``torch._dynamo.explain``). It writes them to a JSON
-file under ``benchmarks/results/``, named after the NEUBAU version and commit, the device and
+file under ``benchmarks/results/``, named after the neubau version and commit, the device and
 the size, with the machine, the Python and PyTorch versions and the settings.
 
 With ``--compile`` it also times both models wrapped with ``torch.compile``, with Inductor or
@@ -36,7 +36,7 @@ forward pass and training step, which compile the model (``compile_s``). Compili
 minutes per model on a CPU, so it is off by default. A model that fails to compile records the
 error (``compile_error``) and the run goes on.
 
-``compare OLD NEW`` prints the changes and exits with status 1 if NEUBAU got slower by more than
+``compare OLD NEW`` prints the changes and exits with status 1 if neubau got slower by more than
 ``--threshold`` (default 10 %): in a time relative to the plain model where both files have one,
 which cancels most of the noise of the machine, otherwise in the time itself, compiled times
 included where both files have them; in peak memory; if a model has more graph breaks; or if it
@@ -100,7 +100,7 @@ FORMAT = "neubau-speed/1"
 MODELS = ("dense", "moe", "moe_fixed", "population")
 TIME_METRICS = ("forward_ms", "train_step_ms", "compiled_forward_ms", "compiled_train_step_ms")
 MEMORY_METRICS = ("train_step_peak_mb", "train_step_cuda_peak_mb")
-# Calls before timing; NEUBAU's right-padding check reads the first 8 batches of each mode
+# Calls before timing; neubau's right-padding check reads the first 8 batches of each mode
 WARMUP_CALLS = 10
 # Largest difference of the logits that counts as the same, relative to their largest magnitude or 1
 TOLERANCE = 1e-4
@@ -318,7 +318,7 @@ def plain_copy(network: Network) -> PlainLM:
 
 
 def build_network(name: str, size: Size) -> Network:
-    """Build benchmark model ``name`` with NEUBAU's factories."""
+    """Build benchmark model ``name`` with neubau's factories."""
 
     base = ModelFactorySpec(
         vocab_size=size.vocab_size,
@@ -513,7 +513,7 @@ def measure_model(
         scale = max(1.0, float(expected.abs().max()))
         result["max_abs_diff"] = difference
         if difference > TOLERANCE * scale:
-            raise RuntimeError(f"{name}: NEUBAU's logits differ from the plain model's by {difference:.3g}")
+            raise RuntimeError(f"{name}: neubau's logits differ from the plain model's by {difference:.3g}")
     for model in models.values():
         model.to(dtype)
 
@@ -624,7 +624,7 @@ def _cpu_name() -> str:
 
 
 def describe_run(device: torch.device) -> dict[str, Any]:
-    """Return the NEUBAU version and commit, and the machine and software the run uses."""
+    """Return the neubau version and commit, and the machine and software the run uses."""
 
     commit = _git("rev-parse", "HEAD")
     changes = _git("status", "--porcelain", "--untracked-files=no")
@@ -743,8 +743,8 @@ def compare_records(old: dict[str, Any], new: dict[str, Any], threshold: float) 
     """Return the report lines and the slowdowns beyond ``threshold`` of ``new`` against ``old``."""
 
     lines = [
-        f"old: NEUBAU {old['neubau']['version']} ({(old['neubau']['commit'] or '?')[:7]}), {old['created']}",
-        f"new: NEUBAU {new['neubau']['version']} ({(new['neubau']['commit'] or '?')[:7]}), {new['created']}",
+        f"old: neubau {old['neubau']['version']} ({(old['neubau']['commit'] or '?')[:7]}), {old['created']}",
+        f"new: neubau {new['neubau']['version']} ({(new['neubau']['commit'] or '?')[:7]}), {new['created']}",
     ]
     for section, keys in (("settings", None), ("environment", ("torch", "device_name", "threads", "platform"))):
         for key in keys or sorted(set(old[section]) | set(new[section])):
@@ -781,7 +781,7 @@ def compare_records(old: dict[str, Any], new: dict[str, Any], threshold: float) 
 
 
 def compare(args: argparse.Namespace) -> int:
-    """Compare two result files; return 1 if NEUBAU got slower beyond the threshold."""
+    """Compare two result files; return 1 if neubau got slower beyond the threshold."""
 
     old, new = (json.loads(Path(path).read_text()) for path in (args.old, args.new))
     for path, record in ((args.old, old), (args.new, new)):
@@ -798,12 +798,12 @@ def compare(args: argparse.Namespace) -> int:
 
 
 def _check_checkout(module: str = "benchmarks.speed") -> None:
-    """Refuse to measure a NEUBAU other than this checkout's, such as an installed one, with the script ``module``."""
+    """Refuse to measure a neubau other than this checkout's, such as an installed one, with the script ``module``."""
 
     imported = Path(neubau.__file__).resolve().parent.parent
     if imported != ROOT:
         raise SystemExit(
-            f"NEUBAU was imported from {imported}, not from this checkout ({ROOT}); "
+            f"neubau was imported from {imported}, not from this checkout ({ROOT}); "
             f"run `python -m {module}` from the repository root"
         )
 

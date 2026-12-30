@@ -1,4 +1,4 @@
-"""Llama's, Qwen2's, Qwen3's and Phi-3's weights in NEUBAU's layers, checked against a plain PyTorch Llama."""
+"""Llama's, Qwen2's, Qwen3's and Phi-3's weights in neubau's layers, checked against a plain PyTorch Llama."""
 
 from __future__ import annotations
 

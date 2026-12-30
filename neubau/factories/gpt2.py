@@ -24,7 +24,7 @@ from neubau.node_types import (
 from neubau.node_types.lora import _attached_adapters
 from neubau.utils import ActivationName, walk_child_nodes
 
-# GPT2Config's activation_function values and the NEUBAU activations that compute them.
+# GPT2Config's activation_function values and the neubau activations that compute them.
 # GPT-2's own, "gelu_new", is the tanh approximation of GELU.
 _ACTIVATIONS: dict[str, ActivationName] = {
     "gelu_new": "gelu_tanh",
@@ -32,7 +32,7 @@ _ACTIVATIONS: dict[str, ActivationName] = {
     "gelu": "gelu",
     "relu": "relu",
 }
-# The epsilon of NEUBAU's layer norms (PyTorch's default) and of every published GPT-2
+# The epsilon of neubau's layer norms (PyTorch's default) and of every published GPT-2
 _LAYER_NORM_EPSILON = 1e-5
 # Buffers that older Transformers versions save: the causal mask and the score of masked keys
 _IGNORED_NAMES = re.compile(r"h\.\d+\.attn\.(bias|masked_bias)")
@@ -68,7 +68,7 @@ def build_gpt2_lm(
     ``resid_pdrop`` the dropout on the embeddings, the attention weights and the residual
     branches, and there is none between the feed-forward layers, as in GPT-2. Its inputs
     ``input_ids``, ``pad_mask`` and ``causal_mask`` take sequences of any length up to
-    ``n_positions``, and it returns ``logits``. NEUBAU's ``pad_mask`` is True at padding, where
+    ``n_positions``, and it returns ``logits``. neubau's ``pad_mask`` is True at padding, where
     Transformers' ``attention_mask`` is 1 at tokens. Positions count from the start of the
     input, as in GPT-2 without ``position_ids``. Like every PyTorch module, the network starts
     in training mode; call ``eval()`` for GPT-2's outputs without dropout.
@@ -78,14 +78,14 @@ def build_gpt2_lm(
     prefix, and with or without ``lm_head.weight``, which must equal ``wte.weight``, as the
     output head is tied to the token embedding. The attention-mask buffers of older
     Transformers versions (``attn.bias``, ``attn.masked_bias``) are ignored. The tensors are
-    copied into the network's parameters, which keep their dtype. NEUBAU reads no files and
+    copied into the network's parameters, which keep their dtype. neubau reads no files and
     depends on no Hugging Face package: read them with ``safetensors.torch.load_file(path)``,
     or take ``GPT2LMHeadModel.from_pretrained(name).state_dict()``. Without ``state_dict`` the
-    network keeps NEUBAU's initial weights.
+    network keeps neubau's initial weights.
 
     Raises ``ValueError`` for missing, unexpected or mis-shaped tensors, for an
     ``activation_function`` other than ``"gelu_new"``, ``"gelu_pytorch_tanh"``, ``"gelu"`` and
-    ``"relu"``, and for a ``layer_norm_epsilon`` other than 1e-5, the epsilon of NEUBAU's layer
+    ``"relu"``, and for a ``layer_norm_epsilon`` other than 1e-5, the epsilon of neubau's layer
     norms and of every published GPT-2.
     """
 
@@ -94,7 +94,7 @@ def build_gpt2_lm(
         raise ValueError(f"activation_function must be one of {sorted(_ACTIVATIONS)}, got {activation_function!r}")
     if layer_norm_epsilon != _LAYER_NORM_EPSILON:
         raise ValueError(
-            f"layer_norm_epsilon must be {_LAYER_NORM_EPSILON}, the epsilon of NEUBAU's layer norms, "
+            f"layer_norm_epsilon must be {_LAYER_NORM_EPSILON}, the epsilon of neubau's layer norms, "
             f"got {layer_norm_epsilon!r}"
         )
 
@@ -335,7 +335,7 @@ def _load_gpt2_state_dict(network: Network, state_dict: Mapping[str, Tensor]) ->
     if head is not None and head is not token_embedding and not torch.equal(head, token_embedding):
         raise ValueError(
             f"GPT-2 state dict entry {_HEAD_NAME!r} differs from {given_names['wte.weight']!r}; the output head "
-            "of a NEUBAU GPT-2 is tied to the token embedding, as in GPT-2"
+            "of a neubau GPT-2 is tied to the token embedding, as in GPT-2"
         )
 
     # Copy the weights

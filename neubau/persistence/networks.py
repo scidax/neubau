@@ -141,13 +141,13 @@ def build_network_spec(
         "metadata": effective_metadata,
     }
     # Run settings enter the payload only when there are any, so a network without them keeps
-    # the state ID NEUBAU 0.1.0 gave it.
+    # the state ID neubau 0.1.0 gave it.
     run_settings, node_run_settings = network._run_settings_to_save()
     if run_settings:
         state_payload["run_settings"] = run_settings
     if node_run_settings:
         state_payload["node_run_settings"] = node_run_settings
-    # So does the placement of experts on devices of their own, with a format NEUBAU 0.2.0 refuses
+    # So does the placement of experts on devices of their own, with a format neubau 0.2.0 refuses
     placement = _expert_placement(network)
     if placement:
         state_payload["expert_placement"] = placement

@@ -216,7 +216,7 @@ _FORWARD_PASS: contextvars.ContextVar[dict[Any, Any] | None] = contextvars.Conte
     "neubau_forward_pass", default=None
 )
 
-# Replaced by a new object, in the whole process, whenever tensors of NEUBAU nodes may have moved to
+# Replaced by a new object, in the whole process, whenever tensors of neubau nodes may have moved to
 # another device: when a network moves (``to``, ``cuda``, ``half`` and every other call that runs
 # ``Network._apply``), when a node moves with ``Node.to`` and when a network's nodes change. A network
 # keeps the device it checks its inputs against with the marker it worked it out under, and works it
@@ -342,7 +342,7 @@ def _empty_attention_output(query: torch.Tensor, key: torch.Tensor) -> torch.Ten
 
     ``torch.nn.MultiheadAttention`` cannot reshape a tensor that has no elements, so it fails
     on an empty batch or a zero-length sequence. Such an input gets what a query that sees no
-    key gets in NEUBAU: zeros, shaped like ``query``. The empty reduction keeps an autograd
+    key gets in neubau: zeros, shaped like ``query``. The empty reduction keeps an autograd
     edge to ``query`` without reading any of its values.
     """
 
@@ -407,7 +407,7 @@ def _attend(
     # The rows were unmasked above, so they hold no NaN and a product zeroes them. Unlike
     # masked_fill, which returns a contiguous copy, the product keeps MultiheadAttention's
     # memory layout in eager and compiled code, so the dropout that follows draws the same
-    # mask for the same seed as NEUBAU 0.1.0 and as a compiled network.
+    # mask for the same seed as neubau 0.1.0 and as a compiled network.
     return output * (~empty_rows).unsqueeze(-1).to(output.dtype)
 
 
