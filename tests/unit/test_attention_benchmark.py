@@ -1,4 +1,4 @@
-"""The benchmark of flex attention under block masks, run on the CPU at its tiny size."""
+"""The benchmark of flex attention and the variable-length kernel, run on the CPU at its tiny size."""
 
 from __future__ import annotations
 
@@ -15,6 +15,8 @@ import torch
 
 import neubau.sequence_attention as sequence_attention
 
+from helpers import VARLEN_CALLS, run_varlen_stand_in
+
 ROOT = Path(__file__).resolve().parents[2]
 RUN = ["run", "--device", "cpu", "--size", "tiny", "--rounds", "2", "--round-time", "0.01"]
 # Each kind of case at the tiny size: its name in a record, and the share of the blocks its mask computes
@@ -24,6 +26,12 @@ TINY_CASES = {
     "documents": ("documents-256", 0.75),
 }
 NO_GRADIENTS = "PyTorch computes no gradients of flex attention on a cpu device"
+# What the layers warn of when the variable-length kernel is asked for on a CPU in float32
+NO_VARLEN_KERNEL = (
+    "CausalEncoderLayer 'text_encoder_0' attends with scaled dot-product attention, not the "
+    "variable-length kernel (attention_kernel='varlen'): it runs on a cpu device, and the variable-length kernel "
+    "runs on cuda devices only; it computes in float32, and the variable-length kernel takes float16 and bfloat16 only"
+)
 
 
 @pytest.fixture(scope="module")
@@ -64,9 +72,16 @@ def test_attention_benchmark_records_a_case_on_the_cpu(
     assert case["blocks_computed"] == blocks
 
     runs = case["runs"]
-    padded = ["padded_sdpa", "padded_sdpa_compiled"] if kind == "documents" else []
-    assert list(runs) == ["sdpa", "sdpa_compiled", "flex", *padded]
+    packed = ["varlen", "varlen_compiled", "padded_sdpa", "padded_sdpa_compiled"] if kind == "documents" else []
+    assert list(runs) == ["sdpa", "sdpa_compiled", "flex", *packed]
+    # PyTorch has no variable-length kernel for a CPU: its runs record the layers' warning
+    varlen = {run_name: runs.pop(run_name) for run_name in packed[:2]}
+    for entry in varlen.values():
+        # A record keeps the first 300 characters of an error
+        assert entry["error"] == f"RuntimeError: {NO_VARLEN_KERNEL[:300]}"
+        assert "forward_ms" not in entry and "train_step_ms" not in entry and "compile_s" not in entry
     assert "error" not in case and not any("error" in entry for entry in runs.values())
+    assert sorted(case["gradients"]) == ["flex", "sdpa_compiled"]
     for run_name, entry in runs.items():
         assert 0 < entry["tokens"] <= entry["positions"]
         assert entry["forward_ms"] > 0
@@ -130,6 +145,31 @@ def test_a_flex_run_whose_layers_fall_back_records_the_warning_instead_of_times(
     assert "windows-256-64      flex                  failed: RuntimeError" in attention.summary(
         {"cases": {"windows-256-64": case}}
     )
+
+
+def test_the_variable_length_runs_are_measured_where_the_kernel_runs(
+    attention: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A stand-in for the kernel, which has no CPU version
+    run_varlen_stand_in(monkeypatch)
+    VARLEN_CALLS.clear()
+    result = tmp_path / "attention.json"
+
+    assert attention.main([*RUN, "--cases", "documents", "--output", str(result)]) == 0
+
+    case = json.loads(result.read_text())["cases"]["documents-256"]
+    assert VARLEN_CALLS and all(call["documents"] == case["documents"] for call in VARLEN_CALLS)
+    for run_name in ("varlen", "varlen_compiled"):
+        entry = case["runs"][run_name]
+        assert "error" not in entry and entry["tokens"] == case["runs"]["sdpa"]["tokens"] == 512
+        assert entry["forward_ms"] > 0 and entry["train_step_ms"] > 0
+        assert ("compile_s" in entry) == (run_name == "varlen_compiled")
+        # The kernel gives the logits and the gradients of the dense mask
+        assert entry["logits_relative_difference"] < 1e-5
+        gradients = case["gradients"][run_name]
+        assert gradients["max_relative_difference"] < 1e-4 and gradients["loss_relative_difference"] < 1e-5
+    assert "gradients of varlen_compiled within" in attention.summary({"cases": {"documents-256": case}})
+    VARLEN_CALLS.clear()
 
 
 def test_packed_rows_fill_up_and_the_padded_rows_hold_the_same_documents(attention: ModuleType) -> None:

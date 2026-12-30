@@ -135,14 +135,38 @@ def document_positions(documents: Tensor) -> Tensor:
     count from 0 at each token whose index differs from the token's before it.
     """
 
+    steps, starts = _document_starts(documents)
+    # The position of the latest start at or before each token
+    latest_start = torch.cummax(torch.where(starts, steps, 0), dim=-1).values
+    return steps - latest_start
+
+
+def _document_starts(documents: Tensor) -> tuple[Tensor, Tensor]:
+    """Return each token's position in its row and whether a document starts there, both ``(B, T)``."""
+
     seq_len = documents.shape[-1]  # symbolic when exported for any length
     steps = torch.arange(seq_len, device=documents.device).expand_as(documents)
     # Each token against the one before it, rolled rather than sliced: slices of length T - 1
     # would fix the length when exported for any length
-    starts = (documents != torch.roll(documents, shifts=1, dims=-1)) | (steps == 0)
-    # The position of the latest start at or before each token
-    latest_start = torch.cummax(torch.where(starts, steps, 0), dim=-1).values
-    return steps - latest_start
+    return steps, (documents != torch.roll(documents, shifts=1, dims=-1)) | (steps == 0)
+
+
+def document_boundaries(documents: Tensor) -> Tensor:
+    """Return where each document starts among the tokens of all rows, ``(N + 1,)`` in int32, for ``documents``, ``(B, T)``.
+
+    The rows one after another hold ``B * T`` tokens, in which each of the ``N`` documents is
+    one run. Entry ``i`` is the first token of document ``i`` and the last entry is ``B * T``:
+    the cumulative lengths that a variable-length attention kernel takes (see
+    :func:`~neubau.sequence_attention.varlen_document_attention`). A document starts at each
+    row's first token and wherever the index changes, as :func:`document_positions` counts.
+    ``N`` depends on the contents of ``documents``, so the call reads them on the host.
+    """
+
+    _, starts = _document_starts(documents)
+    first_tokens = torch.nonzero(starts.reshape(-1)).squeeze(-1)
+    # The number of tokens as the shape gives it, symbolic when traced for any batch or length
+    end = first_tokens.new_full((1,), documents.shape[0] * documents.shape[1])
+    return torch.cat((first_tokens, end)).to(torch.int32)
 
 
 def document_mask(documents: Tensor) -> Tensor:

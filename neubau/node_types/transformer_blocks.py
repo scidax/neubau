@@ -15,12 +15,15 @@ from torch.fx.experimental.symbolic_shapes import statically_known_true
 
 from neubau.decode_attention import flex_decode_attention, use_flex_decoding
 from neubau.sequence_attention import (
-    FlexAttentionFallbackWarning,
+    KERNEL_FALLBACK_WARNINGS,
+    KERNEL_NAMES,
     cached_block_mask,
     flex_attention_obstacles,
     flex_sequence_attention,
     sequence_block_mask,
     validate_attention_kernel,
+    varlen_attention_obstacles,
+    varlen_document_attention,
 )
 from neubau.node_types.base_node import (
     Node,
@@ -33,8 +36,10 @@ from neubau.node_types.base_node import (
     validate_documents_schema,
     validate_kv_cache,
     validate_right_padded,
+    _MASK_CACHE_LIMIT,
     _NO_NETWORK,
     _RUN_STATE,
+    _mask_cache_key,
     _recompute_contexts,
     _RunKey,
     _attend,
@@ -67,6 +72,7 @@ from neubau.node_types.layer_statistics import (
 from neubau.utils import (
     ActivationName,
     _is_traced,
+    document_boundaries,
     document_mask,
     document_positions,
     ensure_int_list,
@@ -1131,12 +1137,13 @@ class CausalEncoderLayer(EncoderLayer):
     with ``"right"``.
 
     ``attention_kernel``, a run setting, chooses the kernel of calls of several tokens:
-    ``"sdpa"`` (default), scaled dot-product attention, or ``"flex"``, flex attention under a
-    block mask that skips the blocks of 128 queries and 128 keys that no query of a block sees
-    (see :mod:`neubau.sequence_attention`). Flex attention runs where it can: compiled, on a
+    ``"sdpa"`` (default), scaled dot-product attention, ``"flex"``, flex attention under a
+    block mask that skips the blocks of 128 queries and 128 keys that no query of a block sees,
+    or ``"varlen"``, a variable-length kernel for rows that pack documents (see below and
+    :mod:`neubau.sequence_attention`). Flex attention runs where it can: compiled, on a
     CUDA device, without attention dropout, with heads of a power of two of at least 16
     dimensions, with a boolean ``(T, T)`` causal mask or none, and with a cache that keeps no
-    rolling buffers. Elsewhere the layer attends as with ``"sdpa"`` and warns with a
+    rolling buffers. Elsewhere the layer attends as with ``"sdpa"`` and warns with an
     :class:`~neubau.sequence_attention.FlexAttentionFallbackWarning` that names it and the
     reasons, once per running network and reasons, or per layer and reasons outside a network.
     While ``torch.compile`` traces the layer, the warning comes as it traces, without breaking
@@ -1157,7 +1164,19 @@ class CausalEncoderLayer(EncoderLayer):
     :func:`~neubau.utils.document_positions`). The masks combine in one mask per row, whichever
     ``padding_side`` says: flex attention's block mask with ``"flex"`` where it runs, which skips
     the blocks between documents, and otherwise a dense boolean mask, with which PyTorch picks
-    its memory-efficient kernel rather than flash attention. The port takes None as well, as from
+    its memory-efficient kernel rather than flash attention. With ``"varlen"`` the layer takes no
+    mask: PyTorch's variable-length flash kernel attends within each document from where the
+    documents start among the rows' tokens (:func:`~neubau.utils.document_boundaries`), compiled
+    or not. It runs on a CUDA device in float16 or bfloat16, as under bfloat16 autocast, without
+    attention dropout, with heads of at most 256 dimensions and with ``padding_side="right"``:
+    it leaves no padded key out, and only padding at a row's end lies behind every real token
+    that could see it. A real token then gets the outputs of the dense mask, up to rounding, and
+    a padded position other, finite values. Sliding windows and fewer key and value heads than
+    query heads need PyTorch 2.13 or later. Elsewhere, and where the layer's options do not
+    allow it, a call with a document index attends with the dense mask and warns as under
+    ``"flex"``, with a :class:`~neubau.sequence_attention.VarlenAttentionFallbackWarning`; calls
+    without a document index or with a key-value cache attend as with ``"sdpa"`` and do not
+    warn. The port takes None as well, as from
     an optional input left out of a call, which leaves the layer as without the port. With a
     key-value cache made with ``documents=True`` the cache keeps the documents of earlier calls,
     and a call continues each row's last document or starts new ones (see
@@ -1183,7 +1202,7 @@ class CausalEncoderLayer(EncoderLayer):
     attention_kernel = run_setting(
         "attention_kernel",
         validate_attention_kernel,
-        'The attention kernel of calls of several tokens, ``"sdpa"`` or ``"flex"``; see above.',
+        'The attention kernel of calls of several tokens, ``"sdpa"``, ``"flex"`` or ``"varlen"``; see above.',
     )
     kv_cache = run_setting(
         "kv_cache", validate_kv_cache, "The key-value cache the layer attends with, or None; see above."
@@ -1296,7 +1315,38 @@ class CausalEncoderLayer(EncoderLayer):
             reasons.insert(0, "its key-value cache keeps rolling buffers, which flex attention does not read")
         if not reasons:
             return True
-        _warn_flex_fallback(self, "; ".join(reasons))
+        _warn_kernel_fallback(self, "flex", "; ".join(reasons))
+        return False
+
+    def _uses_varlen_attention(self, query: Tensor) -> bool:
+        """Return whether a call with a document index and the queries ``query`` runs the variable-length kernel.
+
+        ``query`` is ``(B, heads, T, head_dim)``. Only under ``attention_kernel="varlen"`` with
+        ``padding_side="right"``, where no real token sees a padded key, and where
+        :func:`~neubau.sequence_attention.varlen_attention_obstacles` finds nothing against it. A
+        call under ``"varlen"`` that cannot run it warns (see the class docstring).
+        """
+
+        if self.attention_kernel != "varlen":
+            return False
+        attention = self.self_attn
+        reasons = varlen_attention_obstacles(
+            int(query.shape[3]),
+            query.device,
+            query.dtype,
+            dropout_p=float(attention.dropout) if attention.training else 0.0,
+            window=self.sliding_window,
+            grouped=self._grouped_heads,
+        )
+        if self.padding_side != "right":
+            reasons.insert(
+                0,
+                "its rows may be padded anywhere (padding_side='any'), and the variable-length kernel leaves no "
+                "padded key out",
+            )
+        if not reasons:
+            return True
+        _warn_kernel_fallback(self, "varlen", "; ".join(reasons))
         return False
 
     def _flex_self_attention(self, x: Tensor, pad_mask: Tensor | None, attn_mask: Tensor | None) -> Tensor:
@@ -1343,7 +1393,8 @@ class CausalEncoderLayer(EncoderLayer):
 
         ``documents`` is the ``(B, T)`` document index; rotary positions count from each
         document's first token. A query row with no visible key gets a zero output, as in
-        :meth:`EncoderLayer._self_attention`.
+        :meth:`EncoderLayer._self_attention`, except with the variable-length kernel, under
+        which every query sees itself (see the class docstring).
         """
 
         # Validate inputs
@@ -1359,6 +1410,14 @@ class CausalEncoderLayer(EncoderLayer):
         empty = _empty_attention_output(x, x)
         if empty is not None:
             return empty
+        query, key, value = self._project_qkv(x, document_positions(documents))
+
+        # The variable-length kernel takes the documents' boundaries and no mask: every query
+        # sees itself, and padded on the right no real token a padded key
+        if self._uses_varlen_attention(query):
+            boundaries, longest = _document_boundaries(documents)
+            attended = varlen_document_attention(query, key, value, boundaries, longest, window=self.sliding_window)
+            return self._project_output(attended)
 
         # One mask per row: other documents, the causal mask, the window and padding block a key
         # Sizes as they are (symbolic when exported for any batch or length), not int()
@@ -1374,7 +1433,6 @@ class CausalEncoderLayer(EncoderLayer):
         empty_rows = blocked.all(dim=-1)  # (B, T): queries that see no key
 
         # Core computation
-        query, key, value = self._project_qkv(x, document_positions(documents))
         if self._uses_flex_attention(x, attn_mask):
             block_mask = sequence_block_mask(
                 batch_size,
@@ -1628,15 +1686,47 @@ def _check_documents(layer: CausalEncoderLayer, documents: Tensor, x: Tensor) ->
         )
 
 
-# The reasons each network, or each layer run outside one, has warned of with FlexAttentionFallbackWarning
-_FLEX_FALLBACKS_WARNED: weakref.WeakKeyDictionary[Any, set[str]] = weakref.WeakKeyDictionary()
-# The compilation Dynamo traces last, and the layers and reasons that warned in it: Dynamo may
-# trace a frame more than once within one compilation
-_FLEX_FALLBACKS_WARNED_IN_COMPILATION: list[Any] = [None, set()]
+# The boundaries of the document indices that layers read in eager mode, with the longest
+# document's length, keyed by index tensor and version (see _document_boundaries)
+_DOCUMENT_BOUNDARIES: dict[tuple[Any, ...], tuple[weakref.ref[Tensor], Tensor, int]] = {}
 
 
-def _warn_flex_fallback(layer: CausalEncoderLayer, reasons: str) -> None:
-    """Warn that ``layer`` attends with scaled dot-product attention under ``attention_kernel="flex"``, for ``reasons``.
+def _document_boundaries(documents: Tensor) -> tuple[Tensor, int]:
+    """Return where the documents of ``documents`` start among the rows' tokens, and a bound on the longest one's length.
+
+    See :func:`~neubau.utils.document_boundaries`. Their number depends on the index's contents,
+    which the host has to read. In eager mode it reads them once per index tensor and version,
+    with the longest document's length, so that the layers of a stack, which all get the same
+    tensor, synchronise once per call. While the layer is traced the graph computes the
+    boundaries, and the rows' length, which no document exceeds, stands in for the longest one's.
+    """
+
+    if _is_traced():
+        return document_boundaries(documents), documents.shape[1]
+    # A tensor made under inference mode cannot be saved for a later call's backward pass
+    key = None if torch.is_inference_mode_enabled() else _mask_cache_key(documents)
+    entry = None if key is None else _DOCUMENT_BOUNDARIES.get(key)
+    if entry is not None and entry[0]() is documents:
+        return entry[1], entry[2]
+    boundaries = document_boundaries(documents)
+    longest = int((boundaries[1:] - boundaries[:-1]).max())
+    if key is not None:
+        if len(_DOCUMENT_BOUNDARIES) >= _MASK_CACHE_LIMIT:
+            _DOCUMENT_BOUNDARIES.clear()
+        _DOCUMENT_BOUNDARIES[key] = (weakref.ref(documents), boundaries, longest)
+    return boundaries, longest
+
+
+# The kernels and reasons each network, or each layer run outside one, has warned of with
+# FlexAttentionFallbackWarning or VarlenAttentionFallbackWarning
+_KERNEL_FALLBACKS_WARNED: weakref.WeakKeyDictionary[Any, set[str]] = weakref.WeakKeyDictionary()
+# The compilation Dynamo traces last, and the layers, kernels and reasons that warned in it: Dynamo
+# may trace a frame more than once within one compilation
+_KERNEL_FALLBACKS_WARNED_IN_COMPILATION: list[Any] = [None, set()]
+
+
+def _warn_kernel_fallback(layer: CausalEncoderLayer, kernel: str, reasons: str) -> None:
+    """Warn that ``layer`` attends with scaled dot-product attention under ``attention_kernel=kernel``, for ``reasons``.
 
     While Dynamo traces the layer, the warning comes as it traces, through ``comptime``, which
     runs Python at compile time and adds nothing to the graph: ``warnings.warn`` in traced code
@@ -1644,40 +1734,52 @@ def _warn_flex_fallback(layer: CausalEncoderLayer, reasons: str) -> None:
     ``torch.export`` and ``make_fx`` run, it comes at once.
     """
 
-    name = f"{type(layer).__name__} {layer.name!r}"
+    # The name is put together outside traced code: Dynamo of PyTorch 2.10 drops the quotes of
+    # ``!r`` in an f-string that it traces
+    kind, node = type(layer).__name__, layer.name
     if torch.compiler.is_dynamo_compiling():
         comptime(
-            lambda ctx: _give_flex_fallback_warning(
-                ctx.get_local("name").as_python_constant(), ctx.get_local("reasons").as_python_constant(), None
+            lambda ctx: _give_kernel_fallback_warning(
+                _layer_label(ctx.get_local("kind").as_python_constant(), ctx.get_local("node").as_python_constant()),
+                ctx.get_local("kernel").as_python_constant(),
+                ctx.get_local("reasons").as_python_constant(),
+                None,
             )
         )
     else:
-        _give_flex_fallback_warning(name, reasons, layer)
+        _give_kernel_fallback_warning(_layer_label(kind, node), kernel, reasons, layer)
 
 
-def _give_flex_fallback_warning(name: str, reasons: str, layer: CausalEncoderLayer | None) -> None:
-    """Give the warning of :func:`_warn_flex_fallback` unless it was given for ``reasons`` already.
+def _layer_label(kind: str, node: str) -> str:
+    """Return how a warning names the layer of class ``kind`` and node name ``node``."""
 
-    Once per running network and reasons, or per ``layer`` and reasons outside a network. While
-    Dynamo traces a network that ``torch.compile`` wraps, which is not known yet, the layer
-    (None here) warns once per compilation, under its name.
+    return f"{kind} {node!r}"
+
+
+def _give_kernel_fallback_warning(name: str, kernel: str, reasons: str, layer: CausalEncoderLayer | None) -> None:
+    """Give the warning of :func:`_warn_kernel_fallback` unless it was given for ``kernel`` and ``reasons`` already.
+
+    Once per running network, kernel and reasons, or per ``layer``, kernel and reasons outside a
+    network. While Dynamo traces a network that ``torch.compile`` wraps, which is not known yet,
+    the layer (None here) warns once per compilation, under its name.
     """
 
     network = _RUN_STATE.network
     owner = network if network is not None else layer
     if owner is not None:
-        warned, key = _FLEX_FALLBACKS_WARNED.setdefault(owner, set()), reasons
+        warned, key = _KERNEL_FALLBACKS_WARNED.setdefault(owner, set()), f"{kernel}: {reasons}"
     else:
         compilation = torch._guards.CompileContext.current_compile_id()
-        if _FLEX_FALLBACKS_WARNED_IN_COMPILATION[0] != compilation:
-            _FLEX_FALLBACKS_WARNED_IN_COMPILATION[:] = [compilation, set()]
-        warned, key = _FLEX_FALLBACKS_WARNED_IN_COMPILATION[1], f"{name}: {reasons}"
+        if _KERNEL_FALLBACKS_WARNED_IN_COMPILATION[0] != compilation:
+            _KERNEL_FALLBACKS_WARNED_IN_COMPILATION[:] = [compilation, set()]
+        warned, key = _KERNEL_FALLBACKS_WARNED_IN_COMPILATION[1], f"{name}: {kernel}: {reasons}"
     if key in warned:
         return
     warned.add(key)
     warnings.warn(
-        f"{name} attends with scaled dot-product attention, not flex attention (attention_kernel='flex'): {reasons}",
-        FlexAttentionFallbackWarning,
+        f"{name} attends with scaled dot-product attention, not {KERNEL_NAMES[kernel]} "
+        f"(attention_kernel={kernel!r}): {reasons}",
+        KERNEL_FALLBACK_WARNINGS[kernel],
         stacklevel=1,
     )
 

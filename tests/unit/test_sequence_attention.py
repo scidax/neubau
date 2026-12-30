@@ -325,9 +325,9 @@ def test_attention_kernel_is_a_run_setting_that_networks_save(tmp_path: Any) -> 
     lm = _lm("left_padded")
     layers = [visit.node for visit in walk_child_nodes(lm.nodes.values()) if isinstance(visit.node, CausalEncoderLayer)]
     assert layers and all(layer.attention_kernel == "sdpa" for layer in layers)
-    with pytest.raises(ValueError, match="attention_kernel must be 'sdpa' or 'flex', got 'fast'"):
+    with pytest.raises(ValueError, match="attention_kernel must be 'sdpa', 'flex' or 'varlen', got 'fast'"):
         lm.set_run_settings(attention_kernel="fast")
-    with pytest.raises(ValueError, match="attention_kernel must be 'sdpa' or 'flex'"):
+    with pytest.raises(ValueError, match="attention_kernel must be 'sdpa', 'flex' or 'varlen'"):
         validate_attention_kernel(None)
     state_ids = [layer.state_id for layer in layers]
 

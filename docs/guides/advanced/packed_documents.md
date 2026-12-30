@@ -71,6 +71,19 @@ lm.compile()
 On an RTX 4090 this was 1.1 to 1.6 times as fast as the default, the more the longer the rows. Attention dropout has to be
 0 for it. Keep all rows at the same length, since each new length compiles again.
 
+If the rows' length changes from batch to batch, or you don't compile, use the variable-length kernel instead:
+```python no-run
+lm.set_run_settings(attention_kernel="varlen", padding_side="right")
+```
+It takes where each document starts instead of a mask, and computes nothing between documents. It needs:
+- A CUDA GPU and half precision, for example bfloat16 autocast
+- Padding on the right only, and attention dropout 0
+- PyTorch 2.13 or later for sliding windows and for fewer key and value heads (`num_kv_heads`). PyTorch 2.10 has the
+  kernel without them
+
+Where one of these is missing, the layer uses the default kernel and warns with a `VarlenAttentionFallbackWarning` that
+says why. Its speed isn't measured yet ([roadmap](../../planning/roadmap.md)), so time your own training with both.
+
 ## With a cache
 `KVCache(lm, ..., documents=True)` takes the input as well, so a row of the [cache](faster_generation.md) can hold several
 documents. A call without it goes on with the last document of each row.

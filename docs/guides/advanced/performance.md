@@ -75,6 +75,9 @@ With `padding_side="right"` neubau checks the first batches for padding elsewher
 `attention_kernel="flex"` needs `attention_dropout_p=0.0` and a compiled network. Where it can't run, the layer uses the
 usual kernel and warns once.
 
+For packed documents there is also `attention_kernel="varlen"`, which needs no compiling and takes rows of any length
+([packed documents](packed_documents.md#faster-on-a-gpu)). It isn't measured yet.
+
 ## Less memory
 | I can ... | How | Cost |
 |---|---|---|

@@ -189,7 +189,8 @@ whole score matrix, and on the CPU it has no backward and its compiled form serv
 which is why the tests let it run on the CPU without gradients (`FLEX_ATTENTION_DEVICE_TYPES`). It
 applies no dropout to the attention weights, so a layer with attention dropout attends as before in
 training. Wherever a call of several tokens falls back, the layer warns
-(`FlexAttentionFallbackWarning`), once per network and reasons. While Dynamo traces the layer, the
+(`FlexAttentionFallbackWarning`, of the class `AttentionKernelFallbackWarning`, which the
+variable-length kernel's fallback shares), once per network and reasons. While Dynamo traces the layer, the
 warning goes through `torch._dynamo.comptime`, which runs it as Dynamo traces and adds nothing to
 the graph: `warnings.warn` in traced code would break the graph in two. A network that
 `torch.compile` wraps runs its outermost call inside the graph, so while it is traced no network is

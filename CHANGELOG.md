@@ -16,6 +16,24 @@ version is below 1.0, minor versions may change the public API and the save form
 
 ### New
 
+- **A variable-length kernel for packed documents.** `attention_kernel="varlen"` lets causal layers
+  attend with PyTorch's variable-length flash kernel (`torch.nn.attention.varlen.varlen_attn`)
+  where a call carries a document index: the kernel takes the tokens of all rows and where each
+  document starts among them, the new `neubau.utils.document_boundaries`, and attends causally
+  within each document, with no mask, no scores between documents and no compiling, so rows whose
+  length changes from batch to batch need no new graph. It runs on a CUDA device in float16 or
+  bfloat16, as under bfloat16 autocast, with `padding_side="right"`, without attention dropout and
+  with heads of at most 256 dimensions; sliding windows and fewer key and value heads need
+  PyTorch 2.13 or later. A real token gets the outputs and gradients of the dense mask, up to
+  rounding. Elsewhere a call with a document index attends under the dense mask and says why with
+  the new `VarlenAttentionFallbackWarning`; calls without a document index or with a key-value
+  cache attend as with `"sdpa"`. `AttentionKernelFallbackWarning` is the new class of this warning
+  and of `FlexAttentionFallbackWarning`, to filter both. In a compiled network the boundaries are
+  computed in the graph, and one graph serves any number of documents. `python -m
+  benchmarks.attention run --cases documents` measures the kernel beside flex attention and the
+  dense mask (`varlen`, `varlen_compiled`). PyTorch has no CPU version of the kernel: the tests
+  run a stand-in in its place, and the kernel's speed and its tests on a CUDA device are still to
+  be run (roadmap item 12).
 - **Low-rank adapters as nodes.** `add_lora_adapters(network, rank=..., alpha=...)` gives the layers
   of a network LoRA adapters: each adapted weight `W` is used as `W + (alpha / rank) B A`, with `B`
   zero at first, so the network computes what it did. A layer's factors live in a `LoRANode` beside
@@ -124,6 +142,11 @@ version is below 1.0, minor versions may change the public API and the save form
 
 ### Fixed
 
+- **The fallback warning of flex attention under PyTorch 2.10.** In a compiled network under
+  PyTorch 2.10 the `FlexAttentionFallbackWarning` named the layer without its quotes,
+  `CausalEncoderLayer text_encoder_0` instead of `CausalEncoderLayer 'text_encoder_0'`, because
+  Dynamo of that release drops the `!r` of an f-string it traces. The name is now put together
+  outside the traced code.
 - **Linking a node before its source had inputs raised `KeyError`.** `Network.link` configures
   schemas as far as the graph allows, and failed with a bare `KeyError` of the source's key when
   a node that is no input node fed another before anything fed it, so a graph could only be

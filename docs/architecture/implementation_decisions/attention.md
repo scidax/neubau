@@ -59,6 +59,49 @@ real token before it, gets zeros, as with `padding_side="any"`. Statistics count
 within each document. Generation leaves the optional input out, and the network computes as one
 built without it.
 
+Under `attention_kernel="varlen"` the path takes no mask. PyTorch's variable-length flash kernel
+(`torch.nn.attention.varlen.varlen_attn`) takes the tokens of all rows one after another,
+`(batch * seq_len, heads, head_dim)`, and where each document starts among them
+(`neubau.utils.document_boundaries`, `(documents + 1,)` in int32), and attends causally within
+each document: it computes no scores between documents and none in blocks that two documents
+share, which flex attention's block mask computes in full, and it runs compiled or not. A
+document ends where the index changes and at each row's end, so that two rows never share one.
+The choice is the run setting that chooses flex attention, not a port or a layer option: the
+boundaries follow from the document index the layer has already, and which kernel computes the
+same outputs is the running network's matter (see [Run settings](run_settings.md)).
+
+- **Padding.** The kernel leaves no padded key out, so it runs with `padding_side="right"` only:
+  padding at a row's end carries the index of the row's last document and lies behind every real
+  token of it, where the causal order hides it. A real token gets the outputs and gradients of
+  the dense mask, up to rounding; a padded position attends to its document's real tokens and
+  gets other, finite values where the dense mask gives zeros, which the loss leaves out either
+  way. `right_padding_check` runs as on the other paths
+- **Where it runs.** On a CUDA device, in float16 or bfloat16, as the projections compute under
+  bfloat16 autocast, without attention dropout while training, and with heads of at most 256
+  dimensions (`varlen_attention_obstacles`). Elsewhere a call with a document index attends
+  under the dense mask and warns with a `VarlenAttentionFallbackWarning`, as flex attention's
+  fallback does and by the same code. Calls without a document index and calls with a key-value
+  cache attend as with `"sdpa"` and do not warn: the setting is about packed rows
+- **PyTorch's releases.** `varlen_attn` takes `is_causal` in 2.10 and, in 2.13 and 2.15,
+  `window_size`, a pair of the keys before and after a query, and `enable_gqa`; the layer reads
+  which arguments the installed function has (`VARLEN_ATTENTION_ARGUMENTS`). A sliding window of `w` tokens is
+  `window_size=(w - 1, 0)`. Under 2.10 a layer with a window or with fewer key and value heads
+  falls back with the reason
+- **The boundaries.** In eager mode they are read once per document index, not once per layer:
+  finding the documents' starts (`torch.nonzero`) waits for the device, so the layers of a stack
+  share them through a cache keyed by the index tensor and its version, as the dense masks are.
+  The longest document, which the kernel takes as a bound, is exact there. In a compiled graph
+  the boundaries are computed in the graph: their number depends on the data, which Dynamo and
+  Inductor trace as a size of its own, so one graph serves any number of documents, and the row
+  length stands in for the longest document. A test compiles a network once for rows of two
+  lengths and several numbers of documents
+- **Tests without a GPU.** PyTorch has no CPU version of the kernel. The tests put a stand-in in
+  its place, a custom operator with a hand-written backward that attends within the boundaries
+  it is given and refuses boundaries the kernel would refuse, so the layers' path, its gradients
+  and its compiled graph run on every machine; tests on a CUDA device compare the kernel itself
+  with the dense mask, eager and compiled, and check the float32 refusal and the window's
+  meaning
+
 A key-value cache made with `KVCache(..., documents=True)` takes a document index too, so that a
 cached row can hold several documents, such as prompts packed into one row. A one-token step cannot
 compare its index with keys it no longer computes, so the cache keeps, for each position, its

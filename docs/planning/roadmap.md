@@ -98,8 +98,12 @@ that the parts of the model are nodes, which can be frozen, extended, shared and
   attention: its `score_mod` and `mask_mod` act before the softmax and dropout after it
   ([pytorch/pytorch#141784](https://github.com/pytorch/pytorch/issues/141784) asks for it), so a layer with attention
   dropout attends with scaled dot-product attention and a dense mask while it trains (see
-  [Retired](archive.md#retired)). Causal layers with a document index could take it on CUDA without attention dropout;
-  it is to be built and timed on a GPU against flex attention and a dense mask. What it has to beat on an RTX 4090, at
+  [Retired](archive.md#retired)). It is built as `attention_kernel="varlen"`: causal layers with a document index take
+  it on CUDA in half precision, with padding on the right and without attention dropout
+  ([decisions](../architecture/implementation_decisions/attention.md#packed-documents)), and tests compare its outputs
+  and gradients with the dense mask's through a stand-in on the CPU. Open: the tests on a CUDA device, which also check
+  that the kernel refuses float32 and what its window counts, and the timing against flex attention and a dense mask
+  with `python -m benchmarks.attention run --cases documents`. What it has to beat on an RTX 4090, at
   GPT-2 small's shape with documents of 16 to 512 tokens: 95,000 real tokens per second with flex attention at every row
   length, 86,800 to 59,400 with a compiled dense mask at 1,024 to 4,096 positions, and 52,000 for rows padded one
   document each. It needs no compiling, so rows of varying length (see 10) do not stop it.

@@ -1,4 +1,4 @@
-"""Flex attention under block masks against scaled dot-product attention with dense masks.
+"""Flex attention and the variable-length kernel against scaled dot-product attention with dense masks.
 
 Run it from the repository root, on a CUDA device for the measurements and on a CPU to check that
 the script runs:
@@ -36,7 +36,13 @@ Each case runs in several ways, its ``runs``:
 - ``sdpa_compiled``: the same network wrapped with ``torch.compile``.
 - ``flex``: a copy of the network with ``attention_kernel="flex"``, wrapped with ``torch.compile``,
   without which neubau does not run flex attention. A run in which a layer falls back to scaled
-  dot-product attention (``FlexAttentionFallbackWarning``) records the warning as its error.
+  dot-product attention (``AttentionKernelFallbackWarning``) records the warning as its error.
+- ``varlen`` and ``varlen_compiled``, in the ``documents`` case: a copy of the network with
+  ``attention_kernel="varlen"``, uncompiled and wrapped with ``torch.compile``. Its layers attend
+  with PyTorch's variable-length kernel, which takes the documents' boundaries and no mask. The
+  kernel runs on CUDA devices in half precision only: on a CPU and with ``--dtype float32`` the
+  layers fall back, and both runs record the warning as their error. The uncompiled run reads
+  the boundaries of its one batch once, where a training loop reads those of every batch.
 - ``padded_sdpa`` and ``padded_sdpa_compiled``, in the ``documents`` case: the same documents one
   per row, padded on the right to the longest, which packing replaces. Without a mask to pass,
   scaled dot-product attention runs with ``is_causal=True``. A batch holds as many rows as give
@@ -51,14 +57,15 @@ step (``train_step_ms``), with the runs' calls alternating, each also as real to
 the most memory a training step holds at once beyond what is allocated before it
 (``train_step_cuda_peak_mb``, the CUDA allocator's peak; on a CPU ``train_step_peak_mb``, the
 tensors' peak, of the uncompiled runs only); and for a compiled run the seconds of its first
-calls, which compile it (``compile_s``). ``flex`` and ``sdpa_compiled`` also record how far their
-logits of the real tokens lie from those of ``sdpa``, with the same weights and batch
-(``logits_relative_difference``, the norm of the difference over the norm of ``sdpa``'s).
+calls, which compile it (``compile_s``). ``sdpa_compiled``, ``flex`` and the ``varlen`` runs also
+record how far their logits of the real tokens lie from those of ``sdpa``, with the same weights
+and batch (``logits_relative_difference``, the norm of the difference over the norm of
+``sdpa``'s).
 
 For each case the record holds the share of the blocks of 128 queries and 128 keys that the block
 mask computes (``blocks_computed``) and, under ``gradients``, how far the gradients of one
-training step of ``flex`` and of ``sdpa_compiled`` lie from those of ``sdpa``, again with the
-same weights and batch: the largest relative difference over the parameters
+training step of ``sdpa_compiled``, ``flex`` and the ``varlen`` runs lie from those of ``sdpa``,
+again with the same weights and batch: the largest relative difference over the parameters
 (``max_relative_difference``, the norm of a parameter's difference over the norm of its ``sdpa``
 gradient) with the parameter's name, the relative difference of all gradients taken together and
 that of the loss. ``sdpa_compiled`` gives the difference that compiling alone makes.
@@ -98,7 +105,7 @@ import torch.nn.functional as F
 from torch import Tensor
 
 import neubau.sequence_attention as sequence_attention
-from neubau import FlexAttentionFallbackWarning, Network
+from neubau import AttentionKernelFallbackWarning, Network
 from neubau.factories import ModelFactorySpec, build_default_lm
 from neubau.utils import make_causal_mask
 
@@ -107,6 +114,8 @@ from benchmarks.speed import _check_checkout, _peak_memory, _synchronize, _time_
 
 FORMAT = "neubau-attention/1"
 CASES = ("padding", "windows", "documents")
+# The runs whose logits and gradients are compared with those of ``sdpa``, where a case has them
+COMPARED_RUNS = ("sdpa_compiled", "flex", "varlen", "varlen_compiled")
 # The target of a padded position, which the cross-entropy loss leaves out
 IGNORED_TARGET = -100
 # A network's inputs and the targets of its logits, ``(batch, seq_len)``
@@ -383,20 +392,20 @@ def _train_step(run: Run, device: torch.device, dtype: str) -> Callable[[], Tens
 def _first_call[Result](step: Callable[[], Result], device: torch.device) -> tuple[float, Result]:
     """Return the seconds of ``step``'s first call, which compiles a compiled run, and what it returned.
 
-    A layer that warns that it attends with scaled dot-product attention instead of flex
-    attention raises ``RuntimeError`` with the warning, since the run would measure the other
-    kernel.
+    A layer that warns that it attends with scaled dot-product attention instead of the kernel
+    it was set to raises ``RuntimeError`` with the warning, since the run would measure the
+    other kernel.
     """
 
     with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter("always", FlexAttentionFallbackWarning)
+        warnings.simplefilter("always", AttentionKernelFallbackWarning)
         _synchronize(device)
         start = time.perf_counter()
         returned = step()
         _synchronize(device)
         seconds = time.perf_counter() - start
     fallbacks = [
-        str(warning.message) for warning in caught if issubclass(warning.category, FlexAttentionFallbackWarning)
+        str(warning.message) for warning in caught if issubclass(warning.category, AttentionKernelFallbackWarning)
     ]
     if fallbacks:
         raise RuntimeError(fallbacks[0])
@@ -538,6 +547,12 @@ def _build_runs(
         "flex": Run(flex, batches, wrapped(flex), optimiser(flex), compiled=True, trains=no_gradients),
     }
     if padded:
+        # The packed rows under the variable-length kernel, uncompiled and compiled
+        varlen = copy.deepcopy(network)
+        varlen.set_run_settings(attention_kernel="varlen")
+        shared = optimiser(varlen)
+        runs["varlen"] = Run(varlen, batches, varlen, shared)
+        runs["varlen_compiled"] = Run(varlen, batches, wrapped(varlen), shared, compiled=True)
         torch.manual_seed(0)
         rows = build_network(size, int(padded[0][1].shape[1]), padding_side="right").to(device)
         padded = [_to_device(padded_batch, device) for padded_batch in padded]
@@ -613,7 +628,7 @@ def measure_case(
     working(True)
     gradients: dict[str, Any] = {}
     reference: tuple[float, dict[str, Tensor]] | None = None
-    for name in ("sdpa", "sdpa_compiled", "flex"):
+    for name in ("sdpa", *(name for name in COMPARED_RUNS if name in runs)):
         run = runs[name]
         if run.trains is not None:
             entries[name]["not_measured"] = {"train_step": run.trains}
@@ -644,7 +659,7 @@ def measure_case(
             # How far the logits of the real tokens lie from those of sdpa, with the same weights and batch
             real = packed.batches[0][1] != IGNORED_TARGET
             expected = returned.get("sdpa")
-            for name in ("sdpa_compiled", "flex"):
+            for name in COMPARED_RUNS:
                 logits = returned.get(name)
                 if isinstance(logits, Tensor) and isinstance(expected, Tensor):
                     entries[name]["logits_relative_difference"] = relative_difference(logits[real], expected[real])
