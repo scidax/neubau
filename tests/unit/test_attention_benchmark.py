@@ -105,7 +105,7 @@ def test_attention_benchmark_records_a_case_on_the_cpu(
     output = capsys.readouterr().out
     assert f"gradients of flex not measured: {NO_GRADIENTS}" in output
     assert f"Written to {result}" in output
-    # NEUBAU runs flex attention on CUDA devices only again
+    # neubau runs flex attention on CUDA devices only again
     assert sequence_attention.FLEX_ATTENTION_DEVICE_TYPES == ("cuda",)
 
 

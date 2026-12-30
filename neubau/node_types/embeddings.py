@@ -26,7 +26,7 @@ class EmbeddingNode(Node):
 
     ``padding_idx`` names a padding token: its vector starts at zero and the lookup gives it
     no gradient, as with ``torch.nn.Embedding(padding_idx=...)``. The default ``None`` treats
-    every token id as an ordinary token, as GPT-2 does. NEUBAU marks padding with a pad mask,
+    every token id as an ordinary token, as GPT-2 does. neubau marks padding with a pad mask,
     which attention and expert routing use, so a model needs no padding row; in many
     vocabularies token 0 is a real token. A negative ``padding_idx`` counts from the end, as
     in PyTorch. ``scale`` multiplies the vectors by ``sqrt(d_model)``.
@@ -223,7 +223,7 @@ class PositionalEncodingNode(Node):
     def from_persisted_config(cls, *, name: str, payload: dict[str, Any]) -> PositionalEncodingNode:
         """Create positional encoding from persisted configuration.
 
-        Payloads saved by NEUBAU 0.1.0 have no ``encoding`` and load as sinusoidal.
+        Payloads saved by neubau 0.1.0 have no ``encoding`` and load as sinusoidal.
         """
 
         for key in ("d_model", "max_len", "dropout_p"):

@@ -76,7 +76,7 @@ def test_speed_benchmark_records_the_models_and_flags_slowdowns(
     assert speed.main(["compare", str(result), str(slower_path)]) == 1
     output = capsys.readouterr().out
     assert "dense forward_ms: +50.0% relative to plain" in output
-    # A plain model that got faster makes NEUBAU slower relative to it
+    # A plain model that got faster makes neubau slower relative to it
     assert "moe train_step_ms: +25.0% relative to plain" in output
     assert "population train_step_peak_mb: +20.0%" in output
     assert f"moe_fixed graph_breaks: {breaks} -> {breaks + 1}" in output

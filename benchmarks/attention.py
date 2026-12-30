@@ -35,7 +35,7 @@ Each case runs in several ways, its ``runs``:
   it is told otherwise.
 - ``sdpa_compiled``: the same network wrapped with ``torch.compile``.
 - ``flex``: a copy of the network with ``attention_kernel="flex"``, wrapped with ``torch.compile``,
-  without which NEUBAU does not run flex attention. A run in which a layer falls back to scaled
+  without which neubau does not run flex attention. A run in which a layer falls back to scaled
   dot-product attention (``FlexAttentionFallbackWarning``) records the warning as its error.
 - ``padded_sdpa`` and ``padded_sdpa_compiled``, in the ``documents`` case: the same documents one
   per row, padded on the right to the longest, which packing replaces. Without a mask to pass,
@@ -68,7 +68,7 @@ record is written after every case, to a JSON file under ``benchmarks/results/``
 speed test names its files (see ``benchmarks/speed.py``), with ``attention-`` before the name and,
 where a run measures some of the cases only, those cases after it.
 
-PyTorch computes no gradients of flex attention on a CPU, and NEUBAU runs it on CUDA devices
+PyTorch computes no gradients of flex attention on a CPU, and neubau runs it on CUDA devices
 only. On a CPU ``run`` lets the forward pass of ``flex`` run all the same, compiles with the
 ``aot_eager`` backend (``--backend``), under which flex attention computes every score, runs in
 float32, and records the training step and the gradients of ``flex`` as not measured, with the
@@ -326,7 +326,7 @@ def blocks_computed(case: Case, inputs: dict[str, Tensor]) -> float:
 
 @contextlib.contextmanager
 def flex_attention_on(device: torch.device) -> Iterator[None]:
-    """Let NEUBAU run flex attention on ``device`` while the context lasts, as by itself it does on CUDA devices."""
+    """Let neubau run flex attention on ``device`` while the context lasts, as by itself it does on CUDA devices."""
 
     allowed = sequence_attention.FLEX_ATTENTION_DEVICE_TYPES
     sequence_attention.FLEX_ATTENTION_DEVICE_TYPES = tuple(dict.fromkeys((*allowed, device.type)))

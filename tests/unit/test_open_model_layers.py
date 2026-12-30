@@ -1091,7 +1091,7 @@ def test_gpt2_export_refuses_networks_with_the_options_of_open_models() -> None:
 
 
 def test_spec_fingerprints_stay_the_same_unless_an_option_is_set() -> None:
-    # The fingerprints the specs had in NEUBAU 0.2.0, before the options and the dropout fields existed
+    # The fingerprints the specs had in neubau 0.2.0, before the options and the dropout fields existed
     assert spec_fingerprint(ModelFactorySpec()) == "21308788cebffb30ee84b83a4c33a48c2b65c56af5a118d4dccc385bcbed7088"
     assert spec_fingerprint(MoeFactorySpec()) == "47df2c5619101e209f717876cdd4a0f8cf8e354056781b3d78745e5a40115405"
     assert spec_fingerprint(PopulationFactorySpec()) == (

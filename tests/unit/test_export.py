@@ -1,4 +1,4 @@
-"""Export with torch.export: networks, quantised ones included, run without NEUBAU."""
+"""Export with torch.export: networks, quantised ones included, run without neubau."""
 
 from __future__ import annotations
 
@@ -34,7 +34,7 @@ ANY_LENGTH = pytest.mark.skipif(
 
 SPEC = ModelFactorySpec(vocab_size=40, d_model=16, num_heads=4, d_ff=32, max_seq_len=12, num_encoder_layers=2)
 
-# Loads an exported program and runs it on saved inputs in a process that never imports NEUBAU
+# Loads an exported program and runs it on saved inputs in a process that never imports neubau
 RUN_ELSEWHERE = """
 import sys
 

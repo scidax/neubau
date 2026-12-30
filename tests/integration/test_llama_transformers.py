@@ -1,4 +1,4 @@
-"""Llama, Mistral, Qwen2, Qwen3 and Phi-3 from Hugging Face Transformers, loaded into NEUBAU's layers."""
+"""Llama, Mistral, Qwen2, Qwen3 and Phi-3 from Hugging Face Transformers, loaded into neubau's layers."""
 
 from __future__ import annotations
 
@@ -20,7 +20,7 @@ from neubau.factories import (
 from neubau.node_types import CausalEncoderLayer, GroupedQueryAttention
 from neubau.utils import make_causal_mask
 
-# Hugging Face Transformers is no dependency of NEUBAU; CI installs it in a job of its own
+# Hugging Face Transformers is no dependency of neubau; CI installs it in a job of its own
 transformers = pytest.importorskip("transformers")
 
 # Small models built from configs with random weights (no download): 4 query heads share 2 key
@@ -84,7 +84,7 @@ MODELS: dict[str, dict[str, Any]] = {
         },
     },
     # Scalings that choose their frequencies by the largest position of a call, here past the
-    # original context of 6 positions; NEUBAU's model takes longer inputs with max_seq_len
+    # original context of 6 positions; neubau's model takes longer inputs with max_seq_len
     "llama_dynamic": {
         "config": {**LLAMA, "max_position_embeddings": 6},
         "rope_theta": 10000.0,
@@ -131,7 +131,7 @@ MODELS: dict[str, dict[str, Any]] = {
     },
     "phi3_windowed": {"config": {**LLAMA, "sliding_window": 4}, "rope_theta": 10000.0, "transformers": PHI3_TOKENS},
 }
-# Transformers' configuration and model classes, and NEUBAU's builder and export, of each family;
+# Transformers' configuration and model classes, and neubau's builder and export, of each family;
 # Phi-4-mini is a Phi3ForCausalLM
 FAMILIES: dict[str, tuple[str, str, Any, Any]] = {
     "llama": ("LlamaConfig", "LlamaForCausalLM", build_llama_lm, llama_state_dict),
@@ -144,7 +144,7 @@ FAMILIES: dict[str, tuple[str, str, Any, Any]] = {
 # The models whose frequencies change with the largest position of a call
 CALL_DEPENDENT = ["llama_dynamic", "llama_longrope", "phi3_longrope"]
 # Phi3ForCausalLM.generate computes the whole sequence again once it outgrows LongRoPE's original
-# context, where NEUBAU's cache keeps the keys of the earlier calls
+# context, where neubau's cache keeps the keys of the earlier calls
 RECOMPUTED_IN_GENERATE = ["phi3_longrope"]
 SEQ_LEN = 10
 
@@ -206,7 +206,7 @@ def _attention_mask(padding: str) -> torch.Tensor:
 
 
 def _logits(network: Network, input_ids: torch.Tensor, attention_mask: torch.Tensor) -> torch.Tensor:
-    """NEUBAU's logits for Transformers' inputs: the pad mask is True where the attention mask is 0."""
+    """neubau's logits for Transformers' inputs: the pad mask is True where the attention mask is 0."""
 
     causal_mask = make_causal_mask(input_ids.shape[1])
     with torch.no_grad():
@@ -222,7 +222,7 @@ def test_models_loaded_from_transformers_give_their_logits(name: str, attn_imple
 
     input_ids = torch.randint(0, LLAMA["vocab_size"], (3, SEQ_LEN))
     attention_mask = _attention_mask(padding)
-    # Transformers counts positions from the start of the input, as NEUBAU does
+    # Transformers counts positions from the start of the input, as neubau does
     position_ids = torch.arange(SEQ_LEN).expand(3, -1)
     with torch.no_grad():
         expected = reference(input_ids=input_ids, attention_mask=attention_mask, position_ids=position_ids).logits
@@ -321,7 +321,7 @@ def test_dynamic_scaling_depends_on_the_current_call_alone() -> None:
     _logits(lm, longer, torch.ones_like(longer))
 
     # Both calls pass the original context of 6 positions: Transformers' model keeps the
-    # frequencies of its longest call, where NEUBAU's computes them from each call
+    # frequencies of its longest call, where neubau's computes them from each call
     torch.testing.assert_close(_logits(lm, shorter, torch.ones_like(shorter)), fresh, atol=1e-5, rtol=1e-5)
     assert not torch.allclose(after_longer, fresh, atol=1e-5, rtol=1e-5)
 
@@ -345,7 +345,7 @@ def test_greedy_generation_gives_transformers_tokens(name: str, compiled: bool) 
     if compiled:
         torch.compiler.reset()
 
-    # Llama's configuration ends generation at token 2; NEUBAU's generate has no end token here
+    # Llama's configuration ends generation at token 2; neubau's generate has no end token here
     reference.generation_config.eos_token_id = None
     for row, length in enumerate(lengths):
         prompt = input_ids[row : row + 1, :length]

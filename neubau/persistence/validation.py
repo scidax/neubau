@@ -78,7 +78,7 @@ def state_dict_digest(state: dict[str, torch.Tensor]) -> str | None:
 
 
 def serialized_state_dict_digest(state: dict[str, torch.Tensor]) -> str | None:
-    """Return the digest that NEUBAU up to 0.3.0 recorded: of each tensor as ``torch.save`` writes it.
+    """Return the digest that neubau up to 0.3.0 recorded: of each tensor as ``torch.save`` writes it.
 
     Kept to check files of the format ``torch.state_dict.v1``. What
     ``torch.save`` writes holds PyTorch's ``serialization_id``, and half of
@@ -118,7 +118,7 @@ def validate_state_dict_digest(
         if actual_digest != expected_digest:
             raise ValueError(
                 f"{context} weight digest mismatch: expected {expected_digest!r}, got {actual_digest!r}. "
-                f"The file has the format {weight_format!r} of NEUBAU 0.3.0 and earlier, whose digest covers "
+                f"The file has the format {weight_format!r} of neubau 0.3.0 and earlier, whose digest covers "
                 "how PyTorch serialises a tensor and so depends on the build of PyTorch: it is checked only "
                 "by a build like the one that wrote it (the same operating system, and a version that "
                 "serialises alike). Load the file there and save it again, which writes a digest of the "
@@ -169,8 +169,8 @@ def _validate_manifest_identity(
     if manifest.get("format") not in expected_formats:
         readable = " or ".join(repr(name) for name in expected_formats)
         raise ValueError(
-            f"{context} format mismatch: this NEUBAU version reads {readable}, got "
-            f"{manifest.get('format')!r}; a file written by a newer NEUBAU version needs that version"
+            f"{context} format mismatch: this neubau version reads {readable}, got "
+            f"{manifest.get('format')!r}; a file written by a newer neubau version needs that version"
         )
     object_id = _require_str(manifest.get("object_id"), field="object_id", context=context)
     state_id = _require_str(manifest.get("state_id"), field="state_id", context=context)

@@ -157,7 +157,7 @@ def test_experts_are_gated_or_bias_free_and_save_only_what_they_set(tmp_path: Pa
     manifest = DEFAULT_BACKEND.read_manifest(
         path=node_state_part_dir(tmp_path, expert.object_id, state_id) / "node.json"
     )
-    # NEUBAU 0.2.0 would load the expert as a dense one with biases, so it must refuse it
+    # neubau 0.2.0 would load the expert as a dense one with biases, so it must refuse it
     assert manifest["requires"] == ["activation:silu", "layer_option:ffn_bias", "layer_option:gated_ffn"]
     loaded = cast(FFNExpertNode, load_node(expert.object_id, parts_dir=tmp_path))
     assert isinstance(loaded.model, GatedFeedForward) and loaded.to_persisted_config() == expert.to_persisted_config()

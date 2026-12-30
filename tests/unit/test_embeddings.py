@@ -132,7 +132,7 @@ def test_encoding_is_persisted_config_and_defaults_to_sinusoidal_for_old_payload
     assert config == {"d_model": D_MODEL, "max_len": MAX_LEN, "dropout_p": 0.0, "encoding": "learned"}
     assert PositionalEncodingNode.from_persisted_config(name="pos", payload=config).encoding == "learned"
 
-    # Configuration as saved by NEUBAU 0.1.0, before encoding existed.
+    # Configuration as saved by neubau 0.1.0, before encoding existed.
     old_payload = {"d_model": D_MODEL, "max_len": MAX_LEN, "dropout_p": 0.1}
     restored = PositionalEncodingNode.from_persisted_config(name="pos", payload=old_payload)
     assert restored.encoding == "sinusoidal"
@@ -225,6 +225,6 @@ def test_embedding_padding_idx_survives_its_persisted_config(padding_idx: int | 
 
 
 def test_embedding_saved_by_0_1_0_keeps_its_padding_token() -> None:
-    # NEUBAU 0.1.0 always saved padding_idx, with 0 as its default.
+    # neubau 0.1.0 always saved padding_idx, with 0 as its default.
     payload = {"vocab_size": 6, "d_model": 4, "padding_idx": 0, "scale": True}
     assert EmbeddingNode.from_persisted_config(name="emb", payload=payload).padding_idx == 0

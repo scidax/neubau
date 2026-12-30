@@ -55,7 +55,7 @@ def build_text_input_group(
     embedding_scale: bool = True,
     documents: bool = False,
 ) -> dict[str, Node]:
-    """Build raw token `InputNode`s plus embedding/positional-encoding nodes.
+    """Build the raw token input nodes plus embedding/positional-encoding nodes.
 
     Returns ``input_ids``, ``pad_mask``, ``causal_mask`` inputs sized to ``seq_len``
     (defaulting to ``max_seq_len``) together with the ``{prefix}embed`` and

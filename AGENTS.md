@@ -14,7 +14,7 @@
 These defaults apply repo-wide unless a task explicitly says otherwise.
 
 ### Architecture Best Practices
-- Read docs/architecture.md and README.md to gain information about the project
+- Read `README.md`, `docs/architecture/principles.md` and `docs/architecture/structure.md` to gain information about the project. `docs/architecture/implementation_decisions/` explains why each part works as it does; read the page of a part before you change it
 - Prefer small, focused patches that preserve the current architecture and tests
 - Avoid implementing wrappers that don't add much value and just call the wrapped function directly
 - Folders and their python files are logical units. Place new functionality in the location that best fits its purpose. Only if the new functionality does not fit any existing location create a new file/folder.
@@ -56,7 +56,18 @@ These defaults apply repo-wide unless a task explicitly says otherwise.
 - Do not mechanically list every argument and return value when the signature and types already make them obvious
 - Make use of short comments that guide the reader through non-obvious logic
 - For new functions or methods longer than about 10 lines, use phase comments when helpful, such as `# Validate inputs`, `# Normalise inputs`, `# Core computation`, `# Assemble outputs`, and `# Update state`
-- `tests/unit/test_readme.py` runs every Python block of README.md and compares its output with the `text` block right after it. Keep the blocks complete and fast, and use absolute links in the README, since PyPI shows it without the repository
+- `tests/unit/test_docs_examples.py` runs the Python blocks of README.md and of the guides and compares their output with the `text` block right after them. Keep the blocks fast. Those of the README run one by one, so each is complete; those of a guide run in order and build on each other. A block that cannot run in the tests starts with ` ```python no-run `
+- Write neubau and neubau-lm in lower case, also at the start of a sentence. The capital letters of the front pages and headers are lettering that `docs/resources/style.css` sets
+- Use absolute links in the README, since PyPI shows it without the repository, and relative ones in `docs`
+
+### Docs And Results
+- `docs/guides` explains how to use neubau, `docs/architecture` how it works and how it was tested, `docs/planning` what comes next. Update the pages a change affects in the same patch
+- A feature without a guide is not finished. A first step goes into `docs/guides/getting_started`, everything else into `docs/guides/advanced`, and a new page is linked from the `index.md` of its folder, which is also the navigation of the website
+- `docs/guides/reference/api` is built from the docstrings. A new public name is added to its page there
+- Write guides for somebody who has never seen neubau: short sentences, the goal first, an example that runs, then the choices
+- `docs/architecture/reports` holds the newest results that show how well neubau works, with the hardware, the versions and the date. It is no log of all runs: replace an old result, and name what was not measured
+- A finished item of `docs/planning/roadmap.md` moves to `docs/planning/archive.md` in a line or two, and a retired one with the reason
+- `poetry run python -m sphinx -W --keep-going -b html docs docs/_build/html` builds the website (`poetry install --with docs`); a warning fails the build
 
 ### Testing Guidance
 
@@ -73,8 +84,8 @@ These defaults apply repo-wide unless a task explicitly says otherwise.
 
 ### Development Alongside neubau-lm
 
-- NEUBAU and neubau-lm, the language-model project built on it, are developed in parallel. A capability neubau-lm needs is built here on a feature branch and used from a neubau-lm branch straight away. It reaches `main` and a release in due course, and neither side waits for the release
-- Build such a capability for NEUBAU's own users too: general, documented and tested here, not shaped around one neubau-lm call site
+- neubau and neubau-lm, the language-model project built on it, are developed in parallel. A capability neubau-lm needs is built here on a feature branch and used from a neubau-lm branch straight away. It reaches `main` and a release in due course, and neither side waits for the release
+- Build such a capability for neubau's own users too: general, documented and tested here, not shaped around one neubau-lm call site
 
 ### Known Project Priorities
 

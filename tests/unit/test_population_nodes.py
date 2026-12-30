@@ -178,7 +178,7 @@ def test_causal_population_layer_attention_dropout_defaults_to_dropout_p_and_is_
     assert payload["attention_dropout_p"] == 0.2
     restored = SparseTopKCausalEncoderPopulationLayerNode.from_persisted_config(name="b", payload=payload)
     assert restored.self_attn.dropout == 0.2
-    # A layer saved by NEUBAU 0.1.0 has no attention_dropout_p and used dropout_p.
+    # A layer saved by neubau 0.1.0 has no attention_dropout_p and used dropout_p.
     del payload["attention_dropout_p"]
     restored = SparseTopKCausalEncoderPopulationLayerNode.from_persisted_config(name="b", payload=payload)
     assert restored.self_attn.dropout == 0.1

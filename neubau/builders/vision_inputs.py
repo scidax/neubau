@@ -80,7 +80,7 @@ def build_vision_input_group(
     d_model: int,
     dropout_p: float = 0.0,
 ) -> dict[str, Node]:
-    """Build the raw image/pad-mask `InputNode`s plus patch/positional nodes."""
+    """Build the raw image/pad-mask input nodes plus patch/positional nodes."""
 
     image_height, image_width, patch_count = _validate_vision_input_config(
         in_channels=in_channels,

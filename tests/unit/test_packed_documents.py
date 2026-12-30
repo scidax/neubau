@@ -563,7 +563,7 @@ def test_the_documents_option_counts_in_a_spec_fingerprint_only_where_set() -> N
     plain = dataclasses.replace(FACTORY_SPEC, documents=False)
 
     assert spec_fingerprint(plain) != spec_fingerprint(FACTORY_SPEC)
-    # The fingerprint the default spec had in NEUBAU 0.2.0
+    # The fingerprint the default spec had in neubau 0.2.0
     assert spec_fingerprint(ModelFactorySpec()) == "21308788cebffb30ee84b83a4c33a48c2b65c56af5a118d4dccc385bcbed7088"
     assert "documents" not in build_default_lm(plain).nodes
     with pytest.raises(ValueError, match="ModelFactorySpec.documents must be bool"):

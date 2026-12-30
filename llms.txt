@@ -1,8 +1,8 @@
-# NEUBAU
+# neubau
 
-> NEUBAU (PyPI package `neubau`, `pip install neubau`) is a PyTorch library for building neural networks as explicit graphs of named, reusable nodes. A node object placed in several networks gives them the same parameters. Nodes, networks and multi-network checkpoints are saved by ownership, so a shared node is stored once and loading restores the sharing. A `Network` is a `torch.nn.Module`. NEUBAU is pre-alpha: the API and the save format may change before 1.0.
+> neubau (PyPI package `neubau`, `pip install neubau`) is a PyTorch library for building neural networks as explicit graphs of named, reusable nodes. A node object placed in several networks gives them the same parameters. Nodes, networks and multi-network checkpoints are saved by ownership, so a shared node is stored once and loading restores the sharing. A `Network` is a `torch.nn.Module`. neubau is pre-alpha: the API and the save format may change before 1.0.
 
-Conventions for code that uses NEUBAU, explained in the README's key conventions:
+Conventions for code that uses neubau, explained in the [conventions](https://github.com/scidax/neubau/blob/main/docs/guides/reference/conventions.md):
 
 - Schemas describe one sample and never include the batch dimension.
 - Inputs are keyword arguments named by `InputNode.name`; `Network.forward` returns a dict keyed by `OutputNode.name`.
@@ -13,19 +13,47 @@ Conventions for code that uses NEUBAU, explained in the README's key conventions
 
 ## Docs
 
-- [README](https://github.com/scidax/neubau/blob/main/README.md): overview and a complete example of two networks that share a node, saved in one checkpoint ([plain Markdown](https://raw.githubusercontent.com/scidax/neubau/main/README.md))
-- [Install](https://github.com/scidax/neubau/blob/main/README.md#install): supported Python and PyTorch versions
-- [Why NEUBAU](https://github.com/scidax/neubau/blob/main/README.md#why-neubau): inspectable graphs, shared parts saved once, plain PyTorch, each with code; trained nodes transformed and networks grown wider, deeper or into mixtures
-- [When to use something else](https://github.com/scidax/neubau/blob/main/README.md#when-to-use-something-else): what NEUBAU does not do, and its own parts for training at scale: sharding with FSDP (`shard_network`), optimiser state (`save_optimizer_state`, `load_optimizer_state`) and experts on devices of their own (`place_experts`, `spread_experts`)
-- [Key conventions](https://github.com/scidax/neubau/blob/main/README.md#key-conventions): schemas, inputs, outputs, ports, sharing, function nodes, devices, trusted loading
-- [Builders and factories](https://github.com/scidax/neubau/blob/main/README.md#builders-and-factories): ready-made node groups, complete dense, mixture-of-experts and population networks, inputs for packed documents, the layer options of open models, mixtures that compile into one graph (`dispatch="fixed"`), and GPT-2, Llama, Mistral, Qwen2, Qwen3, Phi-3 and Phi-4-mini with their published weights, and such a model extended by new layers that are saved beside one copy of it
-- [Text generation](https://github.com/scidax/neubau/blob/main/README.md#text-generation): extending prompts with a causal language model through a key-value cache, with compiled steps and prompts, paging and continuous batching, speculative decoding, keys and values in 8 bits, options for each sequence and log-probabilities for reinforcement learning, generation without a cache, weights quantised to 8 or 4 bits, and export with `torch.export` (`export_network`)
-- [Persistence](https://github.com/scidax/neubau/blob/main/README.md#persistence): saving and loading nodes, networks and checkpoints, the directory layout, and the training history of saved node states
-- [Low-rank adapters](https://github.com/scidax/neubau/blob/main/README.md#low-rank-adapters): LoRA adapters as nodes beside the layers they adapt, by slot and adapter set, trained alone, saved beside one copy of a model, attached, switched off and folded in
-- [Custom nodes](https://github.com/scidax/neubau/blob/main/README.md#custom-nodes): writing a node class or wrapping a function
-- [Architecture](https://github.com/scidax/neubau/blob/main/docs/architecture.md): design principles, and the internals and invariants of nodes, networks, persistence, builders and factories ([plain Markdown](https://raw.githubusercontent.com/scidax/neubau/main/docs/architecture.md))
-- [Changelog](https://github.com/scidax/neubau/blob/main/CHANGELOG.md): notable changes per version ([plain Markdown](https://raw.githubusercontent.com/scidax/neubau/main/CHANGELOG.md))
-- [Roadmap](https://github.com/scidax/neubau/blob/main/docs/roadmap.md): work planned after this release ([plain Markdown](https://raw.githubusercontent.com/scidax/neubau/main/docs/roadmap.md))
+Every page is plain Markdown: replace `github.com/scidax/neubau/blob` in a link with `raw.githubusercontent.com/scidax/neubau` to read it as text.
+
+- [README](https://github.com/scidax/neubau/blob/main/README.md): overview and a complete example of two networks that share a node, saved in one checkpoint
+
+### Getting started
+
+- [Installation](https://github.com/scidax/neubau/blob/main/docs/guides/getting_started/installation.md): supported Python and PyTorch versions, choosing the PyTorch build, optional packages
+- [Quickstart](https://github.com/scidax/neubau/blob/main/docs/guides/getting_started/quickstart.md): build, run, train, share and save a first network
+- [Build a network](https://github.com/scidax/neubau/blob/main/docs/guides/getting_started/build_a_network.md): nodes, links, ports, schemas, and changing a graph
+- [Ready-made networks](https://github.com/scidax/neubau/blob/main/docs/guides/getting_started/ready_made_networks.md): factories for complete Transformers, `FactoryState`, builders
+- [Train a network](https://github.com/scidax/neubau/blob/main/docs/guides/getting_started/train.md): a plain PyTorch loop, freezing, several networks, resuming
+- [Share parts between networks](https://github.com/scidax/neubau/blob/main/docs/guides/getting_started/share_parts.md): one node object in several networks
+- [Save and load](https://github.com/scidax/neubau/blob/main/docs/guides/getting_started/save_and_load.md): nodes, networks, checkpoints and the directory layout
+- [Published models](https://github.com/scidax/neubau/blob/main/docs/guides/getting_started/published_models.md): GPT-2, Llama, Mistral, Qwen2, Qwen3, Phi-3 and Phi-4 with their weights, and back to Transformers
+- [Generate text](https://github.com/scidax/neubau/blob/main/docs/guides/getting_started/generate_text.md): `generate`: prompts, sampling, stop tokens, batches
+- [Your own nodes](https://github.com/scidax/neubau/blob/main/docs/guides/getting_started/own_nodes.md): functions and modules as nodes, with persistence
+
+### User guide
+
+- [Layer options](https://github.com/scidax/neubau/blob/main/docs/guides/advanced/layer_options.md): rotary positions, grouped-query attention, RMS norms, SwiGLU, sliding windows, dropout
+- [Mixtures of experts](https://github.com/scidax/neubau/blob/main/docs/guides/advanced/mixtures_of_experts.md): capacity, dispatches, routing statistics, populations
+- [Other networks](https://github.com/scidax/neubau/blob/main/docs/guides/advanced/other_networks.md): images, image and text, reinforcement learning, several tokens ahead, sequence to sequence
+- [Composite nodes](https://github.com/scidax/neubau/blob/main/docs/guides/advanced/composite_nodes.md): a part of a graph as one node
+- [Optimisation and speed](https://github.com/scidax/neubau/blob/main/docs/guides/advanced/performance.md): versions, compilation, attention kernels, memory
+- [Packed documents](https://github.com/scidax/neubau/blob/main/docs/guides/advanced/packed_documents.md): several documents per row
+- [Several devices](https://github.com/scidax/neubau/blob/main/docs/guides/advanced/several_devices.md): sharding with FSDP, experts on devices of their own
+- [Training history and statistics](https://github.com/scidax/neubau/blob/main/docs/guides/advanced/training_history.md): what each saved node was trained on
+- [Low-rank adapters](https://github.com/scidax/neubau/blob/main/docs/guides/advanced/low_rank_adapters.md): LoRA adapters as nodes beside the layers
+- [Extend a model](https://github.com/scidax/neubau/blob/main/docs/guides/advanced/extend_a_model.md): new layers or experts beside one copy of a model
+- [Transform and grow networks](https://github.com/scidax/neubau/blob/main/docs/guides/advanced/transform_and_grow.md): widen, deepen, prune, split, merge
+- [Faster generation](https://github.com/scidax/neubau/blob/main/docs/guides/advanced/faster_generation.md): `KVCache`: compiled steps, continuous batching, paging, 8 bits, rolling windows
+- [Control the generation](https://github.com/scidax/neubau/blob/main/docs/guides/advanced/control_generation.md): stop conditions, continuations, log-probabilities, copied rows
+- [Speculative decoding](https://github.com/scidax/neubau/blob/main/docs/guides/advanced/speculative_decoding.md): a draft model for a large one
+- [Quantisation](https://github.com/scidax/neubau/blob/main/docs/guides/advanced/quantisation.md): weights in 8 or 4 bits, outlier features, fitted scales
+- [Export](https://github.com/scidax/neubau/blob/main/docs/guides/advanced/export.md): programs of `torch.export`
+
+### Reference and help
+
+- [Reference](https://github.com/scidax/neubau/blob/main/docs/guides/reference/index.md): overview of the API; its pages show the docstrings on the website only, so read those in the source code
+- [Run settings](https://github.com/scidax/neubau/blob/main/docs/guides/reference/run_settings.md): options that change how a network computes, and not what
+- [Troubleshooting](https://github.com/scidax/neubau/blob/main/docs/guides/troubleshooting.md): error messages and their solutions
 
 ## Examples
 
@@ -33,6 +61,9 @@ Conventions for code that uses NEUBAU, explained in the README's key conventions
 
 ## Optional
 
-- [Contributing](https://github.com/scidax/neubau/blob/main/CONTRIBUTING.md): development setup, checks, test conventions and how to propose changes
-- [AGENTS.md](https://github.com/scidax/neubau/blob/main/AGENTS.md): style guide for changes to NEUBAU itself
+- [Architecture](https://github.com/scidax/neubau/blob/main/docs/architecture/index.md): principles, structure, implementation decisions, reports on speed and correctness
+- [Contributing](https://github.com/scidax/neubau/blob/main/docs/CONTRIBUTING.md): development setup, checks, test conventions and how to propose changes
+- [AGENTS.md](https://github.com/scidax/neubau/blob/main/AGENTS.md): style guide for changes to neubau itself
+- [Roadmap](https://github.com/scidax/neubau/blob/main/docs/planning/roadmap.md): what comes next
+- [Changelog](https://github.com/scidax/neubau/blob/main/CHANGELOG.md): notable changes per version
 - [Source code](https://github.com/scidax/neubau/tree/main/neubau): the `neubau` package

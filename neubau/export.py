@@ -1,8 +1,8 @@
-"""Export of networks with ``torch.export``, so that they run where PyTorch runs, without NEUBAU.
+"""Export of networks with ``torch.export``, so that they run where PyTorch runs, without neubau.
 
 :func:`export_network` traces a network, quantised or not, into a ``torch.export.ExportedProgram``:
 a graph of PyTorch operators that holds the network's weights, which ``torch.export.save`` writes
-to one file and ``torch.export.load`` reads back in a process that has PyTorch but not NEUBAU.
+to one file and ``torch.export.load`` reads back in a process that has PyTorch but not neubau.
 The program is also what PyTorch's ahead-of-time compilation (AOTInductor) and ExecuTorch take.
 It takes inputs of the example's shapes, or of any batch size and sequence length.
 """
@@ -49,7 +49,7 @@ def export_network(
     a name the network has no input of raises ``ValueError``.
     The program holds the network's computation in evaluation mode as a graph of PyTorch
     operators, with its weights, quantised ones included as their integers and scales, so it
-    runs where PyTorch runs, without NEUBAU: ``torch.export.load(path).module()(**inputs)``
+    runs where PyTorch runs, without neubau: ``torch.export.load(path).module()(**inputs)``
     returns the network's outputs by name. ``path``, by convention ending in ``.pt2``, is
     written with ``torch.export.save``.
 

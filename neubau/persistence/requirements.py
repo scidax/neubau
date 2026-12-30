@@ -1,11 +1,11 @@
-"""What a saved node requires of the NEUBAU version that loads it.
+"""What a saved node requires of the neubau version that loads it.
 
-NEUBAU 0.2.0 rebuilds a node from the configuration keys it knows and passes over the others, so a
+neubau 0.2.0 rebuilds a node from the configuration keys it knows and passes over the others, so a
 layer saved with rotary positions or a ``norm_eps`` of its own loaded there as a layer without
 them, which computes something else. The options added since are saved only when they are set,
 so a node's configuration says what the node needs, and :func:`node_requirements` names it. A node
 that requires something is saved in the format ``neubau.node.v3``, with a ``requires`` list:
-NEUBAU 0.2.0 refuses that format, and this version and later ones refuse a file that requires
+neubau 0.2.0 refuses that format, and this version and later ones refuse a file that requires
 something they do not know (:func:`check_node_requirements`). A node that requires nothing is
 saved as ``neubau.node.v2``, as before, and 0.2.0 loads it.
 
@@ -39,7 +39,7 @@ LAYER_OPTIONS: tuple[str, ...] = (
     "sliding_window",
     "rotary_dim",
 )
-# Values that NEUBAU 0.2.0 did not have
+# Values that neubau 0.2.0 did not have
 _NEW_ACTIVATIONS = ("silu",)
 _NEW_POSITIONAL_ENCODINGS = ("none",)
 
@@ -53,7 +53,7 @@ KNOWN_REQUIREMENTS: frozenset[str] = frozenset(
 
 
 def node_requirements(config: Mapping[str, Any]) -> list[str]:
-    """Return, sorted, what a node saved with ``config`` requires beyond what NEUBAU 0.2.0 loads."""
+    """Return, sorted, what a node saved with ``config`` requires beyond what neubau 0.2.0 loads."""
 
     requirements = {f"layer_option:{key}" for key in LAYER_OPTIONS if key in config}
     activation = config.get("activation")
@@ -93,6 +93,6 @@ def check_node_requirements(manifest: Mapping[str, Any], *, context: str) -> Non
     if unknown:
         named = ", ".join(repr(requirement) for requirement in unknown)
         raise ValueError(
-            f"{context} requires {named}, which this NEUBAU version does not know; a file written by a "
-            "newer NEUBAU version needs that version"
+            f"{context} requires {named}, which this neubau version does not know; a file written by a "
+            "newer neubau version needs that version"
         )

@@ -9,7 +9,7 @@ from neubau import CausalEncoderLayer, Network, PositionalEncodingNode
 from neubau.factories import build_gpt2_lm, gpt2_state_dict
 from neubau.utils import make_causal_mask
 
-# Hugging Face Transformers is no dependency of NEUBAU; CI installs it in a job of its own
+# Hugging Face Transformers is no dependency of neubau; CI installs it in a job of its own
 transformers = pytest.importorskip("transformers")
 
 # A small GPT-2 with GPT-2's vocabulary, built from a config with random weights (no download)
@@ -40,7 +40,7 @@ def _attention_mask(padding: str) -> torch.Tensor:
 
 
 def _logits(network: Network, input_ids: torch.Tensor, attention_mask: torch.Tensor) -> torch.Tensor:
-    """NEUBAU's logits for Transformers' inputs: the pad mask is True where the attention mask is 0."""
+    """neubau's logits for Transformers' inputs: the pad mask is True where the attention mask is 0."""
 
     causal_mask = make_causal_mask(input_ids.shape[1])
     return network(input_ids=input_ids, pad_mask=attention_mask == 0, causal_mask=causal_mask)["logits"]
@@ -101,7 +101,7 @@ def test_gpt2_dropout_rates_sit_where_transformers_puts_them() -> None:
         assert isinstance(layer, CausalEncoderLayer)
         assert layer.self_attn.dropout == block.attn.attn_dropout.p
         assert layer.dropout.p == block.attn.resid_dropout.p == block.mlp.dropout.p
-        # GPT-2's MLP has one dropout, on its output; NEUBAU's has none between its two layers
+        # GPT-2's MLP has one dropout, on its output; neubau's has none between its two layers
         mlp_dropouts = [module for module in block.mlp.modules() if isinstance(module, torch.nn.Dropout)]
         assert mlp_dropouts == [block.mlp.dropout]
         assert layer.ffn[2].p == 0.0

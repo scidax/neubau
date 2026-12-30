@@ -950,7 +950,7 @@ def test_gelu_tanh_activation_survives_network_round_trip(tmp_path, layer: Causa
     assert_networks_behave_identically(network, loaded, inputs, output_key="out")
 
 
-# Layer configuration keys written by NEUBAU 0.1.0, and the keys added since.
+# Layer configuration keys written by neubau 0.1.0, and the keys added since.
 _POST_V0_1_LAYER_KEYS = {
     "norm_first",
     "residual_dropout_p",
@@ -979,7 +979,7 @@ def test_layers_saved_without_new_options_load_as_in_0_1_0(tmp_path, monkeypatch
         "population": build_population_lm(PopulationFactorySpec()),
     }
 
-    # Save the way NEUBAU 0.1.0 did: the layer configuration lacks the new fields. Encoder
+    # Save the way neubau 0.1.0 did: the layer configuration lacks the new fields. Encoder
     # layers saved attention_dropout_p in 0.1.0; the causal population layer did not.
     for layer_cls, new_keys in (
         (EncoderLayer, _POST_V0_1_LAYER_KEYS),
@@ -1126,7 +1126,7 @@ def test_positional_encodings_saved_without_encoding_load_as_sinusoidal(
     positions = network.nodes["text_pos"]
     assert isinstance(positions, PositionalEncodingNode)
 
-    # Save the way NEUBAU 0.1.0 did: the configuration has no encoding field.
+    # Save the way neubau 0.1.0 did: the configuration has no encoding field.
     current_config = PositionalEncodingNode.to_persisted_config
 
     def old_config(self: PositionalEncodingNode) -> dict[str, Any]:

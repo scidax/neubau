@@ -1,6 +1,6 @@
 # Changelog
 
-Notable changes to NEUBAU. Versions follow [semantic versioning](https://semver.org/); while the
+Notable changes to neubau. Versions follow [semantic versioning](https://semver.org/); while the
 version is below 1.0, minor versions may change the public API and the save format.
 
 ## Unreleased
@@ -67,7 +67,7 @@ version is below 1.0, minor versions may change the public API and the save form
   alone. `generate` gives an extension the same tokens with its key-value cache as without. A
   deepened extension exports with `llama_state_dict` as a Llama with more layers, and one with
   mixtures is refused as no longer in Llama's layout. Integration tests walk the whole of it on a
-  small random model, the README has an example, and the architecture notes describe it
+  small random model, the user guide has an example, and the architecture notes describe it
   ("Extensions beside one copy of a model"), with what costs more than it might: a model frozen
   after its first save is saved a second time, and a layer from `dense_to_moe` holds a copy of
   its attention and norms unless it shares them (below). Two additions make the workflow possible:
@@ -173,6 +173,17 @@ version is below 1.0, minor versions may change the public API and the save form
   on the two cards, and skipped the two that describe a PyTorch which cannot shard sparse
   mixtures, as this one can. Until then they had run only with gloo between CPU processes,
   compiled with the `aot_eager` backend.
+- The docs have a new structure and a website. `docs/guides` explains how to use neubau: first steps,
+  a guide for every other feature, troubleshooting, and a reference built from the docstrings.
+  `docs/architecture` holds the principles, the structure, the implementation decisions, how to work
+  with the repository, and reports on speed, published models, transformations and several devices.
+  `docs/planning` holds the roadmap, ideas and an archive. The README is a short overview that links to
+  them. The tests run the examples of the guides as well as those of the README. The website is built
+  with Sphinx, an optional dependency group (`poetry install --with docs`), and published from `main`
+  by a workflow. `docs/architecture.md`, `docs/roadmap.md` and `CONTRIBUTING.md` say where their
+  contents went, since the README of 0.3.0 on PyPI links to them.
+- neubau has a logo, an N whose diagonal is the part that two networks share, and the website a look of
+  its own. The name is written in lower case in all texts, docstrings and messages.
 
 ## 0.3.0 (2026-12-23)
 
@@ -185,11 +196,11 @@ version is below 1.0, minor versions may change the public API and the save form
   wrappers" under "New"). A wrapped network whose nodes no other network runs with other settings
   computes as before.
 - In eager mode a network works out the device it checks its inputs against once, and again only
-  after a move or a change of nodes that NEUBAU notices (see "The device check" under "New"). It
+  after a move or a change of nodes that neubau notices (see "The device check" under "New"). It
   does not notice tensors moved or replaced directly through PyTorch, such as with
   `node.model.to(...)`, by assigning parameters or with `load_state_dict(assign=True)`. Inputs on
   the device those tensors left then meet PyTorch's own device check, a `RuntimeError`, where 0.2.0
-  raised NEUBAU's `ValueError`; inputs on their new device run.
+  raised neubau's `ValueError`; inputs on their new device run.
 - With a pad mask, `dispatch="grouped"` routes every row and marks the padding, as
   `dispatch="fixed"` does, instead of gathering the tokens first, so it no longer reads the number
   of tokens on the host and a compiled network no longer breaks its graph there. Training with input
@@ -207,7 +218,7 @@ version is below 1.0, minor versions may change the public API and the save form
   something 0.2.0 does not have is saved with the format marker `neubau.node.v3` and a list of what
   it requires (see "Node requirements" under "New"): a layer or expert with an option of open
   models, a layer or expert with the activation `"silu"`, a positional encoding `"none"` (the token
-  positions of factory networks with rotary positions) and a quantised node. NEUBAU 0.2.0 refuses
+  positions of factory networks with rotary positions) and a quantised node. neubau 0.2.0 refuses
   these files with a format mismatch; it used to load a layer whose only such options were
   `rotary=True` or a `norm_eps` of its own as a layer without them, which computes something else
   there. Every other node keeps the marker `neubau.node.v2`, which 0.2.0 loads; it ignores the
@@ -532,7 +543,7 @@ version is below 1.0, minor versions may change the public API and the save form
     before any weight changes. The network takes inputs of any length up to `n_positions` and in
     evaluation mode gives the logits of `GPT2LMHeadModel` up to float32 rounding, with right and
     left padding too. `gpt2_state_dict` returns its weights under GPT-2's names and refuses networks
-    whose layers use the options of open models. NEUBAU reads no weight files and depends on no
+    whose layers use the options of open models. neubau reads no weight files and depends on no
     Hugging Face package.
   - `build_llama_lm`, `build_mistral_lm`, `build_qwen2_lm`, `build_qwen3_lm` and `build_phi3_lm`
     build language models in Llama's layout from the values of Transformers' `LlamaConfig` (by
@@ -544,7 +555,7 @@ version is below 1.0, minor versions may change the public API and the save form
     `build_qwen2_lm` and `build_qwen3_lm` take `use_sliding_window`, `sliding_window`,
     `max_window_layers` and `layer_types`, and `build_phi3_lm` a `sliding_window` for every layer.
     `build_phi3_lm` turns `partial_rotary_factor` into the layers' `rotary_dim`, so that Phi-4-mini,
-    with 0.75, turns three quarters of each head. `max_seq_len`, NEUBAU's own and by default
+    with 0.75, turns three quarters of each head. `max_seq_len`, neubau's own and by default
     `max_position_embeddings`, is the longest input, so that a model can run past the context its
     configuration names. `llama_state_dict` and `phi3_state_dict` return a network's weights under
     these names; `llama_state_dict` refuses layers whose heads turn only in part, which
@@ -661,7 +672,7 @@ version is below 1.0, minor versions may change the public API and the save form
   - `export_network(network, inputs, path=None, *, any_batch=False, any_length=False)` exports a
     network, quantised or not, with `torch.export` in evaluation mode for inputs shaped like the
     example `inputs`, and saves the program to `path`. The program holds the weights, quantised ones
-    as their integers and scales, and runs where PyTorch runs, without NEUBAU:
+    as their integers and scales, and runs where PyTorch runs, without neubau:
     `torch.export.load(path).module()(**inputs)` gives the network's outputs by name, and
     AOTInductor and ExecuTorch take it. With `any_batch=True` it takes any number of sequences, and
     with `any_length=True` sequences of any length up to the network's own; it holds no key-value
@@ -818,13 +829,13 @@ version is below 1.0, minor versions may change the public API and the save form
   `d_model=32` on one CPU thread.
 - **The device check.** In eager mode `Network.forward` works out the device it checks its inputs
   against once and keeps it, where 0.2.0 walked every parameter and buffer of every node on every
-  call. It works the device out again after any move or change of nodes that NEUBAU notices (`to`,
+  call. It works the device out again after any move or change of nodes that neubau notices (`to`,
   `cuda`, `cpu`, `half` and the other `Module._apply` moves, `Node.to`, a change of a network's
   nodes, `place_experts`, `shard_network`, copying and unpickling), and before it reports an input
   on another device, so a kept device never gives a false error. Error messages are unchanged, and
   `Network.device` still walks on every read. On one CPU thread, the forward pass without gradients
   of a 12-layer tiny language model takes 1.65 ms instead of 2.00 ms.
-- **Node requirements.** A node whose configuration holds an option or a value that NEUBAU 0.2.0
+- **Node requirements.** A node whose configuration holds an option or a value that neubau 0.2.0
   does not have is saved in the format `neubau.node.v3`, with a sorted `requires` list such as
   `["activation:silu", "layer_option:rotary"]`
   (`neubau.persistence.requirements.node_requirements`). Loading refuses a `neubau.node.v3` file
@@ -840,11 +851,11 @@ version is below 1.0, minor versions may change the public API and the save form
   digest of the old weight until a weight changed in place, since the cache of weight digests went
   by shape, dtype and version alone. The cache now also goes by each weight's storage, through a
   weak reference that keeps no data alive.
-- Eager calls skipped their checks while another thread traced. NEUBAU told traced code from eager
+- Eager calls skipped their checks while another thread traced. neubau told traced code from eager
   code by `torch.compiler.is_compiling()`, which reads a process-wide flag that `torch.export`, and
   `torch.compile` from PyTorch 2.13 on, set while any thread traces; meanwhile eager calls in every
   other thread skipped their checks of masks and devices and took the forms meant for traced code.
-  NEUBAU now reads the calling thread's own state, Dynamo's `torch.compiler.is_dynamo_compiling()`
+  neubau now reads the calling thread's own state, Dynamo's `torch.compiler.is_dynamo_compiling()`
   and the fake and proxy dispatch modes, and mixtures take their forms for `torch.export` only in
   traced code. `is_exporting()` stays process-wide, so a graph that `torch.compile` traces while
   another thread exports may take them too, and under PyTorch 2.10, whose `is_exporting()` is True
@@ -859,7 +870,7 @@ version is below 1.0, minor versions may change the public API and the save form
 - Saving did not record which weights were frozen, so they trained again after loading. A node now
   saves the names of its frozen parameters in its configuration, under `frozen` and only when there
   are any, and loading freezes them again. The list enters the state ID, so freezing a weight gives
-  its node a new state; nodes without frozen weights keep theirs. NEUBAU 0.2.0 loads such files with
+  its node a new state; nodes without frozen weights keep theirs. neubau 0.2.0 loads such files with
   every weight trainable.
 - `Network.lock` refused a selection in which a node takes some ports from inside it and others
   from outside, such as two consecutive causal layers, with a `ValueError` saying the ports must be
@@ -885,34 +896,34 @@ version is below 1.0, minor versions may change the public API and the save form
 
 ### Packaging, CI and documentation
 
-- NEUBAU still supports PyTorch 2.10, which a CI job tests. Two features need PyTorch 2.13 or newer
+- neubau still supports PyTorch 2.10, which a CI job tests. Two features need PyTorch 2.13 or newer
   and raise a `ValueError` on older versions: exporting a network for sequences of any length
   (`export_network(..., any_length=True)`) and sharding a network with sparse mixtures of experts
   (`shard_network`).
-- A CI job installs Transformers 5.27.1 and compares NEUBAU's GPT-2, Llama, Mistral, Qwen2, Qwen3
+- A CI job installs Transformers 5.27.1 and compares neubau's GPT-2, Llama, Mistral, Qwen2, Qwen3
   and Phi-3 with Transformers' models (`tests/integration/test_gpt2_transformers.py` and
   `tests/integration/test_llama_transformers.py`): the logits, with and without padding, and the
   weights each loads from the other; for GPT-2 where the dropout acts, and for the others the logits
-  with a cache and greedy generation. Transformers is no dependency of NEUBAU, not even a
+  with a cache and greedy generation. Transformers is no dependency of neubau, not even a
   development one, so the other jobs skip these comparisons; they check the logits against GPT-2 and
   Llama written out in plain PyTorch in the tests.
 - A speed test to run before each release, `benchmarks/speed.py`, in the repository but not in the
   package; running it is the first of the release steps in `CONTRIBUTING.md`.
   `python -m benchmarks.speed run` builds a dense, two mixture-of-experts (grouped and fixed
   dispatch) and a population language model in GPT-2's layout, and the first three again in plain
-  PyTorch with the same weights, whose logits it checks against NEUBAU's. It records the median
+  PyTorch with the same weights, whose logits it checks against neubau's. It records the median
   times of a forward pass and a training step, the peak memory and the graphs and graph breaks of
   `torch.compile` in a JSON file under `benchmarks/results/`, and
-  `python -m benchmarks.speed compare OLD NEW` exits with status 1 when NEUBAU got slower than
+  `python -m benchmarks.speed compare OLD NEW` exits with status 1 when neubau got slower than
   `--threshold` (10 % by default) allows, relative to the plain models, used more memory, broke the
   graph more often or failed to compile. `--compile` also times both implementations compiled; it
   takes minutes per model on a CPU and is off by default. `benchmarks/results/` holds runs on one
   CPU thread, on an RTX 4070 and on rented RTX 4090s and their CPUs (see its README). In the first
-  CPU run NEUBAU's dense model took 1.5 % longer for a forward pass than plain PyTorch, and the
+  CPU run neubau's dense model took 1.5 % longer for a forward pass than plain PyTorch, and the
   fixed mixture 60 % longer; in the release candidate's, on another CPU, 2.6 % and 74 %.
 - The README shows how to load the weights of GPT-2, Llama and the other open models, generate text,
   quantise a model for generation and record training history, and says how to export a network. The
-  architecture notes describe the new parts, map GPT-2's and Llama's parameter names to NEUBAU's
+  architecture notes describe the new parts, map GPT-2's and Llama's parameter names to neubau's
   nodes, and give a measurement of GPT-2 in bfloat16 against float32 (see "Published weights"
   there). `llms.txt` names the new models, text generation, quantisation and export,
   transformations, sharding and training history, and
@@ -924,7 +935,7 @@ version is below 1.0, minor versions may change the public API and the save form
 
 - Node files are now written with the format marker `neubau.node.v2`, because a node may save
   options that 0.1.0 does not know: `norm_first`, `residual_dropout_p`, a positional `encoding`,
-  or a `padding_idx` of `None`. NEUBAU 0.1.0 refuses these files with a format mismatch; it would
+  or a `padding_idx` of `None`. neubau 0.1.0 refuses these files with a format mismatch; it would
   otherwise ignore the options and load a model that computes something else, or fail with an
   unrelated error. 0.2.0 still reads `neubau.node.v1` files. Network files are written as
   `neubau.network.v2` for the same reason, as a network may save run settings (see "New"); 0.2.0
@@ -941,7 +952,7 @@ version is below 1.0, minor versions may change the public API and the save form
   `padding_idx=None`, and the factories, which used 0 without a way to change it, take
   `ModelFactorySpec.padding_idx` (default `None`). With 0, token 0's input embedding started at zero
   and never trained, although in many vocabularies, GPT-2's among them, token 0 is a real token.
-  NEUBAU marks padding with the pad mask, so a model needs no padding row. Pass `padding_idx=0` for
+  neubau marks padding with the pad mask, so a model needs no padding row. Pass `padding_idx=0` for
   the previous behaviour. Saved embeddings record their `padding_idx`, so nodes saved by 0.1.0 load
   with 0.
 - New token embeddings start smaller. `EmbeddingNode` draws its weights with standard deviation
@@ -1172,7 +1183,7 @@ version is below 1.0, minor versions may change the public API and the save form
 - A release workflow publishes to PyPI through trusted publishing when a `v*` tag is pushed, after
   checking that the tag matches the version in `pyproject.toml`. A manual run publishes to TestPyPI.
 - The README starts with two networks that share a node and are saved in one checkpoint, says when
-  to use NEUBAU and when to use something else, and uses absolute links so that it also works on
+  to use neubau and when to use something else, and uses absolute links so that it also works on
   PyPI. The development notes moved to `CONTRIBUTING.md`.
 - The test suite runs every python example in the README and compares its printed output with the
   README.

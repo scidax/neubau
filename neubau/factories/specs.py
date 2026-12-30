@@ -20,7 +20,7 @@ from neubau.node_types.moe import DISPATCH_NAMES, DispatchName, RouterDType
 from neubau.node_types.transformer_blocks import PADDING_SIDES, RIGHT_PADDING_CHECKS, PaddingSide, RightPaddingCheck
 from neubau.utils import ACTIVATION_NAMES, ActivationName
 
-# The dropout rates of ModelFactorySpec, which NEUBAU 0.2.0 did not have
+# The dropout rates of ModelFactorySpec, which neubau 0.2.0 did not have
 _DROPOUT_FIELDS = frozenset({"embedding_dropout_p", "attention_dropout_p", "ffn_dropout_p", "residual_dropout_p"})
 # Positions of the token inputs: a table added to the token embeddings ("sinusoidal" or
 # "learned"), rotary positions in the attention of the text layers ("rotary"), or none
@@ -242,14 +242,14 @@ class ModelFactorySpec:
     it out, and the network then computes as one built without it. The other families do not
     take it.
 
-    These options, ``documents`` and the four dropout fields, which NEUBAU 0.2.0 did not have,
+    These options, ``documents`` and the four dropout fields, which neubau 0.2.0 did not have,
     count in :func:`spec_fingerprint` only where they differ from their defaults, which build the
     networks 0.2.0 built. Specs that leave them alone thus keep the fingerprints they had in 0.2.0, and with
     them the keys under which a :class:`FactoryState` shares nodes; the fingerprints enter no
     saved state.
     """
 
-    # The fields added since NEUBAU 0.2.0, the dropout rates, those for open models and the
+    # The fields added since neubau 0.2.0, the dropout rates, those for open models and the
     # documents input, which count in the fingerprint only where they are set
     FINGERPRINT_ONLY_WHEN_SET: ClassVar[frozenset[str]] = _DROPOUT_FIELDS | frozenset(
         {

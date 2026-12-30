@@ -124,7 +124,7 @@ class NodeHistory:
     def from_manifest(cls, payload: Any, *, context: str) -> NodeHistory:
         """Return the history that ``to_manifest`` wrote, or raise ``ValueError``.
 
-        A manifest without a history, as NEUBAU 0.2.0 and earlier wrote them, gives an empty one.
+        A manifest without a history, as neubau 0.2.0 and earlier wrote them, gives an empty one.
         """
 
         from neubau.persistence.backend import validate_object_id, validate_state_id

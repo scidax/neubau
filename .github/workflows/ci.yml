@@ -87,8 +87,8 @@ jobs:
         run: python -m pytest -q
 
   transformers:
-    # Compares NEUBAU's GPT-2, Llama, Mistral, Qwen2, Qwen3 and Phi-3 with Hugging Face Transformers'
-    # models. Transformers is no dependency of NEUBAU, not even a development one, so the other jobs
+    # Compares neubau's GPT-2, Llama, Mistral, Qwen2, Qwen3 and Phi-3 with Hugging Face Transformers'
+    # models. Transformers is no dependency of neubau, not even a development one, so the other jobs
     # skip that comparison.
     # Raise the pinned version from time to time.
     # Same rule as the checks job: own-branch pull requests are covered by the push run.

@@ -5,7 +5,7 @@ layers (see :mod:`neubau.node_types.lora` for the nodes, the slots and how a lay
 the factors). The adapter nodes of one call are an adapter set, named by ``adapter``; a network
 can hold several sets, and the functions here work on one of them or on all.
 
-Since the adapters are nodes, NEUBAU's persistence keeps them: a network saved with adapters
+Since the adapters are nodes, neubau's persistence keeps them: a network saved with adapters
 loads with them attached, and the layers keep the state IDs they have without adapters, so
 their weights are saved once. An adapter set is saved apart from its model as a network of its
 nodes alone, ``Network("task", nodes={node.name: node for node in lora_nodes(network)})``, and
