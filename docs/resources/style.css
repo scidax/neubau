@@ -1,0 +1,127 @@
+/*
+The look of the website: building blocks with thick black lines, square corners and one colour, on top of the PyData
+theme. The website of neubau-lm has the same file, only the colour of the project differs.
+*/
+html[data-theme="light"] { --project: #d63518; --project-soft: #fde9e4 }
+html[data-theme="dark"] { --project: #ff6445; --project-soft: #33201b }
+
+/* The drawing has the same variables for GitHub, the theme chosen on the website overrides them */
+html[data-theme="light"],
+html[data-theme="light"] .drawing {
+  --ink: #151515; --paper: #ffffff; --on-project: #ffffff;
+  --block: #ececec; --block-side: #cfcfcf; --block-top: #fafafa;
+}
+html[data-theme="dark"],
+html[data-theme="dark"] .drawing {
+  --ink: #f2f2f2; --paper: #161616; --on-project: #111111;
+  --block: #3a3a3a; --block-side: #2a2a2a; --block-top: #4b4b4b;
+}
+html[data-theme] .drawing { --project: inherit }
+
+/* The colours and fonts of the theme */
+html[data-theme="light"] {
+  --pst-color-text-base: #151515; --pst-color-text-muted: #4d4d4d; --pst-color-border: #d4d4d4;
+  --pst-color-surface: #f3f3f3;
+}
+html[data-theme="dark"] {
+  --pst-color-text-base: #ededed; --pst-color-text-muted: #b5b5b5; --pst-color-border: #3b3b3b;
+  --pst-color-surface: #232323;
+}
+html[data-theme] {
+  /* The lettering of German signs and drawings, which macOS and Windows bring along */
+  --lettering: "DIN Alternate", Bahnschrift, "Franklin Gothic Medium", system-ui, sans-serif;
+  --pst-font-family-heading: var(--lettering);
+  --pst-font-size-h1: 2.7rem; --pst-font-size-h2: 1.75rem; --pst-font-size-h3: 1.3rem;
+  --pst-color-background: var(--paper); --pst-color-on-background: var(--paper);
+  --pst-color-primary: var(--project); --pst-color-secondary: var(--project);
+  --pst-color-target: var(--project-soft);
+  --pst-color-link: var(--ink); --pst-color-link-hover: var(--project);
+  --pst-color-link-higher-contrast: var(--ink);
+  --pst-color-inline-code: var(--ink); --pst-color-inline-code-links: var(--ink);
+}
+
+/* Square corners */
+.btn, .search-button__button, .search-button-field, #pst-search-dialog, .bd-search, .form-control, .dropdown-menu,
+.admonition, div.highlight, .highlight pre, pre, code.literal, kbd { border-radius: 0 !important }
+
+/* The header, with the name in the lettering of the front page */
+.bd-header { box-shadow: none !important; border-bottom: 3px solid var(--ink) }
+.navbar-brand { gap: .6rem }
+.navbar-brand .logo__image { height: 1.7rem }
+.navbar-brand .logo__title { font: 700 1.3rem var(--lettering); text-transform: uppercase }
+
+/* The text */
+.bd-article :is(h1, h2, h3, h4) { line-height: 1.12 }
+.bd-article h2 { margin-top: 2.6rem; padding-top: .7rem; border-top: 3px solid var(--ink) }
+.bd-article a { text-decoration-color: var(--project); text-decoration-thickness: 2px; text-underline-offset: .2em }
+.bd-article thead th { background: var(--ink) !important; color: var(--paper) !important; border: 0 !important }
+.bd-article tbody tr { background: none !important }
+.bd-article tbody td { border: 0 !important; border-bottom: 1px solid var(--pst-color-border) !important }
+
+/*
+The diagrams are blocks as well. All their colours are set here, since Mermaid chooses its own before the page has
+settled on light or dark, and the theme inverts them in the dark
+*/
+html[data-theme] pre.mermaid > svg { filter: none }
+.mermaid :is(.node, .labelBkg) :is(rect, polygon, path), .mermaid :is(rect.actor, .labelBox) {
+  fill: var(--paper) !important; stroke: var(--ink) !important; stroke-width: 2px !important;
+}
+.mermaid :is(.flowchart-link, .messageLine0, .messageLine1, .loopLine, .actor-line) { stroke: var(--ink) !important }
+.mermaid marker :is(path, circle) { fill: var(--ink) !important; stroke: var(--ink) !important }
+.mermaid :is(text, tspan) { fill: var(--ink) !important }
+.mermaid :is(.nodeLabel, .edgeLabel, .edgeLabel p) { color: var(--ink) !important }
+.mermaid :is(.edgeLabel, .edgeLabel p, .labelBkg) { background: var(--pst-color-surface) !important }
+
+/* The front page is the one with the drawing: text on the left, the drawing on the right, the sections below */
+.bd-article-container:has(.drawing) { max-width: 74rem !important }
+section:has(> .drawing) {
+  display: grid; column-gap: 3rem; padding-top: 1.6rem;
+  grid-template: 1fr auto auto auto auto 1fr / minmax(0, 1.15fr) minmax(0, .85fr);
+}
+section:has(> .drawing) > h1 {
+  grid-area: 2 / 1; margin: 0 0 1.1rem;
+  font-size: clamp(2.9rem, 6.2vw, 5.4rem); line-height: .95; text-transform: uppercase; white-space: nowrap;
+}
+section:has(> .drawing) > h1 .headerlink { display: none }
+section:has(> .drawing) > p:nth-of-type(1) { grid-area: 3 / 1; max-width: 30em; font-size: 1.3rem; line-height: 1.4 }
+section:has(> .drawing) > p:nth-of-type(2) { grid-area: 4 / 1; max-width: 36em }
+section:has(> .drawing) > p:nth-of-type(3) { grid-area: 5 / 1; margin-top: .8rem }
+section:has(> .drawing) > section { grid-column: 1 / -1 }
+.drawing { grid-area: 1 / 2 / 7 / 3; align-self: center; width: 100%; height: auto; max-height: 26rem }
+
+/* Its links to the first pages are buttons */
+section:has(> .drawing) > p:nth-of-type(3) a {
+  display: inline-block; margin: 0 .5rem .5rem 0; padding: .6rem 1.2rem;
+  border: 3px solid var(--ink); color: var(--ink); font-weight: 700; text-decoration: none;
+}
+section:has(> .drawing) > p:nth-of-type(3) a:first-child { background: var(--ink); color: var(--paper) }
+section:has(> .drawing) > p:nth-of-type(3) a:hover {
+  border-color: var(--project); background: var(--project); color: var(--on-project);
+}
+
+/* Its tables are rows of blocks, each of them a link */
+section:has(> .drawing) > section > h2 { margin-top: 2.4rem; padding: 0; border: 0 }
+section:has(> .drawing) table { display: block; width: 100%; margin: 0; border: 0 }
+section:has(> .drawing) thead { display: none }
+section:has(> .drawing) tbody {
+  display: grid; gap: 3px; grid-template-columns: repeat(auto-fit, minmax(min(100%, 13.5rem), 1fr));
+  border: 3px solid var(--ink); background: var(--ink);
+}
+section:has(> .drawing) tr {
+  position: relative; display: block; padding: 1.2rem 1.2rem 1.6rem;
+  background: var(--paper) !important; color: var(--ink);
+}
+section:has(> .drawing) tr:is(:hover, :focus-within) { background: var(--project) !important; color: var(--on-project) }
+section:has(> .drawing) td {
+  display: block; padding: 0 !important; border: 0 !important;
+  background: none !important; color: inherit; white-space: normal;
+}
+section:has(> .drawing) td:first-child a {
+  display: block; margin-bottom: .5rem; color: inherit; font: 700 1.35rem/1.2 var(--lettering); text-decoration: none;
+}
+section:has(> .drawing) td:first-child a::after { content: ""; position: absolute; inset: 0 }
+
+@media (max-width: 800px) {
+  section:has(> .drawing) { display: block }
+  .drawing { max-height: 19rem; margin: 1rem 0 }
+}

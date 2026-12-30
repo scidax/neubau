@@ -1,0 +1,69 @@
+name: Docs
+
+# Builds the website of the docs for every push and pull request, and publishes the one of main on
+# GitHub Pages, https://scidax.github.io/neubau/. Publishing needs "GitHub Actions" as the source in
+# the settings of the repository, under Pages.
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: docs-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    # A broken link, a page that no index page links to and a docstring that cannot be read fail the build.
+    # Pull requests from this repository's own branches are already covered by the push run.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+
+      - id: setup-python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.14"
+
+      - name: Install Poetry
+        run: pipx install poetry==2.4.3
+
+      - name: Cache virtual environment
+        uses: actions/cache@v6
+        with:
+          path: .venv
+          key: docs-venv-${{ runner.os }}-py${{ steps.setup-python.outputs.python-version }}-${{ hashFiles('poetry.lock') }}
+
+      - name: Install dependencies
+        run: |
+          poetry config virtualenvs.in-project true
+          poetry env use "${{ steps.setup-python.outputs.python-path }}"
+          poetry install --no-interaction --only main,docs
+
+      - name: Build
+        run: poetry run python -m sphinx -W --keep-going -b html docs docs/_build/html
+
+      - uses: actions/upload-pages-artifact@v4
+        if: github.ref == 'refs/heads/main'
+        with:
+          path: docs/_build/html
+
+  publish:
+    needs: build
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4
