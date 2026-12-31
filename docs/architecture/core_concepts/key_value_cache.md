@@ -254,7 +254,7 @@ setting `kv_cache`, so the two form a reference cycle. Reference counting alone 
 that nothing else holds: its buffers stay allocated until Python's cycle collector runs, which
 counts container objects and knows nothing of the gigabytes behind a tensor. A loop that makes one
 cache per batch therefore held several dead caches at once, in neubau-lm's reinforcement learning
-2.5 to 3.3 GiB on an RTX 4070 beside 1.2 GiB of live tensors. A weak reference in either direction
+up to 3.1 GiB on an RTX 4070 beside 1.2 GiB of live tensors. A weak reference in either direction
 would break the cycle, and with it code that keeps only one of the two: `KVCache(...).network`
 would lose its cache, or a cache its network. `KVCache.release()` frees the buffers instead, at a
 moment the caller chooses: it empties the lists of keys, values and scales in place and drops the
