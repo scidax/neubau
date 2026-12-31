@@ -37,6 +37,7 @@ formatting. GitHub skips them on its own.
 | Check the types | `poetry run mypy` |
 | Run all tests | `poetry run pytest` |
 | Run the tests of one part | `poetry run pytest tests/unit/test_lora.py` |
+| Measure the test coverage, the number of the README's badge | `poetry run pytest --cov` |
 | Run the examples of the README and the guides | `poetry run pytest tests/unit/test_docs_examples.py` |
 | Build the website of the docs | `poetry run python -m sphinx -W --keep-going -b html docs docs/_build/html` |
 

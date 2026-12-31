@@ -5,10 +5,16 @@
 
 # neubau
 
+<!-- The coverage is the result of `poetry run pytest --cov` on a machine without a GPU, last on 31 December 2026 -->
 [![CI](https://github.com/scidax/neubau/actions/workflows/ci.yml/badge.svg)](https://github.com/scidax/neubau/actions/workflows/ci.yml)
+[![Test coverage](https://img.shields.io/badge/coverage-95%25-brightgreen)](https://github.com/scidax/neubau/blob/main/docs/architecture/contributing/development.md)
+[![Docs](https://img.shields.io/badge/docs-guides-blue)](https://github.com/scidax/neubau/blob/main/docs/index.md)
+[![Code style: Ruff](https://img.shields.io/badge/code%20style-ruff-261230)](https://github.com/astral-sh/ruff)
 [![PyPI](https://img.shields.io/pypi/v/neubau)](https://pypi.org/project/neubau/)
 [![Python versions](https://img.shields.io/pypi/pyversions/neubau)](https://pypi.org/project/neubau/)
+[![PyTorch 2.10 or newer](https://img.shields.io/badge/PyTorch-2.10%2B-EE4C2C)](https://pytorch.org/)
 [![Licence](https://img.shields.io/github/license/scidax/neubau?label=licence)](https://github.com/scidax/neubau/blob/main/LICENSE)
+[![Status](https://img.shields.io/pypi/status/neubau)](https://pypi.org/project/neubau/)
 
 neubau is a toolkit for building neural networks in PyTorch. You put a model together from named parts, and every part
 can be shared between models, saved on its own, swapped and grown, also after the training.
