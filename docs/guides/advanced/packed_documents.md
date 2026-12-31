@@ -74,3 +74,5 @@ On an RTX 4090 this was 1.1 to 1.6 times as fast as the default, the more the lo
 ## With a cache
 `KVCache(lm, ..., documents=True)` takes the input as well, so a row of the [cache](faster_generation.md) can hold several
 documents. A call without it goes on with the last document of each row.
+
+**Next:** [optimisation and speed](performance.md#attention) for the attention kernels.

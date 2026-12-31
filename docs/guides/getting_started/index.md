@@ -14,16 +14,16 @@ guide stands on its own.
 | I want to ... | Guide |
 |---|---|
 | Connect nodes into a network of my own | [Build a network](build_a_network.md) |
-| Get a complete Transformer without connecting anything | [Ready-made networks](ready_made_networks.md) |
+| Get a complete network for text, images or reinforcement learning with one call | [Network recipes](network_recipes.md) |
 | Use GPT-2, Llama, Mistral, Qwen or Phi with their published weights | [Published models](published_models.md) |
-| Turn my own module or function into a node | [Your own nodes](own_nodes.md) |
+| Turn my own module or function into a node | [Custom nodes](custom_nodes.md) |
 
 **Work with them**
 
 | I want to ... | Guide |
 |---|---|
 | Train a network | [Train a network](train.md) |
-| Use one part in several networks | [Share parts between networks](share_parts.md) |
+| Use one node in several networks | [Shared nodes](shared_nodes.md) |
 | Save and load nodes, networks and checkpoints | [Save and load](save_and_load.md) |
 | Generate text with a language model | [Generate text](generate_text.md) |
 
@@ -31,7 +31,7 @@ guide stands on its own.
 
 | I want to ... | Guide |
 |---|---|
-| Do more: mixtures of experts, adapters, growing models, faster generation | [User guide](../advanced/index.md) |
+| Do more: layer options, node settings, mixtures of experts, adapters, growing models, faster generation | [User guide](../advanced/index.md) |
 | Solve a problem or understand an error | [Troubleshooting](../troubleshooting.md) |
 | Look up a class, a function or an option | [Reference API](../reference/index.md) |
 | Know how neubau works inside, or change it | [Architecture](../../architecture/index.md) |

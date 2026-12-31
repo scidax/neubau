@@ -14,7 +14,7 @@ loaded. It's for everyone who wants to change neubau or to know what happens ins
 - [Where to change what](#where-to-change-what)
 
 The ideas behind the design are in the [principles](principles.md), the choices within the parts in the
-[implementation decisions](implementation_decisions/index.md).
+[core concepts](core_concepts/index.md).
 
 ## The four layers
 Everything in neubau is one of these, and each only knows the ones below it:
@@ -115,8 +115,8 @@ Saved networks go to `.parts/` in the working directory, which isn't part of the
 4. It registers the module of each node and child node, so `parameters()` and `to()` find them
 
 A shape is a *schema*: a list of the sizes of one sample, without the batch dimension. See
-[nodes](implementation_decisions/nodes.md) for the contract of a node and
-[networks](implementation_decisions/networks.md) for the graph.
+[nodes](core_concepts/nodes.md) for the contract of a node and
+[networks](core_concepts/networks.md) for the graph.
 
 ## How a call runs
 ```mermaid
@@ -136,7 +136,7 @@ sequenceDiagram
 ```
 
 Under `torch.compile` the same Python code is traced. Checks that read the contents of tensors are left out then, since
-they would break the graph (see [PyTorch module integration](implementation_decisions/networks.md#pytorch-module-integration)).
+they would break the graph (see [PyTorch module integration](core_concepts/networks.md#pytorch-module-integration)).
 
 ## How a network is saved and loaded
 ```text
@@ -152,7 +152,7 @@ they would break the graph (see [PyTorch module integration](implementation_deci
 4. Old states are removed, except those that a kept network or checkpoint refers to
 
 Loading goes the other way and remembers which node states it has built. A node that two networks refer to becomes one
-object again. The formats and digests are explained in [persistence](implementation_decisions/persistence.md).
+object again. The formats and digests are explained in [persistence](core_concepts/persistence.md).
 
 ## How text is generated
 `generate` makes a `KVCache`, or takes yours. The cache holds a second network over the same node objects, with the cache
@@ -163,7 +163,7 @@ as a run setting. So the layers are the same, and only their attention reads the
 3. One call per step computes one token per sequence
 4. A sequence that stops makes room for the next prompt, or feeds padding until the batch ends
 
-The [key-value cache](implementation_decisions/key_value_cache.md) and [generation](implementation_decisions/generation.md)
+The [key-value cache](core_concepts/key_value_cache.md) and [generation](core_concepts/generation.md)
 explain paging, compiled steps, preemption and speculative decoding.
 
 ## Where to change what

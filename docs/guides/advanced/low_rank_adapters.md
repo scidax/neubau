@@ -109,4 +109,6 @@ remove_lora_adapters(model, "style")
 - **Mixtures of experts** only get adapters for their attention, not for the experts
 - **[Transforming](transform_and_grow.md) an adapted layer** needs the adapters merged and removed first
 
-[Low-rank adapters](../../architecture/implementation_decisions/low_rank_adapters.md) explains how it works inside.
+[Low-rank adapters](../../architecture/core_concepts/low_rank_adapters.md) explains how it works inside.
+
+**Next:** [extend a model](extend_a_model.md) to add whole layers or experts instead of adapters.

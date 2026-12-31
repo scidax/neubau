@@ -22,20 +22,21 @@ Every page is plain Markdown: replace `github.com/scidax/neubau/blob` in a link 
 - [Installation](https://github.com/scidax/neubau/blob/main/docs/guides/getting_started/installation.md): supported Python and PyTorch versions, choosing the PyTorch build, optional packages
 - [Quickstart](https://github.com/scidax/neubau/blob/main/docs/guides/getting_started/quickstart.md): build, run, train, share and save a first network
 - [Build a network](https://github.com/scidax/neubau/blob/main/docs/guides/getting_started/build_a_network.md): nodes, links, ports, schemas, and changing a graph
-- [Ready-made networks](https://github.com/scidax/neubau/blob/main/docs/guides/getting_started/ready_made_networks.md): factories for complete Transformers, `FactoryState`, builders
+- [Network recipes](https://github.com/scidax/neubau/blob/main/docs/guides/getting_started/network_recipes.md): factories for complete networks (language models, images, image and text, reinforcement learning, several tokens ahead, sequence to sequence), `FactoryState`, builders
 - [Train a network](https://github.com/scidax/neubau/blob/main/docs/guides/getting_started/train.md): a plain PyTorch loop, freezing, several networks, resuming
-- [Share parts between networks](https://github.com/scidax/neubau/blob/main/docs/guides/getting_started/share_parts.md): one node object in several networks
+- [Shared nodes](https://github.com/scidax/neubau/blob/main/docs/guides/getting_started/shared_nodes.md): one node object in several networks
 - [Save and load](https://github.com/scidax/neubau/blob/main/docs/guides/getting_started/save_and_load.md): nodes, networks, checkpoints and the directory layout
 - [Published models](https://github.com/scidax/neubau/blob/main/docs/guides/getting_started/published_models.md): GPT-2, Llama, Mistral, Qwen2, Qwen3, Phi-3 and Phi-4 with their weights, and back to Transformers
 - [Generate text](https://github.com/scidax/neubau/blob/main/docs/guides/getting_started/generate_text.md): `generate`: prompts, sampling, stop tokens, batches
-- [Your own nodes](https://github.com/scidax/neubau/blob/main/docs/guides/getting_started/own_nodes.md): functions and modules as nodes, with persistence
+- [Custom nodes](https://github.com/scidax/neubau/blob/main/docs/guides/getting_started/custom_nodes.md): functions and modules as nodes, with persistence
 
 ### User guide
 
-- [Layer options](https://github.com/scidax/neubau/blob/main/docs/guides/advanced/layer_options.md): rotary positions, grouped-query attention, RMS norms, SwiGLU, sliding windows, dropout
+- [Transformer layer options](https://github.com/scidax/neubau/blob/main/docs/guides/advanced/transformer_layer_options.md): positions (rotary), attention (grouped-query, QK norm, sliding windows), RMS norms, SwiGLU, embeddings, dropout, with all defaults
 - [Mixtures of experts](https://github.com/scidax/neubau/blob/main/docs/guides/advanced/mixtures_of_experts.md): capacity, dispatches, routing statistics, populations
-- [Other networks](https://github.com/scidax/neubau/blob/main/docs/guides/advanced/other_networks.md): images, image and text, reinforcement learning, several tokens ahead, sequence to sequence
 - [Composite nodes](https://github.com/scidax/neubau/blob/main/docs/guides/advanced/composite_nodes.md): a part of a graph as one node
+- [Node settings](https://github.com/scidax/neubau/blob/main/docs/guides/advanced/node_settings.md): what is set per node: freezing, learning rates, run settings, statistics, training records, metadata
+- [Inspect a network](https://github.com/scidax/neubau/blob/main/docs/guides/advanced/inspect_networks.md): summaries, graph trees, the graph as data, tables of saved nodes
 - [Optimisation and speed](https://github.com/scidax/neubau/blob/main/docs/guides/advanced/performance.md): versions, compilation, attention kernels, memory
 - [Packed documents](https://github.com/scidax/neubau/blob/main/docs/guides/advanced/packed_documents.md): several documents per row
 - [Several devices](https://github.com/scidax/neubau/blob/main/docs/guides/advanced/several_devices.md): sharding with FSDP, experts on devices of their own
@@ -61,7 +62,7 @@ Every page is plain Markdown: replace `github.com/scidax/neubau/blob` in a link 
 
 ## Optional
 
-- [Architecture](https://github.com/scidax/neubau/blob/main/docs/architecture/index.md): principles, structure, implementation decisions, reports on speed and correctness
+- [Architecture](https://github.com/scidax/neubau/blob/main/docs/architecture/index.md): principles, structure, core concepts, reports on speed and correctness
 - [Contributing](https://github.com/scidax/neubau/blob/main/docs/CONTRIBUTING.md): development setup, checks, test conventions and how to propose changes
 - [AGENTS.md](https://github.com/scidax/neubau/blob/main/AGENTS.md): style guide for changes to neubau itself
 - [Roadmap](https://github.com/scidax/neubau/blob/main/docs/planning/roadmap.md): what comes next

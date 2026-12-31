@@ -53,7 +53,7 @@ True
 - Without `parts_dir` the files go to `.parts` in the working directory
 - `map_location` chooses the device to load to, the CPU by default
 - The graph is saved as well, so you don't need the code that built the network. Classes and functions of your own have to
-  be importable, see [your own nodes](own_nodes.md#save-it)
+  be importable, see [custom nodes](custom_nodes.md#save-it)
 
 ## Checkpoints
 A checkpoint keeps several networks under names you choose, with a phase and any metadata that fits into JSON. Nodes that
@@ -103,7 +103,7 @@ print(render_saved_nodes_table(list_saved_nodes(parts_dir=parts_dir)))
 - **Old states** are removed: a save keeps the current state, the two before it, and every state that a kept network or
   checkpoint needs. Change it with `keep_n_previous_states` in `save_node`, `save_network` and `save_checkpoint`
 
-Move or copy the whole folder, not single files in it. [Persistence](../../architecture/implementation_decisions/persistence.md)
+Move or copy the whole folder, not single files in it. [Persistence](../../architecture/core_concepts/persistence.md)
 describes the format in detail.
 
 ## What isn't saved
@@ -112,4 +112,4 @@ describes the format in detail.
 - **The key-value cache** of a generation
 - **Whether a network was compiled.** Compile it again after loading
 
-**Next:** [published models](published_models.md) or [your own nodes](own_nodes.md).
+**Next:** [published models](published_models.md) or [custom nodes](custom_nodes.md).

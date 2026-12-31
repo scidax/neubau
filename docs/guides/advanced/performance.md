@@ -110,3 +110,6 @@ network. The [reference](../reference/run_settings.md) lists them all.
 
 neubau's own [benchmarks](../../architecture/reports/speed.md#measure-it-yourself) compare it with plain PyTorch and the
 attention kernels with each other on your machine.
+
+**Next:** [packed documents](packed_documents.md) to spend no positions on padding, or [several devices](several_devices.md)
+when one GPU isn't enough.

@@ -19,7 +19,7 @@ pattern like a plugin system or a base-class hierarchy, or a refactor over unrel
 | [Tests](architecture/contributing/tests.md) | Which test a change needs and how to run them |
 | [Principles](architecture/principles.md) | What neubau values, and the rules that changes of the core keep |
 | [Structure of the repo](architecture/structure.md) | What is where, and what happens when a network runs |
-| [Implementation decisions](architecture/implementation_decisions/index.md) | Why the parts are implemented as they are |
+| [Core concepts](architecture/core_concepts/index.md) | How the parts work inside, and why they are implemented as they are |
 | [AGENTS.md](../AGENTS.md) | The rules for the code and the docs in short, for people and coding agents |
 
 The most important rules:

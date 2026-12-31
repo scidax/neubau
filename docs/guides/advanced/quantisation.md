@@ -86,3 +86,5 @@ print(sorted({module.bits for module in mixed.modules() if isinstance(module, Qu
   [transformed](transform_and_grow.md). Do all of that before
 - Files in the formats of other tools, such as GGUF, are neither read nor written. [Export](export.md) gives you a file that
   runs with PyTorch alone
+
+**Next:** [export](export.md) the model into a file that runs without neubau.

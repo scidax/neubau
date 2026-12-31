@@ -1,4 +1,5 @@
-# Look at networks
+# Visualisations
+Summaries, graphs and tables of networks and saved nodes, as text for the terminal or as data for your own tools.
 [Build a network](../../getting_started/build_a_network.md#look-at-a-network) shows the most useful ones.
 
 ## Networks

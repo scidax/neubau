@@ -1,7 +1,7 @@
-# Implementation decisions
-Why every part of neubau is implemented the way it is, what was tried instead, and what it costs. These pages go into
-detail and are meant for reading up on one part, not from front to back. The ideas behind all of them are in the
-[principles](../principles.md).
+# Core concepts
+The concepts neubau is built on, one page per part: how it works inside, why it's implemented that way, what was tried
+instead, and what it costs. These pages go into detail and are meant for reading up on one part, not from front to
+back. The ideas behind all of them are in the [principles](../principles.md).
 
 **The graph**
 

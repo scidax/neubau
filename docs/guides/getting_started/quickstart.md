@@ -117,6 +117,6 @@ The files are in the folder `.parts` of your working directory.
 | I want to ... | Guide |
 |---|---|
 | Understand links, ports and shapes | [Build a network](build_a_network.md) |
-| Get a complete Transformer with one call | [Ready-made networks](ready_made_networks.md) |
+| Get a complete Transformer with one call | [Network recipes](network_recipes.md) |
 | Load GPT-2 or Llama | [Published models](published_models.md) |
 | See everything else | [Getting started](index.md) |

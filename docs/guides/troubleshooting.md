@@ -31,7 +31,7 @@ the driver is missing or old. `nvidia-smi` has to show your GPU. Then install th
 built for. Check the node before it, and that the schema of the input has no batch dimension.
 
 **`duplicate input_index values`.** Two links lead to the same input port. Give the second one another `input_index`, or
-add the two outputs in a [node of your own](getting_started/own_nodes.md).
+add the two outputs in a [custom node](getting_started/custom_nodes.md).
 
 **`graph contains a cycle`.** A node would need its own output. Networks have no loops, so put a loop into a node of your
 own.
@@ -77,7 +77,7 @@ network alone, built after its last change and after sharding.
 
 ## Save and load
 **`uses an unregistered callable and cannot be saved`.** Give the function an ID with `register_callable`, before saving and
-before loading, see [a node from a function](getting_started/own_nodes.md#a-node-from-a-function).
+before loading, see [a node from a function](getting_started/custom_nodes.md#a-node-from-a-function).
 
 **`Cannot import class from path: '__main__....'`.** The class of a node was defined in the script or notebook that saved
 it. Move it into a module of its own that can be imported, and save the network again.
