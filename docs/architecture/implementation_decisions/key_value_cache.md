@@ -178,9 +178,15 @@ but a band, and a cached prompt attends over the cache's whole buffers, so the m
 kernel computes the scores above the diagonal, those of padding, those outside the window and those
 of unused positions, only to discard them. With the run setting `attention_kernel="flex"`, causal
 layers attend in these calls with flex attention under a block mask (`neubau.sequence_attention`)
-made with `create_block_mask` from the same masks, which evaluates them once per call and keeps, per
-block of 128 queries, the key blocks to read with the mask and those to read without it. As for the
-decoding kernel, the mask reads inputs of the graph only: the pad mask and causal mask as the layer
+made from the same masks (`block_mask_of`), which evaluates them once per call and keeps, per
+block of 128 queries, the key blocks to read with the mask and those to read without it. The block
+mask holds the tensors of PyTorch's `create_block_mask`, but neubau builds its lists itself:
+`create_block_mask` counts each row's blocks with a reduction, which Inductor cannot fuse on a CUDA
+device when the number of blocks follows a sequence length that the compiler keeps symbolic, so
+that a network compiled for one length stopped at the next (`CantSplit`, PyTorch 2.13 and 2.15).
+neubau counts along a running sum, and a compiled network takes rows of any length in three graphs:
+that of the first length, one for all other lengths of several blocks and one for those of a
+single block. As for the decoding kernel, the mask reads inputs of the graph only: the pad mask and causal mask as the layer
 receives them, the cache's lengths, and positions computed from the indices. A cached prompt
 likewise appends with `advance=False`. Rows that see no key get zeros from flex attention and the
 output projection's bias after it, so the layer zeroes them as `padding_side="any"` does. Flex

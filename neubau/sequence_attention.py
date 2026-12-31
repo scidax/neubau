@@ -37,7 +37,7 @@ from typing import Any, Literal, cast
 
 import torch
 from torch import Tensor
-from torch.nn.attention.flex_attention import BlockMask, create_block_mask, flex_attention
+from torch.nn.attention.flex_attention import BlockMask, create_mask, flex_attention
 from torch.nn.attention.varlen import varlen_attn
 
 from neubau.decode_attention import BLOCK_SIZE
@@ -141,6 +141,70 @@ def use_flex_attention(seq_len: int, head_dim: int, device: torch.device, *, dro
     return seq_len > 1 and not flex_attention_obstacles(head_dim, device, dropout_p=dropout_p)
 
 
+def _ordered_blocks(blocks: Tensor) -> tuple[Tensor, Tensor]:
+    """Return how many blocks each row of ``blocks`` marks, and the blocks' indices, the marked ones first.
+
+    ``blocks`` is a boolean ``(batch, 1, rows, columns)`` tensor. Both results are int32,
+    ``(batch, 1, rows)`` and ``(batch, 1, rows, columns)``: a pair of lists as a ``BlockMask``
+    holds them.
+    """
+
+    marked = blocks.to(torch.int32)
+    # Counted along a running sum. sum() is a reduction, which Inductor fuses on a CUDA device
+    # with the operations around it, and for a number of blocks that follows a symbolic sequence
+    # length it cannot: PyTorch's create_block_mask, which counts with sum(), stops there with
+    # CantSplit for sequences of several blocks (PyTorch 2.13 and 2.15), and in PyTorch 2.15 with
+    # an assertion for sequences of one block
+    counts = marked.cumsum(dim=-1, dtype=torch.int32)[..., -1]
+    indices = torch.argsort(marked, dim=-1, descending=True, stable=True)
+    return counts.contiguous(), indices.to(torch.int32).contiguous()
+
+
+def block_mask_of(
+    visible: Callable[[Tensor, Tensor, Tensor, Tensor], Tensor],
+    batch: int | None,
+    query_len: int,
+    key_len: int,
+    device: torch.device,
+) -> BlockMask:
+    """Return the block mask of ``visible`` over ``query_len`` queries and ``key_len`` keys of ``batch`` sequences.
+
+    ``visible(b, h, q, kv)`` says whether query ``q`` of sequence ``b`` sees key ``kv``; without
+    ``batch`` every sequence has the same mask. The block mask lists, per block of
+    ``BLOCK_SIZE`` queries, the blocks of keys that the mask blocks in part and those it leaves
+    whole, and the same per block of keys, which the backward pass reads. It holds the tensors
+    of PyTorch's ``create_block_mask``, and unlike it compiles on CUDA devices for sequences
+    whose length ``torch.compile`` keeps symbolic (see the comment in the code): a network
+    compiles one graph for the first length it meets, one for all other lengths of several
+    blocks and one for those of a single block.
+    """
+
+    mask = create_mask(visible, batch, None, query_len, key_len, device)  # (batch or 1, 1, query_len, key_len)
+    rows, _, queries, keys = mask.shape
+    mask = torch.nn.functional.pad(mask, (0, -keys % BLOCK_SIZE, 0, -queries % BLOCK_SIZE))
+    mask = mask.view(rows, 1, mask.shape[2] // BLOCK_SIZE, BLOCK_SIZE, mask.shape[3] // BLOCK_SIZE, BLOCK_SIZE)
+    seen = mask.permute(0, 1, 2, 4, 3, 5).sum(dim=[-2, -1])  # the visible pairs of each block of queries and keys
+    whole = seen == BLOCK_SIZE * BLOCK_SIZE
+    partial = (seen > 0) & ~whole
+    key_counts, key_indices = _ordered_blocks(partial)
+    whole_key_counts, whole_key_indices = _ordered_blocks(whole)
+    query_counts, query_indices = _ordered_blocks(partial.transpose(-2, -1))
+    whole_query_counts, whole_query_indices = _ordered_blocks(whole.transpose(-2, -1))
+    return BlockMask(
+        seq_lengths=(query_len, key_len),
+        kv_num_blocks=key_counts,
+        kv_indices=key_indices,
+        full_kv_num_blocks=whole_key_counts,
+        full_kv_indices=whole_key_indices,
+        q_num_blocks=query_counts,
+        q_indices=query_indices,
+        full_q_num_blocks=whole_query_counts,
+        full_q_indices=whole_query_indices,
+        BLOCK_SIZE=(BLOCK_SIZE, BLOCK_SIZE),
+        mask_mod=visible,
+    )
+
+
 def sequence_block_mask(
     batch: int,
     seq_len: int,
@@ -188,9 +252,7 @@ def sequence_block_mask(
         return seen
 
     per_sequence = any(index is not None for index in (pad_mask, documents, continuations, positions))
-    return create_block_mask(
-        visible, batch if per_sequence else None, None, seq_len, seq_len, device=device, BLOCK_SIZE=BLOCK_SIZE
-    )
+    return block_mask_of(visible, batch if per_sequence else None, seq_len, seq_len, device)
 
 
 def cached_block_mask(
@@ -217,9 +279,7 @@ def cached_block_mask(
             seen = seen & (kv >= starts[b, q])
         return seen
 
-    return create_block_mask(
-        visible, int(lengths.shape[0]), None, seq_len, max_len, device=lengths.device, BLOCK_SIZE=BLOCK_SIZE
-    )
+    return block_mask_of(visible, int(lengths.shape[0]), seq_len, max_len, lengths.device)
 
 
 def flex_sequence_attention(query: Tensor, keys: Tensor, values: Tensor, block_mask: BlockMask) -> Tensor:
@@ -349,6 +409,7 @@ __all__ = [
     "AttentionKernelFallbackWarning",
     "FlexAttentionFallbackWarning",
     "VarlenAttentionFallbackWarning",
+    "block_mask_of",
     "cached_block_mask",
     "flex_attention_obstacles",
     "flex_sequence_attention",

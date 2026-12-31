@@ -158,6 +158,14 @@ version is below 1.0, minor versions may change the public API and the save form
 
 ### Fixed
 
+- **Flex attention for sequences whose length changes from call to call.** A network compiled
+  under `attention_kernel="flex"` on a CUDA device took the first sequence length and stopped at
+  the next with `InductorError: CantSplit`: PyTorch's `create_block_mask` counts each row's
+  blocks with a reduction that Inductor cannot fuse when the number of blocks follows a length
+  the compiler keeps symbolic. neubau now builds the block mask's lists itself, counted along a
+  running sum (the new `neubau.sequence_attention.block_mask_of`); the block mask holds the same
+  tensors as before. A compiled network takes all lengths in three graphs: that of the first
+  length, one for all other lengths of several blocks and one for those of a single block.
 - **The fallback warning of flex attention under PyTorch 2.10.** In a compiled network under
   PyTorch 2.10 the `FlexAttentionFallbackWarning` named the layer without its quotes,
   `CausalEncoderLayer text_encoder_0` instead of `CausalEncoderLayer 'text_encoder_0'`, because
