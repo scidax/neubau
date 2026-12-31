@@ -269,6 +269,8 @@ class KVCache:
             if num_blocks is None
             else _validate_count("num_blocks", num_blocks, minimum=1)
         )
+        # Whether release gave the buffers back
+        self.released = False
         self.source = network
         if network._structure_dirty:
             network._update_graph_state(strict=True)
@@ -423,6 +425,38 @@ class KVCache:
         """Return the cache itself, so that copying a node or network that holds it copies no buffers."""
 
         return self
+
+    def release(self) -> None:
+        """Give the buffers back at once; the cache then runs no more calls.
+
+        A cache and its network refer to each other, so Python frees a cache that nothing else
+        holds only when its cycle collector next runs, and the buffers stay allocated until
+        then: several caches made one after the other, one per batch, add up, most of all on a
+        GPU. ``release`` frees the keys and values of every layer, with their scales and the
+        document index, and leaves the lengths and the block table. A released cache raises
+        ``ValueError`` when its network is called; releasing it again does nothing. The cache is
+        also a context manager that releases on the way out, and :func:`generate` releases the
+        caches it makes itself.
+        """
+
+        if self.released:
+            return
+        self.released = True
+        # Emptied in place, so that whatever else refers to the lists holds no buffer either
+        for buffers in (self._keys, self._values, self._key_scales, self._value_scales):
+            buffers.clear()
+        self._document_ids = self._document_ids.new_zeros((0,))
+        self._document_starts = self._document_starts.new_zeros((0,))
+
+    def __enter__(self) -> KVCache:
+        """Return the cache, which the end of the ``with`` block releases."""
+
+        return self
+
+    def __exit__(self, *exc_info: object) -> None:
+        """Release the cache (see :meth:`release`)."""
+
+        self.release()
 
     def reset(self, rows: Tensor | Sequence[int] | None = None) -> None:
         """Empty the cache for new sequences, or with ``rows`` only those rows, which then hold no positions.
@@ -1360,6 +1394,11 @@ class _CachedNetwork(Network):
             return super().__call__(*args, **kwargs)
         if _RUN_STATE.settings is not None:
             return super().__call__(*args, **kwargs)
+        if self.kv_cache.released:
+            raise ValueError(
+                f"KVCache: network {self.name!r} was called after its cache was released, which holds no buffers "
+                "any more; make a new cache"
+            )
         self.kv_cache._next_slot = 0
         source = self.kv_cache.source
         # The nodes of a sharded network run through its units, which gather their weights,
@@ -2027,12 +2066,15 @@ def generate(
     longest_sequences = [] if continuation is not None else [a + b - 1 for a, b in zip(lengths, budgets, strict=True)]
     needed = max([prompt_len, *longest_sequences])
     needed += 0 if draft is None else draft_tokens
+    # The caches made here, which nothing else holds: released on the way out
+    made: list[KVCache] = []
     if cache is None:
         rows = batch_size if max_batch_size is None else min(batch_size, max_batch_size)
         try:
             cache = KVCache(network, batch_size=rows, max_len=needed)
         except ValueError as error:
             raise ValueError(f"{error}; generate(..., use_cache=False) decodes without a cache") from error
+        made.append(cache)
     else:
         if cache.source is not network:
             raise ValueError("generate got a KVCache made from another network")
@@ -2045,111 +2087,118 @@ def generate(
         if cache.max_len < needed:
             raise ValueError(f"generate needs a KVCache of at least {needed} positions, got {cache!r}")
         cache.reset()
-    # The positions after its prompt that a sequence takes blocks for in a paged cache at its longest
-    extras = [cache.max_len if continuation is not None else budget - 1 for budget in budgets]
-    if draft is not None:
-        if draft_cache is None:
-            draft_cache = KVCache(draft, batch_size=cache.batch_size, max_len=needed)
-        elif draft_cache.source is not draft:
-            raise ValueError("generate got a draft_cache made from another network than draft")
-        elif draft_cache is cache:
-            raise ValueError("generate needs a draft_cache of its own, and got the cache as draft_cache")
-        elif draft_cache.batch_size != cache.batch_size or draft_cache.max_len < needed:
-            raise ValueError(
-                f"generate needs a draft_cache of the cache's {cache.batch_size} rows and {needed} positions, got "
-                f"{draft_cache!r}"
-            )
-        _check_graph(draft_cache, "draft_cache")
-        draft_cache.reset()
-        for role, held in (("cache", cache), ("draft_cache", draft_cache)):
-            if any(window is not None for window in held._windows):
+    try:
+        # The positions after its prompt that a sequence takes blocks for in a paged cache at its longest
+        extras = [cache.max_len if continuation is not None else budget - 1 for budget in budgets]
+        if draft is not None:
+            if draft_cache is None:
+                draft_cache = KVCache(draft, batch_size=cache.batch_size, max_len=needed)
+                made.append(draft_cache)
+            elif draft_cache.source is not draft:
+                raise ValueError("generate got a draft_cache made from another network than draft")
+            elif draft_cache is cache:
+                raise ValueError("generate needs a draft_cache of its own, and got the cache as draft_cache")
+            elif draft_cache.batch_size != cache.batch_size or draft_cache.max_len < needed:
                 raise ValueError(
-                    f"generate decodes with a draft only with caches without rolling buffers, as it drops positions "
-                    f"of proposals it does not keep; got {role}={held!r}"
+                    f"generate needs a draft_cache of the cache's {cache.batch_size} rows and {needed} positions, got "
+                    f"{draft_cache!r}"
                 )
-        return _results(
-            *_generate_speculatively(
-                cache,
-                draft_cache,
-                _prompt_lists(input_ids, pad_mask),
-                budgets=budgets,
-                draft_tokens=draft_tokens,
-                sampling=sampling,
-                stop_token=stop_token,
-                output_name=output_name,
-                statistics=draft_statistics,
-                budget=_BlockBudget((cache, draft_cache), pad_mask, [extra + draft_tokens for extra in extras]),
-                log_probs=return_log_probs,
+            _check_graph(draft_cache, "draft_cache")
+            draft_cache.reset()
+            for role, held in (("cache", cache), ("draft_cache", draft_cache)):
+                if any(window is not None for window in held._windows):
+                    raise ValueError(
+                        f"generate decodes with a draft only with caches without rolling buffers, as it drops positions "
+                        f"of proposals it does not keep; got {role}={held!r}"
+                    )
+            return _results(
+                *_generate_speculatively(
+                    cache,
+                    draft_cache,
+                    _prompt_lists(input_ids, pad_mask),
+                    budgets=budgets,
+                    draft_tokens=draft_tokens,
+                    sampling=sampling,
+                    stop_token=stop_token,
+                    output_name=output_name,
+                    statistics=draft_statistics,
+                    budget=_BlockBudget((cache, draft_cache), pad_mask, [extra + draft_tokens for extra in extras]),
+                    log_probs=return_log_probs,
+                )
             )
-        )
-    budget = _BlockBudget((cache,), pad_mask, extras)
-    # A paged cache with too few blocks for every sequence at its longest counts them on the host
-    # and preempts sequences, and the options that need the host each step, numbers of tokens or
-    # generators per prompt, take the same path
-    if (
-        cache.batch_size != batch_size
-        or not budget.fits_all()
-        or len(set(budgets)) > 1
-        or (sampling.generators is not None and temperature > 0)
-        or stop is not None
-        or continuation is not None
-    ):
-        return _results(
-            *_generate_continuously(
-                cache,
-                _prompt_lists(input_ids, pad_mask),
-                budgets=budgets,
-                sampling=sampling,
-                stop_token=stop_token,
-                stop=stop,
-                continuation=continuation,
-                output_name=output_name,
-                budget=budget,
-                log_probs=return_log_probs,
+        budget = _BlockBudget((cache,), pad_mask, extras)
+        # A paged cache with too few blocks for every sequence at its longest counts them on the host
+        # and preempts sequences, and the options that need the host each step, numbers of tokens or
+        # generators per prompt, take the same path
+        if (
+            cache.batch_size != batch_size
+            or not budget.fits_all()
+            or len(set(budgets)) > 1
+            or (sampling.generators is not None and temperature > 0)
+            or stop is not None
+            or continuation is not None
+        ):
+            return _results(
+                *_generate_continuously(
+                    cache,
+                    _prompt_lists(input_ids, pad_mask),
+                    budgets=budgets,
+                    sampling=sampling,
+                    stop_token=stop_token,
+                    stop=stop,
+                    continuation=continuation,
+                    output_name=output_name,
+                    budget=budget,
+                    log_probs=return_log_probs,
+                )
             )
-        )
 
-    device = cache.lengths.device
-    tokens: list[Tensor] = []
-    padding: list[Tensor] = []
-    log_probs: list[Tensor] = []
-    every_row = list(range(batch_size))
-    with torch.no_grad():
-        # A compiled cache network runs the prompts eagerly, so that it compiles only the
-        # one-token step, unless the cache compiles prompts apart, with dynamic shapes
-        # On the cache's device, as the other paths build their calls
-        outputs = cache.network(
-            input_ids=input_ids.to(device),
-            pad_mask=pad_mask.to(device),
-            causal_mask=make_causal_mask(prompt_len, device=device),
+        device = cache.lengths.device
+        tokens: list[Tensor] = []
+        padding: list[Tensor] = []
+        log_probs: list[Tensor] = []
+        every_row = list(range(batch_size))
+        with torch.no_grad():
+            # A compiled cache network runs the prompts eagerly, so that it compiles only the
+            # one-token step, unless the cache compiles prompts apart, with dynamic shapes
+            # On the cache's device, as the other paths build their calls
+            outputs = cache.network(
+                input_ids=input_ids.to(device),
+                pad_mask=pad_mask.to(device),
+                causal_mask=make_causal_mask(prompt_len, device=device),
+            )
+            rows = torch.arange(batch_size, device=device)
+            next_logits = _output(outputs, output_name)[rows, cache.lengths - 1]
+            step_causal_mask = make_causal_mask(1, device=device)
+            stopped = torch.zeros(batch_size, dtype=torch.bool, device=device)
+            for step in range(longest):
+                token = sampling.choose(next_logits, every_row)
+                if return_log_probs:
+                    log_probs.append(sampling.log_probs(next_logits, token).masked_fill(stopped, 0.0))
+                if stop_token is not None:
+                    token = token.masked_fill(stopped, stop_token)
+                tokens.append(token)
+                padding.append(stopped)
+                if stop_token is not None:
+                    stopped = stopped | (token == stop_token)
+                if step + 1 == longest or (stop_token is not None and bool(stopped.all())):
+                    break
+                # A sequence that has stopped feeds padding, which its length does not count
+                outputs = cache.network(
+                    input_ids=token[:, None], pad_mask=stopped[:, None], causal_mask=step_causal_mask
+                )
+                next_logits = _output(outputs, output_name)[:, -1]
+        if cache.block_size is not None:
+            # Compiled steps hand out blocks unchecked, so that they read nothing on the host
+            cache._check_blocks()
+        return _results(
+            torch.stack(tokens, dim=1),
+            torch.stack(padding, dim=1),
+            torch.stack(log_probs, dim=1) if return_log_probs else None,
         )
-        rows = torch.arange(batch_size, device=device)
-        next_logits = _output(outputs, output_name)[rows, cache.lengths - 1]
-        step_causal_mask = make_causal_mask(1, device=device)
-        stopped = torch.zeros(batch_size, dtype=torch.bool, device=device)
-        for step in range(longest):
-            token = sampling.choose(next_logits, every_row)
-            if return_log_probs:
-                log_probs.append(sampling.log_probs(next_logits, token).masked_fill(stopped, 0.0))
-            if stop_token is not None:
-                token = token.masked_fill(stopped, stop_token)
-            tokens.append(token)
-            padding.append(stopped)
-            if stop_token is not None:
-                stopped = stopped | (token == stop_token)
-            if step + 1 == longest or (stop_token is not None and bool(stopped.all())):
-                break
-            # A sequence that has stopped feeds padding, which its length does not count
-            outputs = cache.network(input_ids=token[:, None], pad_mask=stopped[:, None], causal_mask=step_causal_mask)
-            next_logits = _output(outputs, output_name)[:, -1]
-    if cache.block_size is not None:
-        # Compiled steps hand out blocks unchecked, so that they read nothing on the host
-        cache._check_blocks()
-    return _results(
-        torch.stack(tokens, dim=1),
-        torch.stack(padding, dim=1),
-        torch.stack(log_probs, dim=1) if return_log_probs else None,
-    )
+    finally:
+        for held in made:
+            held.release()
 
 
 def _results(

@@ -8,6 +8,7 @@ computed for earlier tokens, so that each step only computes the new one.
 - [Less memory](#less-memory)
 - [Long contexts with sliding windows](#long-contexts-with-sliding-windows)
 - [Use the cache yourself](#use-the-cache-yourself)
+- [Give the memory back](#give-the-memory-back)
 
 If you're new to `generate`, start with [generate text](../getting_started/generate_text.md).
 
@@ -124,6 +125,23 @@ True
 | `cache.for_rows(rows)` | Runs the calls inside a `with` block for these rows only |
 | `cache.copy_rows(sources, targets)` | Copies rows, see [several answers](control_generation.md#several-answers-to-one-prompt) |
 | `cache.truncate(lengths)` | Forgets the last positions |
+| `cache.release()` | Frees the cache's memory at once; the cache can't be used after it |
+
+## Give the memory back
+Keep one cache and pass it to every call of `generate`, which empties it first. A cache that is no longer needed gives its
+memory back with `cache.release()`, or at the end of a `with` block:
+```python
+with KVCache(lm, batch_size=4, max_len=32) as short_lived:
+    print(short_lived.nbytes > 0)
+print(short_lived.nbytes)
+```
+```text
+True
+0
+```
+Without it the memory stays taken until Python next collects unreachable objects, because a cache and its network refer to
+each other. That matters when caches are made one after the other, for example one per batch on a GPU. A call of `generate`
+without `cache=...` makes a cache of its own and releases it when it returns.
 
 [The key-value cache](../../architecture/core_concepts/key_value_cache.md) explains how it works inside.
 
