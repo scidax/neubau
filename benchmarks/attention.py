@@ -949,8 +949,9 @@ def run(args: argparse.Namespace) -> int:
         # Some drivers, as under Windows and WSL, let a process go on into the host's memory once
         # the device's is full, far slower and without an error. Limited to what is free now, a run
         # that does not fit raises the out-of-memory error that its record keeps
-        free, total = torch.cuda.mem_get_info(device)
-        torch.cuda.set_per_process_memory_fraction(free / total, device)
+        index = torch.cuda.current_device() if device.index is None else device.index
+        free, total = torch.cuda.mem_get_info(index)
+        torch.cuda.set_per_process_memory_fraction(free / total, index)
         record["settings"]["cuda_memory_limit_mb"] = round(free / 2**20)
     output = Path(args.output) if args.output else default_output(record)
     output.parent.mkdir(parents=True, exist_ok=True)
