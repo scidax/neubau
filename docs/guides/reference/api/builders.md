@@ -1,6 +1,6 @@
 # Builders
 Functions that return groups of nodes, and functions that link such groups into a network. Use them to change a part of a
-standard network, as in [ready-made networks](../../getting_started/ready_made_networks.md#builders-for-something-in-between).
+standard network, as in [network recipes](../../getting_started/network_recipes.md#builders-for-something-in-between).
 
 ## Inputs
 ```{eval-rst}

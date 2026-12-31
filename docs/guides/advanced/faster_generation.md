@@ -87,7 +87,7 @@ print(torch.equal(paged_tokens, greedy), paged.nbytes < cache.nbytes)
 ```text
 True True
 ```
-Models with fewer key and value heads (`num_kv_heads`, see [layer options](layer_options.md#attention)) need less memory
+Models with fewer key and value heads (`num_kv_heads`, see [Transformer layer options](transformer_layer_options.md#attention)) need less memory
 from the start.
 
 ## Long contexts with sliding windows
@@ -125,4 +125,6 @@ True
 | `cache.copy_rows(sources, targets)` | Copies rows, see [several answers](control_generation.md#several-answers-to-one-prompt) |
 | `cache.truncate(lengths)` | Forgets the last positions |
 
-[The key-value cache](../../architecture/implementation_decisions/key_value_cache.md) explains how it works inside.
+[The key-value cache](../../architecture/core_concepts/key_value_cache.md) explains how it works inside.
+
+**Next:** [control the generation](control_generation.md): stop conditions, conversations and log-probabilities.

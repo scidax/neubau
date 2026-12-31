@@ -75,7 +75,7 @@ print(sum(p.requires_grad for p in lm.nodes["text_encoder_0"].model.parameters()
 when the network is saved and loaded.
 
 ## Train several networks together
-Networks can [share nodes](share_parts.md). `collect_unique_parameters` lists every shared weight once, where joining the
+Networks can [share nodes](shared_nodes.md). `collect_unique_parameters` lists every shared weight once, where joining the
 parameters of the networks would list it twice:
 ```python
 from neubau.factories import FactoryState, build_default_multi_token_lm

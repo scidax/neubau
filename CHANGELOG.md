@@ -175,10 +175,11 @@ version is below 1.0, minor versions may change the public API and the save form
   compiled with the `aot_eager` backend.
 - The docs have a new structure and a website. `docs/guides` explains how to use neubau: first steps,
   a guide for every other feature, troubleshooting, and a reference built from the docstrings.
-  `docs/architecture` holds the principles, the structure, the implementation decisions, how to work
+  `docs/architecture` holds the principles, the structure, the core concepts of each part, how to work
   with the repository, and reports on speed, published models, transformations and several devices.
-  `docs/planning` holds the roadmap, ideas and an archive. The README is a short overview that links to
-  them. The tests run the examples of the guides as well as those of the README. The website is built
+  `docs/planning` holds the roadmap, ideas and an archive. The user guide also covers the settings of
+  single nodes and how to inspect a network. The README presents neubau as a toolkit, with its
+  features, a quickstart and links to the guides. The tests run the examples of the guides as well as those of the README. The website is built
   with Sphinx, an optional dependency group (`poetry install --with docs`), and published from `main`
   by a workflow. `docs/architecture.md`, `docs/roadmap.md` and `CONTRIBUTING.md` say where their
   contents went, since the README of 0.3.0 on PyPI links to them.

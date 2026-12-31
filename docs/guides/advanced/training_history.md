@@ -67,3 +67,5 @@ last state. Nothing is counted while the network generates or is in evaluation m
 ## Weights from elsewhere
 If you build a model and copy weights into it with `load_state_dict`, neubau can't know where they come from. Hand the
 history over yourself with `node.continue_history(source)`, where `source` is the node the weights came from.
+
+**Next:** [inspect a network](inspect_networks.md#saved-nodes) to list the saved nodes whose histories you can read.

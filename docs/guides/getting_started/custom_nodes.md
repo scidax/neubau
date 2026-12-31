@@ -1,4 +1,4 @@
-# Your own nodes
+# Custom nodes
 How to turn a function or a PyTorch module of yours into a node, and save it with the network.
 
 - [A node from a function](#a-node-from-a-function)

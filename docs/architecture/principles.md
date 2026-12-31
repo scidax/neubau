@@ -1,7 +1,7 @@
 # Principles
 The principles that neubau follows, why they were chosen and what they mean for the code. How the code is laid out is in
 the [structure of the repo](structure.md), the choices within its parts are in the
-[implementation decisions](implementation_decisions/index.md).
+[core concepts](core_concepts/index.md).
 
 neubau stands for *Neuronaler Baukasten*, German for "neural construction kit". It applies the idea of a construction
 kit to model architecture: small parts that are easy to understand combine into larger systems without losing their
@@ -91,7 +91,7 @@ generation with a cache. If these choices were part of the node, each of them wo
 identity, and two networks that share a node couldn't run it differently.
 
 In practice:
-- [Run settings](implementation_decisions/run_settings.md) such as `dispatch` and `attention_kernel` belong to the
+- [Run settings](core_concepts/run_settings.md) such as `dispatch` and `attention_kernel` belong to the
   network and don't enter a node's state ID
 - The training history and the statistics don't enter it either
 - The key-value cache is a mode of the same layers, not a second set of them

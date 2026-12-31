@@ -84,3 +84,5 @@ weights, not both.
 Sharding with two processes, on two RTX 4090 and on the CPU, and placed experts on a GPU and the CPU of one machine. The
 [report](../../architecture/reports/several_devices.md) has the details. More processes and several machines use the same
 parts of PyTorch, but weren't tried yet.
+
+**Next:** [optimisation and speed](performance.md) for what makes a single device fast.

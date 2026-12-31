@@ -33,7 +33,7 @@ start.
 
 | Page | What it has |
 |---|---|
-| [Look at networks](api/visualisation.md) | Summaries, graphs, tables of saved nodes |
+| [Visualisations](api/visualisation.md) | Summaries, graphs, tables of saved nodes |
 | [Utilities](api/utilities.md) | Masks, parameters of several networks, freezing, copies, registered functions |
 
 The pages on Python are built from the code, so they show their content only on the website, which

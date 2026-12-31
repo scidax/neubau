@@ -45,7 +45,7 @@ The first four are what the CI runs.
 ## Add a node type
 Is it a new type? A layer that differs in one choice from an existing one is better an
 [option](#add-a-layer-option) of it, and a computation without weights that only you need is a
-[function node](../../guides/getting_started/own_nodes.md#a-node-from-a-function). Otherwise, in the module of
+[function node](../../guides/getting_started/custom_nodes.md#a-node-from-a-function). Otherwise, in the module of
 `neubau/node_types/` that fits best:
 1. Write a constructor with typed arguments that calls `super().__init__` and sets a stable `type` string
 2. If the node has weights, assign its module to `self.model` and set `self.trainable = True`
@@ -62,7 +62,7 @@ Is it a new type? A layer that differs in one choice from an existing one is bet
    `tests/integration/`
 
 Saved files name the class by its module and name, so both have to stay importable. A node around a plain function needs
-the function registered with `register_callable`. [Nodes](../implementation_decisions/nodes.md) explains the contract in
+the function registered with `register_callable`. [Nodes](../core_concepts/nodes.md) explains the contract in
 detail.
 
 ## Add a layer option
@@ -78,7 +78,7 @@ at once. A new one has to leave all layers as they are that don't use it:
 5. Add a field to `ModelFactorySpec` that enters the fingerprint only when it's set
 
 ## Add a run setting
-A [run setting](../implementation_decisions/run_settings.md) changes how a node computes and not what:
+A [run setting](../core_concepts/run_settings.md) changes how a node computes and not what:
 1. Name it in `RUN_SETTING_NAMES` in `run_settings.py` and check its values in `validate_run_setting`
 2. List it with its default in `RUN_SETTINGS` of every node type that takes it, and make it a property with
    `base_node.run_setting`
@@ -94,7 +94,7 @@ If its layers are Llama's with different choices, `factories/llama.py` only need
 3. Compare it with Transformers' model in `tests/integration/test_llama_transformers.py`, with small random weights, for
    all options that change the result
 4. Add it to [published models](../../guides/getting_started/published_models.md) and to the
-   [map of the weights](../implementation_decisions/factories.md#published-weights)
+   [map of the weights](../core_concepts/factories.md#published-weights)
 
 ## Write docs
 - The [guides](../../guides/getting_started/index.md) are for users and start from what they want to do. How something

@@ -29,7 +29,7 @@ torch.Size([2, 8])
 `tokens` holds the new tokens only, without the prompts. The model has to be in evaluation mode (`lm.eval()`), and the
 prompt and the new tokens together have to fit into its `max_seq_len`.
 
-This works with the language models of the [factories](ready_made_networks.md), with
+This works with the language models of the [factories](network_recipes.md), with
 [published models](published_models.md), and with your own if they have the same inputs.
 
 ## Choose how tokens are picked

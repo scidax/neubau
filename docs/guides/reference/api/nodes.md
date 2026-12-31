@@ -1,6 +1,6 @@
 # Nodes
 Every node of neubau. [Build a network](../../getting_started/build_a_network.md) shows how to link them, and
-[your own nodes](../../getting_started/own_nodes.md) how to write one.
+[custom nodes](../../getting_started/custom_nodes.md) how to write one.
 
 All of them can be imported from `neubau.node_types`, and most from `neubau`.
 

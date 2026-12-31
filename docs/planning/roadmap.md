@@ -36,7 +36,7 @@ that the parts of the model are nodes, which can be frozen, extended, shared and
   that computes with the attention and norms of the layer it came from, held as a child node, so an extension with
   mixtures writes and holds them once. Two things remain. Whether a weight trains is part of a node's saved state, so a
   model frozen after its first save is saved again in full; [freeze it
-  first](../architecture/implementation_decisions/transformations.md#extensions-beside-one-copy-of-a-model). It needs a
+  first](../architecture/core_concepts/transformations.md#extensions-beside-one-copy-of-a-model). It needs a
   decision on the save format: weights addressed by their content, or the frozen flag kept outside the node's state. And
   the shared layer stays whole in memory, with dense feed-forward weights that the layer around the mixture never runs;
   a layer whose feed-forward part is a node of its own would let a sharing layer leave them out. Low-rank adapters leave

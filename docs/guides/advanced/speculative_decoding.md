@@ -51,3 +51,5 @@ with your models.
 ## Limits
 A draft can't be combined with `stop`, `continuation`, `use_cache=False` or a cache with rolling windows. Several prompts,
 a generator per prompt and more prompts than rows do work.
+
+**Next:** [quantisation](quantisation.md) for a model that needs less memory.
