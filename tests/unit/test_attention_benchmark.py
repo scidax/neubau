@@ -142,7 +142,7 @@ def test_a_flex_run_whose_layers_fall_back_records_the_warning_instead_of_times(
     # The other runs are measured all the same
     for run_name in ("sdpa", "sdpa_compiled"):
         assert case["runs"][run_name]["forward_ms"] > 0 and case["runs"][run_name]["train_step_ms"] > 0
-    assert "windows-256-64      flex                  failed: RuntimeError" in attention.summary(
+    assert "windows-256-64        flex                    failed: RuntimeError" in attention.summary(
         {"cases": {"windows-256-64": case}}
     )
 
@@ -170,6 +170,89 @@ def test_the_variable_length_runs_are_measured_where_the_kernel_runs(
         assert gradients["max_relative_difference"] < 1e-4 and gradients["loss_relative_difference"] < 1e-5
     assert "gradients of varlen_compiled within" in attention.summary({"cases": {"documents-256": case}})
     VARLEN_CALLS.clear()
+
+
+def test_attention_benchmark_records_shared_prompts_on_the_cpu(attention: ModuleType, tmp_path: Path) -> None:
+    result = tmp_path / "attention.json"
+
+    assert attention.main([*RUN, "--cases", "continuations", "--output", str(result)]) == 0
+
+    record = json.loads(result.read_text())
+    settings = record["settings"]
+    assert settings["cases"] == ["continuations"] and settings["continuations"] == [2]
+    assert (settings["prompt_lengths"], settings["reply_lengths"]) == ([8, 32], [4, 24])
+    assert attention.default_output(record).name.endswith("-cpu-tiny-continuations.json")
+    assert list(record["cases"]) == ["continuations-256-2"]
+    case = record["cases"]["continuations-256-2"]
+    assert (case["kind"], case["seq_len"], case["batch_size"], case["continuations"]) == ("continuations", 256, 2, 2)
+    assert case["prompts"] >= 2 and case["separate_seq_len"] <= 32 + 24
+    # The block mask skips the blocks after their queries, as a causal mask alone does at this length
+    assert case["blocks_computed"] == 0.75
+
+    runs = case["runs"]
+    assert list(runs) == ["sdpa", "sdpa_compiled", "flex", "separate_sdpa", "separate_sdpa_compiled"]
+    assert "error" not in case and not any("error" in entry for entry in runs.values())
+    # The replies' tokens count, in the shared rows and in those of one reply each
+    assert 0 < runs["sdpa"]["tokens"] < runs["sdpa"]["positions"] == 512
+    assert runs["flex"]["tokens"] == runs["sdpa_compiled"]["tokens"] == runs["sdpa"]["tokens"]
+    # The last batch of separate rows is filled with the first rows again
+    assert runs["separate_sdpa"]["tokens"] >= runs["sdpa"]["tokens"]
+    assert runs["separate_sdpa"]["positions"] > runs["sdpa"]["positions"]
+    for run_name, entry in runs.items():
+        assert entry["forward_tokens_per_s"] == pytest.approx(entry["tokens"] / entry["forward_ms"] * 1e3, rel=1e-3)
+        assert ("train_step_ms" in entry) == (run_name != "flex")
+    assert runs["flex"]["logits_relative_difference"] < 1e-5
+    assert runs["sdpa_compiled"]["logits_relative_difference"] < 1e-5
+    assert case["gradients"]["flex"] == {"not_measured": NO_GRADIENTS}
+    assert case["gradients"]["sdpa_compiled"]["max_relative_difference"] < 1e-4
+    assert "continuations-256-2   separate_sdpa_compiled" in attention.summary(record)
+
+
+def test_shared_rows_hold_each_prompt_once_and_the_separate_rows_the_same_replies(attention: ModuleType) -> None:
+    case = attention.Case("continuations", seq_len=64, batch_size=3, continuations=3)
+    generator = torch.Generator().manual_seed(0)
+
+    (inputs, targets), separate = attention.shared_and_separate_batches(case, 50, (4, 9), (2, 6), generator)
+
+    documents, continuations, pad_mask = inputs["documents"], inputs["continuations"], inputs["pad_mask"]
+    assert inputs["input_ids"].shape == (3, 64)
+    # The loss counts the replies' tokens: no prompt and no padding
+    scored = targets != attention.IGNORED_TARGET
+    assert torch.equal(scored, continuations > 0) and not (scored & pad_mask).any()
+    # Each prompt, then its three replies, and padding after a row's last prompt
+    rows = []
+    for row in range(3):
+        real = ~pad_mask[row]
+        assert torch.equal(real, torch.arange(64) < real.sum())
+        assert 64 - int(real.sum()) < 9 + 3 * 6
+        for prompt in documents[row, real].unique():
+            group = documents[row] == prompt
+            numbers, lengths = torch.unique_consecutive(continuations[row, group], return_counts=True)
+            assert numbers.tolist() == [0, 1, 2, 3]
+            assert 4 <= lengths[0] <= 9 and all(2 <= length <= 6 for length in lengths[1:])
+            tokens = inputs["input_ids"][row, group]
+            for number in (1, 2, 3):
+                reply = continuations[row, group] == number
+                rows.append((torch.cat((tokens[: lengths[0]], tokens[reply])), targets[row, group][reply]))
+    # One row per reply, the prompt before it, in batches of the shared batch's positions
+    separate_len = max(len(tokens) for tokens, _ in rows)
+    batch_rows = 3 * 64 // separate_len
+    assert len(separate) == -(-len(rows) // batch_rows)
+    for number in range(len(separate) * batch_rows):
+        separate_inputs, separate_targets = separate[number // batch_rows]
+        assert separate_inputs["input_ids"].shape == (batch_rows, separate_len)
+        assert "documents" not in separate_inputs and "continuations" not in separate_inputs
+        # The last batch is filled with the first rows again
+        tokens, reply_targets = rows[number % len(rows)]
+        row = number % batch_rows
+        assert torch.equal(separate_inputs["input_ids"][row, : len(tokens)], tokens)
+        assert torch.equal(separate_inputs["pad_mask"][row], torch.arange(separate_len) >= len(tokens))
+        assert torch.equal(separate_targets[row, len(tokens) - len(reply_targets) : len(tokens)], reply_targets)
+        assert int((separate_targets[row] != attention.IGNORED_TARGET).sum()) == len(reply_targets)
+
+    with pytest.raises(ValueError, match="needs rows of 27 positions, got 16"):
+        short = attention.Case("continuations", seq_len=16, batch_size=1, continuations=3)
+        attention.shared_and_separate_batches(short, 50, (4, 9), (2, 6), generator)
 
 
 def test_packed_rows_fill_up_and_the_padded_rows_hold_the_same_documents(attention: ModuleType) -> None:
@@ -225,7 +308,14 @@ def test_gradients_are_compared_by_the_largest_relative_difference_of_a_paramete
     [
         (
             ["--cases", "padding,prompts"],
-            r"--cases must be of \['padding', 'windows', 'documents'\], got \['prompts'\]",
+            r"--cases must be of \['padding', 'windows', 'documents', 'continuations'\], got \['prompts'\]",
+        ),
+        (["--continuations", "0"], "--continuations must be integers of at least 1, got '0'"),
+        (["--reply-lengths", "4"], r"--reply-lengths must be the shortest and the longest length, got \(4,\)"),
+        (
+            ["--prompt-lengths", "8,200", "--seq-lens", "240"],
+            "--prompt-lengths and --reply-lengths must fit a prompt and its 2 replies into every row, "
+            "got up to 248 tokens for rows of 240",
         ),
         (["--seq-lens", "256,long"], "--seq-lens must be comma-separated integers, got '256,long'"),
         (["--seq-lens", "1"], "--seq-lens must be integers of at least 2, got '1'"),

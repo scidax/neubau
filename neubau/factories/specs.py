@@ -240,9 +240,11 @@ class ModelFactorySpec:
     document index for rows that pack several documents, which the positional encoding and the
     causal layers take (see :class:`~neubau.node_types.CausalEncoderLayer`); a call may leave
     it out, and the network then computes as one built without it. The other families do not
-    take it.
+    take it. ``continuations=True``, which needs ``documents=True``, adds the optional
+    ``continuations`` input, for rows in which several continuations follow tokens they share,
+    as the replies to one prompt do (see :func:`~neubau.utils.document_positions`).
 
-    These options, ``documents`` and the four dropout fields, which neubau 0.2.0 did not have,
+    These options, ``documents``, ``continuations`` and the four dropout fields, which neubau 0.2.0 did not have,
     count in :func:`spec_fingerprint` only where they differ from their defaults, which build the
     networks 0.2.0 built. Specs that leave them alone thus keep the fingerprints they had in 0.2.0, and with
     them the keys under which a :class:`FactoryState` shares nodes; the fingerprints enter no
@@ -269,6 +271,7 @@ class ModelFactorySpec:
             "sliding_window",
             "sliding_window_layers",
             "documents",
+            "continuations",
         }
     )
 
@@ -315,6 +318,7 @@ class ModelFactorySpec:
     sliding_window_layers: tuple[int, ...] | None = None
     rotary_dim: int | None = None
     documents: bool = False
+    continuations: bool = False
 
     def __post_init__(self) -> None:
         """Validate shared model dimensions and task configuration."""
@@ -445,8 +449,18 @@ class ModelFactorySpec:
                 )
             except ValueError as error:
                 raise ValueError(f"{spec_name}: {error}") from None
-        for field_name in ("qk_norm", "attention_bias", "gated_ffn", "ffn_bias", "tie_embeddings", "documents"):
+        for field_name in (
+            "qk_norm",
+            "attention_bias",
+            "gated_ffn",
+            "ffn_bias",
+            "tie_embeddings",
+            "documents",
+            "continuations",
+        ):
             _validate_bool(spec_name, field_name, getattr(self, field_name))
+        if self.continuations and not self.documents:
+            raise ValueError(f"{spec_name}.continuations=True needs documents=True")
         if self.attention_out_bias is not None:
             _validate_bool(spec_name, "attention_out_bias", self.attention_out_bias)
         _validate_choice(spec_name, "norm", self.norm, set(NORM_KINDS))
@@ -524,7 +538,10 @@ class ModelFactorySpec:
         names = [
             name
             for name in sorted(
-                self.FINGERPRINT_ONLY_WHEN_SET - rotary_fields - _DROPOUT_FIELDS - {"tie_embeddings", "documents"}
+                self.FINGERPRINT_ONLY_WHEN_SET
+                - rotary_fields
+                - _DROPOUT_FIELDS
+                - {"tie_embeddings", "documents", "continuations"}
             )
             if getattr(self, name) != getattr(defaults, name)
         ]

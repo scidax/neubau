@@ -16,7 +16,7 @@ example that works, then explains the choices.
 | Guide | For |
 |---|---|
 | [Optimisation and speed](performance.md) | Versions, systems and settings that make a network fast and small |
-| [Packed documents](packed_documents.md) | Several short documents in one row instead of padding |
+| [Packed documents](packed_documents.md) | Several short documents in one row instead of padding, and one prompt for several replies |
 | [Several devices](several_devices.md) | Weights spread over several GPUs, experts on GPUs of their own |
 | [Training history and statistics](training_history.md) | What each part was trained on, and how its experts and heads are used |
 

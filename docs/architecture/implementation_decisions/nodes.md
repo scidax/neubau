@@ -77,8 +77,8 @@ strict reuse applies once another network uses the node too.
 
 An `InputNode` made with `optional=True` may be left out of a call, or given as None. Its schema is
 configured as any input's, but in a call without it the ports it links to receive None, so only
-ports that take None may follow it: the document index of a causal layer and of a positional
-encoding (see [Packed documents](attention.md#packed-documents)). An input that is not optional
+ports that take None may follow it: the document index and the continuations of a causal layer
+and of a positional encoding (see [Packed documents](attention.md#packed-documents)). An input that is not optional
 saves as before, so its state ID does not change.
 
 ## Hierarchical composition

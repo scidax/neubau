@@ -102,6 +102,47 @@ same outputs is the running network's matter (see [Run settings](run_settings.md
   with the dense mask, eager and compiled, and check the float32 refusal and the window's
   meaning
 
+### Prompts shared by several continuations
+
+The replies of a preference pair, or of a group sampled for one prompt, follow the same prompt. A
+row can hold the prompt once and the replies after it. A second index, `continuations`, an
+integer `(batch, seq_len)` tensor, says which tokens the continuations of a document share (0) and
+which continuation any other token belongs to. It goes to the port after the document index's, the
+fifth of the causal layers and the third of `PositionalEncodingNode`;
+`build_text_input_group(..., documents=True, continuations=True)` makes it an optional input and
+`build_lm_network` links it. Without a document index each row is one document.
+
+- **What a token sees.** The shared tokens of its document and the tokens of its own continuation,
+  among those the causal mask, the window and the padding leave visible
+  (`neubau.utils.document_mask`). A shared token sees shared tokens only
+- **Positions.** A token's position is the number of tokens before it that it sees
+  (`document_positions(documents, continuations)`): the shared tokens count along, and each
+  continuation counts on from the shared tokens before it. Each continuation therefore gets the
+  outputs and gradients of a row that holds the shared tokens and itself, which a test shows for
+  every kind of position, with windows, for population layers and for the factories' networks
+- **Sliding windows.** Other continuations lie between a continuation and the shared tokens, so
+  the window compares these positions and not the places in the row. The block mask reads the
+  positions as it reads the two indices
+- **Two indices, not one.** A single index of segments could not say which segments a token sees
+  without a rule of its own. The document index keeps its meaning, so packing and sharing combine,
+  and a call may leave either input out
+- **The kernels.** The dense mask and flex attention's block mask express it, and the block mask
+  skips the blocks of keys that lie wholly in other continuations. The variable-length kernel
+  attends within one run of tokens: under `attention_kernel="varlen"` a call with continuations
+  attends under the dense mask and says so with the fallback warning
+- **No cache.** A key-value cache keeps one run of positions per row and refuses continuations.
+  Generation leaves the input out. Sampling several replies after one cached prompt is what
+  `KVCache.copy_rows` is for
+- **The loss stays with the caller.** The shared tokens' last logits predict the first token of
+  every continuation, so a training loop either scores them against each first token or starts
+  each continuation with a copy of the token before it. neubau gives the logits; neubau-lm lays
+  out its rows
+
+`python -m benchmarks.attention run --cases continuations` times rows that share prompts against
+one row per reply. No GPU has run it yet ([roadmap](../../planning/roadmap.md), item 13).
+
+### With a key-value cache
+
 A key-value cache made with `KVCache(..., documents=True)` takes a document index too, so that a
 cached row can hold several documents, such as prompts packed into one row. A one-token step cannot
 compare its index with keys it no longer computes, so the cache keeps, for each position, its

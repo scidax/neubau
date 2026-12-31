@@ -34,6 +34,22 @@ version is below 1.0, minor versions may change the public API and the save form
   dense mask (`varlen`, `varlen_compiled`). PyTorch has no CPU version of the kernel: the tests
   run a stand-in in its place, and the kernel's speed and its tests on a CUDA device are still to
   be run (roadmap item 12).
+- **Prompts shared by several continuations.** A row can hold a prompt once and its replies after
+  it, as the pairs of preference training and sampled groups of replies have them. Language models
+  built with `continuations=True` beside `documents=True` (`ModelFactorySpec`,
+  `build_text_input_group`) take an optional `continuations` input, an integer `(batch, seq_len)`
+  index with 0 for the tokens that the continuations of a document share and the continuation's
+  number elsewhere; it goes to a fifth port of the causal layers, population layers included, and
+  a third port of `PositionalEncodingNode`. A token sees the shared tokens of its document and its
+  own continuation, and its position, which sliding windows compare, is the number of tokens before
+  it that it sees (`document_positions` and `document_mask` take the index as a second argument),
+  so each continuation gets the outputs and gradients of a row that holds the shared tokens and
+  itself. Flex attention's block mask skips the blocks between continuations
+  (`sequence_block_mask(..., continuations=..., positions=...)`); under `attention_kernel="varlen"`
+  such rows attend under the dense mask with a fallback warning, and a key-value cache refuses the
+  input. `python -m benchmarks.attention run --cases continuations` times shared prompts against
+  one row per reply; its timing and the tests on a CUDA device are still to be run (roadmap item
+  13).
 - **Low-rank adapters as nodes.** `add_lora_adapters(network, rank=..., alpha=...)` gives the layers
   of a network LoRA adapters: each adapted weight `W` is used as `W + (alpha / rank) B A`, with `B`
   zero at first, so the network computes what it did. A layer's factors live in a `LoRANode` beside

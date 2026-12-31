@@ -150,17 +150,24 @@ def sequence_block_mask(
     attn_mask: Tensor | None = None,
     window: int | None = None,
     documents: Tensor | None = None,
+    continuations: Tensor | None = None,
+    positions: Tensor | None = None,
 ) -> BlockMask:
     """Return the block mask of self-attention over ``seq_len`` positions of ``batch`` sequences.
 
     A query sees a key unless ``attn_mask``, a boolean ``(seq_len, seq_len)`` mask, blocks it
     (True blocks), ``pad_mask``, a boolean ``(batch, seq_len)`` mask, marks the key as padding,
     ``documents``, an integer ``(batch, seq_len)`` document index, puts the key in another
-    document than the query, or, with ``window``, the key lies after the query or ``window``
-    positions or more before it. The mask reads ``pad_mask``, ``attn_mask`` and ``documents``
-    themselves: ``torch.compile`` lowers flex attention for a mask that reads inputs of the
-    graph (see :func:`~neubau.decode_attention.decode_block_mask`). Without ``pad_mask`` and
-    ``documents`` every sequence has the same mask.
+    document than the query, ``continuations``, an integer ``(batch, seq_len)`` tensor, puts the
+    key in another continuation than the query, where 0 marks a token that all continuations
+    see, or, with ``window``, the key lies after the query or ``window`` positions or more
+    before it. The window counts the tokens along the row or, with ``positions``, an integer
+    ``(batch, seq_len)`` tensor, the difference of the two positions, as rows with
+    continuations need (see :func:`~neubau.utils.document_positions`). The mask reads
+    ``pad_mask``, ``attn_mask``, ``documents``, ``continuations`` and ``positions`` themselves:
+    ``torch.compile`` lowers flex attention for a mask that reads inputs of the graph (see
+    :func:`~neubau.decode_attention.decode_block_mask`). Without ``pad_mask``, ``documents``,
+    ``continuations`` and ``positions`` every sequence has the same mask.
     """
 
     def visible(b: Tensor, h: Tensor, q: Tensor, kv: Tensor) -> Tensor:
@@ -170,14 +177,17 @@ def sequence_block_mask(
         if attn_mask is not None:
             seen = seen & ~attn_mask[q, kv]
         if window is not None:
-            seen = seen & (kv <= q) & (q - kv < window)
+            distance = q - kv if positions is None else positions[b, q] - positions[b, kv]
+            seen = seen & (kv <= q) & (distance < window)
         if pad_mask is not None:
             seen = seen & ~pad_mask[b, kv]
         if documents is not None:
             seen = seen & (documents[b, q] == documents[b, kv])
+        if continuations is not None:
+            seen = seen & ((continuations[b, kv] == 0) | (continuations[b, kv] == continuations[b, q]))
         return seen
 
-    per_sequence = pad_mask is not None or documents is not None
+    per_sequence = any(index is not None for index in (pad_mask, documents, continuations, positions))
     return create_block_mask(
         visible, batch if per_sequence else None, None, seq_len, seq_len, device=device, BLOCK_SIZE=BLOCK_SIZE
     )

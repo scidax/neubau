@@ -7,6 +7,7 @@ as many real tokens per second ([speed report](../../architecture/reports/speed.
 - [The loss](#the-loss)
 - [Faster on a GPU](#faster-on-a-gpu)
 - [With a cache](#with-a-cache)
+- [One prompt, several replies](#one-prompt-several-replies)
 
 ## Pack and train
 Build the model with `documents=True`. It then takes one more input, which says which document each token belongs to:
@@ -87,3 +88,50 @@ says why. Its speed isn't measured yet ([roadmap](../../planning/roadmap.md)), s
 ## With a cache
 `KVCache(lm, ..., documents=True)` takes the input as well, so a row of the [cache](faster_generation.md) can hold several
 documents. A call without it goes on with the last document of each row.
+
+## One prompt, several replies
+Training on a preference pair, or on a group of sampled replies, runs the same prompt once per reply. Put the prompt into
+the row once instead, with its replies after it. Build the model with `continuations=True` as well, and say for each
+token which reply it belongs to, with 0 for the prompt:
+```python
+spec = ModelFactorySpec(
+    vocab_size=100, d_model=32, num_heads=4, d_ff=64, num_encoder_layers=2, max_seq_len=16,
+    positional_encoding="learned", documents=True, continuations=True,
+)
+lm = build_default_lm(spec).eval()
+
+prompt, first_reply, second_reply = (torch.randint(0, 100, (1, length)) for length in (6, 4, 6))
+shared = {
+    "input_ids": torch.cat([prompt, first_reply, second_reply], dim=1),
+    "documents": torch.zeros(1, 16, dtype=torch.long),  # one prompt with its replies
+    "continuations": torch.tensor([[0] * 6 + [1] * 4 + [2] * 6]),  # 0 is the prompt
+    "pad_mask": torch.zeros(1, 16, dtype=torch.bool),
+    "causal_mask": make_causal_mask(16),
+}
+logits = lm(**shared)["logits"]
+
+# The prompt and the second reply in a row of their own, padded to the same length
+alone = lm(
+    input_ids=torch.cat([prompt, second_reply, torch.zeros(1, 4, dtype=torch.long)], dim=1),
+    pad_mask=torch.arange(16)[None] >= 12,
+    causal_mask=make_causal_mask(16),
+)["logits"]
+print(torch.allclose(logits[:, 10:], alone[:, 6:12], atol=1e-5))
+```
+```text
+True
+```
+- A reply sees its prompt and itself, not the other replies, and its positions go on from the prompt's end
+- Each reply's tokens have to be next to each other, after the prompt
+- A row can hold several prompts with their replies: give each prompt and its replies one number in `documents`
+- A sliding window counts these positions, so a reply's first tokens still see the end of the prompt
+- Flex attention skips the blocks between the replies. The variable-length kernel can't share a prompt: with it, such
+  rows use the default kernel and warn
+- A `KVCache` refuses the input. To sample several replies after one prompt, use
+  [`copy_rows`](control_generation.md#several-answers-to-one-prompt)
+
+The prompt's last token predicts the first token of every reply. Score it against each of them, or start each reply with
+a copy of the prompt's last token and leave the prompt's own last place out of the loss.
+
+How much time this saves isn't measured yet ([roadmap](../../planning/roadmap.md)). Time your own rows with
+`python -m benchmarks.attention run --cases continuations`.

@@ -116,6 +116,13 @@ that the parts of the model are nodes, which can be frozen, extended, shared and
   training throughput this way with flex attention, and 1.3 to 1.6 together with packing. The outputs and gradients have
   to match those of separate rows, and the gain has to be timed on a GPU.
 
+  Built: the optional `continuations` input beside the document index
+  ([guide](../guides/advanced/packed_documents.md#one-prompt-several-replies),
+  [decisions](../architecture/implementation_decisions/attention.md#prompts-shared-by-several-continuations)). Tests
+  show on a CPU that each reply gets the logits and gradients of a row of its own, under the dense mask and under flex
+  attention's block mask. Open: the tests that need a CUDA device, and the timing against one row per reply with
+  `python -m benchmarks.attention run --cases continuations`, for pairs and for groups of 8.
+
 ## Growing models from trained ones
 - **15. Grown models, measured.** The recipes of `neubau.growing` widen feed-forward layers, attention and the residual
   stream, deepen stacks and merge branches into experts. Not there yet: a measurement of how a model grown step by step
