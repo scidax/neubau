@@ -139,7 +139,8 @@ fifth of the causal layers and the third of `PositionalEncodingNode`;
   out its rows
 
 `python -m benchmarks.attention run --cases continuations` times rows that share prompts against
-one row per reply. No GPU has run it yet ([roadmap](../../planning/roadmap.md), item 13).
+one row per reply. On an RTX 4070 with flex attention the shared rows trained 1.7 to 2.2 times the reply tokens per
+second for pairs and 2.7 to 3.9 times for groups of 8 ([speed report](../reports/speed.md#shared-prompts)).
 
 ### With a key-value cache
 
