@@ -141,6 +141,11 @@ class LayerNormNode(Node):
             raise ValueError(f"LayerNormNode {self.name!r} expected last dim {self.normalized_shape}, " f"got {schema}")
         return super().configure_from_schema(schema)
 
+    def per_position_inputs(self) -> tuple[int, ...]:
+        """The input: the norm is over the last dimension, so each position's own."""
+
+        return (0,)
+
     def __call__(self, x: Tensor) -> tuple[Tensor, ...]:
         """Apply layer normalisation."""
 
@@ -191,6 +196,11 @@ class RMSNormNode(Node):
         if not schema or schema[-1] != self.normalized_shape:
             raise ValueError(f"RMSNormNode {self.name!r} expected last dim {self.normalized_shape}, got {schema}")
         return super().configure_from_schema(schema)
+
+    def per_position_inputs(self) -> tuple[int, ...]:
+        """The input: the norm is over the last dimension, so each position's own."""
+
+        return (0,)
 
     def __call__(self, x: Tensor) -> tuple[Tensor, ...]:
         """Apply RMS normalisation."""

@@ -36,6 +36,20 @@ version is below 1.0, minor versions may change the public API and the save form
   apart from their adapter nodes are refused with the reason, and `llama_state_dict`,
   `phi3_state_dict` and `gpt2_state_dict` refuse adapters that are not folded in. Which weights
   train stays with the training code. The architecture notes describe it ("Low-rank adapters").
+- **A network's outputs at chosen positions.** `network.outputs_at(positions, **inputs)` returns the
+  outputs at some positions of each sequence, `(batch,)` or `(batch, count)` of them, and computes
+  the end of the network for these alone: it picks the positions before the last nodes that work
+  position by position, such as the final norm and the projection onto the vocabulary, not after
+  them. A node says which inputs it maps along the last dimension only with the new
+  `Node.per_position_inputs`; the norms, `FullyConnectedNode`, `ReLUNode`, `LogSoftmaxNode` over the
+  last dimension, `TiedTokenProjectionNode`, `MultiTokenPredictionHeadNode` and an `OutputNode`
+  without a schema do, and a node of your own can. Other outputs are computed whole and picked
+  afterwards, so the result is that of a call for every network. A network compiled in place
+  compiles such a call apart, with the picking in its graph. `generate` uses it for every call
+  that reads one position per sequence: the prompts, also those of continuous batching and of
+  compiled prompts, the calls after a continuation, and each call of decoding without a cache. The
+  logits of the other prompt positions, the whole vocabulary for each, are no longer computed: for
+  32 prompts of 128 tokens and GPT-2's vocabulary, 32 rows of logits and not 4,096.
 - **A network without links saves as its nodes.** `Network.save` refused a network whose nodes
   were never linked. It now saves and loads such a network as the nodes it holds, which is how an
   adapter set is saved on its own; a network without nodes is refused as before.

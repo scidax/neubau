@@ -707,6 +707,23 @@ class Node:
 
         return []
 
+    def per_position_inputs(self) -> tuple[int, ...]:
+        """Return the input ports that this node maps along their last dimension only.
+
+        A node names a port here if each of its outputs, at an index of the dimensions before
+        the last, depends on that port's entries at the same index only, and on its other
+        ports as a whole: picking positions of the port's tensor before the node gives what
+        picking them from its outputs gives, up to rounding. A network then computes outputs
+        at chosen positions only, by picking them before the last such nodes (see
+        ``Network.outputs_at``); it does so where the port's schema has a dimension before its
+        last, so the node need not look at the schema. None by default; a norm over the last
+        dimension, a linear layer and a projection onto a vocabulary name their input. A
+        subclass inherits what its base class returns: one that makes an output depend on
+        other positions, or adds an output without positions, returns its own.
+        """
+
+        return ()
+
     def placed_child_nodes(self) -> list[tuple[Node, torch.device]]:
         """Return the child nodes that this node placed on devices of their own, with those devices.
 

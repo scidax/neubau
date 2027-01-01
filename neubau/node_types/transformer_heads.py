@@ -137,6 +137,11 @@ class MultiTokenPredictionHeadNode(Node):
         self.initialized_in_network = True
         return list(output_schema)
 
+    def per_position_inputs(self) -> tuple[int, ...]:
+        """The hidden states: the adapter and the projection map each position's hidden state alone."""
+
+        return (0,)
+
     def __call__(self, x: Tensor) -> tuple[Tensor, ...]:
         """Adapt hidden states and project to vocabulary logits ``offset`` ahead."""
 

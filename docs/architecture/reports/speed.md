@@ -138,8 +138,13 @@ python -m benchmarks.speed run --device cuda --size medium --dtype bfloat16
 ```bash
 python -m benchmarks.attention run
 ```
+```bash
+python -m benchmarks.prompts run
+```
 The first two compare neubau with plain PyTorch in about a minute, `--compile` adds compiled models and takes minutes per
-model. The third needs a CUDA device and took 14 minutes. Each writes a file to `benchmarks/results/`, and
-`python -m benchmarks.speed compare OLD NEW` compares two of them.
+model. The third needs a CUDA device and took 14 minutes. The fourth measures the call that reads a batch of prompts,
+with the logits of every position and with those after the last token alone, in about a minute; `--device cuda
+--dtype bfloat16 --size gpt2` runs it for GPT-2 on a GPU. Each writes a file to `benchmarks/results/`, and
+`python -m benchmarks.speed compare OLD NEW` compares two of the speed test's.
 
 Only compare numbers of the same machine. Across machines, the ratio to plain PyTorch says more than the time.

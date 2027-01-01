@@ -125,6 +125,11 @@ class OutputNode(Node):
         self.initialized_in_network = True
         return list(schema)
 
+    def per_position_inputs(self) -> tuple[int, ...]:
+        """The input, which the output passes on as it is; none with a schema, which fixes the number of positions."""
+
+        return (0,) if self.schema is None else ()
+
     def __call__(self, data: Tensor) -> tuple[Tensor, ...]:
         """Return `data` after optional shape validation."""
 

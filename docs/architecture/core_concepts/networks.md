@@ -105,6 +105,41 @@ The framework deliberately does not own a training loop. Training policy, losses
 optimisers, schedulers, mixed precision, and metric collection remain external PyTorch
 concerns.
 
+## Outputs at chosen positions
+
+`Network.outputs_at(positions, **inputs)` returns the outputs at some positions of each sequence:
+the logits after a prompt's last token, or the values at the positions where an agent acts. A call
+of the network computes every position of every output, and for a language model the last nodes
+are the widest: the projection onto the vocabulary gives each position as many numbers as the
+vocabulary has tokens, 131 times the hidden state in a model 384 wide with GPT-2's vocabulary.
+
+The network therefore picks the positions before these nodes rather than after them. A node says
+which of its inputs it maps along the last dimension only (`Node.per_position_inputs`): a norm over
+the last dimension, a linear layer, the tied projection, an output. The network takes such a port
+where its schema has a dimension before the last, the one the positions index. From these it works
+out the tail of the graph (`Network._position_plan`): the nodes that have such ports and feed only
+such ports of other nodes of the tail. Whatever enters the tail from outside it is picked at the
+positions, so the tail computes those alone; everything before it, the layers that attend among
+them, computes every position as in any call. An output that is not in the tail, such as one
+behind a softmax over the positions or with a schema that fixes its length, is computed whole and
+picked afterwards, so the method returns the same for every network. An output belongs to the
+tail only if a node of the tail feeds it: picking at the output itself would save nothing, and a
+call for positions so leaves alone an output that is not asked for, such as a weight matrix
+returned beside the hidden states, which has no batch dimension. The plan is kept until the graph
+changes.
+
+Two other designs were weighed. A run setting does not fit: run settings choose how a network
+runs its nodes and leave what it returns alone, and this returns other shapes. A slice inside
+`generate` alone would have served only the built-in loop, while training loops need the same for
+values, rewards and the scores of single positions.
+
+The positions reach the graph as one more keyword of the call, `outputs_at_positions`, which
+`Network._run_graph` reads beside the inputs. They are therefore an input like any other to
+`torch.compile`: a network compiled in place compiles a call for positions apart from its other
+calls, with the picking inside the graph, and a key-value cache that compiles its prompts
+(`cache.compile(prompts=True)`) compiles them so. No input may have that name. The check that the
+positions lie inside the sequences reads the tensor and so runs in eager mode only.
+
 ## Devices and sharded weights
 
 A network has one main device, that of every tensor of its nodes except the experts that a
