@@ -124,6 +124,11 @@ version is below 1.0, minor versions may change the public API and the save form
 
 ### Fixed
 
+- **Memory of key-value caches that are no longer used.** A `KVCache` and its network refer to each
+  other, so a cache that nothing else held kept its buffers until Python's cycle collector next ran,
+  and caches made one after the other added up. `KVCache.release()` gives the buffers back at once,
+  the cache is a context manager that releases at the end of its `with` block, and `generate`
+  releases the caches it makes itself. A released cache refuses calls.
 - **Linking a node before its source had inputs raised `KeyError`.** `Network.link` configures
   schemas as far as the graph allows, and failed with a bare `KeyError` of the source's key when
   a node that is no input node fed another before anything fed it, so a graph could only be
