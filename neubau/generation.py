@@ -1818,10 +1818,11 @@ def generate(
     ``top_k`` is given, and from the nucleus if ``top_p`` is: the fewest most likely tokens whose
     probabilities add up to ``top_p`` or more (Holtzman et al., 2020), after ``top_k``. It draws
     with ``generator``, which must be on ``network``'s device, or with one generator per prompt
-    if ``generator`` is a sequence of them, all on one device: each sequence then draws every
-    token from its own, on that device, so that its tokens depend only on its prompt and its
-    generator, whatever the other prompts, the cache's rows and the order in which rows take
-    prompts. A sequence stops after it produces ``stop_token``, or after ``max_new_tokens``
+    if ``generator`` is a sequence of them, all on one device, which need not be the network's:
+    each sequence then takes one number per token from its own, so that its tokens depend only
+    on its prompt and its generator, whatever the other prompts, the cache's rows and the order
+    in which rows take prompts. The logits stay on the network's device, where all rows find
+    their tokens in one call. A sequence stops after it produces ``stop_token``, or after ``max_new_tokens``
     tokens, which may be one number for all prompts (0 returns no tokens) or one per prompt
     (each at least 1), and generation ends when every sequence has stopped.
 
@@ -2259,10 +2260,8 @@ class _Sampling:
         return cls(temperature, top_k, top_p, None, tuple(generator))
 
     def probabilities(self, logits: Tensor) -> Tensor:
-        """Return the distributions that sampling draws from, on the generators' device if there is one per prompt."""
+        """Return the distributions that sampling draws from, on the logits' device."""
 
-        if self.generators is not None and self.generators:
-            logits = logits.to(self.generators[0].device)
         return _probabilities(logits, temperature=self.temperature, top_k=self.top_k, top_p=self.top_p)
 
     def log_probs(self, logits: Tensor, tokens: Tensor) -> Tensor:
@@ -2286,40 +2285,70 @@ class _Sampling:
 
         if self.temperature == 0.0:
             return logits.argmax(dim=-1)
-        if self.generators is None:
-            return torch.multinomial(self.probabilities(logits), 1, generator=self.generator).squeeze(-1)
-        return self.draw(self.probabilities(logits), prompts).to(logits.device)
+        return self.draw(self.probabilities(logits), prompts)
 
     def draw(self, probabilities: Tensor, prompts: Sequence[int | None]) -> Tensor:
-        """Draw one token per row from ``probabilities``, ``(rows, vocab)``: from each row's generator, or the one generator."""
+        """Draw one token per row from ``probabilities``, ``(rows, vocab)``, on their device, ``(rows,)``.
 
-        if self.generators is None:
-            return torch.multinomial(probabilities, 1, generator=self.generator).squeeze(-1)
-        drawn = [
-            torch.zeros(1, dtype=torch.long, device=probabilities.device)
-            if prompt is None
-            else torch.multinomial(probabilities[row], 1, generator=self.generators[prompt])
-            for row, prompt in enumerate(prompts)
-        ]
-        return torch.cat(drawn)
-
-    def uniform(self, shape: tuple[int, int], prompts: Sequence[int | None], device: torch.device) -> Tensor:
-        """Return numbers drawn uniformly from [0, 1), ``(rows, n)``: a row of them from each row's generator, or all from one.
-
-        In float32 under any default dtype, as the probabilities they are compared with.
+        ``probabilities`` are weights that need not add up to 1. With one generator,
+        ``torch.multinomial`` draws for all rows. With one per prompt, each row's generator gives
+        one number, and the row's token is the one at which the cumulative weights pass that
+        share of their sum: the weights stay on their device, and all rows find their tokens in
+        one call.
         """
 
         if self.generators is None:
-            return torch.rand(shape, generator=self.generator, dtype=torch.float32, device=device)
+            return torch.multinomial(probabilities, 1, generator=self.generator).squeeze(-1)
+        numbers = self.uniform((len(prompts), 1), prompts, probabilities.device, dtype=torch.float64)
+        drawn = _tokens_at(probabilities, numbers.squeeze(-1))
+        idle = torch.tensor([prompt is None for prompt in prompts], dtype=torch.bool, device=drawn.device)
+        return drawn.masked_fill(idle, 0)
+
+    def uniform(
+        self,
+        shape: tuple[int, int],
+        prompts: Sequence[int | None],
+        device: torch.device,
+        *,
+        dtype: torch.dtype = torch.float32,
+    ) -> Tensor:
+        """Return numbers drawn uniformly from [0, 1), ``(rows, n)``: a row of them from each row's generator, or all from one.
+
+        In float32 under any default dtype, as the probabilities they are compared with, unless
+        ``dtype`` names another. With a generator per prompt, the rows are drawn on the
+        generators' device and moved to ``device`` together, and an idle row holds ones.
+        """
+
+        if self.generators is None:
+            return torch.rand(shape, generator=self.generator, dtype=dtype, device=device)
+        source = self.generators[0].device if self.generators else device
         rows = [
-            torch.ones(shape[1], dtype=torch.float32, device=device)
+            torch.ones(shape[1], dtype=dtype, device=source)
             if prompt is None
-            else torch.rand(
-                shape[1], generator=self.generators[prompt], dtype=torch.float32, device=self.generators[prompt].device
-            ).to(device)
+            else torch.rand(shape[1], generator=self.generators[prompt], dtype=dtype, device=source)
             for prompt in prompts
         ]
-        return torch.stack(rows)
+        return torch.stack(rows).to(device)
+
+
+def _tokens_at(weights: Tensor, numbers: Tensor) -> Tensor:
+    """Return for each row the token at which its cumulative ``weights`` pass the share ``numbers`` of their sum.
+
+    ``weights`` is ``(rows, vocab)``, not negative and not all zero in a row, and ``numbers``
+    ``(rows,)`` in [0, 1]. A number drawn uniformly from [0, 1) so draws a token with the
+    probability of its weight over the sum. The sums are taken in float64, so that a weight far
+    below the sum still moves them, and a token of weight zero is never returned.
+    """
+
+    cumulative = weights.double().cumsum(dim=-1)
+    total = cumulative[..., -1:]
+    # Below the sum, so that a token remains at which the cumulative weights pass the target
+    target = torch.minimum(numbers.double()[:, None] * total, torch.nextafter(total, torch.zeros_like(total)))
+    tokens = torch.searchsorted(cumulative, target, right=True).clamp(max=int(weights.shape[-1]) - 1)
+    # A device may add the weights up in another order for each token, so that the sums rise by a
+    # rounding error at a weight of zero: such a token gives way to the most likely one
+    found = weights.gather(-1, tokens) > 0
+    return torch.where(found, tokens, weights.argmax(dim=-1, keepdim=True)).squeeze(-1)
 
 
 def _recomputed_widths(network: Network, window: int | None) -> tuple[int | None, int]:
@@ -3116,8 +3145,7 @@ def _check_proposals(
         choices = logits.argmax(dim=-1)  # (batch, k + 1)
         kept = torch.cumprod((proposed == choices[:, :-1]).long(), dim=1).sum(dim=1)
         return kept, choices[rows, kept]
-    # Each proposal stays with probability min(1, p / q), as long as all before it stayed; on the
-    # generators' device if there is one per prompt
+    # Each proposal stays with probability min(1, p / q), as long as all before it stayed
     target = sampling.probabilities(logits)  # (batch, k + 1, vocab)
     draft = sampling.probabilities(proposal_logits)  # (batch, k, vocab)
     here = proposed.to(target.device)

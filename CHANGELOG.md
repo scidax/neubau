@@ -13,6 +13,9 @@ version is below 1.0, minor versions may change the public API and the save form
   networks or checkpoints from Linux to macOS or Windows, or the other way, load them with this
   version where they were written and save them again. 0.3.0 does not read the files this version
   writes and refuses them with a weight format mismatch.
+- Sampling with one generator per prompt draws other tokens than 0.3.0 for the same seeds (see
+  "Changed"). Whatever recorded such tokens, a test's expected values or a logged run, has to be
+  recorded again.
 
 ### New
 
@@ -171,6 +174,18 @@ version is below 1.0, minor versions may change the public API and the save form
     behind one, and a network's statistics (`enable_statistics`, `statistics`) count and list
     those layers alone: a node names the child nodes it holds without running them with
     `idle_child_nodes()`. Population layers keep their own attention and cannot share.
+
+### Changed
+
+- **A generator per prompt draws all rows in one call.** With `generate(..., generator=[...])`,
+  each sequence takes one number per token from its prompt's generator, and its token is the one
+  at which the cumulative probabilities pass that number. The numbers go to the logits' device
+  together, so the logits of a step stay where the network is; before, they moved to the
+  generators' device on every step, and `torch.multinomial` drew for each row alone. A sequence's
+  tokens still depend only on its prompt and its generator, and the generators may be on another
+  device than the network, such as the CPU. The tokens differ from those of 0.3.0 for the same
+  seeds. `python -m benchmarks.sampling run` times a step's draw in both ways and with one
+  generator for all rows.
 
 ### Fixed
 
