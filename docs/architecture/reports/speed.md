@@ -175,8 +175,9 @@ allocated 33 instead of 396 MiB, and in GPT-2's shape 18.1 instead of 25.1 ms an
 
 **A generator per prompt** draws all rows' tokens in one call on the logits' device, from one number of each
 generator. On one CPU thread, 32 rows over GPT-2's vocabulary drew in 11.7 instead of 39.3 ms, which `torch.multinomial`
-took row by row; one generator for all rows took 38.7 ms. On a GPU this is not measured yet: there the logits of every
-step moved to the host before.
+took row by row; one generator for all rows took 38.7 ms. On an RTX 4070 in bfloat16, where the logits of every step
+moved to the host before, the 32 rows drew in 0.60 instead of 31.7 ms, and with a `top_p` of 0.95 in 1.20 instead of
+110.3 ms; one generator for all rows took 0.28 and 0.86 ms.
 
 **Continuous batching** costs no time where all sequences would fit into one batch, and gains none there: 100 updates of
 neubau-lm's reinforcement learning, with 128 episodes each, took 290.9 and 290.0 s in 32 and 64 rows and 292.1 s all at

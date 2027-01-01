@@ -1,0 +1,43 @@
+{
+  "format": "neubau-sampling/1",
+  "created": "2027-01-01T19:12:50+00:00",
+  "neubau": {
+    "version": "0.3.0",
+    "commit": "9cca51decd5db987406e52ca479d534ebc161879",
+    "uncommitted_changes": false
+  },
+  "environment": {
+    "python": "3.14.10",
+    "torch": "2.13.0+cu130",
+    "cuda": "13.0",
+    "platform": "Linux-6.18.58.1-microsoft-standard-WSL2-x86_64-with-glibc2.43",
+    "cpu": "AMD Ryzen 9 7900X 12-Core Processor",
+    "cpu_count": 24,
+    "threads": 1,
+    "device": "cuda",
+    "device_name": "NVIDIA GeForce RTX 4070"
+  },
+  "settings": {
+    "size": "gpt2",
+    "dtype": "bfloat16",
+    "temperature": 1.0,
+    "top_k": null,
+    "top_p": 0.95,
+    "rounds": 10,
+    "round_time": 0.5,
+    "rows": 32,
+    "vocab_size": 50257
+  },
+  "results": {
+    "row_by_row": {
+      "ms_per_draw": 110.2778
+    },
+    "one_call": {
+      "ms_per_draw": 1.203
+    },
+    "one_generator": {
+      "ms_per_draw": 0.8645
+    }
+  },
+  "seconds": 17.1
+}

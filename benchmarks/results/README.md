@@ -123,4 +123,11 @@ generator for all rows.
 `sampling-0.3.0-c689de0-cpu-gpt2.json` comes from one thread of an Intel Xeon at 2.1 GHz in a cloud
 container, with PyTorch 2.13.0, on 1 January 2027: 32 rows over GPT-2's vocabulary of 50,257 tokens
 at a temperature of 1, in float32. A step's draw took 11.7 ms in one call where it took 39.3 ms row
-by row, and 38.7 ms with one generator for all rows. No GPU has run it yet.
+by row, and 38.7 ms with one generator for all rows.
+
+`sampling-0.3.0-9cca51d-cuda-gpt2-bfloat16.json` and
+`sampling-0.3.0-9cca51d-cuda-gpt2-bfloat16-top-p.json` come from an RTX 4070 under WSL2, with
+PyTorch 2.13.0, on 1 January 2027: the same 32 rows with the logits on the GPU, in bfloat16. A
+step's draw took 0.60 ms in one call where it took 31.7 ms row by row, with the logits moved to
+the host, and 0.28 ms with one generator for all rows. With `--top-p 0.95` it took 1.20 ms where
+it took 110.3 ms, and 0.86 ms with one generator.
