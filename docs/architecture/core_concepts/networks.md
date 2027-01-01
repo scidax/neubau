@@ -128,6 +128,11 @@ call for positions so leaves alone an output that is not asked for, such as a we
 returned beside the hidden states, which has no batch dimension. The plan is kept until the graph
 changes.
 
+On one CPU thread, the call in which a key-value cache reads 32 prompts of up to 128 tokens took
+911 ms instead of 2,109 ms this way, in a model 384 wide with six layers and GPT-2's vocabulary,
+and allocated 66 MiB instead of 791 MiB at its peak (`benchmarks/prompts.py`, see the
+[speed report](../reports/speed.md#generation)).
+
 Two other designs were weighed. A run setting does not fit: run settings choose how a network
 runs its nodes and leave what it returns alone, and this returns other shapes. A slice inside
 `generate` alone would have served only the built-in loop, while training loops need the same for

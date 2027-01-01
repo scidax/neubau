@@ -49,7 +49,9 @@ version is below 1.0, minor versions may change the public API and the save form
   that reads one position per sequence: the prompts, also those of continuous batching and of
   compiled prompts, the calls after a continuation, and each call of decoding without a cache. The
   logits of the other prompt positions, the whole vocabulary for each, are no longer computed: for
-  32 prompts of 128 tokens and GPT-2's vocabulary, 32 rows of logits and not 4,096.
+  32 prompts of 128 tokens and GPT-2's vocabulary, 32 rows of logits and not 4,096. On one CPU
+  thread that call took 911 ms instead of 2,109 ms in a model 384 wide with six layers, and
+  allocated 66 MiB instead of 791 MiB (`python -m benchmarks.prompts run`).
 - **A network without links saves as its nodes.** `Network.save` refused a network whose nodes
   were never linked. It now saves and loads such a network as the nodes it holds, which is how an
   adapter set is saved on its own; a network without nodes is refused as before.
