@@ -14,6 +14,15 @@ decoding, such as beam search, drive `cache.network` the same way. For the netwo
 refuses, and contexts longer than a network takes, `generate(..., use_cache=False)` decodes without
 one (see [Generation without a cache](#generation-without-a-cache)).
 
+A prompt's call runs every position through the layers, which fills the cache, and gives the loop
+the logits after each prompt's last token. Only those are computed: the loop asks the network for
+its output at these positions (`Network.outputs_at`, see [Outputs at chosen
+positions](networks.md#outputs-at-chosen-positions)), so the final norm and the projection onto
+the vocabulary see one position per prompt. The same holds for the prompts that continuous
+batching runs in freed rows, for the calls after a sequence took a continuation, and for every
+call of decoding without a cache, which runs the whole context for one new token. The calls that
+check a draft's tokens read the logits of every position and stay whole calls.
+
 ## Continuous batching
 
 A batch of one call per step keeps its rows until its longest sequence ends: a sequence that

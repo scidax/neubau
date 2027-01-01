@@ -70,6 +70,22 @@ version is below 1.0, minor versions may change the public API and the save form
   apart from their adapter nodes are refused with the reason, and `llama_state_dict`,
   `phi3_state_dict` and `gpt2_state_dict` refuse adapters that are not folded in. Which weights
   train stays with the training code. The architecture notes describe it ("Low-rank adapters").
+- **A network's outputs at chosen positions.** `network.outputs_at(positions, **inputs)` returns the
+  outputs at some positions of each sequence, `(batch,)` or `(batch, count)` of them, and computes
+  the end of the network for these alone: it picks the positions before the last nodes that work
+  position by position, such as the final norm and the projection onto the vocabulary, not after
+  them. A node says which inputs it maps along the last dimension only with the new
+  `Node.per_position_inputs`; the norms, `FullyConnectedNode`, `ReLUNode`, `LogSoftmaxNode` over the
+  last dimension, `TiedTokenProjectionNode`, `MultiTokenPredictionHeadNode` and an `OutputNode`
+  without a schema do, and a node of your own can. Other outputs are computed whole and picked
+  afterwards, so the result is that of a call for every network. A network compiled in place
+  compiles such a call apart, with the picking in its graph. `generate` uses it for every call
+  that reads one position per sequence: the prompts, also those of continuous batching and of
+  compiled prompts, the calls after a continuation, and each call of decoding without a cache. The
+  logits of the other prompt positions, the whole vocabulary for each, are no longer computed: for
+  32 prompts of 128 tokens and GPT-2's vocabulary, 32 rows of logits and not 4,096. On one CPU
+  thread that call took 911 ms instead of 2,109 ms in a model 384 wide with six layers, and
+  allocated 66 MiB instead of 791 MiB (`python -m benchmarks.prompts run`).
 - **A network without links saves as its nodes.** `Network.save` refused a network whose nodes
   were never linked. It now saves and loads such a network as the nodes it holds, which is how an
   adapter set is saved on its own; a network without nodes is refused as before.
@@ -171,6 +187,11 @@ version is below 1.0, minor versions may change the public API and the save form
   `CausalEncoderLayer text_encoder_0` instead of `CausalEncoderLayer 'text_encoder_0'`, because
   Dynamo of that release drops the `!r` of an f-string it traces. The name is now put together
   outside the traced code.
+- **Memory of key-value caches that are no longer used.** A `KVCache` and its network refer to each
+  other, so a cache that nothing else held kept its buffers until Python's cycle collector next ran,
+  and caches made one after the other added up. `KVCache.release()` gives the buffers back at once,
+  the cache is a context manager that releases at the end of its `with` block, and `generate`
+  releases the caches it makes itself. A released cache refuses calls.
 - **Linking a node before its source had inputs raised `KeyError`.** `Network.link` configures
   schemas as far as the graph allows, and failed with a bare `KeyError` of the source's key when
   a node that is no input node fed another before anything fed it, so a graph could only be
@@ -222,10 +243,11 @@ version is below 1.0, minor versions may change the public API and the save form
   compiled with the `aot_eager` backend.
 - The docs have a new structure and a website. `docs/guides` explains how to use neubau: first steps,
   a guide for every other feature, troubleshooting, and a reference built from the docstrings.
-  `docs/architecture` holds the principles, the structure, the implementation decisions, how to work
+  `docs/architecture` holds the principles, the structure, the core concepts of each part, how to work
   with the repository, and reports on speed, published models, transformations and several devices.
-  `docs/planning` holds the roadmap, ideas and an archive. The README is a short overview that links to
-  them. The tests run the examples of the guides as well as those of the README. The website is built
+  `docs/planning` holds the roadmap, ideas and an archive. The user guide also covers the settings of
+  single nodes and how to inspect a network. The README presents neubau as a toolkit, with its
+  features, a quickstart and links to the guides. The tests run the examples of the guides as well as those of the README. The website is built
   with Sphinx, an optional dependency group (`poetry install --with docs`), and published from `main`
   by a workflow. `docs/architecture.md`, `docs/roadmap.md` and `CONTRIBUTING.md` say where their
   contents went, since the README of 0.3.0 on PyPI links to them.

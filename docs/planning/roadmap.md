@@ -36,7 +36,7 @@ that the parts of the model are nodes, which can be frozen, extended, shared and
   that computes with the attention and norms of the layer it came from, held as a child node, so an extension with
   mixtures writes and holds them once. Two things remain. Whether a weight trains is part of a node's saved state, so a
   model frozen after its first save is saved again in full; [freeze it
-  first](../architecture/implementation_decisions/transformations.md#extensions-beside-one-copy-of-a-model). It needs a
+  first](../architecture/core_concepts/transformations.md#extensions-beside-one-copy-of-a-model). It needs a
   decision on the save format: weights addressed by their content, or the frozen flag kept outside the node's state. And
   the shared layer stays whole in memory, with dense feed-forward weights that the layer around the mixture never runs;
   a layer whose feed-forward part is a node of its own would let a sharing layer leave them out. Low-rank adapters leave
@@ -104,7 +104,7 @@ that the parts of the model are nodes, which can be frozen, extended, shared and
   dropout attends with scaled dot-product attention and a dense mask while it trains (see
   [Retired](archive.md#retired)). It is built as `attention_kernel="varlen"`: causal layers with a document index take
   it on CUDA in half precision, with padding on the right and without attention dropout
-  ([decisions](../architecture/implementation_decisions/attention.md#packed-documents)), and tests compare its outputs
+  ([decisions](../architecture/core_concepts/attention.md#packed-documents)), and tests compare its outputs
   and gradients with the dense mask's through a stand-in on the CPU. Open: the tests on a CUDA device, which also check
   that the kernel refuses float32 and what its window counts, and the timing against flex attention and a dense mask
   with `python -m benchmarks.attention run --cases documents`. What it has to beat on an RTX 4090, at
@@ -122,7 +122,7 @@ that the parts of the model are nodes, which can be frozen, extended, shared and
 
   Built: the optional `continuations` input beside the document index
   ([guide](../guides/advanced/packed_documents.md#one-prompt-several-replies),
-  [decisions](../architecture/implementation_decisions/attention.md#prompts-shared-by-several-continuations)). Tests
+  [decisions](../architecture/core_concepts/attention.md#prompts-shared-by-several-continuations)). Tests
   show on a CPU that each reply gets the logits and gradients of a row of its own, under the dense mask and under flex
   attention's block mask. Open: the tests that need a CUDA device, and the timing against one row per reply with
   `python -m benchmarks.attention run --cases continuations`, for pairs and for groups of 8.

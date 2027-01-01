@@ -18,6 +18,11 @@ class ReLUNode(Node):
         self.type = "relu_node"
         self.model = torch.nn.ReLU()
 
+    def per_position_inputs(self) -> tuple[int, ...]:
+        """The input: every entry is computed alone."""
+
+        return (0,)
+
     def __call__(self, x: Tensor) -> tuple[Tensor, ...]:
         """Apply ReLU."""
 
@@ -48,6 +53,14 @@ class LogSoftmaxNode(Node):
         if "dim" not in payload:
             raise ValueError(f"LogSoftmaxNode payload missing 'dim': {payload}")
         return cls(name=name, dim=int(payload["dim"]))
+
+    def per_position_inputs(self) -> tuple[int, ...]:
+        """The input, if the softmax is over its last dimension and so within each position."""
+
+        schemas = self.input_schemas
+        # A batched tensor has one dimension more than the schema
+        last = self.dim == -1 or (schemas is not None and self.dim == len(schemas[0]))
+        return (0,) if last else ()
 
     def __call__(self, x: Tensor) -> tuple[Tensor, ...]:
         """Apply log-softmax."""

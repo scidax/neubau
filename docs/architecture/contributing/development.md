@@ -37,6 +37,7 @@ formatting. GitHub skips them on its own.
 | Check the types | `poetry run mypy` |
 | Run all tests | `poetry run pytest` |
 | Run the tests of one part | `poetry run pytest tests/unit/test_lora.py` |
+| Measure the test coverage, the number of the README's badge | `poetry run pytest --cov` |
 | Run the examples of the README and the guides | `poetry run pytest tests/unit/test_docs_examples.py` |
 | Build the website of the docs | `poetry run python -m sphinx -W --keep-going -b html docs docs/_build/html` |
 
@@ -45,7 +46,7 @@ The first four are what the CI runs.
 ## Add a node type
 Is it a new type? A layer that differs in one choice from an existing one is better an
 [option](#add-a-layer-option) of it, and a computation without weights that only you need is a
-[function node](../../guides/getting_started/own_nodes.md#a-node-from-a-function). Otherwise, in the module of
+[function node](../../guides/getting_started/custom_nodes.md#a-node-from-a-function). Otherwise, in the module of
 `neubau/node_types/` that fits best:
 1. Write a constructor with typed arguments that calls `super().__init__` and sets a stable `type` string
 2. If the node has weights, assign its module to `self.model` and set `self.trainable = True`
@@ -56,13 +57,16 @@ Is it a new type? A layer that differs in one choice from an existing one is bet
 6. Build the node again in `from_persisted_config`, or in `from_persisted_storage` if it needs its child nodes
 7. If it holds other nodes, return them from `child_nodes`, always in the same order, and say with
    `include_own_parameters_with_children` whether it has weights besides theirs
-8. Export it from `neubau/node_types/__init__.py` and `neubau/__init__.py`, and add it to the
+8. If it maps an input along the last dimension only, as a norm or a linear layer does, return the port from
+   `per_position_inputs`, so that [`outputs_at`](../core_concepts/networks.md#outputs-at-chosen-positions) computes it at
+   the chosen positions only
+9. Export it from `neubau/node_types/__init__.py` and `neubau/__init__.py`, and add it to the
    [reference of the nodes](../../guides/reference/api/nodes.md)
-9. Test the shapes and the errors in `tests/unit/`, and a run in a network with saving and loading in
+10. Test the shapes and the errors in `tests/unit/`, and a run in a network with saving and loading in
    `tests/integration/`
 
 Saved files name the class by its module and name, so both have to stay importable. A node around a plain function needs
-the function registered with `register_callable`. [Nodes](../implementation_decisions/nodes.md) explains the contract in
+the function registered with `register_callable`. [Nodes](../core_concepts/nodes.md) explains the contract in
 detail.
 
 ## Add a layer option
@@ -78,7 +82,7 @@ at once. A new one has to leave all layers as they are that don't use it:
 5. Add a field to `ModelFactorySpec` that enters the fingerprint only when it's set
 
 ## Add a run setting
-A [run setting](../implementation_decisions/run_settings.md) changes how a node computes and not what:
+A [run setting](../core_concepts/run_settings.md) changes how a node computes and not what:
 1. Name it in `RUN_SETTING_NAMES` in `run_settings.py` and check its values in `validate_run_setting`
 2. List it with its default in `RUN_SETTINGS` of every node type that takes it, and make it a property with
    `base_node.run_setting`
@@ -94,7 +98,7 @@ If its layers are Llama's with different choices, `factories/llama.py` only need
 3. Compare it with Transformers' model in `tests/integration/test_llama_transformers.py`, with small random weights, for
    all options that change the result
 4. Add it to [published models](../../guides/getting_started/published_models.md) and to the
-   [map of the weights](../implementation_decisions/factories.md#published-weights)
+   [map of the weights](../core_concepts/factories.md#published-weights)
 
 ## Write docs
 - The [guides](../../guides/getting_started/index.md) are for users and start from what they want to do. How something

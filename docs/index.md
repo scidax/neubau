@@ -13,7 +13,7 @@ GPT-2, Llama and Qwen, and you can change, extend and grow them after the traini
 | Section | What it has |
 |---|---|
 | [Getting started](guides/getting_started/index.md) | Install neubau, build a first network, and a short guide for every goal after that |
-| [User guide](guides/advanced/index.md) | Every topic in depth: experts, adapters, growing models, fast generation, several GPUs |
+| [User guide](guides/advanced/index.md) | Every topic in depth: layer options, node settings, experts, adapters, growing models, fast generation, several GPUs |
 | [Reference API](guides/reference/index.md) | Every class, function and setting |
 | [Troubleshooting](guides/troubleshooting.md) | Common problems and their solutions |
 

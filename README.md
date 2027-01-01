@@ -5,55 +5,158 @@
 
 # neubau
 
+<!-- The coverage is the result of `poetry run pytest --cov` on a machine without a GPU, last on 31 December 2026 -->
 [![CI](https://github.com/scidax/neubau/actions/workflows/ci.yml/badge.svg)](https://github.com/scidax/neubau/actions/workflows/ci.yml)
+[![Test coverage](https://img.shields.io/badge/coverage-95%25-brightgreen)](https://github.com/scidax/neubau/blob/main/docs/architecture/contributing/development.md)
+[![Docs](https://img.shields.io/badge/docs-guides-blue)](https://github.com/scidax/neubau/blob/main/docs/index.md)
+[![Code style: Ruff](https://img.shields.io/badge/code%20style-ruff-261230)](https://github.com/astral-sh/ruff)
 [![PyPI](https://img.shields.io/pypi/v/neubau)](https://pypi.org/project/neubau/)
 [![Python versions](https://img.shields.io/pypi/pyversions/neubau)](https://pypi.org/project/neubau/)
+[![PyTorch 2.10 or newer](https://img.shields.io/badge/PyTorch-2.10%2B-EE4C2C)](https://pytorch.org/)
 [![Licence](https://img.shields.io/github/license/scidax/neubau?label=licence)](https://github.com/scidax/neubau/blob/main/LICENSE)
+[![Status](https://img.shields.io/pypi/status/neubau)](https://pypi.org/project/neubau/)
 
-**Build PyTorch models from parts you can name, share between models and save on their own.**
+neubau is a toolkit for building neural networks in PyTorch. You put a model together from named parts, and every part
+can be shared between models, saved on its own, swapped and grown, also after the training.
 
-neubau describes a model as a graph of named nodes. Put the same node object into two networks and both use
-the same parameters. Save the networks together and that node is stored once, as a part of its own; load them
-and both networks share one node object again. Networks are `torch.nn.Module`s, so PyTorch optimisers, devices
-and `state_dict()` work as usual.
+In plain PyTorch a model is one module with one set of weights. To use its encoder in a second model, to save one part
+alone or to replace a layer of a trained model, you write code of your own each time. neubau describes a model as a
+graph of named nodes instead. Put the same node into two networks, and both train the same weights. Save them together,
+and the node is stored once. Load GPT-2 or Llama, and every layer is a node that you can freeze, adapt, replace or
+extend. A network is still a `torch.nn.Module`, so your optimiser, your training loop and `torch.compile` work as before.
+
+If you try out architectures, you change a graph instead of rewriting a class. If you train several models on common
+parts, such as an encoder with several heads, a policy with its critic or one model with many adapters, neubau keeps one
+copy of what they share. If you start from a published model, you work on its parts one by one.
+
+neubau aims for:
+- **Models you can read and change.** Every part has a name, every connection is explicit, and a part that doesn't fit
+  is named in the error. Add, replace or insert nodes at any time
+- **Shared parts, saved once.** Networks that hold the same node train the same weights. A checkpoint stores the node
+  once, and loading brings the sharing back
+- **Complete models from one call.** Recipes build language models, vision Transformers, encoders of images and text and
+  policies for reinforcement learning, dense or with mixtures of experts. The layers have the options of the open models
+  of today: rotary positions, grouped-query attention, RMS norms, SwiGLU
+- **Pretrained models as graphs.** GPT-2, Llama, Mistral, Qwen and Phi load with their published weights and
+  [compute what Transformers computes](https://github.com/scidax/neubau/blob/main/docs/architecture/reports/published_models.md). Fine-tune them with adapters, extend them beside
+  one copy of the model, quantise them, and give the weights back to Transformers
+- **Models that grow.** Widen, deepen or prune a trained network, or turn its layers into mixtures of experts. Each step
+  tells whether the outputs stay the same
+- **Fast generation.** A key-value cache with compiled steps, more prompts than rows, paged memory and 8-bit keys and
+  values, and speculative decoding with a draft model
+- **Still plain PyTorch.** No training loop to adopt and no trainer to configure. A dense language model runs
+  [as fast as one written by hand](https://github.com/scidax/neubau/blob/main/docs/architecture/reports/speed.md)
+
+## Features
+### Building blocks
+| Area | What neubau has | Guide |
+|---|---|---|
+| **Nodes** | Dense and convolutional layers, embeddings, attention, Transformer layers, norms, pooling, and your own modules and functions | [Build a network](https://github.com/scidax/neubau/blob/main/docs/guides/getting_started/build_a_network.md), [custom nodes](https://github.com/scidax/neubau/blob/main/docs/guides/getting_started/custom_nodes.md) |
+| **Network recipes** | Language models, also with several tokens ahead, image classifiers and autoencoders, encoders of images and text, policies, sequence to sequence | [Network recipes](https://github.com/scidax/neubau/blob/main/docs/guides/getting_started/network_recipes.md) |
+| **Layer options** | Rotary, learned and sinusoidal positions, grouped-query attention, QK norm, sliding windows, RMS norms, SwiGLU, dropout | [Transformer layer options](https://github.com/scidax/neubau/blob/main/docs/guides/advanced/transformer_layer_options.md) |
+| **Mixtures of experts** | Sparse layers in which each token uses a few experts, pools of experts that layers share, routing statistics | [Mixtures of experts](https://github.com/scidax/neubau/blob/main/docs/guides/advanced/mixtures_of_experts.md) |
+| **Pretrained models** | GPT-2, Llama, Mistral, Qwen2, Qwen3, Phi-3 and Phi-4 with their weights, and back to Transformers | [Published models](https://github.com/scidax/neubau/blob/main/docs/guides/getting_started/published_models.md) |
+| **Fine-tuning** | Low-rank adapters (LoRA) as nodes, new layers and experts beside a frozen model, settings per node | [Low-rank adapters](https://github.com/scidax/neubau/blob/main/docs/guides/advanced/low_rank_adapters.md), [extend a model](https://github.com/scidax/neubau/blob/main/docs/guides/advanced/extend_a_model.md), [node settings](https://github.com/scidax/neubau/blob/main/docs/guides/advanced/node_settings.md) |
+| **Transformations** | Wider, deeper, pruned, split into experts, merged | [Transform and grow networks](https://github.com/scidax/neubau/blob/main/docs/guides/advanced/transform_and_grow.md) |
+| **Training** | Compiled networks, flex attention, packed documents, checkpointed activations, several GPUs, a history of what each node was trained on | [Optimisation and speed](https://github.com/scidax/neubau/blob/main/docs/guides/advanced/performance.md), [several devices](https://github.com/scidax/neubau/blob/main/docs/guides/advanced/several_devices.md), [training history](https://github.com/scidax/neubau/blob/main/docs/guides/advanced/training_history.md) |
+| **Generation** | Sampling, stop conditions, log-probabilities, the key-value cache, speculative decoding | [Generate text](https://github.com/scidax/neubau/blob/main/docs/guides/getting_started/generate_text.md), [faster generation](https://github.com/scidax/neubau/blob/main/docs/guides/advanced/faster_generation.md) |
+| **Deployment** | Weights in 8 or 4 bits, programs of `torch.export` | [Quantisation](https://github.com/scidax/neubau/blob/main/docs/guides/advanced/quantisation.md), [export](https://github.com/scidax/neubau/blob/main/docs/guides/advanced/export.md) |
+| **Persistence** | Nodes, networks and checkpoints of several networks, each node stored once by its content | [Save and load](https://github.com/scidax/neubau/blob/main/docs/guides/getting_started/save_and_load.md) |
+
+### Share parts between models
+A node is an object. Put it into as many networks as you like, and they all use its weights: an encoder under two heads,
+a language model and the same model with more heads, or one pool of experts for all layers. Training any of the networks
+trains the shared node, and a checkpoint stores it once.
+
+![Two networks, classifier and regressor, use one shared encoder node; save_checkpoint stores it once.](https://raw.githubusercontent.com/scidax/neubau/main/docs/shared-node.svg)
+
+[Shared nodes](https://github.com/scidax/neubau/blob/main/docs/guides/getting_started/shared_nodes.md) shows how to train and save them.
+
+### Start from a pretrained model
+A published model loads as a graph of named nodes with its weights, so each layer is yours to work on:
+
+```python no-run
+from safetensors.torch import load_file
+
+from neubau.factories import build_gpt2_lm
+from neubau.lora import add_lora_adapters
+
+gpt2 = build_gpt2_lm(load_file("model.safetensors"))  # the published weights of GPT-2
+gpt2.requires_grad_(False)  # freeze the model ...
+adapters = add_lora_adapters(gpt2, rank=8, alpha=16.0, slots="attention")  # ... and train small adapters beside it
+```
+
+The same works for Llama, Mistral, Qwen and Phi. [Published models](https://github.com/scidax/neubau/blob/main/docs/guides/getting_started/published_models.md) explains
+where the weights come from and how they go back to Transformers.
+
+### Change a trained model
+A trained network isn't final. Insert a node, swap one, add layers or experts, or make the model wider. For each step
+the guides say whether the outputs stay the same. [Extend a model](https://github.com/scidax/neubau/blob/main/docs/guides/advanced/extend_a_model.md) and
+[transform and grow networks](https://github.com/scidax/neubau/blob/main/docs/guides/advanced/transform_and_grow.md) have the steps, and a
+[report](https://github.com/scidax/neubau/blob/main/docs/architecture/reports/transformations.md) measures how far each change moves the outputs.
+
+## Quickstart
+Install neubau:
+
+```bash
+pip install neubau
+```
+
+The core features in Python:
 
 ```python
 import torch
 
-from neubau import FullyConnectedNode, InputNode, Network, OutputNode, ReLUNode, load_checkpoint, save_checkpoint
+from neubau import FullyConnectedNode, InputNode, Network, OutputNode, ReLUNode
+from neubau import generate, load_checkpoint, save_checkpoint
+from neubau.factories import ModelFactorySpec, build_default_lm
+from neubau.utils import collect_unique_parameters
 from neubau.visualization import render_graph_tree
 
-encoder = FullyConnectedNode(name="encoder", in_features=16, out_features=32)  # the shared part
+# Build a network: name the nodes, then link them. A schema is the shape of one sample
+encoder = FullyConnectedNode(name="encoder", in_features=16, out_features=32)
 
 
-def build_network(name: str, num_outputs: int) -> Network:
+def with_head(name: str, num_outputs: int) -> Network:
     network = Network(
         name=name,
         nodes={
-            "features": InputNode(name="features", schema=[16]),  # one sample, without the batch dimension
+            "features": InputNode(name="features", schema=[16]),
             "encoder": encoder,
             "relu": ReLUNode(name="relu"),
             "head": FullyConnectedNode(name="head", in_features=32, out_features=num_outputs),
             "output": OutputNode(name="output"),
         },
     )
-    network.link("features", "encoder")
-    network.link("encoder", "relu")
-    network.link("relu", "head")
-    network.link("head", "output")
+    for source, target in [("features", "encoder"), ("encoder", "relu"), ("relu", "head"), ("head", "output")]:
+        network.link(source, target)
     return network
 
 
-classifier = build_network("classifier", num_outputs=10)
-regressor = build_network("regressor", num_outputs=1)
+# Share a node: both networks hold the same encoder, and with it the same weights
+classifier, regressor = with_head("classifier", num_outputs=10), with_head("regressor", num_outputs=1)
 
-# One checkpoint under .parts/: the encoder is written once, and both network manifests refer to it.
+# Look at it: the graph from the inputs to the outputs
+print(render_graph_tree(regressor.export_graph_repr()))
+
+# Train with plain PyTorch. A network is a torch.nn.Module: inputs go in by name, outputs come back by name
+optimizer = torch.optim.AdamW(collect_unique_parameters([classifier, regressor]), lr=1e-3)
+features, labels, targets = torch.randn(8, 16), torch.randint(0, 10, (8,)), torch.randn(8, 1)
+loss = torch.nn.functional.cross_entropy(classifier(features=features)["output"], labels)
+loss = loss + torch.nn.functional.mse_loss(regressor(features=features)["output"], targets)
+loss.backward()
+optimizer.step()
+
+# Save both in one checkpoint. The encoder is stored once, and loading brings the sharing back
 checkpoint_id = save_checkpoint(name="two_heads", networks={"classifier": classifier, "regressor": regressor})
 networks = load_checkpoint(checkpoint_id).networks
-assert networks["classifier"].nodes["encoder"] is networks["regressor"].nodes["encoder"]
+print(networks["classifier"].nodes["encoder"] is networks["regressor"].nodes["encoder"])
 
-logits = networks["classifier"](features=torch.randn(8, 16))["output"]  # shape (8, 10)
-print(render_graph_tree(networks["regressor"].export_graph_repr()))
+# Or start from a recipe: a complete Transformer language model from one call, which generates right away
+lm = build_default_lm(ModelFactorySpec(vocab_size=100, d_model=32, num_heads=4, d_ff=64, max_seq_len=16)).eval()
+prompts = torch.tensor([[5, 8, 13, 21]])
+tokens, _ = generate(lm, prompts, pad_mask=torch.zeros_like(prompts, dtype=torch.bool), max_new_tokens=8)
+print(list(lm.nodes), tokens.shape)
 ```
 
 ```text
@@ -68,83 +171,24 @@ node: features (#0 features)
       └─ node: head (#3 head)
          ↓ edge: head.out0 -> output.in0
          └─ node: output (#4 output)
+
+True
+['input_ids', 'pad_mask', 'causal_mask', 'text_embed', 'text_pos', 'text_encoder_0', 'text_encoder_ln', 'lm_head', 'logits'] torch.Size([1, 8])
 ```
 
-This is the whole example. The [quickstart](https://github.com/scidax/neubau/blob/main/docs/guides/getting_started/quickstart.md) builds it step by step and trains it.
+The [quickstart guide](https://github.com/scidax/neubau/blob/main/docs/guides/getting_started/quickstart.md) builds this step by step. The other guides of
+[getting started](https://github.com/scidax/neubau/blob/main/docs/guides/getting_started/index.md) cover networks of your own, recipes, published models, training, saving
+and generation, and the [user guide](https://github.com/scidax/neubau/blob/main/docs/guides/advanced/index.md) everything else, from mixtures of experts to several GPUs.
 
-neubau is pre-alpha: the API and the save format may still change between versions (see
-[Status](https://github.com/scidax/neubau/blob/main/README.md#status)).
-
-## Install
+## Installation
+neubau needs Python 3.12 to 3.14 and PyTorch 2.10 or newer:
 
 ```bash
 pip install neubau
 ```
 
-neubau needs Python 3.12 to 3.14 and PyTorch 2.10 or newer. The
-[installation guide](https://github.com/scidax/neubau/blob/main/docs/guides/getting_started/installation.md) explains how to choose the PyTorch build for your GPU and how to
-install the newest code.
-
-## Why neubau
-
-- **Graphs you can read and change.** Every part has a name, every connection is explicit, and a part that doesn't fit is
-  named in the error. Add, replace or insert nodes at any time, also after the training
-- **Shared parts, saved once.** Networks that use the same node object train the same weights. A checkpoint stores the
-  part once, and loading brings the sharing back
-- **Models that grow.** Widen, deepen or prune a trained network, or turn its layers into mixtures of experts. Each step
-  tells whether the outputs stay the same
-- **Published models as graphs.** GPT-2, Llama, Mistral, Qwen and Phi load with their weights. Freeze, extend or adapt
-  their parts one by one, beside one copy of the model
-- **Still plain PyTorch.** A network is a `torch.nn.Module`. Your optimiser, your training loop and `torch.compile` work
-  as usual, and a dense language model runs [as fast as one written by hand](https://github.com/scidax/neubau/blob/main/docs/architecture/reports/speed.md)
-
-![Two networks, classifier and regressor, use one shared encoder node; save_checkpoint stores it once.](https://raw.githubusercontent.com/scidax/neubau/main/docs/shared-node.svg)
-
-## What you can do with it
-
-| I want to ... | Guide |
-|---|---|
-| Connect nodes into a network of my own | [Build a network](https://github.com/scidax/neubau/blob/main/docs/guides/getting_started/build_a_network.md) |
-| Get a complete Transformer with one call | [Ready-made networks](https://github.com/scidax/neubau/blob/main/docs/guides/getting_started/ready_made_networks.md) |
-| Load GPT-2, Llama, Mistral, Qwen or Phi | [Published models](https://github.com/scidax/neubau/blob/main/docs/guides/getting_started/published_models.md) |
-| Train a network | [Train a network](https://github.com/scidax/neubau/blob/main/docs/guides/getting_started/train.md) |
-| Save and load nodes, networks and checkpoints | [Save and load](https://github.com/scidax/neubau/blob/main/docs/guides/getting_started/save_and_load.md) |
-| Generate text | [Generate text](https://github.com/scidax/neubau/blob/main/docs/guides/getting_started/generate_text.md), [faster generation](https://github.com/scidax/neubau/blob/main/docs/guides/advanced/faster_generation.md) |
-| Turn my own module into a node | [Your own nodes](https://github.com/scidax/neubau/blob/main/docs/guides/getting_started/own_nodes.md) |
-| Build mixtures of experts | [Mixtures of experts](https://github.com/scidax/neubau/blob/main/docs/guides/advanced/mixtures_of_experts.md) |
-| Fine-tune with low-rank adapters | [Low-rank adapters](https://github.com/scidax/neubau/blob/main/docs/guides/advanced/low_rank_adapters.md) |
-| Add layers or experts to a trained model | [Extend a model](https://github.com/scidax/neubau/blob/main/docs/guides/advanced/extend_a_model.md), [transform and grow](https://github.com/scidax/neubau/blob/main/docs/guides/advanced/transform_and_grow.md) |
-| Make a model smaller or faster | [Quantisation](https://github.com/scidax/neubau/blob/main/docs/guides/advanced/quantisation.md), [optimisation and speed](https://github.com/scidax/neubau/blob/main/docs/guides/advanced/performance.md) |
-| Use several GPUs | [Several devices](https://github.com/scidax/neubau/blob/main/docs/guides/advanced/several_devices.md) |
-
-A complete Transformer language model, for example, is nine named nodes:
-
-```python
-import torch
-
-from neubau import generate
-from neubau.factories import ModelFactorySpec, build_default_lm
-
-lm = build_default_lm(ModelFactorySpec(vocab_size=100, d_model=32, num_heads=4, d_ff=64, max_seq_len=16)).eval()
-print(list(lm.nodes))
-
-prompts = torch.tensor([[5, 8, 13, 21]])
-tokens, _ = generate(lm, prompts, pad_mask=torch.zeros_like(prompts, dtype=torch.bool), max_new_tokens=8)
-print(tokens.shape)
-```
-
-```text
-['input_ids', 'pad_mask', 'causal_mask', 'text_embed', 'text_pos', 'text_encoder_0', 'text_encoder_ln', 'lm_head', 'logits']
-torch.Size([1, 8])
-```
-
-## When to use something else
-
-- **One model whose parts you will not share or save separately:** a plain `torch.nn.Module` needs less code
-- **Pretrained models in general:** [Hugging Face Transformers](https://github.com/huggingface/transformers) has far more
-  of them. neubau loads the published weights of a few families and ships none itself
-- **A training framework:** neubau has no training loop. Use plain PyTorch or a training library around it
-- **A stable file format:** files saved by one version may not load with the next before 1.0
+The [installation guide](https://github.com/scidax/neubau/blob/main/docs/guides/getting_started/installation.md) explains how to choose the PyTorch build for your GPU and
+how to install the newest code.
 
 ## Key conventions
 

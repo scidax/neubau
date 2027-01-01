@@ -1,5 +1,5 @@
 # Factories
-Functions that return a complete network. [Ready-made networks](../../getting_started/ready_made_networks.md) and
+Functions that return a complete network. [Network recipes](../../getting_started/network_recipes.md) and
 [published models](../../getting_started/published_models.md) show them in use.
 
 ## Specifications

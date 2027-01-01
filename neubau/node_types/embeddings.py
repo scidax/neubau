@@ -409,6 +409,11 @@ class TiedTokenProjectionNode(Node):
         self.initialized_in_network = True
         return list(output_schema)
 
+    def per_position_inputs(self) -> tuple[int, ...]:
+        """The hidden states: each position's logits come from its own hidden state."""
+
+        return (0,)
+
     def __call__(self, x: Tensor) -> tuple[Tensor, ...]:
         """Apply tied vocabulary projection, or the quantised copy of the embedding weight that quantisation gave it."""
 

@@ -108,3 +108,5 @@ print(torch.equal(deeper(**inputs)["logits"], logits))
 True
 ```
 A model with experts is no longer in Llama's layout, so `llama_state_dict` refuses it.
+
+**Next:** [transform and grow networks](transform_and_grow.md) to change the model itself.

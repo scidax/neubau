@@ -112,4 +112,7 @@ Train the result afterwards, so that its new routers learn which expert suits wh
 - **Other networks that share the node** keep the old one. `replace_ffn_node` changes a feed-forward part that several
   layers of a network share
 - **Compare several candidates** by making a second network over the same nodes, see
-  [share parts](../getting_started/share_parts.md#a-second-network-over-all-nodes)
+  [shared nodes](../getting_started/shared_nodes.md#a-second-network-over-all-nodes)
+
+**Next:** the [report on transformations](../../architecture/reports/transformations.md) measures how far each change moves
+the outputs of a trained model.

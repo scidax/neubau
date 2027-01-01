@@ -24,7 +24,7 @@ neubau has nodes for the usual layers, all of them listed in the [reference](../
 | Attention and norms | `SelfAttentionNode`, `CrossAttentionNode`, `MultiHeadAttentionNode`, `LayerNormNode`, `RMSNormNode` |
 | Mixtures of experts | `SparseTopKMoELayerNode`, `MoELayerNode`, `FFNExpertNode`, `SoftmaxGatingNode` |
 
-If one is missing, [write your own](own_nodes.md).
+If one is missing, write a [custom node](custom_nodes.md).
 
 ## Link them
 `link(source, target)` connects the output of one node to the input of another. You can link in any order, as neubau works
@@ -171,4 +171,4 @@ print(network.execution_order)
 ```
 A new part has new parameters, so build the optimiser again after a change.
 
-**Next:** [train the network](train.md), or skip the linking with [ready-made networks](ready_made_networks.md).
+**Next:** [train the network](train.md), or skip the linking with [network recipes](network_recipes.md).

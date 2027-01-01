@@ -8,7 +8,7 @@ For everyone who wants to change neubau or to know exactly how it works. To use 
 |---|---|
 | [Principles](principles.md) | What does neubau value, why, and how does the code follow it? |
 | [Structure of the repo](structure.md) | What is where, and why? What happens when a network runs, is saved and is loaded? |
-| [Implementation decisions](implementation_decisions/index.md) | Why is every part implemented the way it is? |
+| [Core concepts](core_concepts/index.md) | How does every part work inside, and why is it implemented that way? |
 
 **Change it**
 

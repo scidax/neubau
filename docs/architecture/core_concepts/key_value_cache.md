@@ -256,6 +256,19 @@ network chooses in Python before each call: with `fullgraph=True` PyTorch report
 otherwise it runs the frames that raised it without compiling them. Copies of `cache.network` raise
 as well, since the cache holds buffers for the original layers only.
 
+The cache holds its network and the network holds the cache, as a module attribute and as the run
+setting `kv_cache`, so the two form a reference cycle. Reference counting alone never frees a cache
+that nothing else holds: its buffers stay allocated until Python's cycle collector runs, which
+counts container objects and knows nothing of the gigabytes behind a tensor. A loop that makes one
+cache per batch therefore held several dead caches at once, in neubau-lm's reinforcement learning
+up to 3.1 GiB on an RTX 4070 beside 1.2 GiB of live tensors. A weak reference in either direction
+would break the cycle, and with it code that keeps only one of the two: `KVCache(...).network`
+would lose its cache, or a cache its network. `KVCache.release()` frees the buffers instead, at a
+moment the caller chooses: it empties the lists of keys, values and scales in place and drops the
+document index, keeps the lengths and the block table, and marks the cache, whose network then
+refuses calls. The cache is a context manager that releases on the way out, and `generate` releases
+the caches it makes itself, also when it raises; a cache passed to it stays as it is.
+
 The cache numbers its layers in the order the network runs them, recursing into composite nodes
 in the order their networks run their nodes. That order can differ from the order of a network's
 `nodes`: a network saved and loaded lists them sorted by key. The cache refuses networks it

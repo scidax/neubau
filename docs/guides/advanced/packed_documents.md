@@ -135,3 +135,5 @@ a copy of the prompt's last token and leave the prompt's own last place out of t
 
 How much time this saves isn't measured yet ([roadmap](../../planning/roadmap.md)). Time your own rows with
 `python -m benchmarks.attention run --cases continuations`.
+
+**Next:** [optimisation and speed](performance.md#attention) for the attention kernels.

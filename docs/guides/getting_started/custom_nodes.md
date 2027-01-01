@@ -1,10 +1,11 @@
-# Your own nodes
+# Custom nodes
 How to turn a function or a PyTorch module of yours into a node, and save it with the network.
 
 - [A node from a function](#a-node-from-a-function)
 - [A node with weights](#a-node-with-weights)
 - [A node with settings](#a-node-with-settings)
 - [Several inputs and outputs](#several-inputs-and-outputs)
+- [Work position by position](#work-position-by-position)
 - [Save it](#save-it)
 
 ## A node from a function
@@ -166,6 +167,46 @@ print({name: tuple(output.shape) for name, output in outputs.items()})
 ```text
 {'first': (2, 3), 'second': (2, 3)}
 ```
+
+## Work position by position
+[`outputs_at`](../advanced/performance.md#outputs-at-some-positions-only) returns a network's outputs at some positions of
+each sequence. A node that maps the last dimension only, so that no position depends on another, can say so. The network
+then gives it the chosen positions alone:
+```python
+class ScaleEachNode(ScaleNode):
+    """A scale node that prints the shape it gets, and says that it treats every position alone."""
+
+    def __call__(self, value: Tensor) -> tuple[Tensor, ...]:
+        print("scaling", tuple(value.shape))
+        return super().__call__(value)
+
+    def per_position_inputs(self) -> tuple[int, ...]:
+        return (0,)  # the first input port
+
+
+sequences = Network(
+    name="sequences",
+    nodes={
+        "x": InputNode(name="x", schema=[5, 8]),
+        "scale": ScaleEachNode("scale", scale=2.0),
+        "y": OutputNode(name="y"),
+    },
+)
+sequences.link("x", "scale")
+sequences.link("scale", "y")
+x = torch.randn(2, 5, 8)
+whole = sequences(x=x)["y"]
+last = sequences.outputs_at(torch.tensor([4, 4]), x=x)["y"]
+print(tuple(whole.shape), tuple(last.shape), torch.equal(last, whole[:, 4]))
+```
+```text
+scaling (2, 5, 8)
+scaling (2, 1, 8)
+(2, 5, 8) (2, 8) True
+```
+Without `per_position_inputs` the result is the same, but the node scales all five positions before the network picks one
+of each sequence. Don't return a port if the node mixes positions, as an average over the sequence does: `outputs_at`
+would then return other values than a call. neubau's norms, linear layers and vocabulary projections return theirs.
 
 ## Save it
 A saved node records its class by module and name. So the class has to be in a file that Python can import when the network

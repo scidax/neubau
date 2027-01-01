@@ -24,4 +24,4 @@ lm.set_run_settings(nodes=["text_encoder_0"], activation_checkpointing=False)  #
 - **Later calls win.** A call without `nodes` replaces what was set for single nodes
 - `lm.run_settings` returns what's set for the whole network
 
-How they work inside is in [run settings](../../architecture/implementation_decisions/run_settings.md).
+How they work inside is in [run settings](../../architecture/core_concepts/run_settings.md).

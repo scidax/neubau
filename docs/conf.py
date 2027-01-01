@@ -15,6 +15,8 @@ from sphinx.application import Sphinx
 
 DOCS_FOLDER = Path(__file__).resolve().parent
 REPOSITORY = "https://github.com/scidax/neubau"
+# The pages of the top menu that have no pages below them
+SINGLE_PAGES = ("guides/troubleshooting", "CONTRIBUTING")
 
 project = "neubau"
 author = "The neubau contributors"
@@ -55,12 +57,15 @@ html_theme_options = {
     "header_links_before_dropdown": 100,
     "navbar_align": "left",
     "show_prev_next": True,
-    # The front page has no list of its headings beside it
-    "secondary_sidebar_items": {"**": ["page-toc"], "index": []},
+    # The front page has no list of its headings beside it, and the single pages have theirs on the left
+    "secondary_sidebar_items": {"**": ["page-toc"], "index": [], **{page: [] for page in SINGLE_PAGES}},
     "footer_start": ["copyright"],
     "footer_end": [],
 }
 html_favicon = "resources/logo.svg"
+templates_path = ["resources/templates"]
+# A section lists its pages on the left. A single page lists its sections there instead
+html_sidebars = {page: ["sidebar-collapse", "page-sections"] for page in SINGLE_PAGES}
 html_static_path = ["resources/top_menu.js", "resources/style.css"]
 html_js_files = ["top_menu.js"]
 html_css_files = ["style.css"]

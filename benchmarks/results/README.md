@@ -1,7 +1,7 @@
 # Benchmark results
 
-The files of the speed test and of the attention kernels, with the commits and machines they come
-from. What the newest of them show is in the
+The files of the speed test, of the attention kernels and of the prompts' call, with the commits
+and machines they come from. What the newest of them show is in the
 [speed report](../../docs/architecture/reports/speed.md).
 
 ## Speed test
@@ -92,3 +92,14 @@ and the highest peak of a training step was 4,310 MiB.
 
 `--device cpu --size tiny` only checks that the script runs, and its numbers say nothing about the
 kernels.
+
+## Prompts
+
+`python -m benchmarks.prompts run` writes the files whose names start with `prompts-` (see
+`benchmarks/prompts.py`): the call in which a key-value cache reads a batch of prompts, with the
+logits of every position and with those after each prompt's last token alone.
+
+`prompts-0.3.0-16714b1-cpu-small.json` comes from one thread of an Intel Xeon at 2.1 GHz in a cloud
+container, with PyTorch 2.13.0, on 1 January 2027: 32 prompts of 64 to 128 tokens and a model 384
+wide with six layers and GPT-2's vocabulary, in float32. The call took 911 ms instead of 2,109 ms
+and allocated 66 MiB instead of 791 MiB at its peak, with the same logits. No GPU has run it yet.

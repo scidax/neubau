@@ -7,6 +7,7 @@ How to make a network train faster and need less memory: the right versions, the
 - [Compile](#compile)
 - [Attention](#attention)
 - [Less memory](#less-memory)
+- [Outputs at some positions only](#outputs-at-some-positions-only)
 - [How to set them](#how-to-set-them)
 - [Measure](#measure)
 
@@ -87,6 +88,38 @@ For packed documents there is also `attention_kernel="varlen"`, which needs no c
 | Train only a few weights | [Low-rank adapters](low_rank_adapters.md) | The model itself stays as it is |
 | Spread the network over several GPUs | [Several devices](several_devices.md) | Time to send weights around |
 | Generate with fewer bits | [Quantisation](quantisation.md), an [8-bit cache](faster_generation.md#less-memory) | Some accuracy |
+| Compute an output only where it's read | [`outputs_at`](#outputs-at-some-positions-only) | None |
+
+## Outputs at some positions only
+Often only some positions of an output are read: the logits after the last token, or a value where an agent acts.
+`outputs_at` takes the positions first, then the inputs of a call:
+```python
+import torch
+
+from neubau.factories import ModelFactorySpec, build_default_lm
+from neubau.utils import make_causal_mask
+
+lm = build_default_lm(ModelFactorySpec(vocab_size=100, d_model=32, num_heads=4, d_ff=64, max_seq_len=16)).eval()
+inputs = {
+    "input_ids": torch.randint(0, 100, (4, 16)),
+    "pad_mask": torch.zeros(4, 16, dtype=torch.bool),
+    "causal_mask": make_causal_mask(16),
+}
+with torch.no_grad():
+    last = lm.outputs_at(torch.full((4,), 15), **inputs)["logits"]
+    whole = lm(**inputs)["logits"]
+print(last.shape, whole.shape, torch.allclose(last, whole[:, 15], atol=1e-5))
+```
+```text
+torch.Size([4, 100]) torch.Size([4, 16, 100]) True
+```
+- **The result is the same** as picking the positions from a call's outputs, up to rounding
+- **What it saves** is the end of the network: the final norm and the projection onto the vocabulary run for the chosen
+  positions only. The layers before still compute every position, as they attend among them
+- **Positions** are `(batch,)` for one per sequence or `(batch, count)` for several, which gives `(batch, count, ...)`
+- **Some outputs** as a second argument: `lm.outputs_at(positions, ["logits"], **inputs)`
+- **`generate` does this itself** for its prompts
+- **A node of your own** takes part once it [says that it works position by position](../getting_started/custom_nodes.md#work-position-by-position)
 
 ## How to set them
 These options are **run settings**: they change how a network computes, but not its result or its weights. Set them any time,
@@ -113,3 +146,6 @@ network. The [reference](../reference/run_settings.md) lists them all.
 
 neubau's own [benchmarks](../../architecture/reports/speed.md#measure-it-yourself) compare it with plain PyTorch and the
 attention kernels with each other on your machine.
+
+**Next:** [packed documents](packed_documents.md) to spend no positions on padding, or [several devices](several_devices.md)
+when one GPU isn't enough.

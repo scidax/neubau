@@ -103,3 +103,5 @@ torch.Size([3])
 ```
 The highest score is the most likely answer. `copy_rows(parents, range(batch_size))` reorders the rows after each step,
 which is what a beam search needs.
+
+**Next:** [speculative decoding](speculative_decoding.md), where a small model drafts for a large one.

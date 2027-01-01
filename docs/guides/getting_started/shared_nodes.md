@@ -1,5 +1,5 @@
-# Share parts between networks
-How to use one part in several networks, train them together and save the part only once.
+# Shared nodes
+How to use one node in several networks, train them together and save it only once.
 
 - [One node, two networks](#one-node-two-networks)
 - [Train them](#train-them)

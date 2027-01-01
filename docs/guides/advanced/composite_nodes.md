@@ -36,7 +36,7 @@ The network computes the same as before. The nodes moved into the composite as t
 `body.network` is the network inside, and its inputs and outputs are the ports of the node.
 
 ## Use it elsewhere
-A composite is a node like any other: link it, [share it](../getting_started/share_parts.md), freeze it or save it alone:
+A composite is a node like any other: link it, [share it](../getting_started/shared_nodes.md), freeze it or save it alone:
 ```python
 from neubau import CompositeNode
 
@@ -52,3 +52,5 @@ True
 - The nodes have to be connected, and no path may leave the group and come back into it
 - Lock a network before you [shard](several_devices.md) it
 - [Adapters](low_rank_adapters.md) inside a composite are added through `body.network`
+
+**Next:** [node settings](node_settings.md) for what you can set for a single node, composites included.

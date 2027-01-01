@@ -1,0 +1,10 @@
+{# The left navigation of a page that has no pages below it: its own sections, drawn as the pages of a section are #}
+<nav class="bd-docs-nav bd-links" aria-label="{{ _('Section Navigation') }}">
+  <p class="bd-links__title" role="heading" aria-level="1">{{ _("Section Navigation") }}</p>
+  <div class="bd-toc-item navbar-nav">
+    {{ generate_toc_html()
+      | replace("visible nav section-nav flex-column", "nav bd-sidenav")
+      | replace("toc-h2 nav-item toc-entry", "toctree-l1")
+      | replace("reference internal nav-link", "reference internal") }}
+  </div>
+</nav>
