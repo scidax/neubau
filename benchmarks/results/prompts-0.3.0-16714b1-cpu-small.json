@@ -1,0 +1,46 @@
+{
+  "format": "neubau-prompts/1",
+  "created": "2027-01-01T00:16:02+00:00",
+  "neubau": {
+    "version": "0.3.0",
+    "commit": "16714b12db5c0b3fd41019e364e18d9466eacda8",
+    "uncommitted_changes": false
+  },
+  "environment": {
+    "python": "3.13.18",
+    "torch": "2.13.0+cu130",
+    "cuda": "13.0",
+    "platform": "Linux-6.18.44-fc-v5796-x86_64-with-glibc2.39",
+    "cpu": "Intel(R) Xeon(R) Processor @ 2.10GHz",
+    "cpu_count": 4,
+    "threads": 1,
+    "device": "cpu",
+    "device_name": "Intel(R) Xeon(R) Processor @ 2.10GHz"
+  },
+  "settings": {
+    "size": "small",
+    "dtype": "float32",
+    "rounds": 10,
+    "round_time": 0.5,
+    "vocab_size": 50257,
+    "d_model": 384,
+    "num_heads": 6,
+    "d_ff": 1536,
+    "num_layers": 6,
+    "max_seq_len": 256,
+    "batch_size": 32,
+    "prompt_len": 128
+  },
+  "results": {
+    "whole": {
+      "ms_per_call": 2109.252,
+      "peak_mb": 791.401
+    },
+    "positions": {
+      "ms_per_call": 911.3219,
+      "peak_mb": 66.0,
+      "largest_logit_difference": 0.0
+    }
+  },
+  "seconds": 73.0
+}

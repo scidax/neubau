@@ -127,6 +127,21 @@ True
 | `cache.truncate(lengths)` | Forgets the last positions |
 | `cache.release()` | Frees the cache's memory at once; the cache can't be used after it |
 
+A prompt only needs the logits after its last token. Ask for those with
+[`outputs_at`](performance.md#outputs-at-some-positions-only), as `generate` does. The cache still takes in every token, but
+the projection onto the vocabulary runs for one position per prompt:
+```python
+cache.reset()
+with torch.no_grad():
+    after_prompt = cache.network.outputs_at(
+        torch.full((4,), 5), input_ids=prompts[:4], pad_mask=no_padding[:4], causal_mask=make_causal_mask(6)
+    )["logits"]
+print(after_prompt.shape, cache.lengths.tolist(), torch.allclose(after_prompt, whole["logits"][:, 5], atol=1e-5))
+```
+```text
+torch.Size([4, 100]) [6, 6, 6, 6] True
+```
+
 ## Give the memory back
 Keep one cache and pass it to every call of `generate`, which empties it first. A cache that is no longer needed gives its
 memory back with `cache.release()`, or at the end of a `with` block:

@@ -35,7 +35,7 @@ from neubau.node_types.base_node import (
 )
 from neubau.node_types.composite import CompositeNode
 from neubau.node_types.embeddings import PositionalEncodingNode
-from neubau.node_types.io import InputNode
+from neubau.node_types.io import InputNode, OutputNode
 from neubau.node_types.pooling import MaskedTokenMeanPoolNode
 from neubau.node_types.transformer_blocks import CausalEncoderLayer, DecoderLayer, EncoderLayer
 from neubau.quantization import QuantizedLinear
@@ -2162,13 +2162,18 @@ def generate(
             # A compiled cache network runs the prompts eagerly, so that it compiles only the
             # one-token step, unless the cache compiles prompts apart, with dynamic shapes
             # On the cache's device, as the other paths build their calls
-            outputs = cache.network(
-                input_ids=input_ids.to(device),
-                pad_mask=pad_mask.to(device),
-                causal_mask=make_causal_mask(prompt_len, device=device),
+            pad_mask = pad_mask.to(device)
+            # The logits after each prompt's last token alone, not those of every prompt position
+            next_logits = _last_logits(
+                cache.network,
+                {
+                    "input_ids": input_ids.to(device),
+                    "pad_mask": pad_mask,
+                    "causal_mask": make_causal_mask(prompt_len, device=device),
+                },
+                (~pad_mask).sum(dim=1) - 1,
+                output_name,
             )
-            rows = torch.arange(batch_size, device=device)
-            next_logits = _output(outputs, output_name)[rows, cache.lengths - 1]
             step_causal_mask = make_causal_mask(1, device=device)
             stopped = torch.zeros(batch_size, dtype=torch.bool, device=device)
             for step in range(longest):
@@ -2385,17 +2390,20 @@ def _generate_recomputing(
             last = torch.tensor(lengths, dtype=torch.long, device=device)
             # The call alone, not the callbacks, runs without the capacity limits and statistics, as with a cache
             with applying_no_capacity_limits(), counting_no_statistics():
-                outputs = network(
-                    input_ids=torch.tensor(
-                        [tokens + [0] * (call_width - len(tokens)) for tokens in windows],
-                        dtype=torch.long,
-                        device=device,
-                    ),
-                    pad_mask=torch.arange(call_width, device=device)[None, :] >= last[:, None],
-                    causal_mask=make_causal_mask(call_width, device=device),
+                next_logits = _last_logits(
+                    network,
+                    {
+                        "input_ids": torch.tensor(
+                            [tokens + [0] * (call_width - len(tokens)) for tokens in windows],
+                            dtype=torch.long,
+                            device=device,
+                        ),
+                        "pad_mask": torch.arange(call_width, device=device)[None, :] >= last[:, None],
+                        "causal_mask": make_causal_mask(call_width, device=device),
+                    },
+                    last - 1,
+                    output_name,
                 )
-            logits = _output(outputs, output_name)
-            next_logits = logits[torch.arange(len(active), device=logits.device), last.to(logits.device) - 1]
             chosen = sampling.choose(next_logits, active)
             sequences.record(sampling, next_logits, chosen)
             going_on: list[int] = []
@@ -3147,14 +3155,11 @@ def _run_prompts(cache: KVCache, rows: list[int], prompts: list[list[int]], outp
         >= torch.tensor(lengths, dtype=torch.long, device=device)[:, None],
         "causal_mask": make_causal_mask(width, device=device),
     }
+    last = torch.tensor(lengths, dtype=torch.long, device=device) - 1
     if rows == list(range(cache.batch_size)):
-        outputs = cache.network(**inputs)
-    else:
-        with cache.for_rows(rows):
-            outputs = cache.network(**inputs)
-    logits = _output(outputs, output_name)
-    last = torch.tensor(lengths, dtype=torch.long, device=logits.device) - 1
-    return logits[torch.arange(len(rows), device=logits.device), last]
+        return _last_logits(cache.network, inputs, last, output_name)
+    with cache.for_rows(rows):
+        return _last_logits(cache.network, inputs, last, output_name)
 
 
 def _probabilities(logits: Tensor, *, temperature: float, top_k: int | None, top_p: float | None = None) -> Tensor:
@@ -3178,6 +3183,31 @@ def _probabilities(logits: Tensor, *, temperature: float, top_k: int | None, top
         drop[..., 0] = False
         scores = scores.masked_fill(drop.scatter(-1, order, drop), float("-inf"))
     return torch.softmax(scores, dim=-1)
+
+
+def _last_logits(network: Network, inputs: dict[str, Any], last: Tensor, output_name: str) -> Tensor:
+    """Run ``network`` on ``inputs`` and return the logits at each sequence's position ``last``, ``(batch, vocab)``.
+
+    The nodes after the last layer that attends compute those positions alone where they can
+    (see :meth:`~neubau.network.Network.outputs_at`): a prompt's other positions feed the
+    layers and the cache, and their logits, of the whole vocabulary each, nobody reads.
+    """
+
+    if int(inputs["input_ids"].shape[1]) == 1:
+        # One token per sequence leaves nothing to pick, and a compiled cache runs it as a step
+        return _output(network(**inputs), output_name)[:, -1]
+    names = sorted(node.name for node in network.nodes.values() if isinstance(node, OutputNode))
+    if output_name not in names:
+        raise ValueError(f"generate: the network has no output {output_name!r}; it has {names}")
+    logits = network.outputs_at(last, [output_name], **inputs)[output_name]
+    if not isinstance(logits, Tensor) or logits.ndim != 2:
+        got = (
+            f"shape {list(logits.shape)} for one position of each sequence"
+            if isinstance(logits, Tensor)
+            else type(logits).__name__
+        )
+        raise ValueError(f"generate needs logits shaped (batch, seq_len, vocab) under {output_name!r}, got {got}")
+    return logits
 
 
 def _output(outputs: dict[str, Any], output_name: str) -> Tensor:

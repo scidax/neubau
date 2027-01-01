@@ -11,6 +11,7 @@ import uuid
 import warnings
 
 import torch
+from torch import Tensor
 
 from neubau.constants import WILDCARD_DIM
 from neubau.history import record_training
@@ -78,8 +79,50 @@ class Connection:
     input_index: int = 0
 
 
+# The keyword under which a call for positions carries them to the graph (see ``Network.outputs_at``)
+_POSITIONS_INPUT = "outputs_at_positions"
+
+
+def _at_positions(value: Any, positions: Tensor, *, what: str) -> Tensor:
+    """Return ``value``, ``(batch, length, ...)``, at each sequence's ``positions``: ``(batch, positions, ...)``."""
+
+    if not isinstance(value, Tensor) or value.ndim < 2:
+        got = f"shape {list(value.shape)}" if isinstance(value, Tensor) else type(value).__name__
+        raise ValueError(f"outputs_at: {what} has no positions after its batch dimension, got {got}")
+    if int(value.shape[0]) != int(positions.shape[0]):
+        raise ValueError(
+            f"outputs_at: positions are given for {int(positions.shape[0])} sequences, "
+            f"and {what} holds {int(value.shape[0])}"
+        )
+    positions = positions.to(value.device)
+    if not _is_traced() and positions.numel() > 0:
+        low, high = int(positions.min()), int(positions.max())
+        if low < 0 or high >= int(value.shape[1]):
+            raise ValueError(
+                f"outputs_at: positions must lie in [0, {int(value.shape[1])}) for {what}, got {low} to {high}"
+            )
+    rows = torch.arange(int(value.shape[0]), device=value.device)[:, None]
+    return value[rows, positions]
+
+
+def _picked_input(value: Any, positions: Tensor, rank: int, what: str) -> Tensor:
+    """Return a node's input ``value``, whose schema has ``rank`` dimensions, at the positions of a call for them."""
+
+    if isinstance(value, Tensor) and value.ndim != rank + 1:
+        raise ValueError(
+            f"outputs_at: the {what} must have a batch dimension before the {rank} of its schema, "
+            f"got shape {list(value.shape)}"
+        )
+    return _at_positions(value, positions, what=f"the {what}")
+
+
 class Network(torch.nn.Module):
     """Explicit graph of named nodes, exposed as a PyTorch module."""
+
+    # The input ports at which a call for positions picks them, by node key, each with the number
+    # of dimensions of its schema, and the outputs that such a call computes at the positions
+    # alone (see ``_position_plan``); None until worked out for the graph
+    _position_plan_record: tuple[dict[str, tuple[tuple[int, int], ...]], frozenset[str]] | None = None
 
     # The device marker and the device that ``_input_device`` last worked out under it
     _input_device_record: tuple[object, torch.device | None] | None = None
@@ -821,6 +864,7 @@ class Network(torch.nn.Module):
 
         self.reverse_connections = self._create_reverse_connections()
         self.execution_order = self._topological_order()
+        self._position_plan_record = None
         self._validate_input_ports()
         schemas_configured = self._configure_schemas(strict=strict)
         if refresh_modules:
@@ -1062,6 +1106,9 @@ class Network(torch.nn.Module):
 
         if not _is_traced():
             self._check_input_devices(kwargs)
+        # A call for positions (see outputs_at) picks them before the nodes that allow it
+        positions = kwargs.get(_POSITIONS_INPUT)
+        picked = self._position_plan()[0] if positions is not None else {}
 
         # Count remaining consumers per source so activations can be freed
         # once all downstream nodes have read them, bounding peak memory.
@@ -1099,6 +1146,12 @@ class Network(torch.nn.Module):
                 )
             if not all(assigned):
                 raise ValueError(f"Network '{self.name}': unassigned inputs for {node_key!r}")
+            if positions is not None:
+                for index, rank in picked.get(node_key, ()):
+                    if args[index] is not None:
+                        args[index] = _picked_input(
+                            args[index], positions, rank, f"input {index} of node {node.name!r}"
+                        )
             # Release consumed activations no longer needed by later nodes.
             for connection in parents:
                 remaining_consumers[connection.source] -= 1
@@ -1113,6 +1166,119 @@ class Network(torch.nn.Module):
         if not outputs:
             raise ValueError(f"Network '{self.name}': produced no outputs")
         return outputs
+
+    # ------------------------------------------------------------------
+    # Outputs at chosen positions
+    # ------------------------------------------------------------------
+
+    def outputs_at(self, positions: Tensor, outputs: Iterable[str] | None = None, /, **inputs: Any) -> dict[str, Any]:
+        """Run the network on ``inputs`` and return its outputs at ``positions`` of each sequence only.
+
+        ``positions`` holds indices into the first dimension after the batch: ``(batch,)`` for
+        one position per sequence, which that dimension of the outputs then leaves out, or
+        ``(batch, count)`` for several, which takes its place. ``outputs`` names the outputs to
+        return, all of them by default; each must have that dimension. The outputs are those
+        of a call of the network, picked at the positions, up to rounding.
+
+        The network computes only what the positions need of its last nodes: it picks the
+        positions from the inputs of the nodes that work position by position and feed nothing
+        else (:meth:`~neubau.node_types.base_node.Node.per_position_inputs`), such as a final
+        norm and a projection onto a vocabulary, rather than from their outputs. For the last
+        token of 32 prompts of 128 tokens, the logits over 50,000 tokens are then 32 rows and
+        not 4,096. An output whose nodes do not allow it is computed whole and picked
+        afterwards. The nodes before, such as the layers that attend, compute every position
+        either way.
+
+        The positions reach the graph as one more keyword of the call, ``outputs_at_positions``,
+        so a network compiled in place compiles such a call apart from its other calls, once
+        for each number of positions per sequence. The check that the positions lie within the
+        sequences is skipped while ``torch.compile`` traces, as every check that reads a
+        tensor's contents; positions outside them then raise PyTorch's own index error.
+        """
+
+        if not isinstance(positions, Tensor) or positions.ndim not in (1, 2) or positions.is_floating_point():
+            got = f"{positions.dtype} of shape {list(positions.shape)}" if isinstance(positions, Tensor) else positions
+            raise ValueError(f"outputs_at: positions must be integers of shape (batch,) or (batch, count), got {got}")
+        if positions.dtype == torch.bool:
+            raise ValueError("outputs_at: positions must be integers, got a boolean mask")
+        if self._structure_dirty:
+            self._update_graph_state(strict=True)
+        narrowed = self._position_plan()[1]
+        if _POSITIONS_INPUT in inputs:
+            raise ValueError(f"outputs_at: the keyword {_POSITIONS_INPUT!r} carries the positions and names no input")
+        chosen_positions = positions.long().reshape(int(positions.shape[0]), -1)
+        device = next((value.device for value in inputs.values() if isinstance(value, Tensor)), None)
+        if device is not None:
+            chosen_positions = chosen_positions.to(device)
+        results = self(**inputs, **{_POSITIONS_INPUT: chosen_positions})
+        names = list(results) if outputs is None else list(outputs)
+        missing = [name for name in names if name not in results]
+        if missing:
+            raise ValueError(f"outputs_at: the network has no outputs {missing}; it has {sorted(results)}")
+        chosen: dict[str, Any] = {}
+        for name in names:
+            value = results[name]
+            if name not in narrowed:
+                value = _at_positions(value, chosen_positions, what=f"output {name!r}")
+            chosen[name] = value.squeeze(1) if positions.ndim == 1 else value
+        return chosen
+
+    def _position_plan(self) -> tuple[dict[str, tuple[tuple[int, int], ...]], frozenset[str]]:
+        """Return the input ports to pick positions at, by node key, and the names of the outputs this narrows.
+
+        Each port comes with the number of dimensions of its schema, which a tensor with a
+        batch dimension exceeds by one.
+
+        A port takes positions if its node maps it along the last dimension only
+        (``Node.per_position_inputs``) and its schema has a dimension before the last, which
+        the positions index. The nodes of the tail have such ports and feed only such ports of
+        other nodes of the tail. Whatever enters the tail from outside it through such a port
+        is picked at the positions, so the tail computes those alone. An output that no node
+        of the tail feeds is left out of it: picking at the output itself saves nothing, and
+        the call then leaves alone an output that is not asked for, whatever its shape.
+        """
+
+        if self._position_plan_record is not None:
+            return self._position_plan_record
+        if self.execution_order is None or self.reverse_connections is None:
+            raise ValueError(f"Network '{self.name}': link nodes before calling")
+        if any(isinstance(node, InputNode) and node.name == _POSITIONS_INPUT for node in self.nodes.values()):
+            raise ValueError(
+                f"Network '{self.name}': the input {_POSITIONS_INPUT!r} has the name under which outputs_at "
+                "gives its positions to the graph; give the input another name"
+            )
+        schemas = self._output_schemas_by_node
+        ports: dict[str, set[int]] = {}
+        for key, node in self.nodes.items():
+            declared = set(node.per_position_inputs())
+            ports[key] = {
+                parent.input_index
+                for parent in self.reverse_connections.get(key, [])
+                if parent.input_index in declared and len(schemas[parent.source][parent.output_index]) >= 2
+            }
+        tail: set[str] = set()
+        for key in reversed(self.execution_order):
+            if ports[key] and all(
+                consumer.target in tail and consumer.input_index in ports[consumer.target]
+                for consumer in self.connections.get(key, [])
+            ):
+                tail.add(key)
+        for key in self.execution_order:
+            if isinstance(self.nodes[key], OutputNode) and key in tail:
+                if not any(parent.source in tail for parent in self.reverse_connections.get(key, [])):
+                    tail.discard(key)
+        picked: dict[str, tuple[tuple[int, int], ...]] = {}
+        for key in tail:
+            entering = sorted(
+                (parent.input_index, len(schemas[parent.source][parent.output_index]))
+                for parent in self.reverse_connections.get(key, [])
+                if parent.input_index in ports[key] and parent.source not in tail
+            )
+            if entering:
+                picked[key] = tuple(entering)
+        narrowed = frozenset(self.nodes[key].name for key in tail if isinstance(self.nodes[key], OutputNode))
+        self._position_plan_record = (picked, narrowed)
+        return self._position_plan_record
 
     # ------------------------------------------------------------------
     # Run settings

@@ -81,6 +81,20 @@ ports that take None may follow it: the document index of a causal layer and of 
 encoding (see [Packed documents](attention.md#packed-documents)). An input that is not optional
 saves as before, so its state ID does not change.
 
+## Nodes that work position by position
+
+`per_position_inputs` returns the input ports that a node maps along their last dimension only:
+each output, at an index of the dimensions before the last, depends on the port's entries at that
+index and on nothing else of the port. None by default. `LayerNormNode`, `RMSNormNode`,
+`FullyConnectedNode`, `ReLUNode`, `TiedTokenProjectionNode`, `MultiTokenPredictionHeadNode` and an
+`OutputNode` without a schema name their input, `LogSoftmaxNode` if its dimension is the last. A
+node declares what holds for any input; whether a port has positions at all the network reads from
+the schemas (see [Outputs at chosen positions](networks.md#outputs-at-chosen-positions)). A node
+that names a port wrongly makes `Network.outputs_at` return other values than a call, so a node
+that mixes positions, such as attention, a pooling or a positional encoding, names none. A subclass
+inherits its base class's answer and overrides it where it no longer holds, as when it adds an
+output that has no positions.
+
 ## Hierarchical composition
 
 Nodes can own other nodes. This creates a hierarchy without requiring child nodes to

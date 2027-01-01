@@ -130,6 +130,11 @@ class FullyConnectedNode(Node):
         self.initialized_in_network = True
         return list(output_schema)
 
+    def per_position_inputs(self) -> tuple[int, ...]:
+        """The input: the layer maps the last dimension, so each position alone."""
+
+        return (0,)
+
     def __call__(self, x: Tensor) -> tuple[Tensor, ...]:
         """Apply the wrapped linear layer."""
 

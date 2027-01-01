@@ -57,9 +57,12 @@ Is it a new type? A layer that differs in one choice from an existing one is bet
 6. Build the node again in `from_persisted_config`, or in `from_persisted_storage` if it needs its child nodes
 7. If it holds other nodes, return them from `child_nodes`, always in the same order, and say with
    `include_own_parameters_with_children` whether it has weights besides theirs
-8. Export it from `neubau/node_types/__init__.py` and `neubau/__init__.py`, and add it to the
+8. If it maps an input along the last dimension only, as a norm or a linear layer does, return the port from
+   `per_position_inputs`, so that [`outputs_at`](../core_concepts/networks.md#outputs-at-chosen-positions) computes it at
+   the chosen positions only
+9. Export it from `neubau/node_types/__init__.py` and `neubau/__init__.py`, and add it to the
    [reference of the nodes](../../guides/reference/api/nodes.md)
-9. Test the shapes and the errors in `tests/unit/`, and a run in a network with saving and loading in
+10. Test the shapes and the errors in `tests/unit/`, and a run in a network with saving and loading in
    `tests/integration/`
 
 Saved files name the class by its module and name, so both have to stay importable. A node around a plain function needs
