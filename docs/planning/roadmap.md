@@ -49,10 +49,10 @@ that the parts of the model are nodes, which can be frozen, extended, shared and
   turns.
 - **5. Fewer host synchronisations with callbacks.** With `stop`, `continuation`, `max_new_tokens` per prompt or a
   generator per prompt, each step copies its new tokens to the host, so the host waits for every step instead of
-  queueing the next; a generator per prompt also samples row by row. Without them `generate` makes no such copy, unless
-  it batches continuously, as with fewer rows than prompts. How much of a GPU decoding step this costs has to be
-  measured first; then stop sequences matched on the GPU, callbacks every few steps, or all rows drawn at once from a
-  seed per row could remove it.
+  queueing the next. Without them `generate` makes no such copy, unless it batches continuously, as with fewer rows than
+  prompts. How much of a GPU decoding step this costs has to be measured first; then stop sequences matched on the GPU
+  or callbacks every few steps could remove it. A generator per prompt no longer samples row by row on the host: all
+  rows draw in one call on the logits' device.
 - **8. An 8-bit key-value cache that saves time.** `KVCache(dtype=torch.int8)` keeps each vector of keys or values in 8
   bits with one scale, about half the memory of bfloat16. PyTorch's attention takes floating-point inputs only, so every
   call turns the whole buffer back into floating point, positions no sequence has reached included, and writes and reads

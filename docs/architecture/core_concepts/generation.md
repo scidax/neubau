@@ -102,10 +102,17 @@ Reinforcement learning samples many replies at once, each from a generator of it
 run can be repeated whatever the batch, and an agent's episode alternates between the model's turn
 and an environment's answer. `generate` takes options for each sequence that serve both:
 
-- `generator` may be a sequence of generators, one per prompt. Each sequence then draws every
-  token from its prompt's generator: the logits move to the generators' device, and each row
-  draws from its own distribution with `torch.multinomial` on that row alone, in decoding with a
-  draft as well. A sequence's tokens then depend only on its prompt and its generator, whatever
+- `generator` may be a sequence of generators, one per prompt. Each sequence then takes one
+  number per token from its prompt's generator, uniform in [0, 1), and its token is the one at
+  which the cumulative probabilities pass that number, in decoding with a draft as well. The
+  generators may be on the host while the logits are on a GPU: the rows' numbers go to the
+  logits' device together, and all rows find their tokens there in one call. Up to 0.3.0 the
+  logits of every step moved to the generators' device, where `torch.multinomial` drew for each
+  row alone. The sums are taken in
+  float64, so that a probability below float32's resolution of the sum keeps its share, and a
+  token of probability zero, such as one outside `top_k`, is never drawn: where a device adds up
+  in an order that lets the sums rise at such a token, the most likely one takes its place. A
+  sequence's tokens then depend only on its prompt and its generator, whatever
   the other prompts, the rows and the order in which rows take prompts, up to rounding of the
   logits, which the tests check for batches, rows from one to more than prompts, paged and
   compiled caches, each prompt alone and the prompts in another order.

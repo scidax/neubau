@@ -68,7 +68,9 @@ print(tokens.shape)
 ```text
 torch.Size([10, 8])
 ```
-With one generator per prompt, the text of a prompt doesn't depend on the others or on the size of the cache.
+With one generator per prompt, the text of a prompt doesn't depend on the others or on the size of the cache. The
+generators can stay on the CPU while the model is on a GPU: each gives one number per token, and the tokens are drawn on
+the GPU for all rows at once.
 
 ## Less memory
 | Option of `KVCache` | What it does | Cost |

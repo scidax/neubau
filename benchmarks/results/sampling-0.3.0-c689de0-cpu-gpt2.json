@@ -1,0 +1,43 @@
+{
+  "format": "neubau-sampling/1",
+  "created": "2027-01-01T16:30:07+00:00",
+  "neubau": {
+    "version": "0.3.0",
+    "commit": "c689de070d0cc5a51bcc5a71570bfe635fd771fe",
+    "uncommitted_changes": false
+  },
+  "environment": {
+    "python": "3.13.18",
+    "torch": "2.13.0+cu130",
+    "cuda": "13.0",
+    "platform": "Linux-6.18.44-fc-v5796-x86_64-with-glibc2.39",
+    "cpu": "Intel(R) Xeon(R) Processor @ 2.10GHz",
+    "cpu_count": 4,
+    "threads": 1,
+    "device": "cpu",
+    "device_name": "Intel(R) Xeon(R) Processor @ 2.10GHz"
+  },
+  "settings": {
+    "size": "gpt2",
+    "dtype": "float32",
+    "temperature": 1.0,
+    "top_k": null,
+    "top_p": null,
+    "rounds": 10,
+    "round_time": 0.5,
+    "rows": 32,
+    "vocab_size": 50257
+  },
+  "results": {
+    "row_by_row": {
+      "ms_per_draw": 39.2552
+    },
+    "one_call": {
+      "ms_per_draw": 11.6555
+    },
+    "one_generator": {
+      "ms_per_draw": 38.6695
+    }
+  },
+  "seconds": 15.3
+}

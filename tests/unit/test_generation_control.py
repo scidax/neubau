@@ -13,7 +13,7 @@ from torch import Tensor
 
 from neubau import KVCache, Network, generate
 from neubau.factories import ModelFactorySpec, MoeFactorySpec, build_default_lm, build_moe_lm
-from neubau.generation import _probabilities
+from neubau.generation import _probabilities, _Sampling, _tokens_at
 
 SPEC = ModelFactorySpec(
     vocab_size=40,
@@ -200,6 +200,75 @@ def test_a_compiled_paged_cache_samples_with_a_generator_per_prompt_as_an_eager_
     assert torch.equal(tokens, expected) and torch.equal(stopped, expected_stopped)
 
 
+def test_a_token_is_the_one_at_which_the_cumulative_weights_pass_a_share_of_their_sum() -> None:
+    weights = torch.tensor([[0.0, 0.25, 0.0, 0.75, 0.0]])
+    for number, token in [(0.0, 1), (0.2499, 1), (0.25, 3), (0.9999, 3), (1.0, 3)]:
+        assert _tokens_at(weights, torch.tensor([number], dtype=torch.float64)).tolist() == [token]
+    # Weights that do not add up to 1 count by their share of the sum, each row by its own
+    weights = torch.tensor([[2.0, 0.0, 6.0], [0.0, 3.0, 1.0]])
+    assert _tokens_at(weights, torch.tensor([0.24, 0.74], dtype=torch.float64)).tolist() == [0, 1]
+    assert _tokens_at(weights, torch.tensor([0.26, 0.76], dtype=torch.float64)).tolist() == [2, 2]
+    # A weight far below float32's resolution of the sum still has its share
+    weights = torch.tensor([[0.5, 1e-12, 0.5]])
+    number = torch.tensor([(0.5 + 5e-13) / (1.0 + 1e-12)], dtype=torch.float64)
+    assert _tokens_at(weights, number).tolist() == [1]
+
+
+def test_a_token_of_weight_zero_gives_way_to_the_most_likely_one() -> None:
+    # As where a device's sums rise by a rounding error at a weight of zero
+    weights = torch.tensor([[0.0, 0.25, 0.0, 0.75, 0.0]])
+    with mock.patch.object(torch, "searchsorted", return_value=torch.tensor([[2]])):
+        assert _tokens_at(weights, torch.tensor([0.1], dtype=torch.float64)).tolist() == [3]
+
+
+def test_tokens_drawn_by_their_share_follow_the_weights() -> None:
+    generator = torch.Generator().manual_seed(0)
+    weights = torch.tensor([0.05, 0.0, 0.4, 0.25, 0.0, 0.3])
+    draws = 200_000
+    numbers = torch.rand(draws, generator=generator, dtype=torch.float64)
+    tokens = _tokens_at(weights.expand(draws, -1), numbers)
+    shares = torch.bincount(tokens, minlength=6) / draws
+    assert shares[1] == 0 and shares[4] == 0
+    assert torch.allclose(shares, weights, atol=0.005)
+
+
+def test_a_generator_per_prompt_gives_each_row_one_number_and_idle_rows_none() -> None:
+    generator = torch.Generator().manual_seed(1)
+    logits = torch.randn(4, SPEC.vocab_size, generator=generator)
+    sampling = _Sampling.of(1.5, 20, 0.95, _generators(range(3)), 3)
+    # Rows 0, 1 and 3 hold the sequences of prompts 2, 0 and 1, and row 2 is idle
+    tokens = sampling.choose(logits, [2, 0, None, 1])
+
+    numbers = [torch.rand(1, generator=each, dtype=torch.float64) for each in _generators(range(3))]
+    probabilities = _probabilities(logits, temperature=1.5, top_k=20, top_p=0.95)
+    expected = _tokens_at(probabilities[[0, 1, 3]], torch.cat([numbers[2], numbers[0], numbers[1]]))
+    assert tokens.tolist() == [*expected[:2].tolist(), 0, expected[2].item()]
+    assert (probabilities[[0, 1, 3], expected] > 0).all()
+    # Each generator gave one number, so that its next is the second of its seed
+    for seed, used in enumerate(sampling.generators or ()):
+        fresh = torch.Generator().manual_seed(seed)
+        torch.rand(1, generator=fresh, dtype=torch.float64)
+        assert torch.equal(torch.rand(1, generator=used), torch.rand(1, generator=fresh))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+def test_a_generator_per_prompt_on_the_host_draws_on_cuda_as_on_the_host() -> None:
+    generator = torch.Generator().manual_seed(2)
+    logits = 3.0 * torch.randn(64, 50257, generator=generator)
+    prompts: list[int | None] = list(range(64))
+    for options in ({"top_k": None, "top_p": None}, {"top_k": 50, "top_p": None}, {"top_k": None, "top_p": 0.9}):
+        expected = _Sampling.of(0.8, options["top_k"], options["top_p"], _generators(range(64)), 64).choose(
+            logits, prompts
+        )
+        sampling = _Sampling.of(0.8, options["top_k"], options["top_p"], _generators(range(64)), 64)
+        tokens = sampling.choose(logits.cuda(), prompts)
+        assert tokens.device.type == "cuda"
+        probabilities = sampling.probabilities(logits.cuda())
+        assert (probabilities.gather(-1, tokens[:, None]) > 0).all()
+        # The logits' softmax rounds otherwise on the device, which moves a row's token in rare cases
+        assert (tokens.cpu() == expected).float().mean() > 0.95
+
+
 @pytest.mark.parametrize("rows", [None, 3], ids=["one_batch", "continuous"])
 def test_each_prompt_takes_its_own_max_new_tokens(rows: int | None) -> None:
     lm = _lm()
@@ -335,7 +404,7 @@ def _episodes_by_recomputation(
                 lm,
                 torch.tensor([context]),
                 max_new_tokens=min(_turn_length(index), MAX_NEW_TOKENS - spent),
-                generator=None if generators is None else generators[index],
+                generator=None if generators is None else [generators[index]],
                 **options,
             )
             result += reply[0].tolist()
