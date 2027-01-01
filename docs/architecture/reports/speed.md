@@ -6,6 +6,7 @@ makes your own networks faster is in [optimisation and speed](../../guides/advan
 - [Next to plain PyTorch](#next-to-plain-pytorch)
 - [Attention kernels](#attention-kernels)
 - [Packed documents](#packed-documents)
+- [Shared prompts](#shared-prompts)
 - [Generation](#generation)
 - [Measure it yourself](#measure-it-yourself)
 
@@ -15,6 +16,7 @@ makes your own networks faster is in [optimisation and speed](../../guides/advan
 | Next to plain PyTorch, GPU | Rented NVIDIA RTX 4090, AMD Ryzen 9 9900X | Python 3.14.10, PyTorch 2.13.0, CUDA 13.0, neubau `fdc32d1` | 21 December 2026 |
 | Next to plain PyTorch, CPU | One thread of the same Ryzen 9 9900X | The same | 21 December 2026 |
 | Attention kernels, packed documents | Rented NVIDIA RTX 4090, AMD Ryzen 9 9950X | Python 3.14.10, PyTorch 2.13.0, CUDA 13.0, neubau `562e656` | 24 December 2026 |
+| Packed documents and shared prompts on an RTX 4070 | NVIDIA RTX 4070 with 12 GB, AMD Ryzen 9 7900X, under WSL2 | Python 3.14.10, PyTorch 2.13.0, CUDA 13.0, neubau `f625275` | 31 December 2026 |
 | Generation | NVIDIA RTX 4070 | neubau before 0.3.0 | 17 and 18 December 2026 |
 
 The files with all values, and what the runs before them gave, are in
@@ -86,7 +88,9 @@ Training steps of a model of GPT-2 small's shape in bfloat16, in real tokens per
 - **Compiling takes longer:** 21 to 25 s for the first calls, against 6 to 15 s
 - **On an RTX 4070** flex attention was the slower kernel at 1,024 positions: 22,200 against 38,300 tokens per second with
   left padding, 33,900 against 39,000 within windows of 256. That was measured before this script existed, and it isn't
-  known whether the card, the version of PyTorch or the measurement makes the difference
+  known whether the card, the version of PyTorch or the measurement makes the difference. With this script the card has
+  run packed documents and shared prompts only, and flex attention was the faster kernel in both (see the next two
+  sections)
 
 ## Packed documents
 **Rows that pack several documents train at 1.8 to 1.9 times the real tokens per second** of the same documents one per
@@ -98,6 +102,48 @@ ones:
 | 1,024 | 50,504 | 86,771 | 95,421 | 1.89 |
 | 2,048 | 52,007 | 75,459 | 95,252 | 1.83 |
 | 4,096 | 51,982 | 59,424 | 94,879 | 1.83 |
+
+An RTX 4070 gave the same ratio, 1.80 to 1.88, and has also run the variable-length kernel,
+`attention_kernel="varlen"`, which takes where each document starts and needs no compiling:
+
+| Positions per row | Padded, compiled | Packed, `sdpa` | Packed, compiled `sdpa` | Packed, `varlen` | Packed, compiled `varlen` | Packed, `flex` | `flex` / padded |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1,024 | 21,902 | 33,924 | 36,953 | 38,538 | 41,698 | 41,280 | 1.88 |
+| 2,048 | 22,784 | 29,192 | 31,623 | 38,538 | 41,655 | 41,066 | 1.80 |
+| 4,096 | 22,789 | 22,604 | 24,352 | 38,457 | 41,610 | 41,292 | 1.81 |
+
+- **Without compiling, the variable-length kernel is 1.14 to 1.70 times as fast as the dense mask**, and 1.04 to 1.58
+  times as fast as the compiled dense mask
+- **Compiled, it is level with flex attention:** 41,610 to 41,698 against 41,066 to 41,292 tokens per second
+- **Both keep their speed as the rows grow.** The compiled dense mask loses a third from 1,024 to 4,096 positions
+- **Memory is no higher:** 3,917 to 3,922 MiB with either kernel, against 4,020 to 4,305 MiB with the dense mask
+- **The gradients agree as far as bfloat16 allows:** the largest relative difference of a parameter's gradient from
+  uncompiled `sdpa` is 0.66 to 0.71 % with every kernel
+- **Compiling takes 17 to 19 s** with the variable-length kernel, 35 to 36 s with flex attention and 15 to 22 s with
+  the dense mask
+
+## Shared prompts
+**A row that holds a prompt once before its replies trained at 1.7 to 2.2 times the reply tokens per second for pairs,
+and at 2.7 to 3.9 times for groups of 8**, against one row per reply with its prompt. Measured on an RTX 4070 with
+prompts of 32 to 256 tokens and replies of 16 to 96; only the replies' tokens count, in the loss and in the numbers.
+A row of its own holds a prompt and one reply and is padded to the longest, 281 to 283 positions:
+
+| Replies per prompt | Positions per row | One row per reply, compiled | Shared, compiled `sdpa` | Shared, `flex` | `flex` / one row per reply |
+|---:|---:|---:|---:|---:|---:|
+| 2 | 1,024 | 8,840 | 13,600 | 15,304 | 1.73 |
+| | 2,048 | 8,531 | 13,332 | 17,327 | 2.03 |
+| | 4,096 | 8,612 | 10,882 | 18,527 | 2.15 |
+| 8 | 1,024 | 9,028 | 21,502 | 24,202 | 2.68 |
+| | 2,048 | 8,569 | 21,196 | 27,373 | 3.19 |
+| | 4,096 | 8,218 | 18,870 | 31,628 | 3.85 |
+
+- **The dense mask gains as well:** 1.26 to 1.56 times for pairs and 2.30 to 2.47 times for groups of 8
+- **The gain follows the lengths.** A prompt here is 2.6 times as long as a reply on average. For DPO with flex
+  attention, [Wang and Hegde (2024)](https://arxiv.org/abs/2410.20305) report 1.1 to 1.5 times the throughput
+- **Memory:** 3,917 to 3,922 MiB with flex attention, 4,014 to 4,310 MiB with the dense mask and 3,770 to 3,802 MiB
+  with one row per reply
+- **The gradients agree as far as bfloat16 allows:** 0.65 to 0.68 % from uncompiled `sdpa`
+- **The variable-length kernel can't share a prompt**, so it has no numbers here
 
 ## Generation
 Tokens per second of GPT-2 (124M parameters) in bfloat16 on an RTX 4070, with compiled steps as CUDA graphs. Prompts of
@@ -146,7 +192,8 @@ python -m benchmarks.attention run
 python -m benchmarks.prompts run
 ```
 The first two compare neubau with plain PyTorch in about a minute, `--compile` adds compiled models and takes minutes per
-model. The third needs a CUDA device and took 14 minutes. The fourth measures the call that reads a batch of prompts,
+model. The third needs a CUDA device and took 14 minutes; `--cases documents` and `--cases continuations` took 7 and 9 minutes
+on an RTX 4070. The fourth measures the call that reads a batch of prompts,
 with the logits of every position and with those after the last token alone, in about a minute; `--device cuda
 --dtype bfloat16 --size gpt2` runs it for GPT-2 on a GPU. Each writes a file to `benchmarks/results/`, and
 `python -m benchmarks.speed compare OLD NEW` compares two of the speed test's.

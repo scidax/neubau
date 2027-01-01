@@ -83,7 +83,8 @@ It takes where each document starts instead of a mask, and computes nothing betw
   kernel without them
 
 Where one of these is missing, the layer uses the default kernel and warns with a `VarlenAttentionFallbackWarning` that
-says why. Its speed isn't measured yet ([roadmap](../../planning/roadmap.md)), so time your own training with both.
+says why. On an RTX 4070 it was 1.1 to 1.7 times as fast as the default without compiling, and as fast as flex attention
+when compiled ([speed report](../../architecture/reports/speed.md#packed-documents)).
 
 ## With a cache
 `KVCache(lm, ..., documents=True)` takes the input as well, so a row of the [cache](faster_generation.md) can hold several
@@ -133,7 +134,8 @@ True
 The prompt's last token predicts the first token of every reply. Score it against each of them, or start each reply with
 a copy of the prompt's last token and leave the prompt's own last place out of the loss.
 
-How much time this saves isn't measured yet ([roadmap](../../planning/roadmap.md)). Time your own rows with
+On an RTX 4070 with flex attention this trained 1.7 to 2.2 times as many reply tokens per second for pairs, and 2.7 to
+3.9 times for groups of 8 ([speed report](../../architecture/reports/speed.md#shared-prompts)). Time your own rows with
 `python -m benchmarks.attention run --cases continuations`.
 
 **Next:** [optimisation and speed](performance.md#attention) for the attention kernels.

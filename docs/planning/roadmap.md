@@ -105,12 +105,12 @@ that the parts of the model are nodes, which can be frozen, extended, shared and
   [Retired](archive.md#retired)). It is built as `attention_kernel="varlen"`: causal layers with a document index take
   it on CUDA in half precision, with padding on the right and without attention dropout
   ([decisions](../architecture/core_concepts/attention.md#packed-documents)), and tests compare its outputs
-  and gradients with the dense mask's through a stand-in on the CPU. Open: the tests on a CUDA device, which also check
-  that the kernel refuses float32 and what its window counts, and the timing against flex attention and a dense mask
-  with `python -m benchmarks.attention run --cases documents`. What it has to beat on an RTX 4090, at
-  GPT-2 small's shape with documents of 16 to 512 tokens: 95,000 real tokens per second with flex attention at every row
-  length, 86,800 to 59,400 with a compiled dense mask at 1,024 to 4,096 positions, and 52,000 for rows padded one
-  document each. It needs no compiling, so rows of varying length (see 10) do not stop it.
+  and gradients with the dense mask's through a stand-in on the CPU. Timed on an RTX 4070 at GPT-2 small's shape with
+  documents of 16 to 512 tokens ([speed report](../architecture/reports/speed.md#packed-documents)): 38,500 real tokens
+  per second without compiling and 41,600 to 41,700 compiled at every row length, against 41,100 to 41,300 with flex
+  attention, 37,000 to 24,400 with a compiled dense mask at 1,024 to 4,096 positions, and 21,900 to 22,800 for rows
+  padded one document each. Open: the tests on a CUDA device, which also check that the kernel refuses float32 and what
+  its window counts. It needs no compiling, so rows of varying length (see 10) do not stop it.
 - **13. Prompts shared by several continuations.** The replies of a preference pair, as DPO trains on, or of a group, as
   GRPO samples them, follow the same prompt. A row could hold the prompt once and each reply after it: a reply attends
   to the prompt and to itself, not to the other replies, and its positions go on from the prompt's end, so the prompt is
@@ -124,8 +124,10 @@ that the parts of the model are nodes, which can be frozen, extended, shared and
   ([guide](../guides/advanced/packed_documents.md#one-prompt-several-replies),
   [decisions](../architecture/core_concepts/attention.md#prompts-shared-by-several-continuations)). Tests
   show on a CPU that each reply gets the logits and gradients of a row of its own, under the dense mask and under flex
-  attention's block mask. Open: the tests that need a CUDA device, and the timing against one row per reply with
-  `python -m benchmarks.attention run --cases continuations`, for pairs and for groups of 8.
+  attention's block mask. Timed on an RTX 4070 against one row per reply
+  ([speed report](../architecture/reports/speed.md#shared-prompts)): 1.7 to 2.2 times the reply tokens per second for
+  pairs and 2.7 to 3.9 times for groups of 8 with flex attention, 1.3 to 1.6 and 2.3 to 2.5 times with a compiled dense
+  mask. Open: the tests that need a CUDA device.
 
 ## Growing models from trained ones
 - **15. Grown models, measured.** The recipes of `neubau.growing` widen feed-forward layers, attention and the residual
