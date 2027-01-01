@@ -172,6 +172,11 @@ What else was measured on this card:
 up to 128 tokens took 911 instead of 2,109 ms in a model 384 wide with six layers and GPT-2's vocabulary, and the call
 allocated 66 instead of 791 MiB at its peak. On a GPU this is not measured yet.
 
+**A generator per prompt** draws all rows' tokens in one call on the logits' device, from one number of each
+generator. On one CPU thread, 32 rows over GPT-2's vocabulary drew in 11.7 instead of 39.3 ms, which `torch.multinomial`
+took row by row; one generator for all rows took 38.7 ms. On a GPU this is not measured yet: there the logits of every
+step moved to the host before.
+
 **Continuous batching** costs no time where all sequences would fit into one batch, and gains none there: 100 updates of
 neubau-lm's reinforcement learning, with 128 episodes each, took 290.9 and 290.0 s in 32 and 64 rows and 292.1 s all at
 once, on an RTX 4090. It pays off where they don't fit. On a CPU, 64 prompts with replies of 1 to 32 tokens in 8 rows
@@ -191,11 +196,15 @@ python -m benchmarks.attention run
 ```bash
 python -m benchmarks.prompts run
 ```
+```bash
+python -m benchmarks.sampling run
+```
 The first two compare neubau with plain PyTorch in about a minute, `--compile` adds compiled models and takes minutes per
 model. The third needs a CUDA device and took 14 minutes; `--cases documents` and `--cases continuations` took 7 and 9 minutes
 on an RTX 4070. The fourth measures the call that reads a batch of prompts,
 with the logits of every position and with those after the last token alone, in about a minute; `--device cuda
---dtype bfloat16 --size gpt2` runs it for GPT-2 on a GPU. Each writes a file to `benchmarks/results/`, and
+--dtype bfloat16 --size gpt2` runs it for GPT-2 on a GPU. The fifth times a step's draw with a generator per prompt in
+seconds; `--device cuda --dtype bfloat16` puts the logits on a GPU. Each writes a file to `benchmarks/results/`, and
 `python -m benchmarks.speed compare OLD NEW` compares two of the speed test's.
 
 Only compare numbers of the same machine. Across machines, the ratio to plain PyTorch says more than the time.

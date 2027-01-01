@@ -1,6 +1,7 @@
 # Benchmark results
 
-The files of the speed test, of the attention kernels and of the prompts' call, with the commits
+The files of the speed test, of the attention kernels, of the prompts' call and of a step's draw,
+with the commits
 and machines they come from. What the newest of them show is in the
 [speed report](../../docs/architecture/reports/speed.md).
 
@@ -103,3 +104,17 @@ logits of every position and with those after each prompt's last token alone.
 container, with PyTorch 2.13.0, on 1 January 2027: 32 prompts of 64 to 128 tokens and a model 384
 wide with six layers and GPT-2's vocabulary, in float32. The call took 911 ms instead of 2,109 ms
 and allocated 66 MiB instead of 791 MiB at its peak, with the same logits. No GPU has run it yet.
+
+## Sampling
+
+`python -m benchmarks.sampling run` writes the files whose names start with `sampling-` (see
+`benchmarks/sampling.py`): the draw of every row's next token from one batch of logits, with a
+generator per prompt as neubau drew up to 0.3.0 (the logits on the generators' device, and
+`torch.multinomial` for each row alone), with a generator per prompt as it draws now (one number
+from each generator, and all rows' tokens in one call on the logits' device), and with one
+generator for all rows.
+
+`sampling-0.3.0-c689de0-cpu-gpt2.json` comes from one thread of an Intel Xeon at 2.1 GHz in a cloud
+container, with PyTorch 2.13.0, on 1 January 2027: 32 rows over GPT-2's vocabulary of 50,257 tokens
+at a temperature of 1, in float32. A step's draw took 11.7 ms in one call where it took 39.3 ms row
+by row, and 38.7 ms with one generator for all rows. No GPU has run it yet.
