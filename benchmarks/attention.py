@@ -502,10 +502,12 @@ def _train_step(run: Run, device: torch.device, dtype: str) -> Callable[[], Tens
         """Train on each batch and return the last loss."""
 
         for batch in run.batches:
-            run.optimiser.zero_grad(set_to_none=True)
             loss = _loss(run, batch, device, dtype)
             loss.backward()
             run.optimiser.step()
+            # Dropped after the step rather than before the next: a case's runs take their steps in
+            # turn, and each network's gradients would otherwise stay on the device meanwhile
+            run.optimiser.zero_grad(set_to_none=True)
         return loss.detach()
 
     return step
@@ -724,8 +726,9 @@ def measure_case(
         result["documents"] = int(packed.batches[0][0]["documents"].max()) + 1
         result["padded_seq_len"] = int(runs["padded_sdpa"].batches[0][1].shape[1])
     if "separate_sdpa" in runs:
-        # The padding after a row's last prompt has a number of its own
-        result["prompts"] = int(packed.batches[0][0]["documents"].max()) + 1 - case.batch_size
+        # Among the real tokens: a row's padding is numbered as one more document
+        inputs = packed.batches[0][0]
+        result["prompts"] = int(inputs["documents"][~inputs["pad_mask"]].max()) + 1
         result["separate_seq_len"] = int(runs["separate_sdpa"].batches[0][1].shape[1])
     result["runs"] = entries
     compile_seconds = {name: 0.0 for name, run in runs.items() if run.compiled}
@@ -942,6 +945,14 @@ def run(args: argparse.Namespace) -> int:
         "continuations": sorted({case.continuations for case in cases if case.continuations is not None}),
     }
     record["cases"] = {}
+    if device.type == "cuda":
+        # Some drivers, as under Windows and WSL, let a process go on into the host's memory once
+        # the device's is full, far slower and without an error. Limited to what is free now, a run
+        # that does not fit raises the out-of-memory error that its record keeps
+        index = torch.cuda.current_device() if device.index is None else device.index
+        free, total = torch.cuda.mem_get_info(index)
+        torch.cuda.set_per_process_memory_fraction(free / total, index)
+        record["settings"]["cuda_memory_limit_mb"] = round(free / 2**20)
     output = Path(args.output) if args.output else default_output(record)
     output.parent.mkdir(parents=True, exist_ok=True)
 
