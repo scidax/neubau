@@ -35,8 +35,9 @@ version is below 1.0, minor versions may change the public API and the save form
   computed in the graph, and one graph serves any number of documents. `python -m
   benchmarks.attention run --cases documents` measures the kernel beside flex attention and the
   dense mask (`varlen`, `varlen_compiled`). PyTorch has no CPU version of the kernel: the tests
-  run a stand-in in its place, and the kernel's speed and its tests on a CUDA device are still to
-  be run (roadmap item 12).
+  run a stand-in in its place. On an RTX 4070 the tests on a CUDA device pass, and the kernel
+  trained 1.14 to 1.70 times the tokens per second of the dense mask without compiling and as
+  many as flex attention when compiled (see the speed report).
 - **Prompts shared by several continuations.** A row can hold a prompt once and its replies after
   it, as the pairs of preference training and sampled groups of replies have them. Language models
   built with `continuations=True` beside `documents=True` (`ModelFactorySpec`,
@@ -51,8 +52,9 @@ version is below 1.0, minor versions may change the public API and the save form
   (`sequence_block_mask(..., continuations=..., positions=...)`); under `attention_kernel="varlen"`
   such rows attend under the dense mask with a fallback warning, and a key-value cache refuses the
   input. `python -m benchmarks.attention run --cases continuations` times shared prompts against
-  one row per reply; its timing and the tests on a CUDA device are still to be run (roadmap item
-  13).
+  one row per reply: on an RTX 4070 with flex attention the shared rows trained 1.7 to 2.2 times the
+  reply tokens per second for pairs and 2.7 to 3.9 times for groups of 8, and the tests on a CUDA
+  device pass (see the speed report).
 - **Low-rank adapters as nodes.** `add_lora_adapters(network, rank=..., alpha=...)` gives the layers
   of a network LoRA adapters: each adapted weight `W` is used as `W + (alpha / rank) B A`, with `B`
   zero at first, so the network computes what it did. A layer's factors live in a `LoRANode` beside

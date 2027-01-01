@@ -170,7 +170,8 @@ What else was measured on this card:
 
 **A prompt's logits** are computed after its last token only, not at every position. On one CPU thread, 32 prompts of
 up to 128 tokens took 911 instead of 2,109 ms in a model 384 wide with six layers and GPT-2's vocabulary, and the call
-allocated 66 instead of 791 MiB at its peak. On a GPU this is not measured yet.
+allocated 66 instead of 791 MiB at its peak. On an RTX 4070 in bfloat16 the same call took 4.3 instead of 7.8 ms and
+allocated 33 instead of 396 MiB, and in GPT-2's shape 18.1 instead of 25.1 ms and 66 instead of 399 MiB.
 
 **A generator per prompt** draws all rows' tokens in one call on the logits' device, from one number of each
 generator. On one CPU thread, 32 rows over GPT-2's vocabulary drew in 11.7 instead of 39.3 ms, which `torch.multinomial`

@@ -103,7 +103,13 @@ logits of every position and with those after each prompt's last token alone.
 `prompts-0.3.0-16714b1-cpu-small.json` comes from one thread of an Intel Xeon at 2.1 GHz in a cloud
 container, with PyTorch 2.13.0, on 1 January 2027: 32 prompts of 64 to 128 tokens and a model 384
 wide with six layers and GPT-2's vocabulary, in float32. The call took 911 ms instead of 2,109 ms
-and allocated 66 MiB instead of 791 MiB at its peak, with the same logits. No GPU has run it yet.
+and allocated 66 MiB instead of 791 MiB at its peak, with the same logits.
+
+`prompts-0.3.0-2c85761-cuda-small-bfloat16.json` and `prompts-0.3.0-2c85761-cuda-gpt2-bfloat16.json`
+come from an RTX 4070 under WSL2, with PyTorch 2.13.0, on 1 January 2027: the same 32 prompts, in
+bfloat16. In the model 384 wide with six layers the call took 4.3 ms instead of 7.8 ms and
+allocated 33 MiB instead of 396 MiB at its peak; in GPT-2's shape, 768 wide with twelve layers, it
+took 18.1 ms instead of 25.1 ms and allocated 66 MiB instead of 399 MiB. The logits are the same.
 
 ## Sampling
 
