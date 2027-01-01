@@ -116,6 +116,10 @@ step, and each new one compiles again.
 **`FlexAttentionFallbackWarning`.** A layer with `attention_kernel="flex"` used the usual kernel instead. The warning says
 why: usually the network isn't compiled, isn't on a CUDA GPU, or has attention dropout.
 
+**`VarlenAttentionFallbackWarning`.** A layer with `attention_kernel="varlen"` used the usual kernel for its packed
+documents. The warning says why: usually the network isn't on a CUDA GPU, runs in float32 instead of bfloat16 autocast,
+has `padding_side="any"`, or has attention dropout. To silence both warnings, filter `AttentionKernelFallbackWarning`.
+
 **`export_network needs mixtures with dispatch='fixed'`.** Call `network.set_run_settings(dispatch="fixed")` first. The same
 helps if `torch.compile(..., fullgraph=True)` refuses a mixture.
 

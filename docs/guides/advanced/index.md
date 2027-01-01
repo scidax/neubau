@@ -18,7 +18,7 @@ need.
 | I want to ... | Guide |
 |---|---|
 | Train faster and with less memory: versions, compilation, attention kernels, checkpointed activations | [Optimisation and speed](performance.md) |
-| Put several short documents into one row instead of padding | [Packed documents](packed_documents.md) |
+| Put several short documents into one row instead of padding, or one prompt for several replies | [Packed documents](packed_documents.md) |
 | Spread the weights over several GPUs, or put experts on GPUs of their own | [Several devices](several_devices.md) |
 | Record what each node was trained on, and see how its experts and heads are used | [Training history and statistics](training_history.md) |
 

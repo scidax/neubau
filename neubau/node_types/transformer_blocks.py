@@ -15,12 +15,15 @@ from torch.fx.experimental.symbolic_shapes import statically_known_true
 
 from neubau.decode_attention import flex_decode_attention, use_flex_decoding
 from neubau.sequence_attention import (
-    FlexAttentionFallbackWarning,
+    KERNEL_FALLBACK_WARNINGS,
+    KERNEL_NAMES,
     cached_block_mask,
     flex_attention_obstacles,
     flex_sequence_attention,
     sequence_block_mask,
     validate_attention_kernel,
+    varlen_attention_obstacles,
+    varlen_document_attention,
 )
 from neubau.node_types.base_node import (
     Node,
@@ -33,8 +36,10 @@ from neubau.node_types.base_node import (
     validate_documents_schema,
     validate_kv_cache,
     validate_right_padded,
+    _MASK_CACHE_LIMIT,
     _NO_NETWORK,
     _RUN_STATE,
+    _mask_cache_key,
     _recompute_contexts,
     _RunKey,
     _attend,
@@ -67,6 +72,7 @@ from neubau.node_types.layer_statistics import (
 from neubau.utils import (
     ActivationName,
     _is_traced,
+    document_boundaries,
     document_mask,
     document_positions,
     ensure_int_list,
@@ -871,7 +877,12 @@ class EncoderLayer(Node):
         return super().configure_from_schema(schema)
 
     def _self_attention(
-        self, x: Tensor, pad_mask: Tensor | None, attn_mask: Tensor | None = None, documents: Tensor | None = None
+        self,
+        x: Tensor,
+        pad_mask: Tensor | None,
+        attn_mask: Tensor | None = None,
+        documents: Tensor | None = None,
+        continuations: Tensor | None = None,
     ) -> Tensor:
         """Apply self-attention; a query row with no visible key gets a zero output.
 
@@ -887,11 +898,11 @@ class EncoderLayer(Node):
         output, which ``MultiheadAttention`` itself cannot produce. A
         :class:`~neubau.node_types.layer_modules.GroupedQueryAttention` treats such rows in the
         same way, with its rotary positions counted from the start of ``x``. Only causal layers
-        take a document index, ``documents``.
+        take a document index, ``documents``, and continuations.
         """
 
         # Validate inputs
-        if documents is not None:
+        if documents is not None or continuations is not None:
             raise ValueError(f"{type(self).__name__} {self.name!r} takes no document index; causal layers do")
         if pad_mask is not None:
             validate_batch_sequence_mask(
@@ -924,26 +935,38 @@ class EncoderLayer(Node):
         return self._feed_forward(x, pad_mask), None
 
     def _encode(
-        self, x: Tensor, pad_mask: Tensor | None, attn_mask: Tensor | None = None, documents: Tensor | None = None
+        self,
+        x: Tensor,
+        pad_mask: Tensor | None,
+        attn_mask: Tensor | None = None,
+        documents: Tensor | None = None,
+        continuations: Tensor | None = None,
     ) -> Tensor:
         """Apply the attention and FFN sub-layers with the configured norm placement."""
 
         counting = self._counts_statistics()
         if self.norm_first:
             attention_input = self.norm1(x)
-            attended = self._self_attention(attention_input, pad_mask, attn_mask, documents)
+            attended = self._self_attention(attention_input, pad_mask, attn_mask, documents, continuations)
             x = x + self.dropout(attended)
             fed, active = self._counted_feed_forward(self.norm2(x), pad_mask, counting)
             output = x + self.dropout(fed)
         else:
             attention_input = x
-            attended = self._self_attention(x, pad_mask, attn_mask, documents)
+            attended = self._self_attention(x, pad_mask, attn_mask, documents, continuations)
             x = self.norm1(x + self.dropout(attended))
             fed, active = self._counted_feed_forward(x, pad_mask, counting)
             output = self.norm2(x + self.dropout(fed))
         if counting:
             self._count_layer_statistics(
-                attention_input, attended, fed, pad_mask, attn_mask, active=active, documents=documents
+                attention_input,
+                attended,
+                fed,
+                pad_mask,
+                attn_mask,
+                active=active,
+                documents=documents,
+                continuations=continuations,
             )
         return output
 
@@ -960,13 +983,14 @@ class EncoderLayer(Node):
         *,
         active: Tensor | None = None,
         documents: Tensor | None = None,
+        continuations: Tensor | None = None,
     ) -> None:
         """Add one call's statistics (see the class docstring) to the counters, in place on the device.
 
         ``attention_input`` is the input of the attention sub-layer, ``attended`` its output and
         ``fed`` the feed-forward sub-layer's output, each ``(B, T, d_model)``, and ``active``,
         ``(B, T, d_ff)``, where the units of the layer's own feed-forward layers are active.
-        ``documents`` is the call's document index, if any.
+        ``documents`` is the call's document index, if any, and ``continuations`` its continuations.
         """
 
         batch_size, seq_len = int(attention_input.shape[0]), int(attention_input.shape[1])
@@ -978,7 +1002,7 @@ class EncoderLayer(Node):
             weight = real.to(torch.float32)
             sums = torch.cat(
                 (
-                    self._attention_entropy(attention_input, pad_mask, attn_mask, weight, documents),
+                    self._attention_entropy(attention_input, pad_mask, attn_mask, weight, documents, continuations),
                     mean_square_sums((attended, fed), weight),
                 )
             )
@@ -994,31 +1018,47 @@ class EncoderLayer(Node):
         attn_mask: Tensor | None,
         weight: Tensor,
         documents: Tensor | None = None,
+        continuations: Tensor | None = None,
     ) -> Tensor:
         """Return each query head's summed entropy of the attention weights of the tokens ``weight`` marks with 1.
 
         ``x`` is the attention's input, ``(B, T, d_model)``, and ``weight`` ``(B, T)``. With a
-        document index ``documents``, ``(B, T)``, the weights are those within each document.
+        document index ``documents``, ``(B, T)``, the weights are those within each document,
+        and with ``continuations`` those a token of a continuation sees (see
+        :func:`~neubau.utils.document_mask`).
         """
 
-        positions = None if documents is None else document_positions(documents)
+        positions = None if documents is None else document_positions(documents, continuations)
         query, key = attention_queries_and_keys(self.self_attn, x, positions=positions)
-        mask = self._attention_score_mask(int(x.shape[1]), pad_mask, attn_mask, x.device)
+        # With continuations a window counts the positions, not the tokens along the row
+        mask = self._attention_score_mask(
+            int(x.shape[1]), pad_mask, attn_mask, x.device, row_window=continuations is None
+        )
         if documents is not None:
-            other_documents = _additive_mask(document_mask(documents), torch.float32).unsqueeze(1)  # (B, 1, T, T)
+            blocked = document_mask(documents, continuations)  # (B, T, T)
+            window = getattr(self, "sliding_window", None)
+            if positions is not None and continuations is not None and window is not None:
+                blocked = blocked | (positions[:, :, None] - positions[:, None, :] >= window)
+            other_documents = _additive_mask(blocked, torch.float32).unsqueeze(1)  # (B, 1, T, T)
             mask = other_documents if mask is None else mask + other_documents
         return entropy_sums(query, key, mask, weight)
 
     def _attention_score_mask(
-        self, seq_len: int, pad_mask: Tensor | None, attn_mask: Tensor | None, device: torch.device
+        self,
+        seq_len: int,
+        pad_mask: Tensor | None,
+        attn_mask: Tensor | None,
+        device: torch.device,
+        *,
+        row_window: bool = True,
     ) -> Tensor | None:
         """Return what self-attention adds to its scores, ``(B or 1, heads or 1, T, T)`` in float32, or None.
 
         A boolean mask blocks a key with -inf where it is True; a float mask adds its values, as
-        ``MultiheadAttention`` does.
+        ``MultiheadAttention`` does. ``row_window`` is for causal layers with a sliding window.
         """
 
-        _ = device
+        _ = device, row_window
         return score_mask(seq_len, seq_len, self.num_heads, pad_mask, attn_mask)
 
     def _statistics_counter_shapes(self) -> dict[str, tuple[int, ...]]:
@@ -1131,12 +1171,13 @@ class CausalEncoderLayer(EncoderLayer):
     with ``"right"``.
 
     ``attention_kernel``, a run setting, chooses the kernel of calls of several tokens:
-    ``"sdpa"`` (default), scaled dot-product attention, or ``"flex"``, flex attention under a
-    block mask that skips the blocks of 128 queries and 128 keys that no query of a block sees
-    (see :mod:`neubau.sequence_attention`). Flex attention runs where it can: compiled, on a
+    ``"sdpa"`` (default), scaled dot-product attention, ``"flex"``, flex attention under a
+    block mask that skips the blocks of 128 queries and 128 keys that no query of a block sees,
+    or ``"varlen"``, a variable-length kernel for rows that pack documents (see below and
+    :mod:`neubau.sequence_attention`). Flex attention runs where it can: compiled, on a
     CUDA device, without attention dropout, with heads of a power of two of at least 16
     dimensions, with a boolean ``(T, T)`` causal mask or none, and with a cache that keeps no
-    rolling buffers. Elsewhere the layer attends as with ``"sdpa"`` and warns with a
+    rolling buffers. Elsewhere the layer attends as with ``"sdpa"`` and warns with an
     :class:`~neubau.sequence_attention.FlexAttentionFallbackWarning` that names it and the
     reasons, once per running network and reasons, or per layer and reasons outside a network.
     While ``torch.compile`` traces the layer, the warning comes as it traces, without breaking
@@ -1157,11 +1198,35 @@ class CausalEncoderLayer(EncoderLayer):
     :func:`~neubau.utils.document_positions`). The masks combine in one mask per row, whichever
     ``padding_side`` says: flex attention's block mask with ``"flex"`` where it runs, which skips
     the blocks between documents, and otherwise a dense boolean mask, with which PyTorch picks
-    its memory-efficient kernel rather than flash attention. The port takes None as well, as from
+    its memory-efficient kernel rather than flash attention. With ``"varlen"`` the layer takes no
+    mask: PyTorch's variable-length flash kernel attends within each document from where the
+    documents start among the rows' tokens (:func:`~neubau.utils.document_boundaries`), compiled
+    or not. It runs on a CUDA device in float16 or bfloat16, as under bfloat16 autocast, without
+    attention dropout, with heads of at most 256 dimensions and with ``padding_side="right"``:
+    it leaves no padded key out, and only padding at a row's end lies behind every real token
+    that could see it. A real token then gets the outputs of the dense mask, up to rounding, and
+    a padded position other, finite values. Sliding windows and fewer key and value heads than
+    query heads need PyTorch 2.13 or later. Elsewhere, and where the layer's options do not
+    allow it, a call with a document index attends with the dense mask and warns as under
+    ``"flex"``, with a :class:`~neubau.sequence_attention.VarlenAttentionFallbackWarning`; calls
+    without a document index or with a key-value cache attend as with ``"sdpa"`` and do not
+    warn. The port takes None as well, as from
     an optional input left out of a call, which leaves the layer as without the port. With a
     key-value cache made with ``documents=True`` the cache keeps the documents of earlier calls,
     and a call continues each row's last document or starts new ones (see
     :class:`~neubau.generation.KVCache`); other caches refuse a document index.
+
+    An optional fifth input port takes continuations, an integer ``(B, T)`` tensor for rows in
+    which several continuations follow tokens they share, as the replies to one prompt do: 0
+    marks a shared token and any other number the continuation a token belongs to. A token then
+    sees the shared tokens of its document and those of its own continuation, and rotary
+    positions and a sliding window count the tokens it sees, so each continuation computes what
+    it would in a row that holds the shared tokens and itself, up to rounding (see
+    :func:`~neubau.utils.document_positions`). Without a document index each row is one
+    document. The dense mask and flex attention's block mask, which skips the blocks between
+    continuations, express this; the variable-length kernel does not, so under ``"varlen"`` such
+    a call attends with the dense mask and warns. The port takes None as well. A key-value cache
+    keeps no continuations and refuses them.
     """
 
     RUN_SETTINGS: ClassVar[dict[str, Any]] = {
@@ -1183,7 +1248,7 @@ class CausalEncoderLayer(EncoderLayer):
     attention_kernel = run_setting(
         "attention_kernel",
         validate_attention_kernel,
-        'The attention kernel of calls of several tokens, ``"sdpa"`` or ``"flex"``; see above.',
+        'The attention kernel of calls of several tokens, ``"sdpa"``, ``"flex"`` or ``"varlen"``; see above.',
     )
     kv_cache = run_setting(
         "kv_cache", validate_kv_cache, "The key-value cache the layer attends with, or None; see above."
@@ -1240,7 +1305,12 @@ class CausalEncoderLayer(EncoderLayer):
         }
 
     def _self_attention(
-        self, x: Tensor, pad_mask: Tensor | None, attn_mask: Tensor | None = None, documents: Tensor | None = None
+        self,
+        x: Tensor,
+        pad_mask: Tensor | None,
+        attn_mask: Tensor | None = None,
+        documents: Tensor | None = None,
+        continuations: Tensor | None = None,
     ) -> Tensor:
         """Apply self-attention as :class:`EncoderLayer` does, or causal-only for ``"right"`` or a cache.
 
@@ -1254,7 +1324,7 @@ class CausalEncoderLayer(EncoderLayer):
         if self.kv_cache is not None:
             return self._cached_self_attention(x, pad_mask, documents)
         if documents is not None:
-            return self._document_self_attention(x, pad_mask, attn_mask, documents)
+            return self._document_self_attention(x, pad_mask, attn_mask, documents, continuations)
         if self.padding_side == "any":
             if self._uses_flex_attention(x, attn_mask):
                 return self._flex_self_attention(x, pad_mask, attn_mask)
@@ -1296,7 +1366,45 @@ class CausalEncoderLayer(EncoderLayer):
             reasons.insert(0, "its key-value cache keeps rolling buffers, which flex attention does not read")
         if not reasons:
             return True
-        _warn_flex_fallback(self, "; ".join(reasons))
+        _warn_kernel_fallback(self, "flex", "; ".join(reasons))
+        return False
+
+    def _uses_varlen_attention(self, query: Tensor, continuations: Tensor | None = None) -> bool:
+        """Return whether a call with a document index and the queries ``query`` runs the variable-length kernel.
+
+        ``query`` is ``(B, heads, T, head_dim)``. Only under ``attention_kernel="varlen"`` with
+        ``padding_side="right"``, where no real token sees a padded key, without
+        ``continuations``, whose tokens see the shared ones before them and not each other, and
+        where :func:`~neubau.sequence_attention.varlen_attention_obstacles` finds nothing
+        against it. A call under ``"varlen"`` that cannot run it warns (see the class docstring).
+        """
+
+        if self.attention_kernel != "varlen":
+            return False
+        attention = self.self_attn
+        reasons = varlen_attention_obstacles(
+            int(query.shape[3]),
+            query.device,
+            query.dtype,
+            dropout_p=float(attention.dropout) if attention.training else 0.0,
+            window=self.sliding_window,
+            grouped=self._grouped_heads,
+        )
+        if self.padding_side != "right":
+            reasons.insert(
+                0,
+                "its rows may be padded anywhere (padding_side='any'), and the variable-length kernel leaves no "
+                "padded key out",
+            )
+        if continuations is not None:
+            reasons.insert(
+                0,
+                "its rows hold continuations that share tokens, and the variable-length kernel attends within "
+                "one run of tokens only",
+            )
+        if not reasons:
+            return True
+        _warn_kernel_fallback(self, "varlen", "; ".join(reasons))
         return False
 
     def _flex_self_attention(self, x: Tensor, pad_mask: Tensor | None, attn_mask: Tensor | None) -> Tensor:
@@ -1337,13 +1445,22 @@ class CausalEncoderLayer(EncoderLayer):
         return output * (~blocked.all(dim=-1)).unsqueeze(-1).to(output.dtype)
 
     def _document_self_attention(
-        self, x: Tensor, pad_mask: Tensor | None, attn_mask: Tensor | None, documents: Tensor
+        self,
+        x: Tensor,
+        pad_mask: Tensor | None,
+        attn_mask: Tensor | None,
+        documents: Tensor,
+        continuations: Tensor | None = None,
     ) -> Tensor:
         """Attend from each token to the keys of its own document that the masks and the window leave visible.
 
         ``documents`` is the ``(B, T)`` document index; rotary positions count from each
-        document's first token. A query row with no visible key gets a zero output, as in
-        :meth:`EncoderLayer._self_attention`.
+        document's first token. With ``continuations``, ``(B, T)``, a token sees the shared
+        tokens of its document and those of its own continuation, and the positions and a
+        sliding window count the tokens it sees (see :func:`~neubau.utils.document_positions`).
+        A query row with no visible key gets a zero output, as in
+        :meth:`EncoderLayer._self_attention`, except with the variable-length kernel, under
+        which every query sees itself (see the class docstring).
         """
 
         # Validate inputs
@@ -1359,22 +1476,37 @@ class CausalEncoderLayer(EncoderLayer):
         empty = _empty_attention_output(x, x)
         if empty is not None:
             return empty
+        positions = document_positions(documents, continuations)  # (B, T)
+        query, key, value = self._project_qkv(x, positions)
 
-        # One mask per row: other documents, the causal mask, the window and padding block a key
+        # The variable-length kernel takes the documents' boundaries and no mask: every query
+        # sees itself, and padded on the right no real token a padded key
+        if self._uses_varlen_attention(query, continuations):
+            boundaries, longest = _document_boundaries(documents)
+            attended = varlen_document_attention(query, key, value, boundaries, longest, window=self.sliding_window)
+            return self._project_output(attended)
+
+        # One mask per row: other documents and continuations, the causal mask, the window and
+        # padding block a key
         # Sizes as they are (symbolic when exported for any batch or length), not int()
         batch_size, seq_len = x.shape[0], x.shape[1]
-        blocked = document_mask(documents)  # (B, T, T)
+        blocked = document_mask(documents, continuations)  # (B, T, T)
         if attn_mask is not None:
             blocked = blocked | attn_mask
         if self.sliding_window is not None:
-            positions = torch.arange(seq_len, device=x.device)
-            blocked = blocked | ~_within_window(positions, positions, self.sliding_window)
+            steps = torch.arange(seq_len, device=x.device)
+            if continuations is None:
+                blocked = blocked | ~_within_window(steps, steps, self.sliding_window)
+            else:
+                # Between a continuation and the shared tokens lie other continuations: the
+                # window counts the positions, and a key after its query stays blocked
+                distance = positions[:, :, None] - positions[:, None, :]
+                blocked = blocked | (distance >= self.sliding_window) | (steps[:, None] < steps)
         if pad_mask is not None:
             blocked = blocked | pad_mask[:, None, :]
         empty_rows = blocked.all(dim=-1)  # (B, T): queries that see no key
 
         # Core computation
-        query, key, value = self._project_qkv(x, document_positions(documents))
         if self._uses_flex_attention(x, attn_mask):
             block_mask = sequence_block_mask(
                 batch_size,
@@ -1384,6 +1516,8 @@ class CausalEncoderLayer(EncoderLayer):
                 attn_mask=attn_mask,
                 window=self.sliding_window,
                 documents=documents,
+                continuations=continuations,
+                positions=None if continuations is None or self.sliding_window is None else positions,
             )
             attended = flex_sequence_attention(query, key, value, block_mask)
         else:
@@ -1420,13 +1554,23 @@ class CausalEncoderLayer(EncoderLayer):
         records[training] = RIGHT_PADDING_BATCHES_WITHOUT_PADDING if has_padding else checked + 1
 
     def _attention_score_mask(
-        self, seq_len: int, pad_mask: Tensor | None, attn_mask: Tensor | None, device: torch.device
+        self,
+        seq_len: int,
+        pad_mask: Tensor | None,
+        attn_mask: Tensor | None,
+        device: torch.device,
+        *,
+        row_window: bool = True,
     ) -> Tensor | None:
-        """Return what self-attention adds to its scores, with the causal mask and the window (see EncoderLayer)."""
+        """Return what self-attention adds to its scores, with the causal mask and the window (see EncoderLayer).
+
+        Without ``row_window`` the window is left out: the caller counts it by the positions of
+        a call with continuations.
+        """
 
         if self.sliding_window is not None or self.padding_side == "right":
             positions = torch.arange(seq_len, device=device)
-            if self.sliding_window is None:
+            if self.sliding_window is None or not row_window:
                 visible = positions[:, None] >= positions
             else:
                 visible = _within_window(positions, positions, self.sliding_window)
@@ -1577,11 +1721,11 @@ class CausalEncoderLayer(EncoderLayer):
         return torch.nn.functional.linear(merged, attention.out_proj.weight, attention.out_proj.bias)
 
     def configure_from_schemas(self, input_schemas: Schemas) -> Schemas:
-        """Configure from hidden states, padding mask, causal mask and an optional document index."""
+        """Configure from hidden states, padding mask, causal mask, an optional document index and optional continuations."""
 
-        if len(input_schemas) not in {3, 4}:
+        if len(input_schemas) not in {3, 4, 5}:
             raise ValueError(
-                f"CausalEncoderLayer {self.name!r} expected 3 or 4 input schemas, " f"got {len(input_schemas)}"
+                f"CausalEncoderLayer {self.name!r} expected 3 to 5 input schemas, " f"got {len(input_schemas)}"
             )
         schemas = [ensure_int_list(schema) for schema in input_schemas]
         hidden_schema = schemas[0]
@@ -1594,8 +1738,10 @@ class CausalEncoderLayer(EncoderLayer):
                 f"CausalEncoderLayer {self.name!r} expected causal_mask schema "
                 f"[{seq_len}, {seq_len}], got {causal_schema}"
             )
-        if len(schemas) == 4:
+        if len(schemas) >= 4:
             validate_documents_schema(self, schemas[3], seq_len)
+        if len(schemas) == 5:
+            validate_documents_schema(self, schemas[4], seq_len, "continuations")
         output_schemas = super().configure_from_schemas(schemas[:2])
         self.input_schema = None
         self.input_schemas = schemas
@@ -1607,36 +1753,89 @@ class CausalEncoderLayer(EncoderLayer):
         pad_mask: Tensor,
         causal_mask: Tensor,
         documents: Tensor | None = None,
+        continuations: Tensor | None = None,
     ) -> tuple[Tensor, ...]:
-        """Apply causal self-attention and FFN, within each document of ``documents`` if given."""
+        """Apply causal self-attention and FFN, within each document of ``documents`` and continuation of ``continuations`` if given."""
 
         exact = self.padding_side == "right" or self.kv_cache is not None
         validate_causal_mask(causal_mask, tgt_len=x.shape[1], exact=exact)
-        if documents is None:
+        if documents is None and continuations is None:
             return (self._run_sublayers(self._encode, x, pad_mask, causal_mask),)
-        _check_documents(self, documents, x)
-        return (self._run_sublayers(self._encode, x, pad_mask, causal_mask, documents),)
+        documents = _check_documents(self, documents, x, continuations)
+        if continuations is None:
+            return (self._run_sublayers(self._encode, x, pad_mask, causal_mask, documents),)
+        return (self._run_sublayers(self._encode, x, pad_mask, causal_mask, documents, continuations),)
 
 
-def _check_documents(layer: CausalEncoderLayer, documents: Tensor, x: Tensor) -> None:
-    """Raise ``ValueError`` unless ``documents`` is a ``(B, T)`` integer index for ``x`` that ``layer``'s cache, if any, keeps."""
+def _check_documents(
+    layer: CausalEncoderLayer, documents: Tensor | None, x: Tensor, continuations: Tensor | None = None
+) -> Tensor:
+    """Return the document index of a call of ``layer`` on ``x`` after checking it and ``continuations``.
 
+    Raises ``ValueError`` unless ``documents`` is a ``(B, T)`` integer index for ``x`` that
+    ``layer``'s cache, if any, keeps, and ``continuations`` one that no cache meets. Without
+    ``documents``, the rows of a call with continuations hold one document each.
+    """
+
+    if continuations is not None:
+        validate_documents(continuations, batch_size=x.shape[0], seq_len=x.shape[1], name="continuations")
+        if layer.kv_cache is not None:
+            raise ValueError(
+                f"{type(layer).__name__} {layer.name!r}: a key-value cache keeps no continuations; run rows that "
+                "share tokens between continuations without a cache"
+            )
+        if documents is None:
+            return torch.zeros_like(continuations)
+    assert documents is not None
     validate_documents(documents, batch_size=x.shape[0], seq_len=x.shape[1])
     if layer.kv_cache is not None and not layer.kv_cache.documents:
         raise ValueError(
             f"{type(layer).__name__} {layer.name!r}: a document index needs a KVCache made with documents=True"
         )
+    return documents
 
 
-# The reasons each network, or each layer run outside one, has warned of with FlexAttentionFallbackWarning
-_FLEX_FALLBACKS_WARNED: weakref.WeakKeyDictionary[Any, set[str]] = weakref.WeakKeyDictionary()
-# The compilation Dynamo traces last, and the layers and reasons that warned in it: Dynamo may
-# trace a frame more than once within one compilation
-_FLEX_FALLBACKS_WARNED_IN_COMPILATION: list[Any] = [None, set()]
+# The boundaries of the document indices that layers read in eager mode, with the longest
+# document's length, keyed by index tensor and version (see _document_boundaries)
+_DOCUMENT_BOUNDARIES: dict[tuple[Any, ...], tuple[weakref.ref[Tensor], Tensor, int]] = {}
 
 
-def _warn_flex_fallback(layer: CausalEncoderLayer, reasons: str) -> None:
-    """Warn that ``layer`` attends with scaled dot-product attention under ``attention_kernel="flex"``, for ``reasons``.
+def _document_boundaries(documents: Tensor) -> tuple[Tensor, int]:
+    """Return where the documents of ``documents`` start among the rows' tokens, and a bound on the longest one's length.
+
+    See :func:`~neubau.utils.document_boundaries`. Their number depends on the index's contents,
+    which the host has to read. In eager mode it reads them once per index tensor and version,
+    with the longest document's length, so that the layers of a stack, which all get the same
+    tensor, synchronise once per call. While the layer is traced the graph computes the
+    boundaries, and the rows' length, which no document exceeds, stands in for the longest one's.
+    """
+
+    if _is_traced():
+        return document_boundaries(documents), documents.shape[1]
+    # A tensor made under inference mode cannot be saved for a later call's backward pass
+    key = None if torch.is_inference_mode_enabled() else _mask_cache_key(documents)
+    entry = None if key is None else _DOCUMENT_BOUNDARIES.get(key)
+    if entry is not None and entry[0]() is documents:
+        return entry[1], entry[2]
+    boundaries = document_boundaries(documents)
+    longest = int((boundaries[1:] - boundaries[:-1]).max())
+    if key is not None:
+        if len(_DOCUMENT_BOUNDARIES) >= _MASK_CACHE_LIMIT:
+            _DOCUMENT_BOUNDARIES.clear()
+        _DOCUMENT_BOUNDARIES[key] = (weakref.ref(documents), boundaries, longest)
+    return boundaries, longest
+
+
+# The kernels and reasons each network, or each layer run outside one, has warned of with
+# FlexAttentionFallbackWarning or VarlenAttentionFallbackWarning
+_KERNEL_FALLBACKS_WARNED: weakref.WeakKeyDictionary[Any, set[str]] = weakref.WeakKeyDictionary()
+# The compilation Dynamo traces last, and the layers, kernels and reasons that warned in it: Dynamo
+# may trace a frame more than once within one compilation
+_KERNEL_FALLBACKS_WARNED_IN_COMPILATION: list[Any] = [None, set()]
+
+
+def _warn_kernel_fallback(layer: CausalEncoderLayer, kernel: str, reasons: str) -> None:
+    """Warn that ``layer`` attends with scaled dot-product attention under ``attention_kernel=kernel``, for ``reasons``.
 
     While Dynamo traces the layer, the warning comes as it traces, through ``comptime``, which
     runs Python at compile time and adds nothing to the graph: ``warnings.warn`` in traced code
@@ -1644,40 +1843,52 @@ def _warn_flex_fallback(layer: CausalEncoderLayer, reasons: str) -> None:
     ``torch.export`` and ``make_fx`` run, it comes at once.
     """
 
-    name = f"{type(layer).__name__} {layer.name!r}"
+    # The name is put together outside traced code: Dynamo of PyTorch 2.10 drops the quotes of
+    # ``!r`` in an f-string that it traces
+    kind, node = type(layer).__name__, layer.name
     if torch.compiler.is_dynamo_compiling():
         comptime(
-            lambda ctx: _give_flex_fallback_warning(
-                ctx.get_local("name").as_python_constant(), ctx.get_local("reasons").as_python_constant(), None
+            lambda ctx: _give_kernel_fallback_warning(
+                _layer_label(ctx.get_local("kind").as_python_constant(), ctx.get_local("node").as_python_constant()),
+                ctx.get_local("kernel").as_python_constant(),
+                ctx.get_local("reasons").as_python_constant(),
+                None,
             )
         )
     else:
-        _give_flex_fallback_warning(name, reasons, layer)
+        _give_kernel_fallback_warning(_layer_label(kind, node), kernel, reasons, layer)
 
 
-def _give_flex_fallback_warning(name: str, reasons: str, layer: CausalEncoderLayer | None) -> None:
-    """Give the warning of :func:`_warn_flex_fallback` unless it was given for ``reasons`` already.
+def _layer_label(kind: str, node: str) -> str:
+    """Return how a warning names the layer of class ``kind`` and node name ``node``."""
 
-    Once per running network and reasons, or per ``layer`` and reasons outside a network. While
-    Dynamo traces a network that ``torch.compile`` wraps, which is not known yet, the layer
-    (None here) warns once per compilation, under its name.
+    return f"{kind} {node!r}"
+
+
+def _give_kernel_fallback_warning(name: str, kernel: str, reasons: str, layer: CausalEncoderLayer | None) -> None:
+    """Give the warning of :func:`_warn_kernel_fallback` unless it was given for ``kernel`` and ``reasons`` already.
+
+    Once per running network, kernel and reasons, or per ``layer``, kernel and reasons outside a
+    network. While Dynamo traces a network that ``torch.compile`` wraps, which is not known yet,
+    the layer (None here) warns once per compilation, under its name.
     """
 
     network = _RUN_STATE.network
     owner = network if network is not None else layer
     if owner is not None:
-        warned, key = _FLEX_FALLBACKS_WARNED.setdefault(owner, set()), reasons
+        warned, key = _KERNEL_FALLBACKS_WARNED.setdefault(owner, set()), f"{kernel}: {reasons}"
     else:
         compilation = torch._guards.CompileContext.current_compile_id()
-        if _FLEX_FALLBACKS_WARNED_IN_COMPILATION[0] != compilation:
-            _FLEX_FALLBACKS_WARNED_IN_COMPILATION[:] = [compilation, set()]
-        warned, key = _FLEX_FALLBACKS_WARNED_IN_COMPILATION[1], f"{name}: {reasons}"
+        if _KERNEL_FALLBACKS_WARNED_IN_COMPILATION[0] != compilation:
+            _KERNEL_FALLBACKS_WARNED_IN_COMPILATION[:] = [compilation, set()]
+        warned, key = _KERNEL_FALLBACKS_WARNED_IN_COMPILATION[1], f"{name}: {kernel}: {reasons}"
     if key in warned:
         return
     warned.add(key)
     warnings.warn(
-        f"{name} attends with scaled dot-product attention, not flex attention (attention_kernel='flex'): {reasons}",
-        FlexAttentionFallbackWarning,
+        f"{name} attends with scaled dot-product attention, not {KERNEL_NAMES[kernel]} "
+        f"(attention_kernel={kernel!r}): {reasons}",
+        KERNEL_FALLBACK_WARNINGS[kernel],
         stacklevel=1,
     )
 

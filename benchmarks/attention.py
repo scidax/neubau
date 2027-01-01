@@ -1,4 +1,4 @@
-"""Flex attention under block masks against scaled dot-product attention with dense masks.
+"""Flex attention and the variable-length kernel against scaled dot-product attention with dense masks.
 
 Run it from the repository root, on a CUDA device for the measurements and on a CPU to check that
 the script runs:
@@ -6,6 +6,7 @@ the script runs:
     python -m benchmarks.attention run
     python -m benchmarks.attention run --cases padding,windows
     python -m benchmarks.attention run --cases documents
+    python -m benchmarks.attention run --cases continuations
     python -m benchmarks.attention run --device cpu --size tiny
 
 ``run`` builds causal language models of GPT-2 small's shape (``--size gpt2``, the default) with
@@ -23,6 +24,13 @@ each sequence length of ``--seq-lens``:
   input) and ``padding_side="right"``. The documents' lengths come from a seeded generator,
   uniform between the two values of ``--document-lengths``, and the last document of a row is cut
   to the positions left, so that every position holds a real token.
+- ``continuations``: rows that hold prompts once, each followed by its replies, with a document
+  index, the ``continuations`` input and ``padding_side="right"``, for each number of replies
+  of ``--continuations``: 2 as a preference pair has them and 8 as a sampled group. A reply sees
+  its prompt and itself. The prompts' and the replies' lengths are uniform between the two
+  values of ``--prompt-lengths`` and of ``--reply-lengths``; a prompt whose replies no longer
+  fit starts the next row, and the positions left are padding. The loss counts the replies'
+  tokens, which are also the ``tokens`` of the case's runs.
 
 A batch holds ``--batch-size`` rows, by default as many as give the preset's number of positions,
 so that a batch of longer rows has fewer of them: 4, 2 and 1 rows of 1,024, 2,048 and 4,096
@@ -36,12 +44,23 @@ Each case runs in several ways, its ``runs``:
 - ``sdpa_compiled``: the same network wrapped with ``torch.compile``.
 - ``flex``: a copy of the network with ``attention_kernel="flex"``, wrapped with ``torch.compile``,
   without which neubau does not run flex attention. A run in which a layer falls back to scaled
-  dot-product attention (``FlexAttentionFallbackWarning``) records the warning as its error.
+  dot-product attention (``AttentionKernelFallbackWarning``) records the warning as its error.
+- ``varlen`` and ``varlen_compiled``, in the ``documents`` case: a copy of the network with
+  ``attention_kernel="varlen"``, uncompiled and wrapped with ``torch.compile``. Its layers attend
+  with PyTorch's variable-length kernel, which takes the documents' boundaries and no mask. The
+  kernel runs on CUDA devices in half precision only: on a CPU and with ``--dtype float32`` the
+  layers fall back, and both runs record the warning as their error. The uncompiled run reads
+  the boundaries of its one batch once, where a training loop reads those of every batch.
 - ``padded_sdpa`` and ``padded_sdpa_compiled``, in the ``documents`` case: the same documents one
   per row, padded on the right to the longest, which packing replaces. Without a mask to pass,
   scaled dot-product attention runs with ``is_causal=True``. A batch holds as many rows as give
   the packed batch's positions, a step runs as many batches as hold every document, and the last
   batch is filled with the first documents again.
+- ``separate_sdpa`` and ``separate_sdpa_compiled``, in the ``continuations`` case: one row per
+  reply, the prompt and then the reply, padded on the right to the longest, which sharing the
+  prompt replaces. The rows run with ``is_causal=True`` and are batched as the padded ones of
+  the ``documents`` case. The variable-length kernel cannot express a shared prompt, so the case
+  has no ``varlen`` runs.
 
 For each run the record holds the real tokens (``tokens``) and the positions of a step, the
 median time of a forward pass in evaluation mode without gradients (``forward_ms``) and of a
@@ -51,14 +70,15 @@ step (``train_step_ms``), with the runs' calls alternating, each also as real to
 the most memory a training step holds at once beyond what is allocated before it
 (``train_step_cuda_peak_mb``, the CUDA allocator's peak; on a CPU ``train_step_peak_mb``, the
 tensors' peak, of the uncompiled runs only); and for a compiled run the seconds of its first
-calls, which compile it (``compile_s``). ``flex`` and ``sdpa_compiled`` also record how far their
-logits of the real tokens lie from those of ``sdpa``, with the same weights and batch
-(``logits_relative_difference``, the norm of the difference over the norm of ``sdpa``'s).
+calls, which compile it (``compile_s``). ``sdpa_compiled``, ``flex`` and the ``varlen`` runs also
+record how far their logits of the real tokens lie from those of ``sdpa``, with the same weights
+and batch (``logits_relative_difference``, the norm of the difference over the norm of
+``sdpa``'s).
 
 For each case the record holds the share of the blocks of 128 queries and 128 keys that the block
 mask computes (``blocks_computed``) and, under ``gradients``, how far the gradients of one
-training step of ``flex`` and of ``sdpa_compiled`` lie from those of ``sdpa``, again with the
-same weights and batch: the largest relative difference over the parameters
+training step of ``sdpa_compiled``, ``flex`` and the ``varlen`` runs lie from those of ``sdpa``,
+again with the same weights and batch: the largest relative difference over the parameters
 (``max_relative_difference``, the norm of a parameter's difference over the norm of its ``sdpa``
 gradient) with the parameter's name, the relative difference of all gradients taken together and
 that of the loss. ``sdpa_compiled`` gives the difference that compiling alone makes.
@@ -79,7 +99,7 @@ attention is.
 from __future__ import annotations
 
 from collections.abc import Callable, Iterator
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
@@ -98,7 +118,7 @@ import torch.nn.functional as F
 from torch import Tensor
 
 import neubau.sequence_attention as sequence_attention
-from neubau import FlexAttentionFallbackWarning, Network
+from neubau import AttentionKernelFallbackWarning, Network
 from neubau.factories import ModelFactorySpec, build_default_lm
 from neubau.utils import make_causal_mask
 
@@ -106,7 +126,9 @@ from benchmarks import speed
 from benchmarks.speed import _check_checkout, _peak_memory, _synchronize, _time_alternating, describe_run
 
 FORMAT = "neubau-attention/1"
-CASES = ("padding", "windows", "documents")
+CASES = ("padding", "windows", "documents", "continuations")
+# The runs whose logits and gradients are compared with those of ``sdpa``, where a case has them
+COMPARED_RUNS = ("sdpa_compiled", "flex", "varlen", "varlen_compiled")
 # The target of a padded position, which the cross-entropy loss leaves out
 IGNORED_TARGET = -100
 # A network's inputs and the targets of its logits, ``(batch, seq_len)``
@@ -128,30 +150,38 @@ class Size:
     batch_positions: int
     # The shortest and the longest document of the packed rows
     document_lengths: tuple[int, int]
+    # The shortest and the longest prompt and reply of the rows that share prompts, and the replies of a prompt
+    prompt_lengths: tuple[int, int]
+    reply_lengths: tuple[int, int]
+    continuations: tuple[int, ...]
 
 
 SIZES = {
     # For the test that runs this script: seconds on a CPU
-    "tiny": Size(64, 32, 2, 64, 1, (256,), (64,), 512, (8, 96)),
+    "tiny": Size(64, 32, 2, 64, 1, (256,), (64,), 512, (8, 96), (8, 32), (4, 24), (2,)),
     # GPT-2 small, whose own positional table ends at 1,024 positions
-    "gpt2": Size(50257, 768, 12, 3072, 12, (1024, 2048, 4096), (256, 128, 64), 4096, (16, 512)),
+    "gpt2": Size(
+        50257, 768, 12, 3072, 12, (1024, 2048, 4096), (256, 128, 64), 4096, (16, 512), (32, 256), (16, 96), (2, 8)
+    ),
 }
 
 
 @dataclass(frozen=True)
 class Case:
-    """One measurement: a kind of mask at a sequence length and batch size, with the window if it has one."""
+    """One measurement: a kind of mask at a sequence length and batch size, with the window or the replies of a prompt if it has them."""
 
     kind: str
     seq_len: int
     batch_size: int
     window: int | None = None
+    continuations: int | None = None
 
     @property
     def name(self) -> str:
-        """Return the case's key in a record, such as ``windows-1024-256``."""
+        """Return the case's key in a record, such as ``windows-1024-256`` or ``continuations-1024-8``."""
 
-        return f"{self.kind}-{self.seq_len}" + ("" if self.window is None else f"-{self.window}")
+        variant = self.window if self.continuations is None else self.continuations
+        return f"{self.kind}-{self.seq_len}" + ("" if variant is None else f"-{variant}")
 
 
 @dataclass
@@ -194,6 +224,7 @@ def build_network(
     padding_side: Literal["any", "right"],
     sliding_window: int | None = None,
     documents: bool = False,
+    continuations: bool = False,
 ) -> Network:
     """Build a language model of ``size`` in GPT-2's layout for rows of ``seq_len`` positions, without dropout."""
 
@@ -214,21 +245,34 @@ def build_network(
         padding_side=padding_side,
         sliding_window=sliding_window,
         documents=documents,
+        continuations=continuations,
     )
     return build_default_lm(spec)
 
 
 def _batch(
-    input_ids: Tensor, pad_mask: Tensor, vocab_size: int, generator: torch.Generator, documents: Tensor | None = None
+    input_ids: Tensor,
+    pad_mask: Tensor,
+    vocab_size: int,
+    generator: torch.Generator,
+    documents: Tensor | None = None,
+    continuations: Tensor | None = None,
+    targets: Tensor | None = None,
 ) -> Batch:
-    """Return the inputs of rows ``input_ids`` with padding ``pad_mask``, and random targets for the real tokens."""
+    """Return the inputs of rows ``input_ids`` with padding ``pad_mask``, and the targets of the real tokens.
+
+    The targets are random unless ``targets`` gives them.
+    """
 
     seq_len = int(input_ids.shape[1])
-    targets = torch.randint(0, vocab_size, input_ids.shape, generator=generator)
-    targets[pad_mask] = IGNORED_TARGET
+    if targets is None:
+        targets = torch.randint(0, vocab_size, input_ids.shape, generator=generator)
+        targets[pad_mask] = IGNORED_TARGET
     inputs = {"input_ids": input_ids, "pad_mask": pad_mask, "causal_mask": make_causal_mask(seq_len)}
     if documents is not None:
         inputs["documents"] = documents
+    if continuations is not None:
+        inputs["continuations"] = continuations
     return inputs, targets
 
 
@@ -289,6 +333,92 @@ def packed_and_padded_batches(
     return packed, padded
 
 
+def shared_and_separate_batches(
+    case: Case,
+    vocab_size: int,
+    prompt_lengths: tuple[int, int],
+    reply_lengths: tuple[int, int],
+    generator: torch.Generator,
+) -> tuple[Batch, list[Batch]]:
+    """Return a batch of rows that hold each prompt once before its replies, and the same replies in rows of their own.
+
+    Each prompt has ``case.continuations`` replies; the prompts' and replies' lengths are uniform
+    between the two ``prompt_lengths`` and ``reply_lengths``. A prompt whose replies no longer fit
+    into its row starts the next one, the positions left are padding, and every row holds a
+    prompt at least. The targets are random for the replies' tokens and ignored elsewhere. A
+    separate row holds a prompt and one of its replies, with the reply's targets, and ends at the
+    longest; the separate batches hold as many rows as give the shared batch's positions, at
+    least one, and the last batch is filled with the first rows again.
+    """
+
+    # Validate inputs
+    replies = case.continuations
+    if replies is None or replies < 1:
+        raise ValueError(f"a continuations case needs the replies of a prompt, at least 1, got {replies}")
+    longest = prompt_lengths[1] + replies * reply_lengths[1]
+    if longest > case.seq_len:
+        raise ValueError(
+            f"a prompt of up to {prompt_lengths[1]} tokens with {replies} replies of up to {reply_lengths[1]} "
+            f"needs rows of {longest} positions, got {case.seq_len}"
+        )
+
+    def drawn(lengths: tuple[int, int]) -> int:
+        """Return a length drawn uniformly between the two ``lengths``."""
+
+        return int(torch.randint(lengths[0], lengths[1] + 1, (1,), generator=generator))
+
+    # The shared rows: tokens, the number of the prompt each belongs to and that of its reply, 0 for the prompt
+    shape = (case.batch_size, case.seq_len)
+    input_ids = torch.randint(0, vocab_size, shape, generator=generator)
+    reply_targets = torch.randint(0, vocab_size, shape, generator=generator)
+    pad_mask = torch.ones(shape, dtype=torch.bool)
+    documents = torch.zeros(shape, dtype=torch.long)
+    continuations = torch.zeros(shape, dtype=torch.long)
+    targets = torch.full(shape, IGNORED_TARGET)
+    rows: list[tuple[Tensor, Tensor]] = []  # the tokens and the targets of each separate row
+    prompts = 0
+    for row in range(case.batch_size):
+        start = 0
+        while True:
+            lengths = [drawn(prompt_lengths), *(drawn(reply_lengths) for _ in range(replies))]
+            if start + sum(lengths) > case.seq_len:
+                break
+            prompt = input_ids[row, start : start + lengths[0]]
+            documents[row, start : start + sum(lengths)] = prompts
+            first = start + lengths[0]
+            for number, length in enumerate(lengths[1:], start=1):
+                reply = slice(first, first + length)
+                continuations[row, reply] = number
+                targets[row, reply] = reply_targets[row, reply]
+                unscored = torch.full((lengths[0],), IGNORED_TARGET)
+                rows.append((torch.cat((prompt, input_ids[row, reply])), torch.cat((unscored, targets[row, reply]))))
+                first += length
+            pad_mask[row, start:first] = False
+            prompts += 1
+            start = first
+        # The padding after a row's last prompt is a document of its own
+        documents[row, start:] = prompts
+    shared = _batch(
+        input_ids, pad_mask, vocab_size, generator, documents=documents, continuations=continuations, targets=targets
+    )
+
+    # The same replies, each after its prompt in a row of its own
+    separate_len = max(int(tokens.shape[0]) for tokens, _ in rows)
+    batch_rows = max(1, case.batch_size * case.seq_len // separate_len)
+    separate: list[Batch] = []
+    for first in range(0, len(rows), batch_rows):
+        batch_ids = torch.zeros(batch_rows, separate_len, dtype=torch.long)
+        batch_pad_mask = torch.ones(batch_rows, separate_len, dtype=torch.bool)
+        batch_targets = torch.full((batch_rows, separate_len), IGNORED_TARGET)
+        for row in range(batch_rows):
+            tokens, row_targets = rows[(first + row) % len(rows)]
+            batch_ids[row, : tokens.shape[0]] = tokens
+            batch_pad_mask[row, : tokens.shape[0]] = False
+            batch_targets[row, : tokens.shape[0]] = row_targets
+        separate.append(_batch(batch_ids, batch_pad_mask, vocab_size, generator, targets=batch_targets))
+    return shared, separate
+
+
 def _to_device(batch: Batch, device: torch.device) -> Batch:
     """Return ``batch`` with its tensors on ``device``."""
 
@@ -301,7 +431,7 @@ def blocks_computed(case: Case, inputs: dict[str, Tensor]) -> float:
 
     The mask is the one the causal layers give flex attention for ``inputs`` (see
     :class:`~neubau.node_types.CausalEncoderLayer`): of the window alone for full rows, and
-    otherwise of the padding, the causal mask and the documents.
+    otherwise of the padding, the causal mask, the documents and the continuations.
     """
 
     device = inputs["input_ids"].device
@@ -315,6 +445,7 @@ def blocks_computed(case: Case, inputs: dict[str, Tensor]) -> float:
             pad_mask=inputs["pad_mask"],
             attn_mask=inputs["causal_mask"],
             documents=inputs.get("documents"),
+            continuations=inputs.get("continuations"),
         )
     return round(1 - block_mask.sparsity() / 100, 4)
 
@@ -371,10 +502,12 @@ def _train_step(run: Run, device: torch.device, dtype: str) -> Callable[[], Tens
         """Train on each batch and return the last loss."""
 
         for batch in run.batches:
-            run.optimiser.zero_grad(set_to_none=True)
             loss = _loss(run, batch, device, dtype)
             loss.backward()
             run.optimiser.step()
+            # Dropped after the step rather than before the next: a case's runs take their steps in
+            # turn, and each network's gradients would otherwise stay on the device meanwhile
+            run.optimiser.zero_grad(set_to_none=True)
         return loss.detach()
 
     return step
@@ -383,20 +516,20 @@ def _train_step(run: Run, device: torch.device, dtype: str) -> Callable[[], Tens
 def _first_call[Result](step: Callable[[], Result], device: torch.device) -> tuple[float, Result]:
     """Return the seconds of ``step``'s first call, which compiles a compiled run, and what it returned.
 
-    A layer that warns that it attends with scaled dot-product attention instead of flex
-    attention raises ``RuntimeError`` with the warning, since the run would measure the other
-    kernel.
+    A layer that warns that it attends with scaled dot-product attention instead of the kernel
+    it was set to raises ``RuntimeError`` with the warning, since the run would measure the
+    other kernel.
     """
 
     with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter("always", FlexAttentionFallbackWarning)
+        warnings.simplefilter("always", AttentionKernelFallbackWarning)
         _synchronize(device)
         start = time.perf_counter()
         returned = step()
         _synchronize(device)
         seconds = time.perf_counter() - start
     fallbacks = [
-        str(warning.message) for warning in caught if issubclass(warning.category, FlexAttentionFallbackWarning)
+        str(warning.message) for warning in caught if issubclass(warning.category, AttentionKernelFallbackWarning)
     ]
     if fallbacks:
         raise RuntimeError(fallbacks[0])
@@ -494,9 +627,7 @@ def _train_step_peak(run: Run, step: Callable[[], object], device: torch.device)
     return {"train_step_cuda_peak_mb": round((torch.cuda.max_memory_allocated(device) - before) / 2**20, 3)}
 
 
-def _build_runs(
-    case: Case, size: Size, document_lengths: tuple[int, int], device: torch.device, backend: str
-) -> dict[str, Run]:
+def _build_runs(case: Case, size: Size, device: torch.device, backend: str) -> dict[str, Run]:
     """Build the runs of ``case``: its networks on ``device``, their batches, optimisers and compiled wrappers."""
 
     def optimiser(network: Network) -> torch.optim.Optimizer:
@@ -512,6 +643,7 @@ def _build_runs(
     # The case's batch, and the network that takes it
     generator = torch.Generator().manual_seed(1)
     padded: list[Batch] = []
+    separate: list[Batch] = []
     torch.manual_seed(0)
     if case.kind == "padding":
         batch = left_padded_batch(case, size.vocab_size, generator)
@@ -519,9 +651,14 @@ def _build_runs(
     elif case.kind == "windows":
         batch = full_batch(case, size.vocab_size, generator)
         network = build_network(size, case.seq_len, padding_side="right", sliding_window=case.window)
-    else:
-        batch, padded = packed_and_padded_batches(case, size.vocab_size, document_lengths, generator)
+    elif case.kind == "documents":
+        batch, padded = packed_and_padded_batches(case, size.vocab_size, size.document_lengths, generator)
         network = build_network(size, case.seq_len, padding_side="right", documents=True)
+    else:
+        batch, separate = shared_and_separate_batches(
+            case, size.vocab_size, size.prompt_lengths, size.reply_lengths, generator
+        )
+        network = build_network(size, case.seq_len, padding_side="right", documents=True, continuations=True)
     network.to(device)
     batches = [_to_device(batch, device)]
 
@@ -538,12 +675,22 @@ def _build_runs(
         "flex": Run(flex, batches, wrapped(flex), optimiser(flex), compiled=True, trains=no_gradients),
     }
     if padded:
+        # The packed rows under the variable-length kernel, uncompiled and compiled
+        varlen = copy.deepcopy(network)
+        varlen.set_run_settings(attention_kernel="varlen")
+        shared = optimiser(varlen)
+        runs["varlen"] = Run(varlen, batches, varlen, shared)
+        runs["varlen_compiled"] = Run(varlen, batches, wrapped(varlen), shared, compiled=True)
+    # What packing and sharing replace: one document per row, or one prompt with one reply
+    for name, alone in (("padded", padded), ("separate", separate)):
+        if not alone:
+            continue
         torch.manual_seed(0)
-        rows = build_network(size, int(padded[0][1].shape[1]), padding_side="right").to(device)
-        padded = [_to_device(padded_batch, device) for padded_batch in padded]
+        rows = build_network(size, int(alone[0][1].shape[1]), padding_side="right").to(device)
+        alone = [_to_device(alone_batch, device) for alone_batch in alone]
         shared = optimiser(rows)
-        runs["padded_sdpa"] = Run(rows, padded, rows, shared)
-        runs["padded_sdpa_compiled"] = Run(rows, padded, wrapped(rows), shared, compiled=True)
+        runs[f"{name}_sdpa"] = Run(rows, alone, rows, shared)
+        runs[f"{name}_sdpa_compiled"] = Run(rows, alone, wrapped(rows), shared, compiled=True)
     return runs
 
 
@@ -551,7 +698,6 @@ def measure_case(
     case: Case,
     size: Size,
     *,
-    document_lengths: tuple[int, int],
     device: torch.device,
     dtype: str,
     backend: str,
@@ -559,9 +705,12 @@ def measure_case(
     round_time: float,
     log: Callable[[str], None],
 ) -> dict[str, Any]:
-    """Build the runs of ``case`` and measure them: the gradients' agreement, then the times and the memory."""
+    """Build the runs of ``case`` and measure them: the gradients' agreement, then the times and the memory.
 
-    runs = _build_runs(case, size, document_lengths, device, backend)
+    ``size`` gives the lengths of the documents, prompts and replies too.
+    """
+
+    runs = _build_runs(case, size, device, backend)
     packed = runs["sdpa"]
     result: dict[str, Any] = {
         **asdict(case),
@@ -576,6 +725,11 @@ def measure_case(
     if "padded_sdpa" in runs:
         result["documents"] = int(packed.batches[0][0]["documents"].max()) + 1
         result["padded_seq_len"] = int(runs["padded_sdpa"].batches[0][1].shape[1])
+    if "separate_sdpa" in runs:
+        # Among the real tokens: a row's padding is numbered as one more document
+        inputs = packed.batches[0][0]
+        result["prompts"] = int(inputs["documents"][~inputs["pad_mask"]].max()) + 1
+        result["separate_seq_len"] = int(runs["separate_sdpa"].batches[0][1].shape[1])
     result["runs"] = entries
     compile_seconds = {name: 0.0 for name, run in runs.items() if run.compiled}
 
@@ -613,7 +767,7 @@ def measure_case(
     working(True)
     gradients: dict[str, Any] = {}
     reference: tuple[float, dict[str, Tensor]] | None = None
-    for name in ("sdpa", "sdpa_compiled", "flex"):
+    for name in ("sdpa", *(name for name in COMPARED_RUNS if name in runs)):
         run = runs[name]
         if run.trains is not None:
             entries[name]["not_measured"] = {"train_step": run.trains}
@@ -644,7 +798,7 @@ def measure_case(
             # How far the logits of the real tokens lie from those of sdpa, with the same weights and batch
             real = packed.batches[0][1] != IGNORED_TARGET
             expected = returned.get("sdpa")
-            for name in ("sdpa_compiled", "flex"):
+            for name in COMPARED_RUNS:
                 logits = returned.get(name)
                 if isinstance(logits, Tensor) and isinstance(expected, Tensor):
                     entries[name]["logits_relative_difference"] = relative_difference(logits[real], expected[real])
@@ -690,8 +844,17 @@ def _numbers(option: str, value: str | None, default: tuple[int, ...], *, minimu
     return numbers
 
 
-def plan_cases(args: argparse.Namespace, size: Size) -> tuple[list[Case], tuple[int, int]]:
-    """Return the cases that ``args`` ask for, in the order of ``CASES``, and the documents' lengths."""
+def _length_range(option: str, value: str | None, default: tuple[int, int]) -> tuple[int, int]:
+    """Return the shortest and the longest length of the comma-separated ``value`` of ``option``, or ``default``."""
+
+    lengths = _numbers(option, value, default, minimum=1)
+    if len(lengths) != 2 or lengths[0] > lengths[1]:
+        raise ValueError(f"{option} must be the shortest and the longest length, got {lengths}")
+    return lengths[0], lengths[1]
+
+
+def plan_cases(args: argparse.Namespace, size: Size) -> tuple[list[Case], Size]:
+    """Return the cases that ``args`` ask for, in the order of ``CASES``, and ``size`` with the lengths they ask for."""
 
     kinds = args.cases.split(",") if args.cases else list(CASES)
     unknown = sorted(set(kinds) - set(CASES))
@@ -699,14 +862,24 @@ def plan_cases(args: argparse.Namespace, size: Size) -> tuple[list[Case], tuple[
         raise ValueError(f"--cases must be of {list(CASES)}, got {unknown}")
     seq_lens = _numbers("--seq-lens", args.seq_lens, size.seq_lens, minimum=2)
     windows = _numbers("--windows", args.windows, size.windows, minimum=1)
-    lengths = _numbers("--document-lengths", args.document_lengths, size.document_lengths, minimum=1)
-    if len(lengths) != 2 or lengths[0] > lengths[1]:
-        raise ValueError(f"--document-lengths must be the shortest and the longest length, got {lengths}")
+    replies = _numbers("--continuations", args.continuations, size.continuations, minimum=1)
+    size = replace(
+        size,
+        document_lengths=_length_range("--document-lengths", args.document_lengths, size.document_lengths),
+        prompt_lengths=_length_range("--prompt-lengths", args.prompt_lengths, size.prompt_lengths),
+        reply_lengths=_length_range("--reply-lengths", args.reply_lengths, size.reply_lengths),
+    )
     if args.batch_size is not None and args.batch_size < 1:
         raise ValueError(f"--batch-size must be at least 1, got {args.batch_size}")
     if "windows" in kinds and max(windows) >= min(seq_lens):
         raise ValueError(
             f"--windows must be shorter than every sequence length, got windows {windows} at lengths {seq_lens}"
+        )
+    longest = size.prompt_lengths[1] + max(replies) * size.reply_lengths[1]
+    if "continuations" in kinds and longest > min(seq_lens):
+        raise ValueError(
+            f"--prompt-lengths and --reply-lengths must fit a prompt and its {max(replies)} replies into every row, "
+            f"got up to {longest} tokens for rows of {min(seq_lens)}"
         )
     cases: list[Case] = []
     for kind in CASES:
@@ -715,8 +888,9 @@ def plan_cases(args: argparse.Namespace, size: Size) -> tuple[list[Case], tuple[
         for seq_len in seq_lens:
             batch_size = args.batch_size or max(1, size.batch_positions // seq_len)
             for window in windows if kind == "windows" else (None,):
-                cases.append(Case(kind, seq_len, batch_size, window))
-    return cases, (lengths[0], lengths[1])
+                for number in replies if kind == "continuations" else (None,):
+                    cases.append(Case(kind, seq_len, batch_size, window, number))
+    return cases, size
 
 
 def default_output(record: dict[str, Any]) -> Path:
@@ -745,8 +919,7 @@ def run(args: argparse.Namespace) -> int:
         raise ValueError(
             f"--rounds must be at least 1 and --round-time above 0, got {args.rounds} and {args.round_time}"
         )
-    size = SIZES[args.size]
-    cases, document_lengths = plan_cases(args, size)
+    cases, size = plan_cases(args, SIZES[args.size])
     dtype = args.dtype or ("bfloat16" if device.type == "cuda" else "float32")
     backend = args.backend or ("inductor" if device.type == "cuda" else "aot_eager")
     torch.set_num_threads(args.threads)
@@ -768,10 +941,18 @@ def run(args: argparse.Namespace) -> int:
         "seq_lens": sorted({case.seq_len for case in cases}),
         "windows": sorted({case.window for case in cases if case.window is not None}, reverse=True),
         "batch_size": args.batch_size,
-        **{key: value for key, value in asdict(size).items() if key not in ("seq_lens", "windows")},
-        "document_lengths": list(document_lengths),
+        **{key: value for key, value in asdict(size).items() if key not in ("seq_lens", "windows", "continuations")},
+        "continuations": sorted({case.continuations for case in cases if case.continuations is not None}),
     }
     record["cases"] = {}
+    if device.type == "cuda":
+        # Some drivers, as under Windows and WSL, let a process go on into the host's memory once
+        # the device's is full, far slower and without an error. Limited to what is free now, a run
+        # that does not fit raises the out-of-memory error that its record keeps
+        index = torch.cuda.current_device() if device.index is None else device.index
+        free, total = torch.cuda.mem_get_info(index)
+        torch.cuda.set_per_process_memory_fraction(free / total, index)
+        record["settings"]["cuda_memory_limit_mb"] = round(free / 2**20)
     output = Path(args.output) if args.output else default_output(record)
     output.parent.mkdir(parents=True, exist_ok=True)
 
@@ -785,7 +966,6 @@ def run(args: argparse.Namespace) -> int:
                 record["cases"][case.name] = measure_case(
                     case,
                     size,
-                    document_lengths=document_lengths,
                     device=device,
                     dtype=dtype,
                     backend=backend,
@@ -818,19 +998,19 @@ def summary(record: dict[str, Any]) -> str:
         return f"{entry[key]:>{width},.{digits}f}" if key in entry else f"{'-':>{width}}"
 
     lines = [
-        f"{'case':<20}{'run':<22}{'tokens':>8}{'forward tok/s':>15}{'train tok/s':>13}{'peak MiB':>10}{'compile s':>11}"
+        f"{'case':<22}{'run':<24}{'tokens':>8}{'forward tok/s':>15}{'train tok/s':>13}{'peak MiB':>10}{'compile s':>11}"
     ]
     for name, case in record["cases"].items():
         if "error" in case:
-            lines.append(f"{name:<20}failed: {case['error']}")
+            lines.append(f"{name:<22}failed: {case['error']}")
             continue
         for run_name, entry in case["runs"].items():
             if "error" in entry:
-                lines.append(f"{name:<20}{run_name:<22}failed: {entry['error']}")
+                lines.append(f"{name:<22}{run_name:<24}failed: {entry['error']}")
                 continue
             peak = "train_step_cuda_peak_mb" if "train_step_cuda_peak_mb" in entry else "train_step_peak_mb"
             lines.append(
-                f"{name:<20}{run_name:<22}{entry['tokens']:>8}"
+                f"{name:<22}{run_name:<24}{entry['tokens']:>8}"
                 + number(entry, "forward_tokens_per_s", 15, 0)
                 + number(entry, "train_step_tokens_per_s", 13, 0)
                 + number(entry, peak, 10, 1)
@@ -871,6 +1051,15 @@ def main(argv: list[str] | None = None) -> int:
     run_parser.add_argument("--windows", help="comma-separated sliding windows instead of the preset's")
     run_parser.add_argument(
         "--document-lengths", help="shortest and longest document, comma-separated, instead of the preset's"
+    )
+    run_parser.add_argument(
+        "--continuations", help="comma-separated numbers of replies of a prompt instead of the preset's"
+    )
+    run_parser.add_argument(
+        "--prompt-lengths", help="shortest and longest prompt, comma-separated, instead of the preset's"
+    )
+    run_parser.add_argument(
+        "--reply-lengths", help="shortest and longest reply, comma-separated, instead of the preset's"
     )
     run_parser.add_argument(
         "--batch-size", type=int, help="rows of every batch (default: as many as give the preset's positions)"

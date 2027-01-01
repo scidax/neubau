@@ -81,8 +81,17 @@ recorded here.
 measured cases at the end of the name where a run measures only some of them (see
 `benchmarks/attention.py`). The two of `562e656` come from a rented RTX 4090 beside an AMD Ryzen 9
 9950X, with PyTorch 2.13.0 and CUDA 13.0, on 24 December 2026: 10 rounds per run, in which no run
-failed and no layer fell back to scaled dot-product attention. `--device cpu --size tiny` only checks
-that the script runs, and its numbers say nothing about the kernels.
+failed and no layer fell back to scaled dot-product attention.
+
+The two of `f625275` come from an RTX 4070 with 12 GB beside an AMD Ryzen 9 7900X under WSL2, with
+PyTorch 2.13.0 and CUDA 13.0, on 31 December 2026: the cases `documents` and `continuations`, which
+had not been measured on a GPU before, with 10 rounds per run. The process was limited to the
+11,092 MiB that were free on the card, so that a run too large for it would have failed and not
+gone on into the host's memory. No run failed, no layer fell back to scaled dot-product attention,
+and the highest peak of a training step was 4,310 MiB.
+
+`--device cpu --size tiny` only checks that the script runs, and its numbers say nothing about the
+kernels.
 
 ## Prompts
 

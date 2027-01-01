@@ -156,6 +156,13 @@ class PositionalEncodingNode(Node):
     document across calls, the cache's last document of each row continuing unless the index
     starts a new one (see :class:`~neubau.generation.KVCache`); other caches refuse a document
     index.
+
+    An optional third input port takes continuations, an integer ``(batch, seq_len)`` tensor for
+    rows in which several continuations follow tokens they share, such as the replies to one
+    prompt: 0 marks a shared token and any other number the continuation a token belongs to.
+    Each continuation's positions then count on from the shared tokens before it, as in a row of
+    its own (see :func:`~neubau.utils.document_positions`). Without a document index each row
+    is one document. A key-value cache keeps no continuations and refuses them.
     """
 
     RUN_SETTINGS: ClassVar[dict[str, Any]] = {"kv_cache": None}
@@ -249,17 +256,19 @@ class PositionalEncodingNode(Node):
         return super().configure_from_schema(schema)
 
     def configure_from_schemas(self, input_schemas: Schemas) -> Schemas:
-        """Configure from the embeddings' schema and, on the optional second port, the document index's ``[seq_len]``."""
+        """Configure from the embeddings' schema and, on the optional second and third ports, the ``[seq_len]`` of the document index and of the continuations."""
 
-        if len(input_schemas) not in {1, 2}:
+        if len(input_schemas) not in {1, 2, 3}:
             raise ValueError(
-                f"PositionalEncodingNode {self.name!r} expected 1 or 2 input schemas, got {len(input_schemas)}"
+                f"PositionalEncodingNode {self.name!r} expected 1 to 3 input schemas, got {len(input_schemas)}"
             )
         schemas = [ensure_int_list(schema) for schema in input_schemas]
         output_schema = self.configure_from_schema(schemas[0])
-        if len(schemas) == 2:
+        if len(schemas) >= 2:
             validate_documents_schema(self, schemas[1], schemas[0][0])
             self.input_schemas = schemas
+        if len(schemas) == 3:
+            validate_documents_schema(self, schemas[2], schemas[0][0], "continuations")
         return [output_schema]
 
     def _validate_length(self, seq_len: int) -> None:
@@ -271,13 +280,25 @@ class PositionalEncodingNode(Node):
                 f"got an input of length {seq_len}"
             )
 
-    def __call__(self, x: Tensor, documents: Tensor | None = None) -> tuple[Tensor, ...]:
-        """Add positional encodings to `x` shaped `(batch, seq_len, d_model)`, counted per document with ``documents``."""
+    def __call__(
+        self, x: Tensor, documents: Tensor | None = None, continuations: Tensor | None = None
+    ) -> tuple[Tensor, ...]:
+        """Add positional encodings to `x` shaped `(batch, seq_len, d_model)`, counted per document with ``documents`` and per continuation with ``continuations``."""
 
         if self.model is None:
             raise ValueError(f"PositionalEncodingNode {self.name!r} has no model")
         # A plain comparison, so torch.compile guards on the length instead of specialising it
         self._validate_length(x.shape[1])
+        if continuations is not None:
+            validate_documents(continuations, batch_size=x.shape[0], seq_len=x.shape[1], name="continuations")
+            if self.kv_cache is not None:
+                raise ValueError(
+                    f"PositionalEncodingNode {self.name!r}: a key-value cache keeps no continuations; run rows "
+                    "that share tokens between continuations without a cache"
+                )
+            if documents is None:
+                # One document per row
+                documents = torch.zeros_like(continuations)
         if documents is not None:
             validate_documents(documents, batch_size=x.shape[0], seq_len=x.shape[1])
             if self.kv_cache is not None and not self.kv_cache.documents:
@@ -291,7 +312,7 @@ class PositionalEncodingNode(Node):
         if self.kv_cache is not None:
             positions = self.kv_cache.positions(x, documents)
         elif documents is not None:
-            positions = document_positions(documents)
+            positions = document_positions(documents, continuations)
         if self.encoding == "learned":
             # Look up one learned vector per position, as GPT-2 does with wpe(arange(seq_len))
             layers = cast(torch.nn.ModuleDict, self.model)

@@ -14,12 +14,17 @@ def _link_lm_body(network: Network, body_nodes: list[Node]) -> str:
     """Wire the shared LM body chain and return the terminal node name.
 
     A ``documents`` input, if the network has one, goes to the positional encoding's second
-    port and each causal layer's fourth.
+    port and each causal layer's fourth, and a ``continuations`` input to the ports after them.
     """
 
     documents = "documents" in network.nodes
+    continuations = "continuations" in network.nodes
+    if continuations and not documents:
+        raise ValueError("a continuations input needs a documents input, whose port comes before its own")
     if documents:
         network.link("documents", "text_pos", input_index=1)
+    if continuations:
+        network.link("continuations", "text_pos", input_index=2)
     previous = "text_pos"
     for node in body_nodes:
         if getattr(node, "type", None) in _CAUSAL_MASKED_TYPES:
@@ -28,6 +33,8 @@ def _link_lm_body(network: Network, body_nodes: list[Node]) -> str:
             network.link("causal_mask", node.name, input_index=2)
             if documents:
                 network.link("documents", node.name, input_index=3)
+            if continuations:
+                network.link("continuations", node.name, input_index=4)
         else:
             network.link(previous, node.name)
         previous = node.name
@@ -44,7 +51,8 @@ def build_lm_network(
     """Assemble a causal LM graph from node groups.
 
     With a ``documents`` input among ``input_nodes`` (see
-    :func:`~neubau.builders.build_text_input_group`), rows may pack several documents.
+    :func:`~neubau.builders.build_text_input_group`), rows may pack several documents, and with
+    a ``continuations`` input a document may hold several continuations of the tokens they share.
     """
 
     nodes = {

@@ -15,7 +15,7 @@ lm.set_run_settings(nodes=["text_encoder_0"], activation_checkpointing=False)  #
 | `activation_checkpointing` | `True`, `False` | `False` | Encoder layers. `True` computes their activations again in the backward pass instead of keeping them: less memory, more time |
 | `padding_side` | `"any"`, `"right"` | `"any"` | Causal layers. `"right"` promises that the padding is always on the right, which allows faster kernels |
 | `right_padding_check` | `"first"`, `"always"`, `"off"` | `"first"` | Causal layers with `padding_side="right"`. Which batches are checked for padding elsewhere |
-| `attention_kernel` | `"sdpa"`, `"flex"` | `"sdpa"` | Causal layers. `"flex"` skips blocks that no token sees. It needs a compiled network on a CUDA GPU and no attention dropout, and otherwise falls back with a warning |
+| `attention_kernel` | `"sdpa"`, `"flex"`, `"varlen"` | `"sdpa"` | Causal layers. `"flex"` skips blocks that no token sees. It needs a compiled network on a CUDA GPU and no attention dropout. `"varlen"` is for [packed documents](../advanced/packed_documents.md#faster-on-a-gpu) and needs a CUDA GPU, half precision, padding on the right and no attention dropout. Both fall back with a warning otherwise |
 | `dispatch` | `"grouped"`, `"fixed"`, `"loop"` | `"grouped"` | Mixtures of experts. `"fixed"` compiles into one graph, see [mixtures](../advanced/mixtures_of_experts.md#compile-it) |
 | `kv_cache` | A `KVCache` or `None` | `None` | Set by a [cache](../advanced/faster_generation.md) for its own network. You don't set it yourself |
 

@@ -78,7 +78,11 @@ from neubau.lora import (
     remove_lora_adapters,
 )
 from neubau.quantization import QuantizedLinear, quantize
-from neubau.sequence_attention import FlexAttentionFallbackWarning
+from neubau.sequence_attention import (
+    AttentionKernelFallbackWarning,
+    FlexAttentionFallbackWarning,
+    VarlenAttentionFallbackWarning,
+)
 from neubau.growing import (
     GrowthRecord,
     deepen_network,
@@ -157,7 +161,9 @@ __all__ = [
     "TiedTokenProjectionNode",
     "TrainingRecord",
     "DraftStatistics",
+    "AttentionKernelFallbackWarning",
     "FlexAttentionFallbackWarning",
+    "VarlenAttentionFallbackWarning",
     "KVCache",
     "LoadedCheckpoint",
     "Transformation",

@@ -6,6 +6,7 @@ Small helpers for training scripts and for nodes of your own.
 .. autofunction:: neubau.utils.make_causal_mask
 .. autofunction:: neubau.utils.document_mask
 .. autofunction:: neubau.utils.document_positions
+.. autofunction:: neubau.utils.document_boundaries
 ```
 
 ## Parameters and nodes
@@ -38,6 +39,10 @@ Small helpers for training scripts and for nodes of your own.
 
 ## Warnings
 ```{eval-rst}
+.. autoclass:: neubau.AttentionKernelFallbackWarning
+   :no-members:
 .. autoclass:: neubau.FlexAttentionFallbackWarning
+   :no-members:
+.. autoclass:: neubau.VarlenAttentionFallbackWarning
    :no-members:
 ```

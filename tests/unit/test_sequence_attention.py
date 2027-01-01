@@ -10,14 +10,19 @@ from typing import Any
 import pytest
 import torch
 import torch._dynamo.testing
+import torch._dynamo.utils
 from torch import Tensor
+from torch.nn.attention.flex_attention import create_block_mask
 
 import neubau.node_types.transformer_blocks as transformer_blocks
 import neubau.sequence_attention as sequence_attention
-from neubau import FlexAttentionFallbackWarning, KVCache, generate, load_network, save_network
+from neubau import FlexAttentionFallbackWarning, KVCache, Network, generate, load_network, save_network
+from neubau.builders import build_causal_body, build_lm_network, build_text_input_group
 from neubau.factories import ModelFactorySpec, build_default_lm
-from neubau.node_types import CausalEncoderLayer
+from neubau.node_types import CausalEncoderLayer, OutputNode, TiedTokenProjectionNode
 from neubau.sequence_attention import (
+    BLOCK_SIZE,
+    block_mask_of,
     cached_block_mask,
     flex_sequence_attention,
     sequence_block_mask,
@@ -125,6 +130,37 @@ def test_a_sequence_block_mask_gives_the_dense_masks_attention_and_skips_the_blo
         assert read.tolist() == [[1, 2, 2], [0, 1, 2]]  # the window leaves out the first key block
     assert block_mask.full_kv_num_blocks is not None
     assert block_mask.full_kv_num_blocks[0, 0].tolist() == ([0, 1, 2] if window is None else [0, 0, 0])
+
+
+@pytest.mark.parametrize(
+    ("batch", "query_len", "key_len"),
+    [(1, 1, 1), (2, 128, 128), (3, 129, 400), (2, 500, 500), (2, 640, 1024), (None, 300, 300), (None, 130, 600)],
+)
+def test_a_block_mask_holds_the_tensors_of_pytorchs_create_block_mask(
+    batch: int | None, query_len: int, key_len: int
+) -> None:
+    generator = torch.Generator().manual_seed(0)
+    documents = torch.randint(0, 4, (batch or 1, max(query_len, key_len)), generator=generator).sort(dim=1).values
+
+    def visible(b: Tensor, h: Tensor, q: Tensor, kv: Tensor) -> Tensor:
+        if batch is None:
+            return (kv <= q) & (q - kv < 200)
+        return (kv <= q) & (documents[b, q] == documents[b, kv])
+
+    ours = block_mask_of(visible, batch, query_len, key_len, torch.device("cpu"))
+    theirs = create_block_mask(visible, batch, None, query_len, key_len, device="cpu", BLOCK_SIZE=BLOCK_SIZE)
+
+    assert ours.seq_lengths == theirs.seq_lengths
+    assert ours.BLOCK_SIZE == theirs.BLOCK_SIZE
+    compared = 0
+    for part, expected in zip(ours.as_tuple(), theirs.as_tuple(), strict=True):
+        if isinstance(expected, Tensor):
+            assert isinstance(part, Tensor)
+            assert part.dtype == expected.dtype
+            torch.testing.assert_close(part, expected, rtol=0, atol=0)
+            compared += 1
+    # The blocks of keys per block of queries and of queries per block of keys, in part and whole
+    assert compared >= 8
 
 
 @pytest.mark.filterwarnings("ignore:flex_attention called without torch.compile")
@@ -255,6 +291,98 @@ def test_one_token_steps_and_the_default_kernel_never_warn() -> None:
         generate(lm, prompts, max_new_tokens=4, cache=KVCache(lm, batch_size=2, max_len=SPEC.max_seq_len))
 
 
+# Sequence lengths with one to four blocks of 128 positions, on a block's edge and beside it
+ANY_LENGTHS = (300, 200, 420, 128, 129, 260)
+
+
+def _compiled_graphs() -> int:
+    """Return how many graphs ``torch.compile`` has traced in this process."""
+
+    return int(torch._dynamo.utils.counters["stats"]["unique_graphs"])
+
+
+def _lm_of_any_length(rows: str) -> Network:
+    """Return a network for the rows of ``_inputs_of_length``: with a document index for ``"packed"`` rows."""
+
+    torch.manual_seed(0)
+    inputs = build_text_input_group(
+        vocab_size=SPEC.vocab_size,
+        d_model=SPEC.d_model,
+        max_seq_len=max(ANY_LENGTHS),
+        seq_len=-1,
+        dropout_p=0.0,
+        documents=rows == "packed",
+    )
+    body = build_causal_body(
+        d_model=SPEC.d_model,
+        num_heads=SPEC.num_heads,
+        d_ff=SPEC.d_ff,
+        num_encoder_layers=SPEC.num_encoder_layers,
+        attention_dropout_p=0.0,
+        ffn_dropout_p=0.0,
+    )
+    head = {
+        "lm_head": TiedTokenProjectionNode(name="lm_head", embedding_node=inputs["text_embed"], d_model=SPEC.d_model),
+        "logits": OutputNode(name="logits"),
+    }
+    lm = build_lm_network(input_nodes=inputs, body_nodes=body, output_head_nodes=head)
+    with torch.no_grad():
+        for name, parameter in lm.named_parameters():
+            if name.endswith("bias"):
+                parameter.normal_(std=0.1)
+    return lm
+
+
+def _inputs_of_length(rows: str, seq_len: int) -> dict[str, Tensor]:
+    """Return three rows of ``seq_len`` positions: ``"padded"`` on the left, or ``"packed"`` with three documents each."""
+
+    generator = torch.Generator().manual_seed(seq_len)
+    inputs = {
+        "input_ids": torch.randint(0, SPEC.vocab_size, (3, seq_len), generator=generator),
+        "causal_mask": make_causal_mask(seq_len),
+    }
+    if rows == "packed":
+        # Where each row's three documents end; the positions after the third are padding
+        ends = torch.tensor(
+            [[seq_len // 3, seq_len // 2, seq_len - 10], [50, seq_len - 60, seq_len], [1, 2, seq_len // 2]]
+        )
+        inputs["documents"] = torch.searchsorted(ends, torch.arange(seq_len).expand(3, -1).contiguous(), right=True)
+        inputs["pad_mask"] = inputs["documents"] == 3
+    else:
+        pad_mask = torch.zeros(3, seq_len, dtype=torch.bool)
+        pad_mask[1, : seq_len // 2] = True
+        pad_mask[2, :5] = True
+        inputs["pad_mask"] = pad_mask
+    return inputs
+
+
+@pytest.mark.parametrize("rows", ["padded", "packed"])
+def test_a_compiled_flex_network_takes_sequences_of_any_length_in_three_graphs(
+    rows: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Without the fixture's count of calls, whose growing list would have every call traced anew
+    monkeypatch.setattr(sequence_attention, "FLEX_ATTENTION_DEVICE_TYPES", ("cuda", "cpu"))
+    lm = _lm_of_any_length(rows).eval()
+    torch._dynamo.reset()
+    graphs_before = _compiled_graphs()
+    with torch.no_grad(), warnings.catch_warnings():
+        expected = {length: lm(**_inputs_of_length(rows, length))["logits"] for length in ANY_LENGTHS}
+        lm.set_run_settings(attention_kernel="flex")
+        # A layer that fell back to scaled dot-product attention would warn
+        warnings.simplefilter("error", FlexAttentionFallbackWarning)
+        compiled = torch.compile(lm, backend="aot_eager", fullgraph=True)
+        for length in ANY_LENGTHS:
+            torch.testing.assert_close(
+                compiled(**_inputs_of_length(rows, length))["logits"], expected[length], rtol=1e-5, atol=1e-5
+            )
+    graphs = _compiled_graphs() - graphs_before
+    torch._dynamo.reset()
+
+    # The graph of the first length, then two whose length is symbolic: one for sequences of
+    # several blocks and one for those of a single block
+    assert graphs == 3
+
+
 @pytest.mark.parametrize("training", [False, True])
 def test_the_fallback_warning_leaves_compiled_graphs_whole(training: bool) -> None:
     # On the CPU, where flex attention does not run, with attention dropout in training
@@ -325,9 +453,9 @@ def test_attention_kernel_is_a_run_setting_that_networks_save(tmp_path: Any) -> 
     lm = _lm("left_padded")
     layers = [visit.node for visit in walk_child_nodes(lm.nodes.values()) if isinstance(visit.node, CausalEncoderLayer)]
     assert layers and all(layer.attention_kernel == "sdpa" for layer in layers)
-    with pytest.raises(ValueError, match="attention_kernel must be 'sdpa' or 'flex', got 'fast'"):
+    with pytest.raises(ValueError, match="attention_kernel must be 'sdpa', 'flex' or 'varlen', got 'fast'"):
         lm.set_run_settings(attention_kernel="fast")
-    with pytest.raises(ValueError, match="attention_kernel must be 'sdpa' or 'flex'"):
+    with pytest.raises(ValueError, match="attention_kernel must be 'sdpa', 'flex' or 'varlen'"):
         validate_attention_kernel(None)
     state_ids = [layer.state_id for layer in layers]
 
@@ -428,3 +556,41 @@ def test_flex_attention_on_cuda_trains_as_scaled_dot_product_attention_does(
     for name, grad in grads.items():
         error = float((grad - expected_grads[name]).norm() / expected_grads[name].norm().clamp_min(1e-12))
         assert error < (5e-2 if dtype == torch.bfloat16 else 1e-3), f"{name}: relative error {error:.2e}"
+
+
+@requires_cuda
+@pytest.mark.parametrize("rows", ["padded", "packed"])
+def test_flex_attention_on_cuda_compiles_three_graphs_for_sequences_of_any_length(rows: str) -> None:
+    # With PyTorch's create_block_mask, Inductor compiled the first length and failed at the second
+    # (CantSplit): it could not split the loops of the mask's kernel for a symbolic number of blocks
+    lm = _lm_of_any_length(rows).cuda().train()
+    inputs = {
+        length: {key: value.cuda() for key, value in _inputs_of_length(rows, length).items()} for length in ANY_LENGTHS
+    }
+
+    def step(network: Any, length: int) -> tuple[Tensor, dict[str, Tensor]]:
+        lm.zero_grad(set_to_none=True)
+        logits = network(**inputs[length])["logits"]
+        logits.masked_fill(inputs[length]["pad_mask"].unsqueeze(-1), 0.0).square().sum().backward()
+        grads = {name: parameter.grad for name, parameter in lm.named_parameters() if parameter.grad is not None}
+        return logits.detach(), grads
+
+    expected = {length: step(lm, length) for length in ANY_LENGTHS}
+    lm.set_run_settings(attention_kernel="flex")
+    torch._dynamo.reset()
+    graphs_before = _compiled_graphs()
+    compiled = torch.compile(lm, fullgraph=True)
+    for length in ANY_LENGTHS:
+        logits, grads = step(compiled, length)
+        expected_logits, expected_grads = expected[length]
+        torch.testing.assert_close(logits, expected_logits, rtol=1e-4, atol=1e-4)
+        assert grads.keys() == expected_grads.keys()
+        for name, grad in grads.items():
+            error = float((grad - expected_grads[name]).norm() / expected_grads[name].norm().clamp_min(1e-12))
+            assert error < 1e-3, f"{name} at length {length}: relative error {error:.2e}"
+    graphs = _compiled_graphs() - graphs_before
+    torch._dynamo.reset()
+
+    # The graph of the first length, then two whose length is symbolic: one for sequences of
+    # several blocks and one for those of a single block
+    assert graphs == 3

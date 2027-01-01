@@ -61,26 +61,28 @@ def validate_batch_sequence_mask(
         raise ValueError(f"{name} must have shape ({batch_size}, {seq_len}), got {tuple(mask.shape)}")
 
 
-def validate_documents(documents: torch.Tensor, *, batch_size: int, seq_len: int) -> None:
-    """Validate a ``(B, S)`` integer document index, which gives the document each token belongs to."""
+def validate_documents(documents: torch.Tensor, *, batch_size: int, seq_len: int, name: str = "documents") -> None:
+    """Validate a ``(B, S)`` integer index of the tokens: the document or, as ``name`` says, the continuation of each."""
 
     if not isinstance(documents, torch.Tensor):
-        raise ValueError(f"documents must be a torch.Tensor, got {type(documents)!r}")
+        raise ValueError(f"{name} must be a torch.Tensor, got {type(documents)!r}")
     if documents.dtype == torch.bool or documents.is_floating_point() or documents.is_complex():
-        raise ValueError(f"documents must have an integer dtype, got {documents.dtype}")
+        raise ValueError(f"{name} must have an integer dtype, got {documents.dtype}")
     if documents.ndim != 2 or documents.shape[0] != batch_size or documents.shape[1] != seq_len:
-        raise ValueError(f"documents must have shape ({batch_size}, {seq_len}), got {tuple(documents.shape)}")
+        raise ValueError(f"{name} must have shape ({batch_size}, {seq_len}), got {tuple(documents.shape)}")
 
 
-def validate_documents_schema(node: Node, documents_schema: Schema, seq_len: int | None) -> None:
-    """Validate the schema of ``node``'s document-index port: ``[seq_len]``, a wildcard matching any length."""
+def validate_documents_schema(
+    node: Node, documents_schema: Schema, seq_len: int | None, name: str = "documents"
+) -> None:
+    """Validate the schema of ``node``'s port for the index ``name``: ``[seq_len]``, a wildcard matching any length."""
 
     matches = len(documents_schema) == 1 and (
         seq_len is None or -1 in (seq_len, documents_schema[0]) or documents_schema == [seq_len]
     )
     if not matches:
         raise ValueError(
-            f"{type(node).__name__} {node.name!r} expected documents schema [{seq_len}], got {documents_schema}"
+            f"{type(node).__name__} {node.name!r} expected {name} schema [{seq_len}], got {documents_schema}"
         )
 
 

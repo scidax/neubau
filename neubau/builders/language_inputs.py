@@ -54,6 +54,7 @@ def build_text_input_group(
     positional_encoding: PositionalEncodingKind = "sinusoidal",
     embedding_scale: bool = True,
     documents: bool = False,
+    continuations: bool = False,
 ) -> dict[str, Node]:
     """Build the raw token input nodes plus embedding/positional-encoding nodes.
 
@@ -62,9 +63,18 @@ def build_text_input_group(
     ``{prefix}pos`` nodes produced by :func:`build_text_input_nodes`. With ``documents``,
     an optional ``documents`` input as well: an integer document index for rows that pack
     several documents, which :func:`~neubau.builders.build_lm_network` links to the positional
-    encoding and the causal layers. A call may leave it out.
+    encoding and the causal layers. A call may leave it out. With ``continuations``, which
+    needs ``documents``, an optional ``continuations`` input too, for rows in which several
+    continuations follow tokens they share, as the replies to one prompt do: 0 marks a shared
+    token and any other number the continuation a token belongs to (see
+    :func:`~neubau.utils.document_positions`). A call may leave either out.
     """
 
+    if continuations and not documents:
+        raise ValueError(
+            "continuations=True needs documents=True: the layers take the continuations on the port after the "
+            "document index's"
+        )
     effective_len = int(seq_len if seq_len is not None else max_seq_len)
     nodes: dict[str, Node] = {
         "input_ids": InputNode(name="input_ids", schema=[effective_len]),
@@ -73,6 +83,8 @@ def build_text_input_group(
     }
     if documents:
         nodes["documents"] = InputNode(name="documents", schema=[effective_len], optional=True)
+    if continuations:
+        nodes["continuations"] = InputNode(name="continuations", schema=[effective_len], optional=True)
     nodes.update(
         build_text_input_nodes(
             vocab_size=vocab_size,

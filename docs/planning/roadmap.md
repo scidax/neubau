@@ -77,10 +77,14 @@ that the parts of the model are nodes, which can be frozen, extended, shared and
   in no more memory, with gradients as close to the uncompiled ones as the compiled dense mask's (see the [speed
   report](../architecture/reports/speed.md#attention-kernels)). It stays opt-in until three things are settled. An RTX
   4070 gave the opposite order at 1,024 positions earlier, 22,200 tokens per second against 38,300 with left padding,
-  before the script existed: the script runs on that card next. Rows whose length varies from call to call do not
-  compile under PyTorch 2.15: Inductor stops with `CantSplit` on the block mask's number of blocks, `(length + 127) //
-  128`, which neubau-lm's fine-tuning met at 1,024 positions; the mask needs a number of blocks that the compiler can
-  handle, or to be built outside the compiled graph. And in a smaller model with rows of 512 positions, neubau-lm's, it
+  before the script existed: the script runs on that card next. Rows whose length varies from call to call did not
+  compile under PyTorch 2.15: Inductor stopped with `CantSplit` on the block mask's number of blocks, `(length + 127)
+  // 128`, which neubau-lm's fine-tuning met at 1,024 positions. The cause was the reduction with which PyTorch's
+  `create_block_mask` counts each row's blocks; neubau now builds the block mask's lists itself, counted along a
+  running sum (`neubau.sequence_attention.block_mask_of`), and Inductor's code generation for GPUs, run on a CPU
+  without Triton, takes rows of every length under PyTorch 2.13 and 2.15. The test on a CUDA device
+  (`test_flex_attention_on_cuda_compiles_three_graphs_for_sequences_of_any_length`) and neubau-lm's packed fine-tuning
+  with it are still to run. And in a smaller model with rows of 512 positions, neubau-lm's, it
   gained nothing on full rows (449,600 against 450,500 tokens per second), so the default would depend on the rows'
   length.
 - **11. A cache that keeps documents, on the flex decoding kernel.** A cache that keeps documents (`KVCache(...,
@@ -98,11 +102,15 @@ that the parts of the model are nodes, which can be frozen, extended, shared and
   attention: its `score_mod` and `mask_mod` act before the softmax and dropout after it
   ([pytorch/pytorch#141784](https://github.com/pytorch/pytorch/issues/141784) asks for it), so a layer with attention
   dropout attends with scaled dot-product attention and a dense mask while it trains (see
-  [Retired](archive.md#retired)). Causal layers with a document index could take it on CUDA without attention dropout;
-  it is to be built and timed on a GPU against flex attention and a dense mask. What it has to beat on an RTX 4090, at
-  GPT-2 small's shape with documents of 16 to 512 tokens: 95,000 real tokens per second with flex attention at every row
-  length, 86,800 to 59,400 with a compiled dense mask at 1,024 to 4,096 positions, and 52,000 for rows padded one
-  document each. It needs no compiling, so rows of varying length (see 10) do not stop it.
+  [Retired](archive.md#retired)). It is built as `attention_kernel="varlen"`: causal layers with a document index take
+  it on CUDA in half precision, with padding on the right and without attention dropout
+  ([decisions](../architecture/core_concepts/attention.md#packed-documents)), and tests compare its outputs
+  and gradients with the dense mask's through a stand-in on the CPU. Timed on an RTX 4070 at GPT-2 small's shape with
+  documents of 16 to 512 tokens ([speed report](../architecture/reports/speed.md#packed-documents)): 38,500 real tokens
+  per second without compiling and 41,600 to 41,700 compiled at every row length, against 41,100 to 41,300 with flex
+  attention, 37,000 to 24,400 with a compiled dense mask at 1,024 to 4,096 positions, and 21,900 to 22,800 for rows
+  padded one document each. Open: the tests on a CUDA device, which also check that the kernel refuses float32 and what
+  its window counts. It needs no compiling, so rows of varying length (see 10) do not stop it.
 - **13. Prompts shared by several continuations.** The replies of a preference pair, as DPO trains on, or of a group, as
   GRPO samples them, follow the same prompt. A row could hold the prompt once and each reply after it: a reply attends
   to the prompt and to itself, not to the other replies, and its positions go on from the prompt's end, so the prompt is
@@ -111,6 +119,15 @@ that the parts of the model are nodes, which can be frozen, extended, shared and
   blocks between the replies. [Wang and Hegde (2024)](https://arxiv.org/abs/2410.20305) report 1.1 to 1.5 times the DPO
   training throughput this way with flex attention, and 1.3 to 1.6 together with packing. The outputs and gradients have
   to match those of separate rows, and the gain has to be timed on a GPU.
+
+  Built: the optional `continuations` input beside the document index
+  ([guide](../guides/advanced/packed_documents.md#one-prompt-several-replies),
+  [decisions](../architecture/core_concepts/attention.md#prompts-shared-by-several-continuations)). Tests
+  show on a CPU that each reply gets the logits and gradients of a row of its own, under the dense mask and under flex
+  attention's block mask. Timed on an RTX 4070 against one row per reply
+  ([speed report](../architecture/reports/speed.md#shared-prompts)): 1.7 to 2.2 times the reply tokens per second for
+  pairs and 2.7 to 3.9 times for groups of 8 with flex attention, 1.3 to 1.6 and 2.3 to 2.5 times with a compiled dense
+  mask. Open: the tests that need a CUDA device.
 
 ## Growing models from trained ones
 - **15. Grown models, measured.** The recipes of `neubau.growing` widen feed-forward layers, attention and the residual

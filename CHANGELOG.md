@@ -16,6 +16,40 @@ version is below 1.0, minor versions may change the public API and the save form
 
 ### New
 
+- **A variable-length kernel for packed documents.** `attention_kernel="varlen"` lets causal layers
+  attend with PyTorch's variable-length flash kernel (`torch.nn.attention.varlen.varlen_attn`)
+  where a call carries a document index: the kernel takes the tokens of all rows and where each
+  document starts among them, the new `neubau.utils.document_boundaries`, and attends causally
+  within each document, with no mask, no scores between documents and no compiling, so rows whose
+  length changes from batch to batch need no new graph. It runs on a CUDA device in float16 or
+  bfloat16, as under bfloat16 autocast, with `padding_side="right"`, without attention dropout and
+  with heads of at most 256 dimensions; sliding windows and fewer key and value heads need
+  PyTorch 2.13 or later. A real token gets the outputs and gradients of the dense mask, up to
+  rounding. Elsewhere a call with a document index attends under the dense mask and says why with
+  the new `VarlenAttentionFallbackWarning`; calls without a document index or with a key-value
+  cache attend as with `"sdpa"`. `AttentionKernelFallbackWarning` is the new class of this warning
+  and of `FlexAttentionFallbackWarning`, to filter both. In a compiled network the boundaries are
+  computed in the graph, and one graph serves any number of documents. `python -m
+  benchmarks.attention run --cases documents` measures the kernel beside flex attention and the
+  dense mask (`varlen`, `varlen_compiled`). PyTorch has no CPU version of the kernel: the tests
+  run a stand-in in its place, and the kernel's speed and its tests on a CUDA device are still to
+  be run (roadmap item 12).
+- **Prompts shared by several continuations.** A row can hold a prompt once and its replies after
+  it, as the pairs of preference training and sampled groups of replies have them. Language models
+  built with `continuations=True` beside `documents=True` (`ModelFactorySpec`,
+  `build_text_input_group`) take an optional `continuations` input, an integer `(batch, seq_len)`
+  index with 0 for the tokens that the continuations of a document share and the continuation's
+  number elsewhere; it goes to a fifth port of the causal layers, population layers included, and
+  a third port of `PositionalEncodingNode`. A token sees the shared tokens of its document and its
+  own continuation, and its position, which sliding windows compare, is the number of tokens before
+  it that it sees (`document_positions` and `document_mask` take the index as a second argument),
+  so each continuation gets the outputs and gradients of a row that holds the shared tokens and
+  itself. Flex attention's block mask skips the blocks between continuations
+  (`sequence_block_mask(..., continuations=..., positions=...)`); under `attention_kernel="varlen"`
+  such rows attend under the dense mask with a fallback warning, and a key-value cache refuses the
+  input. `python -m benchmarks.attention run --cases continuations` times shared prompts against
+  one row per reply; its timing and the tests on a CUDA device are still to be run (roadmap item
+  13).
 - **Low-rank adapters as nodes.** `add_lora_adapters(network, rank=..., alpha=...)` gives the layers
   of a network LoRA adapters: each adapted weight `W` is used as `W + (alpha / rank) B A`, with `B`
   zero at first, so the network computes what it did. A layer's factors live in a `LoRANode` beside
@@ -140,6 +174,19 @@ version is below 1.0, minor versions may change the public API and the save form
 
 ### Fixed
 
+- **Flex attention for sequences whose length changes from call to call.** A network compiled
+  under `attention_kernel="flex"` on a CUDA device took the first sequence length and stopped at
+  the next with `InductorError: CantSplit`: PyTorch's `create_block_mask` counts each row's
+  blocks with a reduction that Inductor cannot fuse when the number of blocks follows a length
+  the compiler keeps symbolic. neubau now builds the block mask's lists itself, counted along a
+  running sum (the new `neubau.sequence_attention.block_mask_of`); the block mask holds the same
+  tensors as before. A compiled network takes all lengths in three graphs: that of the first
+  length, one for all other lengths of several blocks and one for those of a single block.
+- **The fallback warning of flex attention under PyTorch 2.10.** In a compiled network under
+  PyTorch 2.10 the `FlexAttentionFallbackWarning` named the layer without its quotes,
+  `CausalEncoderLayer text_encoder_0` instead of `CausalEncoderLayer 'text_encoder_0'`, because
+  Dynamo of that release drops the `!r` of an f-string it traces. The name is now put together
+  outside the traced code.
 - **Memory of key-value caches that are no longer used.** A `KVCache` and its network refer to each
   other, so a cache that nothing else held kept its buffers until Python's cycle collector next ran,
   and caches made one after the other added up. `KVCache.release()` gives the buffers back at once,

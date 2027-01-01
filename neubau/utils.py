@@ -127,32 +127,79 @@ def make_causal_mask(tgt_len: int, *, device: torch.device | str | None = None) 
     return torch.triu(torch.ones((length, length), dtype=torch.bool, device=device), diagonal=1)
 
 
-def document_positions(documents: Tensor) -> Tensor:
+def document_positions(documents: Tensor, continuations: Tensor | None = None) -> Tensor:
     """Return each token's position in its document, ``(B, T)``, for the document index ``documents``, ``(B, T)``.
 
     ``documents`` holds the index of the document each token belongs to, with each document's
     tokens consecutive in their row, as several documents packed into one row are. Positions
     count from 0 at each token whose index differs from the token's before it.
+
+    With ``continuations``, ``(B, T)``, a document holds tokens that several continuations share,
+    such as a prompt, and the continuations themselves, such as its replies, one after another:
+    0 marks a shared token and any other number the continuation a token belongs to, whose
+    tokens are consecutive. A token's position is then the number of tokens before it in its
+    document that it sees (see :func:`document_mask`): the shared ones and, for a token of a
+    continuation, those of its continuation. Each continuation so counts on from the shared
+    tokens before it, as it would in a row of its own.
     """
+
+    steps, starts = _document_starts(documents)
+    # The position of the latest start at or before each token
+    latest_start = torch.cummax(torch.where(starts, steps, 0), dim=-1).values
+    if continuations is None:
+        return steps - latest_start
+    shared = continuations == 0
+    # The shared tokens before each token in its row, and of those the ones before its document
+    shared_before = torch.cumsum(shared, dim=-1) - shared.to(torch.long)
+    shared_before_document = torch.gather(shared_before, -1, latest_start)
+    # Where a run of one continuation starts: at a document's start and where the number changes
+    run_starts = starts | (continuations != torch.roll(continuations, shifts=1, dims=-1))
+    in_run = steps - torch.cummax(torch.where(run_starts, steps, 0), dim=-1).values
+    return shared_before - shared_before_document + torch.where(shared, 0, in_run)
+
+
+def _document_starts(documents: Tensor) -> tuple[Tensor, Tensor]:
+    """Return each token's position in its row and whether a document starts there, both ``(B, T)``."""
 
     seq_len = documents.shape[-1]  # symbolic when exported for any length
     steps = torch.arange(seq_len, device=documents.device).expand_as(documents)
     # Each token against the one before it, rolled rather than sliced: slices of length T - 1
     # would fix the length when exported for any length
-    starts = (documents != torch.roll(documents, shifts=1, dims=-1)) | (steps == 0)
-    # The position of the latest start at or before each token
-    latest_start = torch.cummax(torch.where(starts, steps, 0), dim=-1).values
-    return steps - latest_start
+    return steps, (documents != torch.roll(documents, shifts=1, dims=-1)) | (steps == 0)
 
 
-def document_mask(documents: Tensor) -> Tensor:
+def document_boundaries(documents: Tensor) -> Tensor:
+    """Return where each document starts among the tokens of all rows, ``(N + 1,)`` in int32, for ``documents``, ``(B, T)``.
+
+    The rows one after another hold ``B * T`` tokens, in which each of the ``N`` documents is
+    one run. Entry ``i`` is the first token of document ``i`` and the last entry is ``B * T``:
+    the cumulative lengths that a variable-length attention kernel takes (see
+    :func:`~neubau.sequence_attention.varlen_document_attention`). A document starts at each
+    row's first token and wherever the index changes, as :func:`document_positions` counts.
+    ``N`` depends on the contents of ``documents``, so the call reads them on the host.
+    """
+
+    _, starts = _document_starts(documents)
+    first_tokens = torch.nonzero(starts.reshape(-1)).squeeze(-1)
+    # The number of tokens as the shape gives it, symbolic when traced for any batch or length
+    end = first_tokens.new_full((1,), documents.shape[0] * documents.shape[1])
+    return torch.cat((first_tokens, end)).to(torch.int32)
+
+
+def document_mask(documents: Tensor, continuations: Tensor | None = None) -> Tensor:
     """Return a boolean ``(B, T, T)`` mask that blocks each token's keys in other documents (True blocks).
 
     ``documents``, ``(B, T)``, holds the index of the document each token belongs to (see
-    :func:`document_positions`).
+    :func:`document_positions`). With ``continuations``, ``(B, T)``, the mask also blocks the
+    keys of other continuations: a token sees the shared tokens of its document, those marked 0,
+    and the tokens of its own continuation, so a shared token sees shared tokens only.
     """
 
-    return documents.unsqueeze(-1) != documents.unsqueeze(-2)
+    blocked = documents.unsqueeze(-1) != documents.unsqueeze(-2)
+    if continuations is None:
+        return blocked
+    keys = continuations.unsqueeze(-2)
+    return blocked | ((keys != 0) & (keys != continuations.unsqueeze(-1)))
 
 
 def _is_traced() -> bool:
