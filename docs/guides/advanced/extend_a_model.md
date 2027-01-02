@@ -11,8 +11,8 @@ and in memory.
 For fine-tuning without new layers, [low-rank adapters](low_rank_adapters.md) are simpler.
 
 ## Prepare the model
-Freeze the model **before** you save it for the first time. Whether a weight trains is part of what's saved, so a model
-that's frozen later is saved a second time in full:
+Freeze the model and save it. Whether a weight trains is part of what's saved, so a model that's frozen after a save gets
+new states. They cost next to nothing: weights are stored once, whichever states refer to them.
 ```python
 import torch
 

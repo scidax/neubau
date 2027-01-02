@@ -35,7 +35,7 @@ from neubau import (
     zero_output_layer,
 )
 from neubau.factories import build_llama_lm, llama_state_dict
-from neubau.persistence import network_part_dir
+from neubau.persistence import network_part_dir, node_weights_file
 from neubau.utils import freeze_network, make_causal_mask, walk_child_nodes
 from neubau.visualization import list_saved_nodes
 
@@ -117,7 +117,7 @@ def _saved_states(parts_dir: Path) -> dict[str, set[str]]:
 
 
 def _weight_files(parts_dir: Path) -> list[Path]:
-    return sorted(parts_dir.glob(".nodes/*/states/*/weights.pt"))
+    return sorted(parts_dir.glob(".weights/*.pt"))
 
 
 def _manifest(parts_dir: Path, network: Network) -> dict[str, Any]:
@@ -477,8 +477,13 @@ def test_mixtures_that_share_their_layers_save_nothing_of_the_model_twice(tmp_pa
     assert {object_id: states[object_id] for object_id in base_states} == base_states
     new_nodes = {visit.node.object_id for visit in walk_child_nodes(layers)} - set(base_states)
     assert len(new_nodes) == len(STACK) * (2 + 1 + 3) and set(states) - set(base_states) == new_nodes
+    # Weights lie under the digest of their contents: a router's, and once for the three experts
+    # of a mixture the feed-forward weights they were copied from
     sharing_files = set(_weight_files(tmp_path)) - set(base_files)
-    assert len(sharing_files) == len(STACK) * (1 + 3)
+    assert len(sharing_files) == len(STACK) * (1 + 1)
+    for layer in layers:
+        experts = cast(SparseTopKMoELayerNode, layer.ffn_node).expert_nodes
+        assert len({node_weights_file(expert.object_id, parts_dir=tmp_path) for expert in experts}) == 1
     refs = _node_refs(tmp_path, sharing)
     kept = [key for key in base_refs if key not in STACK]
     assert {key: refs[key] for key in kept} == {key: base_refs[key] for key in kept}
@@ -494,19 +499,13 @@ def test_mixtures_that_share_their_layers_save_nothing_of_the_model_twice(tmp_pa
     # The same extension with copies of the layers writes their attention and norms a second time
     copied = _with_mixtures(base, "llama_copied")
     copied.save(parts_dir=tmp_path)
+    # beside its routers' weights; its experts hold what the sharing extension's do, and add no file
     copied_files = set(_weight_files(tmp_path)) - set(base_files) - sharing_files
-    assert len(copied_files) == len(sharing_files) + len(STACK)
-    sharing_bytes, copied_bytes = (
-        sum(path.stat().st_size for path in files) for files in (sharing_files, copied_files)
-    )
     copied_layers = [cast(CausalEncoderLayer, copied.nodes[key]) for key in STACK]
-    layer_bytes = sum(
-        (tmp_path / ".nodes" / layer.object_id / "states" / cast(str, layer.last_saved_state_id) / "weights.pt")
-        .stat()
-        .st_size
-        for layer in copied_layers
-    )
-    assert copied_bytes - sharing_bytes == layer_bytes > 0
+    layer_files = {cast(Path, node_weights_file(layer.object_id, parts_dir=tmp_path)) for layer in copied_layers}
+    assert len(layer_files) == len(STACK) and layer_files < copied_files
+    assert len(copied_files - layer_files) == len(STACK)
+    assert all(path.stat().st_size > 0 for path in layer_files)
 
     # Loaded with the model in one cache, the layers share the model's own layers, held once in memory
     node_cache: dict[str, Any] = {}

@@ -22,7 +22,9 @@ from neubau.constants import (
 )
 from neubau.history import NodeHistory
 from neubau.persistence.backend import (
+    STATE_WEIGHTS_FILE,
     content_state_id,
+    stored_weights_path,
     validate_object_id,
     validate_state_id,
 )
@@ -204,7 +206,10 @@ def validate_state_ref(value: Any, *, context: str) -> StateRef:
 def node_weights_identity(manifest: dict[str, Any], *, context: str) -> tuple[str | None, str | None, str | None]:
     """Validate and return a node's canonical weight path, its digest and the format the digest is in.
 
-    All three are None for a node without weights.
+    The path is that of the weights store, relative to the persistence root and decided by the
+    digest (:func:`~neubau.persistence.backend.stored_weights_path`), or ``weights.pt`` in the
+    state's own directory, where files up to 0.3.0 keep their weights. All three are None for a
+    node without weights.
     """
 
     weights = _require_dict(manifest.get("weights"), field="weights", context=context)
@@ -221,13 +226,14 @@ def node_weights_identity(manifest: dict[str, Any], *, context: str) -> tuple[st
     if not isinstance(digest, str):
         raise ValueError(f"{context} field 'weights.digest' must be a string or null")
     validate_state_id(digest)
-    if path != "weights.pt":
-        raise ValueError(f"{context} weight path must be 'weights.pt', got {path!r}")
     if weight_format not in READABLE_NODE_WEIGHTS_BACKEND_FORMATS:
         raise ValueError(
             f"{context} weight format mismatch: expected one of "
             f"{list(READABLE_NODE_WEIGHTS_BACKEND_FORMATS)}, got {weight_format!r}"
         )
+    stored = stored_weights_path(digest)
+    if path != STATE_WEIGHTS_FILE and not (path == stored and weight_format == NODE_WEIGHTS_BACKEND_FORMAT):
+        raise ValueError(f"{context} weight path must be 'weights.pt' or {stored!r}, got {path!r}")
     return path, digest, weight_format
 
 

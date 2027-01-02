@@ -31,6 +31,7 @@ parts_dir/
   .nodes/<object_id>/states/<state_id>/
   .networks/<object_id>/states/<state_id>/
   .checkpoints/<object_id>/states/<state_id>/
+  .weights/<digest>.pt
 ```
 
 ## Node-centric weight ownership
@@ -39,6 +40,20 @@ Weights are persisted at the level of their respective nodes. A node manifest re
 its importable class, type, schemas, constructor configuration, metadata, child
 references, and weight information. Its weight file contains only tensors owned by that
 node.
+
+The weight file lies in `.weights`, under the digest of its tensors, and the manifest records that
+path and the digest. A node state is its manifest, and states with equal weights refer to one
+file: a node's states before and after it was frozen, a node's and its untrained copy's, the
+experts that `dense_to_moe` copies from one feed-forward layer. So what a save writes of a node's
+weights depends on the weights alone, and a change of anything else in a node's state, such as
+which of its weights train, writes a manifest.
+`neubau.persistence.node_weights_file` gives the file of a saved state. Saving a new state whose
+weights are in the store reads that file and checks its digest before the state refers to it, and
+writes it again if it is truncated or holds something else. Garbage collection removes a file once
+no retained node state refers to it (see [Checkpoints](#checkpoints)). All of it happens under the
+lock of the persistence root that saving takes. Up to 0.3.0 each node state held its weights in
+its own directory, as `weights.pt`; such states load from there, stay where they are, and a new
+state of their weights writes them into the store.
 
 Child-owned tensors are excluded from a parent's weight file. Child nodes are saved
 first and referenced by object/state ID. This keeps ownership unambiguous and allows
@@ -67,7 +82,9 @@ as the table of sinusoidal positions, move to `map_location` with them.
 
 A node's configuration lists, under `frozen`, the names of its saved parameters that do not train,
 only when there are any, and loading freezes them again. The list enters the state ID, so freezing a
-weight gives its node a new state, while nodes without frozen weights keep theirs. neubau 0.2.0
+weight gives its node a new state, while nodes without frozen weights keep theirs. The new state
+is a manifest that refers to the weights the old one refers to, so freezing a saved model writes
+none of its weights again. neubau 0.2.0
 passes over the key and loads every weight trainable, as it always did; the weights compute the
 same, so the list needs no [requirement](#what-a-node-file-requires).
 
@@ -197,4 +214,6 @@ Checkpoint manifests can include metadata and a phase of `final` or `in_progress
 Checkpoints remain lightweight because network and node state stays in the corresponding
 ownership layers.
 
-Garbage collection validates manifests preventing partial pruning from corrupted storage.
+Garbage collection validates manifests preventing partial pruning from corrupted storage. After
+the states it removes the files of `.weights` that no retained node state names, and what an
+interrupted write left there. Files of other names are left alone.

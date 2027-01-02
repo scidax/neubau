@@ -44,6 +44,7 @@ below.
 .. autofunction:: neubau.persistence.networks_dir
 .. autofunction:: neubau.persistence.checkpoints_dir
 .. autofunction:: neubau.persistence.node_part_dir
+.. autofunction:: neubau.persistence.node_weights_file
 .. autofunction:: neubau.persistence.network_part_dir
 .. autofunction:: neubau.persistence.checkpoint_part_dir
 ```

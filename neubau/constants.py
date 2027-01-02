@@ -21,9 +21,12 @@ NETWORK_PART_FORMAT_WITH_PLACEMENT = "neubau.network.v3"
 READABLE_NETWORK_PART_FORMATS = ("neubau.network.v1", NETWORK_PART_FORMAT, NETWORK_PART_FORMAT_WITH_PLACEMENT)
 CHECKPOINT_PART_FORMAT = "neubau.checkpoint.v1"
 # A node's weights are a PyTorch state dict in both formats. v2 records a digest of the tensors'
-# contents. v1, written up to 0.3.0, records a digest of each tensor as `torch.save` serialises
+# contents, and keeps the file under that digest in the weights store of the persistence root,
+# where every node state with these weights refers to it (see `neubau.persistence.backend.weights_file`).
+# v1, written up to 0.3.0, records a digest of each tensor as `torch.save` serialises
 # it, which holds an identifier that depends on the build of PyTorch: such a file is checked only
-# by a build that serialises as the one that wrote it (see `serialized_state_dict_digest`).
+# by a build that serialises as the one that wrote it (see `serialized_state_dict_digest`). It
+# lies in its state's directory as `weights.pt`, as a v2 file of a development version may.
 NODE_WEIGHTS_BACKEND_FORMAT = "torch.state_dict.v2"
 SERIALIZED_DIGEST_WEIGHTS_FORMAT = "torch.state_dict.v1"
 READABLE_NODE_WEIGHTS_BACKEND_FORMATS = (SERIALIZED_DIGEST_WEIGHTS_FORMAT, NODE_WEIGHTS_BACKEND_FORMAT)

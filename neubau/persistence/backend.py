@@ -229,6 +229,22 @@ def store_dir(parts_dir: str | os.PathLike[str], store_name: str) -> Path:
     return resolve_contained_path(Path(parts_dir), f".{store_name}")
 
 
+WEIGHTS_STORE = "weights"
+STATE_WEIGHTS_FILE = "weights.pt"
+
+
+def stored_weights_path(digest: str) -> str:
+    """Return the path of the weights with ``digest`` as a manifest records it, relative to the persistence root."""
+
+    return f".{WEIGHTS_STORE}/{validate_state_id(digest)}.pt"
+
+
+def weights_file(parts_dir: str | os.PathLike[str], digest: str) -> Path:
+    """Return the file that holds the weights with ``digest``, whichever node states refer to them."""
+
+    return resolve_contained_path(store_dir(parts_dir, WEIGHTS_STORE), f"{validate_state_id(digest)}.pt")
+
+
 def object_dir(store_path: Path, object_id: str) -> Path:
     """Return an object directory within a persistence store."""
 

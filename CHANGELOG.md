@@ -12,7 +12,12 @@ version is below 1.0, minor versions may change the public API and the save form
   wrote them: the same operating system, and a PyTorch that serialises alike. To move saved
   networks or checkpoints from Linux to macOS or Windows, or the other way, load them with this
   version where they were written and save them again. 0.3.0 does not read the files this version
-  writes and refuses them with a weight format mismatch.
+  writes and refuses them with `weight path must be 'weights.pt'`.
+- Saved weights lie in `.weights` of the persistence root, one file for each set of values (see
+  "Changed"), and no longer as `weights.pt` in a node state's directory. A tool that read or copied
+  that file gets a state's file from `neubau.persistence.node_weights_file`; a directory of saved
+  parts is copied or uploaded whole, with `.weights`. States written by 0.3.0 and earlier keep
+  their `weights.pt` and load from it.
 - Sampling with one generator per prompt draws other tokens than 0.3.0 for the same seeds (see
   "Changed"). Whatever recorded such tokens, a test's expected values or a logged run, has to be
   recorded again.
@@ -188,6 +193,18 @@ version is below 1.0, minor versions may change the public API and the save form
   device than the network, such as the CPU. The tokens differ from those of 0.3.0 for the same
   seeds. `python -m benchmarks.sampling run` times a step's draw in both ways and with one
   generator for all rows.
+
+- **Weights are saved once, under the digest of their contents.** Each node state held a file of
+  its weights, so a state that differed in anything but the weights wrote them again: a model
+  frozen after its first save was saved a second time in full, since which weights train is part
+  of a node's state, and so was an untrained copy of a node. A node's weights now lie
+  in `.weights/<digest>.pt` of the persistence root, and a node state is its manifest, which
+  names that file. States with equal weights share it: freezing a saved model writes manifests,
+  and the experts that `dense_to_moe` copies from one feed-forward layer take the space of one
+  until they train. Saving a new state whose weights are there checks the file's digest first and
+  writes it again if it is damaged; garbage collection removes a file once no retained node state
+  refers to it. State IDs are as before. The new `neubau.persistence.node_weights_file` gives the
+  file of a saved state.
 
 ### Fixed
 

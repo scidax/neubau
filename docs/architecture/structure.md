@@ -141,9 +141,10 @@ they would break the graph (see [PyTorch module integration](core_concepts/netwo
 ## How a network is saved and loaded
 ```text
 .parts/
-  .nodes/<object_id>/states/<state_id>/          weights and configuration of one node
+  .nodes/<object_id>/states/<state_id>/          configuration of one node, with a reference to its weights
   .networks/<object_id>/states/<state_id>/       the graph, with references to node states
   .checkpoints/<object_id>/states/<state_id>/    references to network states
+  .weights/<digest>.pt                           the weights of every node state with these values
 ```
 
 1. `save` starts with the child nodes, then the nodes, then the network, so a reference never points to nothing
