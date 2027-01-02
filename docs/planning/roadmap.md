@@ -107,7 +107,12 @@ The dense language model runs as fast as plain PyTorch, and so does the grouped 
   [speed report](../architecture/reports/speed.md#next-to-plain-pytorch)), since it computes filler rows there. On GPUs of
   compute capability 9.x and 10.x it computes only the pairs that the experts keep, as on a CPU in bfloat16, where a
   forward pass took 10.4 instead of 15.3 ms and a training step 36.9 instead of 43.6 ms, about as long as with the grouped
-  dispatch. That has to be measured on such a GPU. For the others it needs a grouped kernel of neubau's own, in Triton
+  dispatch. That has to be measured on such a GPU. For the others it needs a grouped kernel of neubau's own, in Triton.
+  The speed test runs the mixture without a capacity limit, where each expert's block holds a row for every token. With
+  a limit the blocks are small and the order turns: neubau-lm's language model of 8 experts with 2 active keeps a limit
+  of 1.25, and its compiled training step on an RTX 4070 trained 136,418 tokens per second with the fixed dispatch and
+  73,269 with the grouped one (2 January 2027), which breaks the graph at every mixture. So the speed test gets a
+  mixture with a capacity limit first, and the kernel is for what that leaves
 - **Fewer graph breaks of the grouped dispatch.** It reads the block sizes on the host by design, once per mixture. Each
   of these breaks splits every function on the way to it into graphs of their own, 26 for the forward pass of the
   mixture of the speed test. PyTorch's `torch._dynamo.config.nested_graph_breaks`, off by default, halves that to 14
