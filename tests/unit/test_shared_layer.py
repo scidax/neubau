@@ -45,7 +45,7 @@ from neubau.node_types import (
 )
 from neubau.persistence.backend import DEFAULT_BACKEND
 from neubau.persistence.gc import collect_unreachable_states
-from neubau.persistence.nodes import compute_node_state_id, node_state_part_dir
+from neubau.persistence.nodes import compute_node_state_id, node_state_part_dir, node_weights_file
 from neubau.persistence.requirements import KNOWN_REQUIREMENTS
 from neubau.quantization import quantize
 from neubau.utils import collect_parameter_sources, deepcopy_network, make_causal_mask, walk_child_nodes
@@ -387,10 +387,8 @@ def test_a_sharing_layer_saves_no_attention_or_norm_weights_and_refers_to_the_sh
         (base.object_id, base_state),
     ]
     # A layer around a mixture has no weights left to save, one with feed-forward layers only those
-    state_path = node_state_part_dir(tmp_path, sharing.object_id, state_id)
-    assert not (state_path / "weights.pt").exists()
-    dense_path = node_state_part_dir(tmp_path, dense.object_id, cast(str, dense.last_saved_state_id))
-    saved = torch.load(dense_path / "weights.pt", weights_only=True)
+    assert node_weights_file(sharing.object_id, parts_dir=tmp_path, state_id=state_id) is None
+    saved = torch.load(cast(Path, node_weights_file(dense.object_id, parts_dir=tmp_path)), weights_only=True)
     assert set(saved) == _own_weights(dense) and all(name.startswith("ffn.") for name in saved)
     assert len(list((tmp_path / ".nodes" / base.object_id / "states").iterdir())) == 1
 

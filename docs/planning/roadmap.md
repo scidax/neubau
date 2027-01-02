@@ -32,14 +32,12 @@ that the parts of the model are nodes, which can be frozen, extended, shared and
 
 - **19. Extensions that cost no second copy.** `dense_to_moe(..., share_layer=True)` now gives the mixture to a layer
   that computes with the attention and norms of the layer it came from, held as a child node, so an extension with
-  mixtures writes and holds them once. Two things remain. Whether a weight trains is part of a node's saved state, so a
-  model frozen after its first save is saved again in full; [freeze it
-  first](../architecture/core_concepts/transformations.md#extensions-beside-one-copy-of-a-model). It needs a
-  decision on the save format: weights addressed by their content, or the frozen flag kept outside the node's state. And
-  the shared layer stays whole in memory, with dense feed-forward weights that the layer around the mixture never runs;
-  a layer whose feed-forward part is a node of its own would let a sharing layer leave them out. Low-rank adapters leave
-  two cases out as well: a sharded network, whose FSDP units would have to gather a layer's factors with it, and
-  quantised layers, which keep no weight to add to.
+  mixtures writes and holds them once. Weights are [saved once under the digest of their
+  contents](../architecture/core_concepts/persistence.md#node-centric-weight-ownership), so a model frozen after its
+  first save writes none of them again. One thing remains: the shared layer stays whole in memory, with dense
+  feed-forward weights that the layer around the mixture never runs; a layer whose feed-forward part is a node of its
+  own would let a sharing layer leave them out. Low-rank adapters leave two cases out as well: a sharded network, whose
+  FSDP units would have to gather a layer's factors with it, and quantised layers, which keep no weight to add to.
 
 ## Generation and the key-value cache
 - **4. Speculative decoding with stop conditions and continuations.** `generate` refuses a draft together with `stop` or

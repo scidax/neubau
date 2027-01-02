@@ -8,16 +8,19 @@ from typing import Any, Literal
 
 from neubau.persistence.backend import (
     DEFAULT_BACKEND,
+    WEIGHTS_STORE,
     object_dir as persistence_object_dir,
     retained_state_ids,
     resolve_contained_path,
     state_dir as persistence_state_dir,
     store_dir as persistence_store_dir,
+    stored_weights_path,
     validate_object_id,
     validate_keep_n_previous_states,
     validate_state_id,
 )
 from neubau.persistence.validation import (
+    node_weights_identity,
     validate_checkpoint_manifest,
     validate_network_manifest,
     validate_node_manifest,
@@ -46,6 +49,8 @@ class _RetainedStates:
     checkpoints: set[StateRef]
     networks: set[StateRef]
     nodes: set[StateRef]
+    # The digests of the weights in the weights store that the retained node states refer to
+    weights: set[str]
 
 
 _STORE_MANIFESTS: dict[StoreName, str] = {
@@ -147,6 +152,7 @@ def _retained_state_closure(parts_dir: Path) -> _RetainedStates:
 
     visited_networks: set[StateRef] = set()
     visited_nodes: set[StateRef] = set()
+    weights: set[str] = set()
     while pending_networks or pending_nodes:
         while pending_networks:
             network_ref = pending_networks.pop()
@@ -180,11 +186,15 @@ def _retained_state_closure(parts_dir: Path) -> _RetainedStates:
             )
             pending_nodes.extend(referenced_nodes)
             pending_networks.extend(referenced_networks)
+            path, digest, _ = node_weights_identity(manifest, context=f"Node state {node_ref[0]}:{node_ref[1]}")
+            if digest is not None and path == stored_weights_path(digest):
+                weights.add(digest)
 
     return _RetainedStates(
         checkpoints=checkpoint_refs,
         networks=visited_networks,
         nodes=visited_nodes,
+        weights=weights,
     )
 
 
@@ -203,8 +213,33 @@ def _prune_store(state_dirs: list[tuple[str, str, Path]], retained_refs: set[Sta
             shutil.rmtree(state_path, ignore_errors=True)
 
 
+def _prune_weights(parts_dir: Path, retained: set[str]) -> None:
+    """Delete the files of the weights store that no retained node state refers to.
+
+    Also what an interrupted write left behind: under the persistence lock nothing else writes.
+    """
+
+    store_path = persistence_store_dir(parts_dir, WEIGHTS_STORE)
+    if not store_path.is_dir():
+        return
+    for path in store_path.iterdir():
+        name = path.name
+        if name.startswith(".") and ".tmp-" in name:
+            path.unlink(missing_ok=True)
+        elif name.endswith(".pt") and _is_state_id(name[: -len(".pt")]) and name[: -len(".pt")] not in retained:
+            path.unlink(missing_ok=True)
+
+
+def _is_state_id(value: str) -> bool:
+    try:
+        validate_state_id(value)
+    except ValueError:
+        return False
+    return True
+
+
 def collect_unreachable_states(parts_dir: Path) -> None:
-    """Delete states outside object-local retention and dependency reachability."""
+    """Delete states outside object-local retention and dependency reachability, and the weights only they held."""
 
     if not parts_dir.exists():
         return
@@ -215,6 +250,7 @@ def collect_unreachable_states(parts_dir: Path) -> None:
     _prune_store(state_dirs["checkpoints"], retained.checkpoints)
     _prune_store(state_dirs["networks"], retained.networks)
     _prune_store(state_dirs["nodes"], retained.nodes)
+    _prune_weights(parts_dir, retained.weights)
 
 
 def prune_saved_state_history(

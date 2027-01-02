@@ -31,7 +31,7 @@ import neubau.persistence.checkpoints as persistence_checkpoints
 from neubau.persistence.gc import collect_unreachable_states
 from neubau.persistence.networks import network_state_part_dir
 import neubau.persistence.networks as persistence_networks
-from neubau.persistence.nodes import node_part_dir, node_state_part_dir
+from neubau.persistence.nodes import node_part_dir, node_state_part_dir, node_weights_file
 import neubau.persistence.nodes as persistence_nodes
 from neubau.persistence.validation import serialized_state_dict_digest, state_dict_digest
 
@@ -88,10 +88,9 @@ def test_node_load_rejects_tampered_weights_before_class_import(
 ) -> None:
     node = FullyConnectedNode(name="node", in_features=3, out_features=2)
     state_id = save_node(node, parts_dir=tmp_path)
-    state_path = node_state_part_dir(tmp_path, node.object_id, state_id)
     assert node.model is not None
     wrong_state = {key: torch.zeros_like(value) for key, value in node.model.state_dict().items()}
-    DEFAULT_BACKEND.write_state_dict(path=state_path / "weights.pt", state_dict=wrong_state)
+    DEFAULT_BACKEND.write_state_dict(path=_weights_path(tmp_path, node, state_id), state_dict=wrong_state)
 
     def fail_import(import_path: str) -> type[Any]:
         raise AssertionError(f"class import occurred for {import_path}")
@@ -146,6 +145,8 @@ def _writing_weights_as_neubau_0_3_0() -> Iterator[None]:
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(persistence_nodes, "state_dict_digest", serialized_state_dict_digest)
         patch.setattr(persistence_nodes, "NODE_WEIGHTS_BACKEND_FORMAT", SERIALIZED_DIGEST_WEIGHTS_FORMAT)
+        # and kept the weights in the state's own directory
+        patch.setattr(persistence_nodes, "stored_weights_path", lambda digest: "weights.pt")
         yield
 
 
@@ -155,6 +156,12 @@ def _node_manifest(parts_dir: Path, node: Any, state_id: str) -> dict[str, Any]:
 
 def _weights_entry(parts_dir: Path, node: Any, state_id: str) -> dict[str, Any]:
     return dict(_node_manifest(parts_dir, node, state_id)["weights"])
+
+
+def _weights_path(parts_dir: Path, node: Any, state_id: str) -> Path:
+    path = node_weights_file(node.object_id, parts_dir=parts_dir, state_id=state_id)
+    assert path is not None and path.is_file()
+    return path
 
 
 def test_node_weights_are_saved_with_a_digest_of_their_contents(tmp_path: Path) -> None:
@@ -224,8 +231,8 @@ def test_changed_weights_in_a_file_of_neubau_0_3_0_are_refused_with_what_the_dig
         state_id = save_node(node, parts_dir=tmp_path)
     assert node.model is not None
     wrong_state = {key: torch.zeros_like(value) for key, value in node.model.state_dict().items()}
-    state_path = node_state_part_dir(tmp_path, node.object_id, state_id)
-    DEFAULT_BACKEND.write_state_dict(path=state_path / "weights.pt", state_dict=wrong_state)
+    assert _weights_entry(tmp_path, node, state_id)["path"] == "weights.pt"
+    DEFAULT_BACKEND.write_state_dict(path=_weights_path(tmp_path, node, state_id), state_dict=wrong_state)
 
     with pytest.raises(ValueError, match="weight digest mismatch.*depends on the build of PyTorch"):
         load_node(node.object_id, parts_dir=tmp_path)

@@ -145,11 +145,8 @@ Which nodes an extension added is read from the two networks, as the keys whose 
 not the model's, `[key for key, node in extension.nodes.items() if model.nodes.get(key) is not
 node]`: a node's history records what trained it, not which network it came from.
 
-Three things cost more than they might:
+Two things cost more than they might:
 
-- Whether a weight trains is part of its node's state, and each node state holds its weights.
-  A model that is frozen after it was saved is therefore saved a second time, whole, by the
-  next save. Freeze it before its first save.
 - `dense_to_moe` returns a new layer that holds a copy of the layer's attention and norms next
   to the mixture, as every transformation returns a copy. These weights are saved beside the
   model's own, and again with every later state of that layer, which also changes when only its

@@ -21,6 +21,7 @@ from neubau.persistence.nodes import (
     load_node_history,
     node_lineage,
     node_part_dir,
+    node_weights_file,
     nodes_dir,
     save_node,
 )
@@ -43,6 +44,7 @@ __all__ = [
     "networks_dir",
     "node_lineage",
     "node_part_dir",
+    "node_weights_file",
     "nodes_dir",
     "save_checkpoint",
     "save_network",

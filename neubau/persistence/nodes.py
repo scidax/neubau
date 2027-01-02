@@ -24,6 +24,7 @@ from neubau.history import NodeHistory, StateRef
 from neubau.node_types.base_node import Node
 from neubau.persistence.backend import (
     DEFAULT_BACKEND,
+    STATE_WEIGHTS_FILE,
     content_state_id,
     object_dir,
     persistence_transaction,
@@ -31,7 +32,9 @@ from neubau.persistence.backend import (
     resolve_contained_path,
     state_dir,
     store_dir,
+    stored_weights_path,
     validate_keep_n_previous_states,
+    weights_file,
     write_current_pointer,
 )
 from neubau.persistence.gc import SaveContext
@@ -265,6 +268,32 @@ def node_state_part_dir(parts_dir: str | os.PathLike[str], object_id: str, state
     return state_dir(node_part_dir(parts_dir, object_id), state_id)
 
 
+def node_weights_file(
+    object_id: str,
+    *,
+    parts_dir: str | os.PathLike[str] = Path(".parts"),
+    state_id: str | None = None,
+) -> Path | None:
+    """Return the file that holds the weights of a saved node state, or None for a state without weights.
+
+    ``state_id`` defaults to the node's current state. The file lies in the weights store under
+    the digest of its tensors, so states with equal weights, such as a node's before and after
+    it was frozen, or a node's and its copy's, name the same file. A state written up to 0.3.0
+    has a file of its own in its directory.
+    """
+
+    parts_dir = Path(parts_dir)
+    with persistence_transaction(parts_dir, read_only=True):
+        resolved_state_id = state_id or read_current_state_id(node_part_dir(parts_dir, object_id), object_id=object_id)
+        state_path = node_state_part_dir(parts_dir, object_id, resolved_state_id)
+        spec = DEFAULT_BACKEND.read_manifest(path=resolve_contained_path(state_path, "node.json"))
+        validate_node_manifest(spec, expected_object_id=object_id, expected_state_id=resolved_state_id)
+        path, digest, _ = node_weights_identity(spec, context=f"Node state {object_id}:{resolved_state_id}")
+        if path is None or digest is None:
+            return None
+        return _weights_file(parts_dir, state_path, path, digest)
+
+
 def _is_composite_node(node: Any) -> bool:
     """Return whether a node is a composite (reference-based) node."""
 
@@ -364,7 +393,8 @@ def _build_node_spec(
         "weights": {
             "num_params": parameter_count,
             "format": NODE_WEIGHTS_BACKEND_FORMAT if has_weights else None,
-            "path": "weights.pt" if has_weights else None,
+            # Where the weights lie is decided by their digest, so states with equal weights share a file
+            "path": stored_weights_path(weights_digest) if weights_digest is not None else None,
             "digest": weights_digest,
         },
         "metadata": dict(metadata or getattr(node, "metadata", {}) or {}),
@@ -410,6 +440,41 @@ def compute_node_state_id(node: Any) -> str:
     return str(build_node_spec(node)["state_id"])
 
 
+def _weights_file(parts_dir: Path, state_path: Path, path: str, digest: str) -> Path:
+    """Return the file of a node state's weights, whose manifest records ``path`` and ``digest``.
+
+    The weights store's file of the digest, or for a state written up to 0.3.0 the file in the
+    state's own directory. ``path`` is one that :func:`node_weights_identity` accepts.
+    """
+
+    if path == STATE_WEIGHTS_FILE:
+        return resolve_contained_path(state_path, path)
+    return weights_file(parts_dir, digest)
+
+
+def _store_weights(path: Path, digest: str, weight_state: dict[str, torch.Tensor], *, context: str) -> bool:
+    """Write ``weight_state`` to ``path`` unless a sound file of it is there; return whether the file is new.
+
+    A file that is there, in the weights store under the ``digest``, is read and hashed again,
+    as the weights of a state saved before are (see :func:`_saved_state_manifest`), and written
+    again if it is truncated or holds something else, which repairs it for every state that
+    refers to it.
+    """
+
+    existed = path.is_file()
+    if existed:
+        try:
+            validate_state_dict_digest(
+                DEFAULT_BACKEND.read_state_dict(path=path), expected_digest=digest, context=context
+            )
+        except Exception:
+            pass
+        else:
+            return False
+    DEFAULT_BACKEND.write_atomic_state_dict(path=path, state_dict=weight_state)
+    return not existed
+
+
 def _saved_state_manifest(
     parts_dir: Path,
     *,
@@ -420,7 +485,7 @@ def _saved_state_manifest(
     """Return the manifest of a node state that is already fully written to disk, else None.
 
     The on-disk weight file is re-read and re-hashed so out-of-band corruption
-    (truncated or wrong-content ``weights.pt``) is detected and repaired by the
+    (a truncated file, or one with other content) is detected and repaired by the
     caller. This validation only runs when the content-addressed state directory
     already exists, i.e. on re-saves, not on the first write of a state.
     """
@@ -439,7 +504,7 @@ def _saved_state_manifest(
     if expects_weights:
         if path is None or expected_digest is None:
             return None
-        weights_path = resolve_contained_path(state_path, path)
+        weights_path = _weights_file(parts_dir, state_path, path, expected_digest)
         if not weights_path.is_file():
             return None
         try:
@@ -550,11 +615,16 @@ def _save_node(
         spec["history"] = history.to_manifest()
         final_state_path = node_state_part_dir(parts_dir, object_id, state_id)
         state_path_existed = final_state_path.exists()
+        weights_path: Path | None = None
+        new_weights_file = False
         try:
             if weight_state:
-                DEFAULT_BACKEND.write_atomic_state_dict(
-                    path=resolve_contained_path(final_state_path, "weights.pt"),
-                    state_dict=weight_state,
+                weights_digest = str(spec["weights"]["digest"])
+                weights_path = _weights_file(parts_dir, final_state_path, str(spec["weights"]["path"]), weights_digest)
+                # Once for all states with these weights: a state that differs only in what
+                # trains, or a copy's, writes its manifest alone
+                new_weights_file = _store_weights(
+                    weights_path, weights_digest, weight_state, context=f"Node state {object_id}:{state_id}"
                 )
             DEFAULT_BACKEND.write_atomic_manifest(
                 path=resolve_contained_path(final_state_path, "node.json"),
@@ -563,6 +633,8 @@ def _save_node(
         except BaseException:
             if not state_path_existed:
                 shutil.rmtree(final_state_path, ignore_errors=True)
+            if new_weights_file and weights_path is not None:
+                weights_path.unlink(missing_ok=True)
             raise
     write_current_pointer(
         node_part_dir(parts_dir, object_id),
@@ -648,7 +720,7 @@ def _load_node(
     weight_state: dict[str, torch.Tensor] | None = None
     if weight_path is not None and weight_digest is not None:
         weight_state = DEFAULT_BACKEND.read_state_dict(
-            path=resolve_contained_path(state_path, weight_path),
+            path=_weights_file(parts_dir, state_path, weight_path, weight_digest),
             map_location=map_location,
         )
         validate_state_dict_digest(

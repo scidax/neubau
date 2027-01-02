@@ -49,6 +49,7 @@ from neubau.persistence.nodes import (
     compute_node_state_id,
     node_part_dir,
     node_state_part_dir,
+    node_weights_file,
 )
 from neubau.utils import duplicate_network_object_ids
 
@@ -211,8 +212,9 @@ def test_node_write_failure_preserves_pointer(tmp_path: Path, monkeypatch: pytes
 def test_node_save_repairs_corrupt_weight_state(tmp_path: Path) -> None:
     node = FullyConnectedNode(name="node", in_features=3, out_features=4)
     state_id = save_node(node, parts_dir=tmp_path)
-    state_path = node_state_part_dir(tmp_path, node.object_id, state_id)
-    (state_path / "weights.pt").write_bytes(b"truncated")
+    weights_path = node_weights_file(node.object_id, parts_dir=tmp_path)
+    assert weights_path is not None and weights_path.is_file()
+    weights_path.write_bytes(b"truncated")
 
     assert save_node(node, parts_dir=tmp_path) == state_id
 
@@ -228,10 +230,11 @@ def test_node_save_repairs_corrupt_weight_state(tmp_path: Path) -> None:
 def test_node_save_repairs_valid_but_wrong_weight_state(tmp_path: Path) -> None:
     node = FullyConnectedNode(name="node", in_features=3, out_features=4)
     state_id = save_node(node, parts_dir=tmp_path)
-    state_path = node_state_part_dir(tmp_path, node.object_id, state_id)
+    weights_path = node_weights_file(node.object_id, parts_dir=tmp_path)
+    assert weights_path is not None and weights_path.is_file()
     assert node.model is not None
     wrong_state = {key: torch.zeros_like(value) for key, value in node.model.state_dict().items()}
-    DEFAULT_BACKEND.write_state_dict(path=state_path / "weights.pt", state_dict=wrong_state)
+    DEFAULT_BACKEND.write_state_dict(path=weights_path, state_dict=wrong_state)
 
     assert save_node(node, parts_dir=tmp_path) == state_id
 

@@ -96,10 +96,13 @@ print(render_saved_nodes_table(list_saved_nodes(parts_dir=parts_dir)))
   .nodes/<object_id>/states/<state_id>/
   .networks/<object_id>/states/<state_id>/
   .checkpoints/<object_id>/states/<state_id>/
+  .weights/<digest>.pt
 ```
 - **The object ID** stays the same for all saves of one object. It's the ID that `save` returns
 - **The state ID** is a hash of the content. Saving something unchanged doesn't write it again
 - **Networks and checkpoints only hold references** to the nodes they use. That's why a shared node takes space once
+- **Weights are stored once**, under a hash of their values. A node that you freeze or copy refers to the weights that
+  are there. `node_weights_file(object_id)` from `neubau.persistence` gives a node's file
 - **Old states** are removed: a save keeps the current state, the two before it, and every state that a kept network or
   checkpoint needs. Change it with `keep_n_previous_states` in `save_node`, `save_network` and `save_checkpoint`
 
